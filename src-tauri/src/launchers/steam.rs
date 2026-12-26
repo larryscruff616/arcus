@@ -364,19 +364,66 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     }
 
     if include_owned {
-        if let (Ok(Some(api_key)), Ok(Some(steam_id))) = (
-            credentials::get_secret("steam_api_key"),
-            credentials::get_secret("steam_id"),
+        let mut owned_games: Option<Vec<DiscoveredGame>> = None;
+
+        // 1) Preferred: Steam Web JWT access token + account ID (no API key required)
+        if let (Ok(Some(web_token)), Ok(Some(account_id))) = (
+            credentials::get_secret("steam_web_token"),
+            credentials::get_secret("steam_account_id"),
         ) {
-            if !api_key.trim().is_empty() && !steam_id.trim().is_empty() {
-                if let Ok(owned) = fetch_owned_games(api_key.trim(), steam_id.trim()).await {
-                    for mut g in owned {
-                        if let Some(ref id) = g.external_app_id {
-                            if !games_by_id.contains_key(id) {
-                                g.is_installed = false;
-                                games_by_id.insert(id.clone(), g);
+            let jwt = web_token.trim();
+            let sid = account_id.trim();
+            if !jwt.is_empty() && !sid.is_empty() {
+                if let Ok(owned) = fetch_owned_games_with_token(jwt, sid).await {
+                    if !owned.is_empty() {
+                        owned_games = Some(owned);
+                    }
+                }
+            }
+        }
+
+        // 2) Fallback: steamLoginSecure cookie -> community games HTML
+        if owned_games.is_none() {
+            if let Ok(Some(cookie_raw)) = credentials::get_secret("steam_login_secure") {
+                let cookie = cookie_raw.trim();
+                let acct_opt = credentials::get_secret("steam_account_id")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| parse_steam_login_secure(cookie).map(|(id, _)| id));
+                if !cookie.is_empty() {
+                    if let Some(sid) = acct_opt {
+                        if let Ok(owned) = fetch_owned_games_with_cookie(cookie, &sid).await {
+                            if !owned.is_empty() {
+                                owned_games = Some(owned);
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // 3) Legacy fallback: Steam Web API key + steam_id
+        if owned_games.is_none() {
+            if let (Ok(Some(api_key)), Ok(Some(steam_id))) = (
+                credentials::get_secret("steam_api_key"),
+                credentials::get_secret("steam_id"),
+            ) {
+                if !api_key.trim().is_empty() && !steam_id.trim().is_empty() {
+                    if let Ok(owned) = fetch_owned_games(api_key.trim(), steam_id.trim()).await {
+                        owned_games = Some(owned);
+                    }
+                }
+            }
+        }
+
+        if let Some(owned) = owned_games {
+            for mut g in owned {
+                if let Some(ref id) = g.external_app_id {
+                    if !games_by_id.contains_key(id) {
+                        g.is_installed = false;
+                        games_by_id.insert(id.clone(), g);
                     }
                 }
             }
@@ -444,18 +491,187 @@ struct SteamOwnedGame {
     name: Option<String>,
 }
 
+/// Parses a `steamLoginSecure` cookie value into `(steamid64, web_jwt)`.
+/// Handles both raw `||` and URL-encoded `%7C%7C` (case-insensitive) separators.
+pub fn parse_steam_login_secure(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let normalized = trimmed
+        .replace("%7C%7C", "||")
+        .replace("%7c%7c", "||")
+        .replace("%7C%7c", "||")
+        .replace("%7c%7C", "||");
+
+    let (steam_id, jwt) = normalized.split_once("||")?;
+    let sid = steam_id.trim();
+    let token = jwt.trim();
+
+    if sid.len() < 10 || !sid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if token.is_empty() {
+        return None;
+    }
+
+    Some((sid.to_string(), token.to_string()))
+}
+
+fn unescape_html_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Parses owned games from a Steam Community `/games/?tab=all` HTML page.
+/// Supports both `data-profile-gameslist="..."` (newer React UI) and legacy `var rgGames = [...]`.
+pub fn parse_steamcommunity_games_html(html: &str) -> Vec<DiscoveredGame> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1) Try `data-profile-gameslist="..."`
+    if let Some(pos) = html.find("data-profile-gameslist=\"") {
+        let rest = &html[pos + "data-profile-gameslist=\"".len()..];
+        if let Some(end) = rest.find('"') {
+            let unescaped = unescape_html_attr(&rest[..end]);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&unescaped) {
+                if let Some(arr) = val.get("rgGames").and_then(|v| v.as_array()) {
+                    extract_games_from_json_array(arr, &mut out, &mut seen);
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: `var rgGames = [...];`
+    if let Some(pos) = html.find("var rgGames =") {
+        let rest = &html[pos + "var rgGames =".len()..];
+        if let Some(arr_start) = rest.find('[') {
+            let slice = &rest[arr_start..];
+            if let Some(arr_end) = slice.find("];") {
+                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&slice[..=arr_end]) {
+                    extract_games_from_json_array(&arr, &mut out, &mut seen);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn extract_games_from_json_array(
+    arr: &[serde_json::Value],
+    out: &mut Vec<DiscoveredGame>,
+    seen: &mut HashSet<String>,
+) {
+    for item in arr {
+        let app_id_opt = item.get("appid").and_then(|v| {
+            if let Some(n) = v.as_u64() {
+                Some(n.to_string())
+            } else {
+                v.as_str().map(|s| s.trim().to_string())
+            }
+        });
+        let Some(app_id) = app_id_opt.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let title = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if is_steam_non_game(&app_id, &title) || !seen.insert(app_id.clone()) {
+            continue;
+        }
+        out.push(DiscoveredGame {
+            title,
+            launcher_type: "steam".to_string(),
+            external_app_id: Some(app_id.clone()),
+            edition_label: None,
+            platform_label: "PC".to_string(),
+            emulator_id: None,
+            rom_path: None,
+            install_dir: None,
+            executable_path: None,
+            launch_uri: Some(format!("steam://rungameid/{app_id}")),
+            install_uri: Some(format!("steam://install/{app_id}")),
+            launch_args: None,
+            is_installed: false,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: None,
+        });
+    }
+}
+
+async fn fetch_owned_games_with_token(
+    access_token: &str,
+    steam_id: &str,
+) -> Result<Vec<DiscoveredGame>, String> {
+    let url = format!(
+        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?access_token={}&steamid={}&include_appinfo=1&include_played_free_games=1&include_free_sub=1&format=json",
+        access_token, steam_id
+    );
+    fetch_owned_games_from_url(&url).await
+}
+
+async fn fetch_owned_games_with_cookie(
+    steam_login_secure: &str,
+    steam_id: &str,
+) -> Result<Vec<DiscoveredGame>, String> {
+    let url = format!("https://steamcommunity.com/profiles/{steam_id}/games/?tab=all");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Arcus-Launcher/0.3")
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let resp = client
+        .get(&url)
+        .header("Cookie", format!("steamLoginSecure={steam_login_secure}"))
+        .send()
+        .await
+        .map_err(|e| format!("Steam Community games request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Steam Community games returned HTTP {}",
+            resp.status()
+        ));
+    }
+
+    let html = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Steam Community HTML: {e}"))?;
+    Ok(parse_steamcommunity_games_html(&html))
+}
+
 async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<DiscoveredGame>, String> {
     let url = format!(
         "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={}&steamid={}&include_appinfo=1&include_played_free_games=1&format=json",
         api_key, steam_id
     );
+    fetch_owned_games_from_url(&url).await
+}
+
+async fn fetch_owned_games_from_url(url: &str) -> Result<Vec<DiscoveredGame>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("Steam GetOwnedGames request failed: {e}"))?;
@@ -590,5 +806,45 @@ mod tests {
         assert!(!is_steam_non_game("1245620", "ELDEN RING"));
         // Make sure substring "ost" inside a word like "Ghost" isn't falsely skipped.
         assert!(!is_steam_non_game("2215430", "Ghost of Tsushima"));
+    }
+
+    #[test]
+    fn parses_steam_login_secure_cookie() {
+        let raw_encoded = "76561198012345678%7C%7CeyJhbGciOiJFZERTQSJ9.payload.sig";
+        assert_eq!(
+            parse_steam_login_secure(raw_encoded),
+            Some((
+                "76561198012345678".to_string(),
+                "eyJhbGciOiJFZERTQSJ9.payload.sig".to_string()
+            ))
+        );
+
+        let raw_plain = "76561198012345678||eyJhbGciOiJFZERTQSJ9.abc.def";
+        assert_eq!(
+            parse_steam_login_secure(raw_plain),
+            Some((
+                "76561198012345678".to_string(),
+                "eyJhbGciOiJFZERTQSJ9.abc.def".to_string()
+            ))
+        );
+
+        assert_eq!(parse_steam_login_secure("invalid"), None);
+        assert_eq!(parse_steam_login_secure("notdigits||jwt"), None);
+        assert_eq!(parse_steam_login_secure("76561198012345678||   "), None);
+    }
+
+    #[test]
+    fn parses_steamcommunity_games_html_variants() {
+        let attr_html = r#"<div id="gameslist_config" data-profile-gameslist="{&quot;rgGames&quot;:[{&quot;appid&quot;:1145360,&quot;name&quot;:&quot;Hades&quot;},{&quot;appid&quot;:228980,&quot;name&quot;:&quot;Steamworks Common Redistributables&quot;}]}"></div>"#;
+        let games = parse_steamcommunity_games_html(attr_html);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].external_app_id.as_deref(), Some("1145360"));
+        assert_eq!(games[0].title, "Hades");
+
+        let script_html = r#"<script>var rgGames = [{"appid": 1245620, "name": "ELDEN RING"}, {"appid": "1091500", "name": "Cyberpunk 2077"}];</script>"#;
+        let games2 = parse_steamcommunity_games_html(script_html);
+        assert_eq!(games2.len(), 2);
+        assert_eq!(games2[0].title, "ELDEN RING");
+        assert_eq!(games2[1].title, "Cyberpunk 2077");
     }
 }

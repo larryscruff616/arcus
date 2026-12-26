@@ -137,6 +137,8 @@ export const arcusApi = {
   // Store Auth & Real Sync
   openStoreLogin: (store: string) =>
     callIpc<void>('open_store_login', { store }),
+  disconnectStore: (store: string) =>
+    callIpc<void>('disconnect_store', { store }),
   saveStoreConnection: (
     store: string,
     connected: boolean,

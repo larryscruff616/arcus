@@ -9,6 +9,8 @@ pub mod metadata;
 pub mod launchers;
 #[cfg(feature = "gui")]
 pub mod commands;
+#[cfg(feature = "gui")]
+pub mod store_auth;
 
 /// Lightweight parser for Playnite's `Platforms.yaml` and `Emulators/*/emulator.yaml`
 /// used by `commands::refresh_emulator_definitions` so refreshing never wipes rich metadata.
@@ -315,10 +317,85 @@ Profiles:
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tauri::Manager;
+
     // Ensure local SQLite schema is initialized quickly without blocking on any network/store scans
     let _ = db::open_db(&db::default_db_path());
 
     tauri::Builder::default()
+        .setup(|app| {
+            let app_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+                .ok()
+                .or_else(|| app.default_window_icon().cloned());
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let Some(ref icon) = app_icon {
+                    let _ = main_win.set_icon(icon.clone());
+                }
+                let _ = main_win.maximize();
+            }
+
+            let open_item = MenuItem::with_id(app, "open", "Open Arcus", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Arcus", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("arcus-tray")
+                .tooltip("Arcus")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app_icon {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let close_to_tray = db::open_db(&db::default_db_path())
+                        .ok()
+                        .and_then(|conn| db::get_app_settings(&conn).ok())
+                        .map(|s| s.close_to_tray)
+                        .unwrap_or(true);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::health_check,
             commands::pick_file,
@@ -352,6 +429,7 @@ pub fn run() {
             commands::remove_game_from_category,
             commands::set_game_categories,
             commands::open_store_login,
+            commands::disconnect_store,
             commands::save_store_connection,
             commands::list_emulators,
             commands::save_emulator,

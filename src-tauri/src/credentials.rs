@@ -161,6 +161,57 @@ pub fn has_secret(key: &str) -> bool {
     matches!(get_secret(key), Ok(Some(v)) if !v.trim().is_empty())
 }
 
+/// Returns `true` if the given store has valid credentials stored in the credential vault.
+pub fn is_store_connected(store: &str) -> bool {
+    match store.trim().to_ascii_lowercase().as_str() {
+        "steam" => {
+            has_secret("steam_login_secure")
+                || has_secret("steam_web_token")
+                || (has_secret("steam_api_key") && has_secret("steam_id"))
+        }
+        "epic" => has_secret("epic_access_token") || has_secret("epic_refresh_token"),
+        "gog" => has_secret("gog_access_token") || has_secret("gog_refresh_token"),
+        "ea" => has_secret("ea_access_token"),
+        "xbox" => has_secret("xbox_xsts_token") || has_secret("xbox_msa_token"),
+        "ubisoft" => has_secret("ubisoft_access_token"),
+        _ => false,
+    }
+}
+
+/// Deletes all credential keys associated with the given store.
+pub fn clear_store_credentials(store: &str) {
+    let keys: &[&str] = match store.trim().to_ascii_lowercase().as_str() {
+        "steam" => &[
+            "steam_login_secure",
+            "steam_web_token",
+            "steam_account_id",
+            "steam_session_id",
+            "steam_api_key",
+            "steam_id",
+            "steam_token",
+        ],
+        "epic" => &[
+            "epic_access_token",
+            "epic_refresh_token",
+            "epic_account_id",
+            "epic_token",
+        ],
+        "gog" => &[
+            "gog_access_token",
+            "gog_refresh_token",
+            "gog_user_id",
+            "gog_token",
+        ],
+        "ea" => &["ea_access_token", "ea_token"],
+        "xbox" => &["xbox_xsts_token", "xbox_uhs", "xbox_msa_token", "xbox_token"],
+        "ubisoft" => &["ubisoft_access_token", "ubisoft_token"],
+        _ => &[],
+    };
+    for key in keys {
+        let _ = delete_secret(key);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +234,53 @@ mod tests {
         assert!(!has_secret(key));
         // Deleting an absent key should be a no-op.
         delete_secret(key).unwrap();
+    }
+
+    #[test]
+    fn store_connected_and_clear_credentials() {
+        // Use a dedicated store sequence; note non-windows tests share the global Mutex map.
+        for s in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+            clear_store_credentials(s);
+            assert!(!is_store_connected(s), "{s} should start disconnected");
+        }
+        assert!(!is_store_connected("unknown_store"));
+
+        // Steam requires either login_secure, web_token, or BOTH api_key + steam_id.
+        save_secret("steam_api_key", "key123").unwrap();
+        assert!(!is_store_connected("steam"));
+        save_secret("steam_id", "76561198000000000").unwrap();
+        assert!(is_store_connected("steam"));
+        clear_store_credentials("steam");
+        assert!(!is_store_connected("steam"));
+
+        save_secret("steam_web_token", "jwt-token").unwrap();
+        assert!(is_store_connected("steam"));
+        clear_store_credentials("steam");
+        assert!(!is_store_connected("steam"));
+
+        save_secret("epic_refresh_token", "r").unwrap();
+        assert!(is_store_connected("epic"));
+        clear_store_credentials("epic");
+        assert!(!is_store_connected("epic"));
+
+        save_secret("gog_access_token", "a").unwrap();
+        assert!(is_store_connected("gog"));
+        clear_store_credentials("gog");
+        assert!(!is_store_connected("gog"));
+
+        save_secret("ea_access_token", "ea").unwrap();
+        assert!(is_store_connected("ea"));
+        clear_store_credentials("ea");
+        assert!(!is_store_connected("ea"));
+
+        save_secret("xbox_msa_token", "msa").unwrap();
+        assert!(is_store_connected("xbox"));
+        clear_store_credentials("xbox");
+        assert!(!is_store_connected("xbox"));
+
+        save_secret("ubisoft_access_token", "ubi").unwrap();
+        assert!(is_store_connected("ubisoft"));
+        clear_store_credentials("ubisoft");
+        assert!(!is_store_connected("ubisoft"));
     }
 }

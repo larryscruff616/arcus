@@ -23,13 +23,28 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     }
 
     if include_owned {
-        if let Ok(Some(token)) = credentials::get_secret("gog_access_token") {
-            if !token.trim().is_empty() {
-                if let Ok(owned) = fetch_owned_games(token.trim()).await {
-                    for g in owned {
-                        if let Some(ref id) = g.external_app_id {
-                            games_by_id.entry(id.clone()).or_insert(g);
-                        }
+        let access_opt = credentials::get_secret("gog_access_token")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let refresh_opt = credentials::get_secret("gog_refresh_token")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let token_to_use = match (access_opt, refresh_opt.as_deref()) {
+            (Some(tok), _) => Some(tok),
+            (None, Some(rt)) => refresh_gog_token(rt).await.ok(),
+            (None, None) => None,
+        };
+
+        if let Some(tok) = token_to_use {
+            if let Ok(owned) = fetch_owned_games(&tok, refresh_opt.as_deref()).await {
+                for g in owned {
+                    if let Some(ref id) = g.external_app_id {
+                        games_by_id.entry(id.clone()).or_insert(g);
                     }
                 }
             }
@@ -197,18 +212,75 @@ struct GogProductDetail {
     title: Option<String>,
 }
 
-async fn fetch_owned_games(token: &str) -> Result<Vec<DiscoveredGame>, String> {
+const GOG_CLIENT_ID: &str = "46899977096215655";
+const GOG_CLIENT_SECRET: &str =
+    "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9";
+
+#[derive(Deserialize)]
+struct GogTokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+}
+
+async fn refresh_gog_token(refresh_token: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
+    let url = format!(
+        "https://auth.gog.com/token?client_id={GOG_CLIENT_ID}&client_secret={GOG_CLIENT_SECRET}&grant_type=refresh_token&refresh_token={refresh_token}"
+    );
     let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("GOG token refresh failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GOG token refresh returned HTTP {}", resp.status()));
+    }
+    let body: GogTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse GOG token response: {e}"))?;
+    let new_access = body
+        .access_token
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "GOG token refresh did not return access_token".to_string())?;
+    let _ = credentials::save_secret("gog_access_token", &new_access);
+    if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
+        let _ = credentials::save_secret("gog_refresh_token", &new_refresh);
+    }
+    Ok(new_access)
+}
+
+async fn fetch_owned_games(
+    token: &str,
+    refresh_token: Option<&str>,
+) -> Result<Vec<DiscoveredGame>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let mut resp = client
         .get("https://embed.gog.com/user/data/games")
         .bearer_auth(token)
         .send()
         .await
         .map_err(|e| format!("GOG owned games request failed: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(rt) = refresh_token {
+            let new_token = refresh_gog_token(rt).await?;
+            resp = client
+                .get("https://embed.gog.com/user/data/games")
+                .bearer_auth(&new_token)
+                .send()
+                .await
+                .map_err(|e| format!("GOG owned games retry failed: {e}"))?;
+        }
+    }
 
     if !resp.status().is_success() {
         return Err(format!("GOG API returned HTTP {}", resp.status()));

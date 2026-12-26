@@ -1,4 +1,4 @@
-//! Tauri v2 IPC Command Handlers for Arcus v0.2.0.
+//! Tauri v2 IPC Command Handlers for Arcus v0.3.0.
 
 use crate::artwork;
 use crate::credentials;
@@ -15,7 +15,7 @@ use crate::models::{
 use crate::smart_match::{self, MatchCandidate};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager};
 
 const PLAYNITE_EMULATORS_RAW_BASE: &str =
     "https://raw.githubusercontent.com/JosefNemec/Playnite/master/source/Playnite/Emulation/Emulators";
@@ -118,18 +118,6 @@ fn run_smart_match_internal(conn: &rusqlite::Connection) -> Result<Vec<SmartMatc
 
     let results = smart_match::resolve_series_batch(&candidates);
     db::apply_smart_match_results(conn, &results)
-}
-
-fn store_login_url(store: &str) -> Result<&'static str, String> {
-    match store.trim().to_ascii_lowercase().as_str() {
-        "steam" => Ok("https://store.steampowered.com/login/"),
-        "epic" => Ok("https://www.epicgames.com/id/login"),
-        "gog" => Ok("https://www.gog.com/account"),
-        "ea" => Ok("https://www.ea.com/login"),
-        "xbox" => Ok("https://login.live.com/"),
-        "ubisoft" => Ok("https://connect.ubisoft.com/"),
-        other => Err(format!("Unsupported store for login popup: {}", other)),
-    }
 }
 
 #[tauri::command]
@@ -478,26 +466,37 @@ pub fn set_game_categories(game_id: String, category_ids: Vec<String>) -> Result
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn open_store_login(app: AppHandle, store: String) -> Result<(), String> {
-    let url_str = store_login_url(&store)?;
-    let parsed_url: tauri::Url = url_str
-        .parse()
-        .map_err(|e| format!("Invalid store login URL: {}", e))?;
-    let label = format!("store-login-{}", store.trim().to_ascii_lowercase());
+pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), String> {
+    crate::store_auth::open_store_login(app, store).await
+}
 
-    if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
+#[tauri::command]
+pub async fn disconnect_store(app: AppHandle, store: String) -> Result<(), String> {
+    let key = store.trim().to_ascii_lowercase();
+    let label = crate::store_auth::login_window_label(&key);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.close();
     }
 
-    let title = format!("Connect {} — Arcus", store.to_ascii_uppercase());
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed_url))
-        .title(title)
-        .inner_size(980.0, 720.0)
-        .center()
-        .build()
-        .map_err(|e| format!("Failed to open store login window: {}", e))?;
+    credentials::clear_store_credentials(&key);
+
+    let profile_dir = db::app_data_dir().join("auth_profiles").join(&key);
+    let _ = std::fs::remove_dir_all(&profile_dir);
+
+    let conn = open_default_db()?;
+    let mut settings = db::get_app_settings(&conn)?;
+    let entry = settings
+        .stores
+        .entry(key.clone())
+        .or_insert_with(StoreConnectionSettings::default);
+    entry.connected = false;
+    entry.enabled = false;
+    db::save_app_settings(&conn, &settings)?;
+
+    let _ = app.emit(
+        "store-auth-changed",
+        serde_json::json!({ "store": key, "connected": false }),
+    );
     Ok(())
 }
 
@@ -520,8 +519,7 @@ pub fn save_store_connection(
         }
     }
     if !connected {
-        let _ = credentials::delete_secret(&format!("{}_token", key));
-        let _ = credentials::delete_secret(&format!("{}_account_id", key));
+        credentials::clear_store_credentials(&key);
     }
 
     let conn = open_default_db()?;
@@ -569,7 +567,7 @@ pub fn list_emulator_presets(app: AppHandle) -> Result<serde_json::Value, String
 pub async fn refresh_emulator_definitions(app: AppHandle) -> Result<usize, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("Arcus-Launcher/0.2")
+        .user_agent("Arcus-Launcher/0.3")
         .build()
         .map_err(|e| e.to_string())?;
 

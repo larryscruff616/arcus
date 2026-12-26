@@ -221,7 +221,82 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         END;
         ",
     )
-    .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))
+    .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
+
+    migrate_v0_3_store_reset(conn)?;
+    Ok(())
+}
+
+fn migrate_v0_3_store_reset(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_3_store_reset'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    let counts = count_games_per_launcher(conn).unwrap_or_default();
+
+    let raw_settings: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(json) = raw_settings {
+        let mut settings: AppSettings =
+            serde_json::from_str(&json).unwrap_or_else(|_| AppSettings::default());
+        for store in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+            let entry = settings
+                .stores
+                .entry(store.to_string())
+                .or_default();
+            let game_count = *counts.get(store).unwrap_or(&0);
+            entry.connected = false;
+            entry.last_synced_at = None;
+            entry.last_game_count = 0;
+            if game_count == 0 && !crate::credentials::is_store_connected(store) {
+                entry.enabled = false;
+            }
+        }
+        save_app_settings(conn, &settings)?;
+    }
+
+    // Remove stale sync_state rows for stores with 0 real games in game_sources.
+    let existing_sync_stores: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT store FROM sync_state")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        list
+    };
+    for store in existing_sync_stores {
+        if *counts.get(&store).unwrap_or(&0) == 0 {
+            let _ = conn.execute("DELETE FROM sync_state WHERE store = ?1", params![store]);
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_3_store_reset', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 fn now_iso() -> String {
@@ -1578,6 +1653,21 @@ pub fn is_blacklisted(conn: &Connection, source_type: &str, identifier: &str) ->
 // App Settings & Sync State
 // ---------------------------------------------------------------------------
 
+pub fn count_games_per_launcher(conn: &Connection) -> Result<HashMap<String, i32>, String> {
+    let mut stmt = conn
+        .prepare("SELECT launcher_type, COUNT(DISTINCT game_id) FROM game_sources GROUP BY launcher_type")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let (launcher, count) = r.map_err(|e| e.to_string())?;
+        map.insert(launcher, count);
+    }
+    Ok(map)
+}
+
 pub fn get_app_settings(conn: &Connection) -> Result<AppSettings, String> {
     let raw: Option<String> = conn
         .query_row(
@@ -1587,10 +1677,22 @@ pub fn get_app_settings(conn: &Connection) -> Result<AppSettings, String> {
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    match raw {
-        Some(json) => serde_json::from_str(&json).or_else(|_| Ok(AppSettings::default())),
-        None => Ok(AppSettings::default()),
+    let mut settings: AppSettings = match raw {
+        Some(json) => serde_json::from_str(&json).unwrap_or_else(|_| AppSettings::default()),
+        None => AppSettings::default(),
+    };
+
+    let counts = count_games_per_launcher(conn).unwrap_or_default();
+    for store in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+        let cfg = settings.stores.entry(store.to_string()).or_default();
+        cfg.connected = crate::credentials::is_store_connected(store);
+        cfg.last_game_count = *counts.get(store).unwrap_or(&0);
+        if cfg.last_game_count == 0 && !cfg.connected {
+            cfg.last_synced_at = None;
+        }
     }
+
+    Ok(settings)
 }
 
 pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<(), String> {
@@ -1984,5 +2086,60 @@ mod tests {
         let s200 = all.iter().find(|s| s.external_app_id.as_deref() == Some("200")).unwrap();
         assert!(s100.is_installed);
         assert!(!s200.is_installed);
+    }
+
+    #[test]
+    fn resets_polluted_v010_store_state() {
+        for s in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+            crate::credentials::clear_store_credentials(s);
+        }
+
+        let conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+             CREATE TABLE sync_state (store TEXT PRIMARY KEY, status_json TEXT NOT NULL);
+             CREATE TABLE game_sources (
+                id TEXT PRIMARY KEY,
+                game_id TEXT NOT NULL,
+                launcher_type TEXT NOT NULL,
+                external_app_id TEXT NULL,
+                rom_path TEXT NULL
+             );",
+        )
+        .unwrap();
+
+        let polluted = serde_json::json!({
+            "stores": {
+                "steam": { "enabled": true, "connected": true, "last_synced_at": "2026-01-01T00:00:00Z", "last_game_count": 412 },
+                "gog": { "enabled": true, "connected": true, "last_synced_at": "2026-01-01T00:00:00Z", "last_game_count": 88 },
+                "epic": { "enabled": false, "connected": true, "last_synced_at": "2026-01-01T00:00:00Z", "last_game_count": 55 }
+            }
+        });
+        conn.execute(
+            "INSERT INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![polluted.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sync_state (store, status_json) VALUES ('steam', '{}')",
+            [],
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let settings = get_app_settings(&conn).unwrap();
+        for s in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+            let cfg = settings.stores.get(s).expect("store entry present");
+            assert!(!cfg.connected, "{s} should be disconnected");
+            assert_eq!(cfg.last_game_count, 0, "{s} should have 0 games");
+            assert!(cfg.last_synced_at.is_none(), "{s} should have no last_synced_at");
+            assert!(!cfg.enabled, "{s} should be disabled with 0 games and no creds");
+        }
+        let sync_count: i32 = conn
+            .query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_count, 0);
     }
 }

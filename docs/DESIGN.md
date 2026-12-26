@@ -572,3 +572,6 @@ To keep syncs fast and the Plex-style UI uncluttered, only the following fields 
 - Multi-user profiles.
 - Built-in app auto-updater (manual updates only).
 - Pre-launch / post-exit external scripts (per-game launch arguments remain in Edit Game & Emulator Settings).
+
+## Future Revisits
+- **Game Launcher Architecture:** Revisit how PC game launchers (store authentication protocols, owned-library APIs, and launcher integration architecture) are implemented.

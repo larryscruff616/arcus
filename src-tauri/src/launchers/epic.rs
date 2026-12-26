@@ -121,16 +121,35 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     }
 
     if include_owned {
-        if let (Ok(Some(token)), Ok(Some(account_id))) = (
-            credentials::get_secret("epic_access_token"),
-            credentials::get_secret("epic_account_id"),
-        ) {
-            if !token.trim().is_empty() && !account_id.trim().is_empty() {
-                if let Ok(owned) = fetch_owned_games(token.trim(), account_id.trim()).await {
-                    for g in owned {
-                        if let Some(ref id) = g.external_app_id {
-                            games_by_id.entry(id.clone()).or_insert(g);
-                        }
+        let access_opt = credentials::get_secret("epic_access_token")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let refresh_opt = credentials::get_secret("epic_refresh_token")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let account_id = credentials::get_secret("epic_account_id")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let token_to_use = match (access_opt, refresh_opt.as_deref()) {
+            (Some(tok), _) => Some(tok),
+            (None, Some(rt)) => refresh_epic_token(rt).await.ok(),
+            (None, None) => None,
+        };
+
+        if let Some(tok) = token_to_use {
+            if let Ok(owned) =
+                fetch_owned_games(&tok, refresh_opt.as_deref(), &account_id).await
+            {
+                for g in owned {
+                    if let Some(ref id) = g.external_app_id {
+                        games_by_id.entry(id.clone()).or_insert(g);
                     }
                 }
             }
@@ -159,6 +178,74 @@ fn epic_manifests_dir() -> Option<PathBuf> {
     None
 }
 
+const EPIC_BASIC_AUTH: &str =
+    "MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2MzNzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y=";
+
+#[derive(Deserialize)]
+struct EpicTokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn refresh_epic_token(refresh_token: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let resp = client
+        .post("https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token")
+        .header("Authorization", format!("Basic {EPIC_BASIC_AUTH}"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=refresh_token&refresh_token={refresh_token}&token_type=eg1"
+        ))
+        .send()
+        .await
+        .map_err(|e| format!("Epic token refresh failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Epic token refresh returned HTTP {}", resp.status()));
+    }
+
+    let body: EpicTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Epic token response: {e}"))?;
+    let new_access = body
+        .access_token
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Epic token refresh did not return access_token".to_string())?;
+    let _ = credentials::save_secret("epic_access_token", &new_access);
+    if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
+        let _ = credentials::save_secret("epic_refresh_token", &new_refresh);
+    }
+    if let Some(acct) = body.account_id.filter(|s| !s.trim().is_empty()) {
+        let _ = credentials::save_secret("epic_account_id", &acct);
+    }
+    Ok(new_access)
+}
+
+#[derive(Deserialize)]
+struct EpicLibraryResponse {
+    records: Option<Vec<EpicLibraryItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EpicLibraryItem {
+    app_name: Option<String>,
+    namespace: Option<String>,
+    catalog_item_id: Option<String>,
+    metadata: Option<EpicLibraryMetadata>,
+}
+
+#[derive(Deserialize)]
+struct EpicLibraryMetadata {
+    title: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct EpicAsset {
     #[serde(rename = "appName")]
@@ -168,22 +255,111 @@ struct EpicAsset {
     catalog_item_id: Option<String>,
 }
 
-async fn fetch_owned_games(token: &str, account_id: &str) -> Result<Vec<DiscoveredGame>, String> {
-    let url = format!(
-        "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/Windows?label=Live"
-    );
-    let _ = account_id; // Reserved for entitlement lookups.
+async fn fetch_owned_games(
+    token: &str,
+    refresh_token: Option<&str>,
+    _account_id: &str,
+) -> Result<Vec<DiscoveredGame>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-    let resp = client
-        .get(&url)
-        .bearer_auth(token)
+    let mut active_token = token.to_string();
+
+    // 1) Preferred: library-service items endpoint with metadata for real titles
+    let lib_url =
+        "https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true";
+    let mut lib_resp = client
+        .get(lib_url)
+        .bearer_auth(&active_token)
+        .send()
+        .await;
+
+    if let Ok(ref r) = lib_resp {
+        if r.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(rt) = refresh_token {
+                if let Ok(new_tok) = refresh_epic_token(rt).await {
+                    active_token = new_tok;
+                    lib_resp = client
+                        .get(lib_url)
+                        .bearer_auth(&active_token)
+                        .send()
+                        .await;
+                }
+            }
+        }
+    }
+
+    if let Ok(resp) = lib_resp {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<EpicLibraryResponse>().await {
+                let mut out = Vec::new();
+                for item in body.records.unwrap_or_default() {
+                    let Some(app_name) = item.app_name.filter(|s| !s.trim().is_empty()) else {
+                        continue;
+                    };
+                    let title = item
+                        .metadata
+                        .and_then(|m| m.title)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| app_name.clone());
+                    let ns = item.namespace.unwrap_or_default();
+                    let cat = item.catalog_item_id.unwrap_or_default();
+                    let launch_uri = if !ns.is_empty() && !cat.is_empty() {
+                        format!(
+                            "com.epicgames.launcher://apps/{ns}%3A{cat}%3A{app_name}?action=launch"
+                        )
+                    } else {
+                        format!("com.epicgames.launcher://apps/{app_name}?action=launch")
+                    };
+                    out.push(DiscoveredGame {
+                        title,
+                        launcher_type: "epic".to_string(),
+                        external_app_id: Some(app_name),
+                        edition_label: None,
+                        platform_label: "PC".to_string(),
+                        emulator_id: None,
+                        rom_path: None,
+                        install_dir: None,
+                        executable_path: None,
+                        launch_uri: Some(launch_uri),
+                        install_uri: None,
+                        launch_args: None,
+                        is_installed: false,
+                        install_size_bytes: None,
+                        release_date: None,
+                        controller_support: None,
+                    });
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: launcher public assets endpoint
+    let assets_url = "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/Windows?label=Live";
+    let mut resp = client
+        .get(assets_url)
+        .bearer_auth(&active_token)
         .send()
         .await
         .map_err(|e| format!("Epic assets request failed: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(rt) = refresh_token {
+            let new_tok = refresh_epic_token(rt).await?;
+            resp = client
+                .get(assets_url)
+                .bearer_auth(&new_tok)
+                .send()
+                .await
+                .map_err(|e| format!("Epic assets retry failed: {e}"))?;
+        }
+    }
 
     if !resp.status().is_success() {
         return Err(format!("Epic assets API returned HTTP {}", resp.status()));

@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import type {
   AppSettings,
   BannerManifest,
@@ -243,7 +244,7 @@ interface ArcusContextValue {
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   toggleStoreEnabled: (store: StoreLauncherType, enabled: boolean) => Promise<void>;
-  connectStore: (store: StoreLauncherType, options?: { openPopup?: boolean; token?: string; accountId?: string }) => Promise<void>;
+  connectStore: (store: StoreLauncherType) => Promise<void>;
   disconnectStore: (store: StoreLauncherType) => Promise<void>;
   triggerSync: (target: LauncherType | 'all', includeOwned?: boolean) => Promise<void>;
 
@@ -363,6 +364,33 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     void refreshLibrary();
     void refreshBannerManifest();
   }, [refreshLibrary, refreshBannerManifest]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ store: string; connected: boolean }>('store-auth-changed', (event) => {
+      const { store, connected } = event.payload;
+      const label = LAUNCHER_LABELS[store as LauncherType] ?? store;
+      void refreshLibrary();
+      pushToast(
+        connected ? `Connected to ${label}` : `Signed out of ${label}`,
+        connected ? 'success' : 'info'
+      );
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [refreshLibrary, pushToast]);
 
   // Helper to push a new history entry while capturing current Library scroll position
   const pushNav = useCallback(
@@ -973,37 +1001,23 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const connectStore = useCallback(
-    async (
-      store: StoreLauncherType,
-      options?: { openPopup?: boolean; token?: string; accountId?: string }
-    ) => {
+    async (store: StoreLauncherType) => {
       try {
-        if (options?.openPopup) {
-          await arcusApi.openStoreLogin(store);
-          pushToast(`Opened ${LAUNCHER_LABELS[store]} sign-in window`, 'info');
-          return;
-        }
-        await arcusApi.saveStoreConnection(
-          store,
-          true,
-          options?.token ?? null,
-          options?.accountId ?? null
-        );
-        await refreshLibrary();
-        pushToast(`Connected ${LAUNCHER_LABELS[store]}`, 'success');
+        await arcusApi.openStoreLogin(store);
+        pushToast(`Opened ${LAUNCHER_LABELS[store]} sign-in window`, 'info');
       } catch (err) {
         pushToast(`Failed to connect ${LAUNCHER_LABELS[store]}: ${errMessage(err)}`, 'error');
       }
     },
-    [refreshLibrary, pushToast]
+    [pushToast]
   );
 
   const disconnectStore = useCallback(
     async (store: StoreLauncherType) => {
       try {
-        await arcusApi.saveStoreConnection(store, false, null, null);
+        await arcusApi.disconnectStore(store);
         await refreshLibrary();
-        pushToast(`Disconnected ${LAUNCHER_LABELS[store]}`, 'info');
+        pushToast(`Signed out of ${LAUNCHER_LABELS[store]}`, 'info');
       } catch (err) {
         pushToast(`Failed to disconnect ${LAUNCHER_LABELS[store]}: ${errMessage(err)}`, 'error');
       }

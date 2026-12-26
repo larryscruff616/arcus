@@ -78,10 +78,6 @@ export function SettingsView() {
   const [bannerCategory, setBannerCategory] = useState('All');
   const [checkingBanners, setCheckingBanners] = useState(false);
 
-  // Store auth extra state (Steam ID / API Key optional)
-  const [steamIdInput, setSteamIdInput] = useState('');
-  const [steamApiKeyInput, setSteamApiKeyInput] = useState('');
-
   // Metadata API key state
   const [igdbClientId, setIgdbClientId] = useState('');
   const [igdbSecret, setIgdbSecret] = useState('');
@@ -193,21 +189,6 @@ export function SettingsView() {
       pushToast(`Updated custom banner for ${platformId}`, 'success');
     } catch (err) {
       pushToast(`Custom banner upload failed: ${String(err)}`, 'error');
-    }
-  };
-
-  const handleSaveSteamApi = async () => {
-    try {
-      if (steamApiKeyInput.trim()) {
-        await arcusApi.saveCredential('steam_api_key', steamApiKeyInput.trim());
-      }
-      await connectStore('steam', {
-        openPopup: false,
-        accountId: steamIdInput.trim() || undefined,
-      });
-      setSteamApiKeyInput('');
-    } catch (err) {
-      pushToast(`Failed to save Steam config: ${String(err)}`, 'error');
     }
   };
 
@@ -478,7 +459,7 @@ export function SettingsView() {
         </nav>
 
         <div className="mt-auto px-3 pt-4 text-[10px] text-slate-600">
-          Arcus v0.2.0 • Local SQLite
+          Arcus v0.3.0 • Local SQLite
         </div>
       </aside>
 
@@ -812,30 +793,22 @@ export function SettingsView() {
                             Enable
                           </label>
 
-                          <button
-                            type="button"
-                            onClick={() => void connectStore(store, { openPopup: true })}
-                            className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                            Sign In
-                          </button>
-
-                          {cfg.connected ? (
+                          {!cfg.connected ? (
+                            <button
+                              type="button"
+                              onClick={() => void connectStore(store)}
+                              className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Sign In
+                            </button>
+                          ) : (
                             <button
                               type="button"
                               onClick={() => void disconnectStore(store)}
                               className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20"
                             >
-                              Disconnect
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void connectStore(store, { openPopup: false })}
-                              className="rounded-lg border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1.5 text-xs font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20"
-                            >
-                              Mark Connected
+                              Sign Out
                             </button>
                           )}
 
@@ -850,31 +823,6 @@ export function SettingsView() {
                           </button>
                         </div>
                       </div>
-
-                      {store === 'steam' && (
-                        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3">
-                          <input
-                            value={steamIdInput}
-                            onChange={(e) => setSteamIdInput(e.target.value)}
-                            placeholder="SteamID64 (optional for full owned games)"
-                            className="min-w-[210px] flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                          />
-                          <input
-                            type="password"
-                            value={steamApiKeyInput}
-                            onChange={(e) => setSteamApiKeyInput(e.target.value)}
-                            placeholder="Steam Web API Key (saved via DPAPI)"
-                            className="min-w-[210px] flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveSteamApi()}
-                            className="rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#06C8C8]/50"
-                          >
-                            Save Steam ID / Key
-                          </button>
-                        </div>
-                      )}
                     </div>
                   );
                 })}
