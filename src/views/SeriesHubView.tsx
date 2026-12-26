@@ -1,0 +1,452 @@
+import { useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  LayoutGrid,
+  List,
+  Pencil,
+  Plus,
+} from 'lucide-react';
+import { useArcus } from '../store/ArcusStore';
+import type { Game, SeriesSortMode } from '../types/arcus';
+import { extractYear, formatPlaytimeHours } from '../lib/format';
+import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
+
+export function SeriesListView() {
+  const { series, getSeriesMembers, navigateSeriesHub, setActiveModal } = useArcus();
+  const topSeries = useMemo(
+    () =>
+      series
+        .filter((s) => s.parent_series_id === null)
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [series]
+  );
+
+  return (
+    <div className="flex-1 overflow-y-auto bg-[#0E1015] px-7 py-6">
+      <div className="mb-6 flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight text-slate-100">Series</h1>
+          <p className="mt-1 text-xs text-slate-400">
+            {topSeries.length} franchise hubs with smart-matched entries and customizable sub-series.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })}
+          className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3.5 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          New Series
+        </button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+        {topSeries.map((s) => {
+          const members = getSeriesMembers(s.id, true);
+          return (
+            <SeriesPosterCard
+              key={s.id}
+              seriesItem={s}
+              posters={members.map((m) => m.poster_path).filter(Boolean) as string[]}
+              badgeText={String(members.length)}
+              subtitle={`${members.length} game${members.length === 1 ? '' : 's'}`}
+              onClick={() => navigateSeriesHub(s.id)}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function SeriesHubView({ seriesId }: { seriesId: string }) {
+  const {
+    series,
+    getSeriesMembers,
+    getSubSeries,
+    isGameInstalled,
+    navigateLibrary,
+    navigateSeriesHub,
+    navigateGameDetail,
+    launchGame,
+    installGame,
+    openContextMenu,
+    updateSeries,
+    unmergeSubSeries,
+    moveGamesToSeries,
+    reorderGameInSeries,
+    setActiveModal,
+  } = useArcus();
+
+  const currentSeries = series.find((s) => s.id === seriesId);
+  const parentSeries = currentSeries?.parent_series_id
+    ? series.find((s) => s.id === currentSeries.parent_series_id)
+    : null;
+
+  const [draggedGameId, setDraggedGameId] = useState<string | null>(null);
+  const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
+
+  if (!currentSeries) {
+    return (
+      <div className="flex flex-1 items-center justify-center bg-[#0E1015] text-sm text-slate-400">
+        Series not found.
+      </div>
+    );
+  }
+
+  const subSeriesList = getSubSeries(currentSeries.id);
+  const allMembers = getSeriesMembers(currentSeries.id, true);
+  const directMembers = getSeriesMembers(currentSeries.id, false);
+
+  const sortGames = (list: Game[]): Game[] => {
+    const copy = [...list];
+    if (currentSeries.sort_mode === 'custom') {
+      return copy.sort((a, b) => a.series_position - b.series_position);
+    }
+    if (currentSeries.sort_mode === 'release_date') {
+      return copy.sort((a, b) => (a.release_date ?? '').localeCompare(b.release_date ?? ''));
+    }
+    return copy.sort((a, b) => a.sort_title.localeCompare(b.sort_title));
+  };
+
+  const mainGames = sortGames(directMembers);
+  const installedCount = allMembers.filter((g) => isGameInstalled(g)).length;
+  const completedCount = allMembers.filter((g) => g.completion_status === 'completed').length;
+  const totalPlaytimeSec = allMembers.reduce((acc, g) => acc + g.total_playtime_sec, 0);
+  const progressPct = allMembers.length > 0 ? Math.round((completedCount / allMembers.length) * 100) : 0;
+
+  const handleSortChange = (mode: SeriesSortMode) => {
+    updateSeries({ ...currentSeries, sort_mode: mode });
+  };
+
+  const handleDisplayMode = (mode: 'cards' | 'sections') => {
+    updateSeries({ ...currentSeries, display_mode: mode });
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto bg-[#0E1015]">
+      {/* Top Action / Breadcrumb Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.05] px-7 py-3">
+        <div className="flex items-center gap-2 text-sm">
+          <button
+            type="button"
+            onClick={() => navigateLibrary()}
+            className="flex items-center gap-1.5 text-[#2DD4BF] transition-colors hover:text-[#5EEAD4]"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Library
+          </button>
+          <span className="text-slate-600">/</span>
+          {parentSeries && (
+            <>
+              <button
+                type="button"
+                onClick={() => navigateSeriesHub(parentSeries.id)}
+                className="text-slate-300 hover:text-white"
+              >
+                {parentSeries.name}
+              </button>
+              <span className="text-slate-600">/</span>
+            </>
+          )}
+          <span className="font-semibold text-slate-100">{currentSeries.name}</span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {!parentSeries && (
+            <button
+              type="button"
+              onClick={() =>
+                setActiveModal({ type: 'create_sub_series', parentSeriesId: currentSeries.id })
+              }
+              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#06C8C8]/50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New Sub-Series
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveModal({ type: 'edit_series', seriesId: currentSeries.id })}
+            className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#06C8C8]/50"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            Edit Series
+          </button>
+
+          {/* [Cards | Sections] toggle */}
+          {!parentSeries && (
+            <div className="flex overflow-hidden rounded-lg border border-white/10 bg-[#161B26] p-0.5">
+              <button
+                type="button"
+                onClick={() => handleDisplayMode('cards')}
+                className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  currentSeries.display_mode === 'cards'
+                    ? 'bg-white/10 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                Cards
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDisplayMode('sections')}
+                className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  currentSeries.display_mode === 'sections'
+                    ? 'bg-white/10 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+                Sections
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Hero Header (dark gradient when no custom hero set — NEVER inherits member game hero) */}
+      <div className="relative overflow-hidden border-b border-white/[0.06]">
+        {currentSeries.hero_path ? (
+          <>
+            <img
+              src={currentSeries.hero_path}
+              alt=""
+              className="absolute inset-0 h-full w-full object-cover opacity-55"
+            />
+            <div className="absolute inset-0 bg-gradient-to-r from-[#0E1015] via-[#0E1015]/80 to-[#0E1015]/30" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#0E1015] via-transparent to-transparent" />
+          </>
+        ) : (
+          <div className="absolute inset-0 bg-gradient-to-br from-[#161E2E] via-[#10141E] to-[#0E1015]" />
+        )}
+
+        <div className="relative z-10 flex flex-wrap items-end justify-between gap-6 px-7 py-8">
+          <div className="max-w-2xl">
+            {currentSeries.logo_path ? (
+              <img
+                src={currentSeries.logo_path}
+                alt={currentSeries.name}
+                className="mb-3 max-h-16 w-auto object-contain"
+              />
+            ) : (
+              <h1 className="mb-2 text-3xl font-extrabold tracking-tight text-white">
+                {currentSeries.name}
+              </h1>
+            )}
+
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-300">
+              <span>
+                <strong className="text-white">{allMembers.length}</strong> Games
+              </span>
+              <span className="text-slate-600">•</span>
+              <span>
+                <strong className="text-white">{installedCount}</strong> Installed
+              </span>
+              <span className="text-slate-600">•</span>
+              <span>
+                <strong className="text-white">{formatPlaytimeHours(totalPlaytimeSec)}</strong> Total Playtime
+              </span>
+              <span className="text-slate-600">•</span>
+              <span>
+                <strong className="text-white">
+                  {completedCount} / {allMembers.length}
+                </strong>{' '}
+                Completed
+              </span>
+            </div>
+
+            <div className="mt-3 h-1.5 w-72 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-[#06C8C8] shadow-[0_0_10px_rgba(6,200,200,0.6)] transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+
+            {currentSeries.overview && (
+              <p className="mt-3 max-w-xl text-xs leading-relaxed text-slate-400">
+                {currentSeries.overview}
+              </p>
+            )}
+          </div>
+
+          <label className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26]/90 px-3 py-1.5 text-xs text-slate-200 backdrop-blur">
+            <span className="text-slate-400">Sort:</span>
+            <select
+              value={currentSeries.sort_mode}
+              onChange={(e) => handleSortChange(e.target.value as SeriesSortMode)}
+              className="bg-transparent text-xs font-medium text-slate-100 outline-none"
+            >
+              <option value="chronological" className="bg-[#161B26]">Numbered / Release Date</option>
+              <option value="release_date" className="bg-[#161B26]">Release Date</option>
+              <option value="custom" className="bg-[#161B26]">Custom Order</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {/* Content Sections */}
+      <div className="space-y-8 px-7 py-6">
+        {/* Sub-Series */}
+        {subSeriesList.length > 0 && currentSeries.display_mode === 'cards' && (
+          <section>
+            <h2 className="mb-3 text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase">
+              Sub-Series
+            </h2>
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              {subSeriesList.map((sub) => {
+                const subGames = getSeriesMembers(sub.id, false);
+                return (
+                  <SeriesPosterCard
+                    key={sub.id}
+                    seriesItem={sub}
+                    posters={subGames.map((g) => g.poster_path).filter(Boolean) as string[]}
+                    badgeText={String(subGames.length)}
+                    subtitle={`${subGames.length} game${subGames.length === 1 ? '' : 's'} • Sub-series`}
+                    onClick={() => navigateSeriesHub(sub.id)}
+                    onUnmerge={() => unmergeSubSeries(sub.id)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      if (draggedGameId) {
+                        moveGamesToSeries([draggedGameId], sub.id);
+                        setDraggedGameId(null);
+                      }
+                    }}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* Inline Sections Mode for Sub-Series */}
+        {subSeriesList.length > 0 &&
+          currentSeries.display_mode === 'sections' &&
+          subSeriesList.map((sub) => {
+            const subGames = sortGames(getSeriesMembers(sub.id, false));
+            const collapsed = collapsedSubs[sub.id] ?? false;
+            return (
+              <section key={sub.id}>
+                <div className="mb-3 flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedSubs((prev) => ({ ...prev, [sub.id]: !collapsed }))
+                    }
+                    className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.14em] text-slate-300 uppercase hover:text-white"
+                  >
+                    {collapsed ? (
+                      <ChevronRight className="h-4 w-4 text-[#06C8C8]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-[#06C8C8]" />
+                    )}
+                    {sub.name} — {subGames.length} games
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => unmergeSubSeries(sub.id)}
+                    className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[11px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
+                  >
+                    Unmerge
+                  </button>
+                </div>
+                {!collapsed && (
+                  <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                    {subGames.map((game) => (
+                      <GamePosterCard
+                        key={game.id}
+                        game={game}
+                        installed={isGameInstalled(game)}
+                        subtitle={extractYear(game.release_date)}
+                        draggable
+                        onDragStart={() => setDraggedGameId(game.id)}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={() => {
+                          if (draggedGameId) {
+                            if (draggedGameId !== game.id) {
+                              reorderGameInSeries(sub.id, draggedGameId, game.id);
+                            }
+                            setDraggedGameId(null);
+                          }
+                        }}
+                        onClick={() => navigateGameDetail(game.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          openContextMenu(e.clientX, e.clientY, game.id);
+                        }}
+                        onPlay={() =>
+                          isGameInstalled(game) ? launchGame(game.id) : installGame(game.id)
+                        }
+                        onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+
+        {/* Main Series / Current Group Games */}
+        <section
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={() => {
+            if (draggedGameId && !mainGames.some((g) => g.id === draggedGameId)) {
+              moveGamesToSeries([draggedGameId], currentSeries.id);
+              setDraggedGameId(null);
+            }
+          }}
+        >
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase">
+              {parentSeries ? currentSeries.name : 'Main Series'} — {mainGames.length} game
+              {mainGames.length === 1 ? '' : 's'}
+            </h2>
+            <span className="text-[11px] text-slate-500">
+              Drag cards to reorder or drop onto a Sub-Series
+            </span>
+          </div>
+
+          {mainGames.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-white/10 p-10 text-center text-xs text-slate-500">
+              No games directly in this group yet. Drag games here or use Edit Game → Series & Categories.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              {mainGames.map((game) => (
+                <GamePosterCard
+                  key={game.id}
+                  game={game}
+                  installed={isGameInstalled(game)}
+                  subtitle={extractYear(game.release_date)}
+                  draggable
+                  onDragStart={() => setDraggedGameId(game.id)}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.stopPropagation();
+                    if (draggedGameId && draggedGameId !== game.id) {
+                      reorderGameInSeries(currentSeries.id, draggedGameId, game.id);
+                    }
+                    setDraggedGameId(null);
+                  }}
+                  onClick={() => navigateGameDetail(game.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openContextMenu(e.clientX, e.clientY, game.id);
+                  }}
+                  onPlay={() =>
+                    isGameInstalled(game) ? launchGame(game.id) : installGame(game.id)
+                  }
+                  onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,129 @@
+import { useState } from 'react';
+import { FolderOpen, Plus, X } from 'lucide-react';
+import { useArcus } from '../store/ArcusStore';
+
+export function AddManualGameModal({ onClose }: { onClose: () => void }) {
+  const { addManualGame } = useArcus();
+  const [title, setTitle] = useState('');
+  const [executablePath, setExecutablePath] = useState('');
+  const [launchArgs, setLaunchArgs] = useState('');
+  const [platform, setPlatform] = useState('PC');
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    addManualGame({
+      title: title.trim(),
+      executablePath: executablePath.trim() || `C:\\Games\\${title.trim()}\\game.exe`,
+      launchArgs: launchArgs.trim(),
+      platform: platform.trim() || 'PC',
+    });
+    onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <form
+        onSubmit={handleSubmit}
+        className="arcus-animate-in w-full max-w-lg overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-white/[0.07] px-6 py-4">
+          <h2 className="text-base font-semibold text-slate-100">Add Manual Game</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1 text-slate-400 hover:bg-white/6 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 p-6">
+          <label className="block">
+            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              Executable (.exe)
+            </span>
+            <div className="flex gap-2">
+              <input
+                value={executablePath}
+                onChange={(e) => setExecutablePath(e.target.value)}
+                placeholder="C:\Games\MyGame\MyGame.exe"
+                className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 font-mono text-xs text-slate-200 outline-none focus:border-[#06C8C8]/60"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const sample = 'C:\\Games\\Starlight\\Starlight.exe';
+                  setExecutablePath(sample);
+                  if (!title) setTitle('Starlight');
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-2 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" />
+                Browse
+              </button>
+            </div>
+          </label>
+
+          <label className="block">
+            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              Game Title
+            </span>
+            <input
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Enter game title"
+              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-4">
+            <label className="block">
+              <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                Platform
+              </span>
+              <input
+                value={platform}
+                onChange={(e) => setPlatform(e.target.value)}
+                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                Launch Args (Optional)
+              </span>
+              <input
+                value={launchArgs}
+                onChange={(e) => setLaunchArgs(e.target.value)}
+                placeholder="-fullscreen"
+                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 font-mono text-xs text-slate-200 outline-none focus:border-[#06C8C8]/60"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2.5 border-t border-white/[0.07] bg-[#131722]/70 px-6 py-3.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-white/10 bg-[#1A202E] px-4 py-2 text-xs font-medium text-slate-200"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Add to Library
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

@@ -1,0 +1,253 @@
+import { CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
+import type { Game, Series } from '../types/arcus';
+import { useArcus } from '../store/ArcusStore';
+import { platformKeyFromLabel } from '../lib/format';
+
+interface SeriesCardProps {
+  seriesItem: Series;
+  posters: string[];
+  badgeText: string;
+  subtitle?: string;
+  onClick: () => void;
+  onUnmerge?: () => void;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDrop?: (e: React.DragEvent) => void;
+}
+
+export function SeriesPosterCard({
+  seriesItem,
+  posters,
+  badgeText,
+  subtitle,
+  onClick,
+  onUnmerge,
+  onDragOver,
+  onDrop,
+}: SeriesCardProps) {
+  const collagePosters = posters.slice(0, 4);
+
+  return (
+    <div
+      className="group flex cursor-pointer flex-col select-none"
+      onClick={onClick}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+    >
+      <div className="arcus-series-stack pt-2">
+        <div className="arcus-card relative aspect-[2/3] w-full overflow-hidden">
+          {seriesItem.poster_path ? (
+            <img
+              src={seriesItem.poster_path}
+              alt={seriesItem.name}
+              loading="lazy"
+              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+            />
+          ) : collagePosters.length >= 2 ? (
+            <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-[2px] bg-[#0E1015]">
+              {[0, 1, 2, 3].map((idx) => {
+                const src = collagePosters[idx % collagePosters.length];
+                return (
+                  <div key={idx} className="overflow-hidden bg-[#1A202E]">
+                    {src && (
+                      <img
+                        src={src}
+                        alt=""
+                        loading="lazy"
+                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04]"
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : collagePosters[0] ? (
+            <img
+              src={collagePosters[0]}
+              alt={seriesItem.name}
+              loading="lazy"
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1A202E] to-[#0E1015] p-4 text-center text-sm font-semibold text-slate-300">
+              {seriesItem.name}
+            </div>
+          )}
+
+          {/* Glowing turquoise count badge */}
+          <span className="absolute top-2.5 right-2.5 z-10 rounded-full bg-[#06C8C8] px-2 py-0.5 text-[11px] font-bold text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.6)]">
+            {badgeText}
+          </span>
+
+          {/* Subtle gradient footer inside poster for optional unmerge pill */}
+          {onUnmerge && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onUnmerge();
+              }}
+              className="absolute right-2 bottom-2 z-10 flex items-center gap-1 rounded-full border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+              title="Promote sub-series to top-level Series in Library"
+            >
+              <Link2Off className="h-3 w-3" />
+              Unmerge
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-2 px-0.5">
+        <p className="truncate text-[13px] font-medium text-slate-100 group-hover:text-white">
+          {seriesItem.name}
+        </p>
+        {subtitle && <p className="truncate text-[11px] text-slate-500">{subtitle}</p>}
+      </div>
+    </div>
+  );
+}
+
+interface GameCardProps {
+  game: Game;
+  installed: boolean;
+  selected?: boolean;
+  subtitle?: string;
+  draggable?: boolean;
+  onClick: (e: React.MouseEvent) => void;
+  onContextMenu: (e: React.MouseEvent) => void;
+  onPlay: () => void;
+  onEdit: () => void;
+  onDragStart?: (e: React.DragEvent) => void;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDrop?: (e: React.DragEvent) => void;
+}
+
+export function GamePosterCard({
+  game,
+  installed,
+  selected = false,
+  subtitle,
+  draggable = false,
+  onClick,
+  onContextMenu,
+  onPlay,
+  onEdit,
+  onDragStart,
+  onDragOver,
+  onDrop,
+}: GameCardProps) {
+  const { settings, bannerManifest } = useArcus();
+
+  const platformLabel = game.sources?.[0]?.platform_label ?? 'PC';
+  const platformKey = platformKeyFromLabel(platformLabel);
+  const bannerEntry = bannerManifest.platforms[platformKey];
+  const selectedVariantId = settings.selected_platform_banners[platformKey] ?? bannerEntry?.default_banner;
+  const bannerUrl =
+    settings.show_platform_banners && bannerEntry
+      ? bannerEntry.variants.find((v) => v.id === selectedVariantId)?.file_path ??
+        bannerEntry.variants[0]?.file_path
+      : null;
+
+  return (
+    <div
+      className="group flex cursor-pointer flex-col select-none"
+      onClick={onClick}
+      onContextMenu={onContextMenu}
+      draggable={draggable}
+      onDragStart={onDragStart}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+    >
+      <div className="pt-2">
+        <div
+          className={`arcus-card relative aspect-[2/3] w-full overflow-hidden ${
+            selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/65' : ''
+          }`}
+        >
+          {game.poster_path ? (
+            <img
+              src={game.poster_path}
+              alt={game.title}
+              loading="lazy"
+              className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${
+                installed ? '' : 'opacity-65 saturate-50'
+              }`}
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300">
+              {game.title}
+            </div>
+          )}
+
+          {/* Optional Platform Banner Overlay (EU Default from Banner Depot) */}
+          {bannerUrl && (
+            <img
+              src={bannerUrl}
+              alt={`${platformLabel} banner`}
+              className="pointer-events-none absolute top-0 right-0 left-0 z-10 h-6 w-full object-cover shadow"
+            />
+          )}
+
+          {/* Hidden indicator */}
+          {game.is_hidden && (
+            <span className="absolute top-2 left-2 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
+              <EyeOff className="h-3 w-3" />
+              Hidden
+            </span>
+          )}
+
+          {/* Uninstalled subtle cloud icon */}
+          {!installed && (
+            <span
+              className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur"
+              title="Uninstalled"
+            >
+              <CloudDownload className="h-3.5 w-3.5" />
+            </span>
+          )}
+
+          {/* Hover Play/Install button + bottom-right Edit pencil */}
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#080B10]/35 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPlay();
+              }}
+              className="flex h-12 w-12 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_24px_rgba(6,200,200,0.65)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
+              title={installed ? `Play ${game.title}` : `Install ${game.title}`}
+            >
+              {installed ? (
+                <Play className="ml-0.5 h-5 w-5 fill-current" />
+              ) : (
+                <CloudDownload className="h-5 w-5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEdit();
+              }}
+              className="absolute right-2.5 bottom-2.5 flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-[#0E1015]/88 text-slate-200 transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+              title={`Edit ${game.title}`}
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-2 px-0.5">
+        <p
+          className={`truncate text-[13px] font-medium ${
+            installed ? 'text-slate-100 group-hover:text-white' : 'text-slate-400'
+          }`}
+        >
+          {game.title}
+        </p>
+        {subtitle && <p className="truncate text-[11px] text-slate-500">{subtitle}</p>}
+      </div>
+    </div>
+  );
+}

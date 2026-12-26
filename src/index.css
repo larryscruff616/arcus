@@ -1,0 +1,197 @@
+@import "tailwindcss";
+
+:root {
+  /* Core Canvas & Surfaces (Obsidian) */
+  --arcus-bg-canvas: #0E1015;
+  --arcus-bg-sidebar: #131722;
+  --arcus-bg-header: #0E1015;
+  --arcus-bg-card: #161B26;
+  --arcus-bg-elevated: #1A202E;
+  --arcus-bg-hover: #212838;
+
+  /* Borders */
+  --arcus-border-subtle: rgba(255, 255, 255, 0.07);
+  --arcus-border-default: rgba(255, 255, 255, 0.11);
+  --arcus-border-accent: rgba(6, 200, 200, 0.65);
+
+  /* Brand Accent (Turquoise Blue) */
+  --arcus-accent: #06C8C8;
+  --arcus-accent-alt: #14B8A6;
+  --arcus-accent-hover: #1ADADA;
+  --arcus-accent-soft: rgba(6, 200, 200, 0.14);
+
+  /* Typography */
+  --arcus-text-primary: #F1F5F9;
+  --arcus-text-secondary: #94A3B8;
+  --arcus-text-muted: #64748B;
+
+  /* Radii & Transitions */
+  --arcus-radius-card: 10px;
+  --arcus-radius-pill: 8px;
+  --arcus-transition-fast: 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--arcus-bg-canvas);
+    color: var(--arcus-text-primary);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+
+  /* Flat dark header — explicitly no top-edge blue/turquoise ambient glow */
+  header.arcus-header {
+    background-color: var(--arcus-bg-header);
+    background-image: none;
+    border-bottom: 1px solid var(--arcus-border-subtle);
+    box-shadow: none;
+  }
+
+  /* Subtle dark scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.22);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.38);
+  }
+}
+
+/* Lightweight CSS-only card hover elevation (no JS animation runtimes) */
+.arcus-card {
+  background-color: var(--arcus-bg-card);
+  border: 1px solid var(--arcus-border-subtle);
+  border-radius: var(--arcus-radius-card);
+  transition: transform var(--arcus-transition-fast), border-color var(--arcus-transition-fast), box-shadow var(--arcus-transition-fast);
+}
+
+.arcus-card:hover {
+  border-color: var(--arcus-border-accent);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(6, 200, 200, 0.22);
+}
+
+/* Stacked top edge for Series cards */
+.arcus-series-stack {
+  position: relative;
+}
+
+.arcus-series-stack::before,
+.arcus-series-stack::after {
+  content: "";
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  height: 6px;
+  border-top-left-radius: 8px;
+  border-top-right-radius: 8px;
+  pointer-events: none;
+  transition: transform var(--arcus-transition-fast), background-color var(--arcus-transition-fast);
+}
+
+.arcus-series-stack::before {
+  top: -5px;
+  background: #232B3D;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-bottom: none;
+  z-index: 1;
+}
+
+.arcus-series-stack::after {
+  top: -9px;
+  left: 15%;
+  right: 15%;
+  height: 5px;
+  background: #1A202E;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-bottom: none;
+  z-index: 0;
+}
+
+.arcus-series-stack:hover::before {
+  transform: translateY(-1px);
+  border-color: rgba(6, 200, 200, 0.45);
+}
+
+.arcus-series-stack:hover::after {
+  transform: translateY(-2px);
+}
+
+/* Custom turquoise range slider for poster zoom */
+input[type="range"].arcus-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(148, 163, 184, 0.28);
+  outline: none;
+}
+
+input[type="range"].arcus-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #06C8C8;
+  border: 2px solid #0E1015;
+  box-shadow: 0 0 8px rgba(6, 200, 200, 0.55);
+  cursor: pointer;
+  transition: transform 120ms ease;
+}
+
+input[type="range"].arcus-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+input[type="range"].arcus-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #06C8C8;
+  border: 2px solid #0E1015;
+  box-shadow: 0 0 8px rgba(6, 200, 200, 0.55);
+  cursor: pointer;
+}
+
+/* Lightweight CSS popover/modal entrance */
+@keyframes arcusFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.arcus-animate-in {
+  animation: arcusFadeIn 130ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* Hide scrollbars on horizontal shelves while keeping scroll functional */
+.arcus-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.arcus-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

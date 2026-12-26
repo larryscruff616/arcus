@@ -1,0 +1,132 @@
+{
+  "version": "1.0.0",
+  "emulators": [
+    {
+      "id": "retroarch",
+      "name": "RetroArch",
+      "exe_patterns": ["retroarch.exe"],
+      "product_name_hints": ["RetroArch"],
+      "default_args": "-f -L \"{core_path}\" \"{rom_path}\"",
+      "platforms": [
+        "NES",
+        "SNES",
+        "Nintendo 64",
+        "Game Boy",
+        "Game Boy Color",
+        "Game Boy Advance",
+        "Nintendo DS",
+        "Sega Master System",
+        "Sega Genesis",
+        "Sega CD",
+        "Sega 32X",
+        "Sega Saturn",
+        "Sega Dreamcast",
+        "PlayStation",
+        "TurboGrafx-16",
+        "Arcade"
+      ],
+      "file_extensions": [".nes", ".sfc", ".smc", ".z64", ".n64", ".v64", ".gb", ".gbc", ".gba", ".nds", ".sms", ".md", ".gen", ".cue", ".chd", ".iso", ".bin", ".zip", ".7z", ".m3u", ".pce"],
+      "update_repo": "libretro/RetroArch"
+    },
+    {
+      "id": "dolphin",
+      "name": "Dolphin",
+      "exe_patterns": ["Dolphin.exe", "dolphin.exe"],
+      "product_name_hints": ["Dolphin", "Dolphin Emulator"],
+      "default_args": "-b -e \"{rom_path}\"",
+      "platforms": ["GameCube", "Wii"],
+      "file_extensions": [".iso", ".rvz", ".gcz", ".wia", ".wbfs", ".ciso", ".m3u", ".dol", ".elf"],
+      "update_repo": "dolphin-emu/dolphin"
+    },
+    {
+      "id": "pcsx2",
+      "name": "PCSX2",
+      "exe_patterns": ["pcsx2-qt.exe", "pcsx2-qtx64.exe", "pcsx2.exe"],
+      "product_name_hints": ["PCSX2", "PCSX2 Emulator"],
+      "default_args": "-fullscreen -batch -- \"{rom_path}\"",
+      "platforms": ["PlayStation 2"],
+      "file_extensions": [".iso", ".chd", ".cso", ".zso", ".bin", ".mdf", ".gz", ".m3u"],
+      "update_repo": "PCSX2/pcsx2"
+    },
+    {
+      "id": "rpcs3",
+      "name": "RPCS3",
+      "exe_patterns": ["rpcs3.exe"],
+      "product_name_hints": ["RPCS3"],
+      "default_args": "--no-gui \"{rom_path}\"",
+      "platforms": ["PlayStation 3"],
+      "file_extensions": [".bin", ".iso", ".ps3", ".pkg", ".sfb"],
+      "update_repo": "RPCS3/rpcs3-binaries-win"
+    },
+    {
+      "id": "duckstation",
+      "name": "DuckStation",
+      "exe_patterns": ["duckstation-qt-x64-ReleaseLTCG.exe", "duckstation-qt.exe", "duckstation-nogui-x64-ReleaseLTCG.exe"],
+      "product_name_hints": ["DuckStation"],
+      "default_args": "-fullscreen -batch -- \"{rom_path}\"",
+      "platforms": ["PlayStation"],
+      "file_extensions": [".cue", ".chd", ".iso", ".pbp", ".m3u", ".ccd", ".ecm", ".exe"],
+      "update_repo": "stenzek/duckstation"
+    },
+    {
+      "id": "cemu",
+      "name": "Cemu",
+      "exe_patterns": ["Cemu.exe", "cemu.exe"],
+      "product_name_hints": ["Cemu", "Cemu Emulator"],
+      "default_args": "-f -g \"{rom_path}\"",
+      "platforms": ["Wii U"],
+      "file_extensions": [".wua", ".wud", ".wux", ".rpx", ".wuhb"],
+      "update_repo": "cemu-project/Cemu"
+    },
+    {
+      "id": "ppsspp",
+      "name": "PPSSPP",
+      "exe_patterns": ["PPSSPPWindows64.exe", "PPSSPPWindows.exe"],
+      "product_name_hints": ["PPSSPP"],
+      "default_args": "--fullscreen \"{rom_path}\"",
+      "platforms": ["PSP"],
+      "file_extensions": [".iso", ".cso", ".chd", ".pbp", ".elf", ".prx"],
+      "update_repo": "hrydgard/ppsspp"
+    },
+    {
+      "id": "ryujinx",
+      "name": "Ryujinx",
+      "exe_patterns": ["Ryujinx.exe", "ryujinx.exe"],
+      "product_name_hints": ["Ryujinx"],
+      "default_args": "\"{rom_path}\"",
+      "platforms": ["Nintendo Switch"],
+      "file_extensions": [".nsp", ".xci", ".nca", ".nro", ".nso"],
+      "update_repo": "Ryubing/Ryujinx"
+    },
+    {
+      "id": "melonds",
+      "name": "melonDS",
+      "exe_patterns": ["melonDS.exe", "melonds.exe"],
+      "product_name_hints": ["melonDS"],
+      "default_args": "\"{rom_path}\"",
+      "platforms": ["Nintendo DS", "Nintendo DSi"],
+      "file_extensions": [".nds", ".dsi", ".zip", ".7z"],
+      "update_repo": "melonDS-emu/melonDS"
+    },
+    {
+      "id": "flycast",
+      "name": "Flycast",
+      "exe_patterns": ["flycast.exe", "Flycast.exe"],
+      "product_name_hints": ["Flycast"],
+      "default_args": "\"{rom_path}\"",
+      "platforms": ["Sega Dreamcast", "Naomi", "Atomiswave"],
+      "file_extensions": [".chd", ".cdi", ".gdi", ".cue", ".zip", ".7z", ".m3u"],
+      "update_repo": "flyinghead/flycast"
+    },
+    {
+      "id": "xenia",
+      "name": "Xenia",
+      "exe_patterns": ["xenia_canary.exe", "xenia.exe"],
+      "product_name_hints": ["Xenia", "Xenia Canary"],
+      "default_args": "--fullscreen \"{rom_path}\"",
+      "platforms": ["Xbox 360"],
+      "file_extensions": [".iso", ".xex", ".zar"],
+      "update_repo": "xenia-canary/xenia-canary-releases"
+    }
+  ]
+}

@@ -1,0 +1,637 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { Check, ChevronDown, Eye, EyeOff, RotateCcw } from 'lucide-react';
+import { useArcus } from '../store/ArcusStore';
+import type {
+  CompletionStatus,
+  ControllerSupport,
+  Game,
+  LibrarySortField,
+  Series,
+} from '../types/arcus';
+import { CONTROLLER_SHORT_LABELS, STATUS_LABELS } from '../lib/format';
+import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
+
+type GridItem =
+  | { kind: 'series'; key: string; sortTitle: string; releaseTs: number; lastPlayedTs: number; addedTs: number; playtime: number; series: Series; matchingGames: Game[]; totalGames: number; posters: string[] }
+  | { kind: 'game'; key: string; sortTitle: string; releaseTs: number; lastPlayedTs: number; addedTs: number; playtime: number; game: Game; installed: boolean };
+
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+
+const SORT_OPTIONS: { value: LibrarySortField; label: string }[] = [
+  { value: 'title', label: 'Title (A–Z)' },
+  { value: 'release_date_desc', label: 'Release Date (Newest First)' },
+  { value: 'release_date_asc', label: 'Release Date (Oldest First)' },
+  { value: 'recently_played', label: 'Recently Played' },
+  { value: 'recently_added', label: 'Recently Added' },
+  { value: 'most_played', label: 'Most Played' },
+];
+
+function ts(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const n = new Date(iso).getTime();
+  return Number.isNaN(n) ? 0 : n;
+}
+
+export function LibraryView() {
+  const {
+    games,
+    series,
+    filters,
+    settings,
+    selectedGameIds,
+    updateFilters,
+    updateSettings,
+    resetFilters,
+    isGameInstalled,
+    getGameCategoryIds,
+    getSeriesMembers,
+    navigateGameDetail,
+    navigateSeriesHub,
+    toggleSelectGame,
+    clearSelection,
+    openContextMenu,
+    launchGame,
+    installGame,
+    setActiveModal,
+  } = useArcus();
+
+  const [openFilter, setOpenFilter] = useState<'none' | 'controller' | 'platform' | 'status' | 'sort'>('none');
+  const [activeLetter, setActiveLetter] = useState<string>('A');
+  const scrollParentRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(1100);
+
+  useEffect(() => {
+    const onOutside = (e: MouseEvent) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+        setOpenFilter('none');
+      }
+    };
+    window.addEventListener('mousedown', onOutside);
+    return () => window.removeEventListener('mousedown', onOutside);
+  }, []);
+
+  useEffect(() => {
+    const el = scrollParentRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 1100;
+      setContainerWidth(Math.max(320, w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const availablePlatforms = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of games) {
+      for (const s of g.sources ?? []) {
+        if (s.platform_label) set.add(s.platform_label);
+      }
+    }
+    return Array.from(set).sort();
+  }, [games]);
+
+  const gameMatchesFilters = (game: Game): boolean => {
+    if (!filters.show_hidden && game.is_hidden) return false;
+    const installed = isGameInstalled(game);
+    if (!filters.show_installed && installed) return false;
+    if (!filters.show_uninstalled && !installed) return false;
+    if (filters.favorites_only && !game.is_favorite) return false;
+    if (filters.category_id && !getGameCategoryIds(game.id).includes(filters.category_id)) return false;
+    if (
+      filters.controller_support.length > 0 &&
+      !filters.controller_support.includes(game.controller_support)
+    ) {
+      return false;
+    }
+    if (
+      filters.sources.length > 0 &&
+      !(game.sources ?? []).some((s) => filters.sources.includes(s.launcher_type))
+    ) {
+      return false;
+    }
+    if (
+      filters.platforms.length > 0 &&
+      !(game.sources ?? []).some((s) => filters.platforms.includes(s.platform_label))
+    ) {
+      return false;
+    }
+    if (
+      filters.completion_statuses.length > 0 &&
+      !filters.completion_statuses.includes(game.completion_status)
+    ) {
+      return false;
+    }
+    const q = filters.search_query.trim().toLowerCase();
+    if (q) {
+      const parentSeries = series.find((s) => s.id === game.series_id);
+      const matchTitle = game.title.toLowerCase().includes(q);
+      const matchSeries = parentSeries?.name.toLowerCase().includes(q) ?? false;
+      const matchPlatform = (game.sources ?? []).some((s) => s.platform_label.toLowerCase().includes(q));
+      if (!matchTitle && !matchSeries && !matchPlatform) return false;
+    }
+    return true;
+  };
+
+  const gridItems = useMemo<GridItem[]>(() => {
+    const viewMode = settings.library_view_mode;
+    const items: GridItem[] = [];
+
+    if (viewMode === 'series_merged') {
+      const topSeries = series.filter((s) => s.parent_series_id === null);
+      const handledGameIds = new Set<string>();
+
+      for (const s of topSeries) {
+        const allMembers = getSeriesMembers(s.id, true);
+        const matching = allMembers.filter(gameMatchesFilters);
+        for (const m of allMembers) handledGameIds.add(m.id);
+        if (matching.length === 0) continue;
+
+        const releaseDates = matching.map((g) => ts(g.release_date)).filter(Boolean);
+        const newestRelease = releaseDates.length ? Math.max(...releaseDates) : 0;
+        const oldestRelease = releaseDates.length ? Math.min(...releaseDates) : 0;
+        const lastPlayed = Math.max(0, ...matching.map((g) => ts(g.last_played_at)));
+        const added = Math.max(0, ...matching.map((g) => ts(g.added_at)));
+        const playtime = matching.reduce((acc, g) => acc + g.total_playtime_sec, 0);
+
+        items.push({
+          kind: 'series',
+          key: `series:${s.id}`,
+          sortTitle: s.sort_title || s.name,
+          releaseTs: filters.sort_by === 'release_date_asc' ? oldestRelease : newestRelease,
+          lastPlayedTs: lastPlayed,
+          addedTs: added,
+          playtime,
+          series: s,
+          matchingGames: matching,
+          totalGames: allMembers.length,
+          posters: matching.map((g) => g.poster_path).filter(Boolean) as string[],
+        });
+      }
+
+      for (const g of games) {
+        if (handledGameIds.has(g.id)) continue;
+        if (!gameMatchesFilters(g)) continue;
+        items.push({
+          kind: 'game',
+          key: `game:${g.id}`,
+          sortTitle: g.sort_title || g.title,
+          releaseTs: ts(g.release_date),
+          lastPlayedTs: ts(g.last_played_at),
+          addedTs: ts(g.added_at),
+          playtime: g.total_playtime_sec,
+          game: g,
+          installed: isGameInstalled(g),
+        });
+      }
+    } else {
+      for (const g of games) {
+        if (!gameMatchesFilters(g)) continue;
+        items.push({
+          kind: 'game',
+          key: `game:${g.id}`,
+          sortTitle: g.sort_title || g.title,
+          releaseTs: ts(g.release_date),
+          lastPlayedTs: ts(g.last_played_at),
+          addedTs: ts(g.added_at),
+          playtime: g.total_playtime_sec,
+          game: g,
+          installed: isGameInstalled(g),
+        });
+      }
+    }
+
+    items.sort((a, b) => {
+      switch (filters.sort_by) {
+        case 'release_date_desc':
+          return b.releaseTs - a.releaseTs || a.sortTitle.localeCompare(b.sortTitle);
+        case 'release_date_asc':
+          return a.releaseTs - b.releaseTs || a.sortTitle.localeCompare(b.sortTitle);
+        case 'recently_played':
+          return b.lastPlayedTs - a.lastPlayedTs || a.sortTitle.localeCompare(b.sortTitle);
+        case 'recently_added':
+          return b.addedTs - a.addedTs || a.sortTitle.localeCompare(b.sortTitle);
+        case 'most_played':
+          return b.playtime - a.playtime || a.sortTitle.localeCompare(b.sortTitle);
+        case 'title':
+        default:
+          return a.sortTitle.localeCompare(b.sortTitle);
+      }
+    });
+
+    return items;
+  }, [games, series, filters, settings.library_view_mode]);
+
+  const visibleGameIds = useMemo(
+    () => gridItems.filter((i): i is Extract<GridItem, { kind: 'game' }> => i.kind === 'game').map((i) => i.game.id),
+    [gridItems]
+  );
+
+  const gap = 18;
+  const horizontalPad = 48; // leave room for A-Z strip
+  const usableWidth = Math.max(240, containerWidth - horizontalPad);
+  const cardWidth = settings.poster_zoom;
+  const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
+  const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
+  const rowHeight = Math.round(exactCardWidth * 1.5 + 48);
+
+  const rows = useMemo(() => {
+    const out: GridItem[][] = [];
+    for (let i = 0; i < gridItems.length; i += cols) {
+      out.push(gridItems.slice(i, i + cols));
+    }
+    return out;
+  }, [gridItems, cols]);
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => rowHeight,
+    overscan: 3,
+  });
+
+  const handleJumpLetter = (letter: string) => {
+    setActiveLetter(letter);
+    const idx = gridItems.findIndex((item) =>
+      item.sortTitle.trim().toUpperCase().startsWith(letter)
+    );
+    if (idx !== -1) {
+      virtualizer.scrollToIndex(Math.floor(idx / cols), { align: 'start' });
+    }
+  };
+
+  const toggleController = (val: ControllerSupport) => {
+    const next = filters.controller_support.includes(val)
+      ? filters.controller_support.filter((c) => c !== val)
+      : [...filters.controller_support, val];
+    updateFilters({ controller_support: next });
+  };
+
+  const togglePlatform = (val: string) => {
+    const next = filters.platforms.includes(val)
+      ? filters.platforms.filter((p) => p !== val)
+      : [...filters.platforms, val];
+    updateFilters({ platforms: next });
+  };
+
+  const toggleStatus = (val: CompletionStatus) => {
+    const next = filters.completion_statuses.includes(val)
+      ? filters.completion_statuses.filter((s) => s !== val)
+      : [...filters.completion_statuses, val];
+    updateFilters({ completion_statuses: next });
+  };
+
+  const hasActiveDropdownFilter =
+    filters.controller_support.length > 0 ||
+    filters.platforms.length > 0 ||
+    filters.completion_statuses.length > 0 ||
+    !filters.show_installed ||
+    !filters.show_uninstalled ||
+    filters.show_hidden;
+
+  const currentSortLabel = SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col bg-[#0E1015]">
+      {/* Filter Toolbar — NO Series Merged vs Flat toggle here (lives in Settings → General) */}
+      <div
+        ref={toolbarRef}
+        className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.05] px-6 py-3"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Dual independent toggles */}
+          <button
+            type="button"
+            onClick={() => updateFilters({ show_installed: !filters.show_installed })}
+            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+              filters.show_installed
+                ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]'
+                : 'border-white/10 bg-[#161B26] text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {filters.show_installed && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+            Installed
+          </button>
+
+          <button
+            type="button"
+            onClick={() => updateFilters({ show_uninstalled: !filters.show_uninstalled })}
+            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+              filters.show_uninstalled
+                ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]'
+                : 'border-white/10 bg-[#161B26] text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {filters.show_uninstalled && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+            Uninstalled
+          </button>
+
+          <div className="mx-1 h-5 w-px bg-white/10" />
+
+          {/* Controller filter */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenFilter((o) => (o === 'controller' ? 'none' : 'controller'))}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                filters.controller_support.length > 0
+                  ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                  : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
+              }`}
+            >
+              Controller
+              {filters.controller_support.length > 0 && ` (${filters.controller_support.length})`}
+              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+            </button>
+            {openFilter === 'controller' && (
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {(['full', 'partial', 'km_only'] as ControllerSupport[]).map((c) => {
+                  const active = filters.controller_support.includes(c);
+                  return (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => toggleController(c)}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                    >
+                      <span>{CONTROLLER_SHORT_LABELS[c]}</span>
+                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Platform filter */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenFilter((o) => (o === 'platform' ? 'none' : 'platform'))}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                filters.platforms.length > 0
+                  ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                  : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
+              }`}
+            >
+              Platform
+              {filters.platforms.length > 0 && ` (${filters.platforms.length})`}
+              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+            </button>
+            {openFilter === 'platform' && (
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {availablePlatforms.map((p) => {
+                  const active = filters.platforms.includes(p);
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => togglePlatform(p)}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                    >
+                      <span>{p}</span>
+                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Status filter */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenFilter((o) => (o === 'status' ? 'none' : 'status'))}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                filters.completion_statuses.length > 0
+                  ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                  : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
+              }`}
+            >
+              Status
+              {filters.completion_statuses.length > 0 && ` (${filters.completion_statuses.length})`}
+              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+            </button>
+            {openFilter === 'status' && (
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-40 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {(['unplayed', 'playing', 'completed', 'dropped'] as CompletionStatus[]).map((st) => {
+                  const active = filters.completion_statuses.includes(st);
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => toggleStatus(st)}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                    >
+                      <span>{STATUS_LABELS[st]}</span>
+                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Show Hidden toggle */}
+          <button
+            type="button"
+            onClick={() => updateFilters({ show_hidden: !filters.show_hidden })}
+            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              filters.show_hidden
+                ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                : 'border-white/10 bg-[#161B26] text-slate-400 hover:text-slate-200'
+            }`}
+            title="Show hidden games"
+          >
+            {filters.show_hidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            Show Hidden
+          </button>
+
+          {hasActiveDropdownFilter && (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] text-slate-400 hover:text-[#2DD4BF]"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Reset
+            </button>
+          )}
+        </div>
+
+        {/* Right: Sort + Poster Zoom Slider */}
+        <div className="flex items-center gap-3">
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenFilter((o) => (o === 'sort' ? 'none' : 'sort'))}
+              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs text-slate-200 hover:border-white/20"
+            >
+              <span className="text-slate-400">Sort:</span>
+              <span className="font-medium">{currentSortLabel}</span>
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            </button>
+            {openFilter === 'sort' && (
+              <div className="arcus-animate-in absolute top-full right-0 z-30 mt-1.5 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {SORT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => {
+                      updateFilters({ sort_by: opt.value });
+                      setOpenFilter('none');
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      filters.sort_by === opt.value
+                        ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                        : 'text-slate-200 hover:bg-white/6'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    {filters.sort_by === opt.value && <Check className="h-3.5 w-3.5" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2" title="Poster size">
+            <input
+              type="range"
+              min={130}
+              max={240}
+              step={6}
+              value={settings.poster_zoom}
+              onChange={(e) => updateSettings({ poster_zoom: Number(e.target.value) })}
+              className="arcus-slider w-24"
+              aria-label="Poster zoom"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Virtualized Grid + A–Z quick-jump strip */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <div
+          ref={scrollParentRef}
+          onClick={() => {
+            if (selectedGameIds.length > 0) clearSelection();
+          }}
+          className="flex-1 overflow-y-auto px-6 py-4 pr-11"
+        >
+          {gridItems.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center p-12 text-center">
+              <div className="arcus-card max-w-md p-8">
+                <h2 className="text-base font-semibold text-slate-100">No Matching Games</h2>
+                <p className="mt-2 text-xs text-slate-400">
+                  Adjust your Installed/Uninstalled toggles, search query, or filters to see games in your library.
+                </p>
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="mt-4 rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214]"
+                >
+                  Reset Filters
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              className="relative w-full"
+              style={{ height: `${virtualizer.getTotalSize() + 40}px` }}
+            >
+              {virtualizer.getVirtualItems().map((virtualRow) => {
+                const rowItems = rows[virtualRow.index] ?? [];
+                return (
+                  <div
+                    key={virtualRow.key}
+                    className="absolute top-0 right-0 left-0 grid"
+                    style={{
+                      transform: `translateY(${virtualRow.start}px)`,
+                      gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                      gap: `${gap}px`,
+                    }}
+                  >
+                    {rowItems.map((item) => {
+                      if (item.kind === 'series') {
+                        const badge =
+                          item.matchingGames.length === item.totalGames
+                            ? String(item.totalGames)
+                            : `${item.matchingGames.length} / ${item.totalGames}`;
+                        return (
+                          <SeriesPosterCard
+                            key={item.key}
+                            seriesItem={item.series}
+                            posters={item.posters}
+                            badgeText={badge}
+                            onClick={() => navigateSeriesHub(item.series.id)}
+                          />
+                        );
+                      }
+
+                      const selected = selectedGameIds.includes(item.game.id);
+                      return (
+                        <GamePosterCard
+                          key={item.key}
+                          game={item.game}
+                          installed={item.installed}
+                          selected={selected}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                              toggleSelectGame(item.game.id, {
+                                ctrl: e.ctrlKey || e.metaKey,
+                                shift: e.shiftKey,
+                                visibleIds: visibleGameIds,
+                              });
+                            } else {
+                              clearSelection();
+                              navigateGameDetail(item.game.id);
+                            }
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openContextMenu(e.clientX, e.clientY, item.game.id);
+                          }}
+                          onPlay={() =>
+                            item.installed
+                              ? launchGame(item.game.id)
+                              : installGame(item.game.id)
+                          }
+                          onEdit={() => setActiveModal({ type: 'edit_game', gameId: item.game.id })}
+                        />
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Right-edge A–Z quick-jump strip */}
+        <div className="flex w-7 shrink-0 flex-col items-center justify-center py-2 text-[10px] font-semibold select-none">
+          {ALPHABET.map((letter) => {
+            const active = activeLetter === letter;
+            return (
+              <button
+                key={letter}
+                type="button"
+                onClick={() => handleJumpLetter(letter)}
+                className={`w-full py-[1.5px] text-center transition-colors ${
+                  active ? 'text-[#06C8C8]' : 'text-slate-500 hover:text-slate-200'
+                }`}
+              >
+                {letter}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

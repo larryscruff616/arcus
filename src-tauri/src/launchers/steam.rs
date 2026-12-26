@@ -1,0 +1,603 @@
+//! Steam launcher adapter: pure-Rust VDF/ACF parser, non-game filtering,
+//! local library scanning, and optional Steam Web API owned-library sync.
+
+use crate::credentials;
+use crate::models::DiscoveredGame;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// A minimal Valve KeyValues (VDF/ACF) AST node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VdfValue {
+    Str(String),
+    Map(HashMap<String, VdfValue>),
+}
+
+impl VdfValue {
+    pub fn as_map(&self) -> Option<&HashMap<String, VdfValue>> {
+        match self {
+            VdfValue::Map(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            VdfValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Case-insensitive lookup inside a VDF map node.
+    pub fn get_ci(&self, key: &str) -> Option<&VdfValue> {
+        let map = self.as_map()?;
+        if let Some(v) = map.get(key) {
+            return Some(v);
+        }
+        let target = key.to_ascii_lowercase();
+        map.iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == target)
+            .map(|(_, v)| v)
+    }
+
+    pub fn get_str_ci(&self, key: &str) -> Option<&str> {
+        self.get_ci(key).and_then(|v| v.as_str())
+    }
+}
+
+/// Parses a Valve KeyValues (VDF or ACF) text document.
+pub fn parse_vdf(input: &str) -> VdfValue {
+    let tokens = tokenize_vdf(input);
+    let mut idx = 0;
+    let map = parse_vdf_map(&tokens, &mut idx);
+    VdfValue::Map(map)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Str(String),
+    LBrace,
+    RBrace,
+}
+
+fn tokenize_vdf(input: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Skip `//` line comments.
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '{' => {
+                tokens.push(Token::LBrace);
+                i += 1;
+            }
+            '}' => {
+                tokens.push(Token::RBrace);
+                i += 1;
+            }
+            '"' => {
+                i += 1;
+                let mut s = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                        match chars[i] {
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            'r' => s.push('\r'),
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            other => s.push(other),
+                        }
+                    } else {
+                        s.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1; // consume closing quote
+                }
+                tokens.push(Token::Str(s));
+            }
+            _ => {
+                // Unquoted token (rare, but supported by Valve's parser).
+                let mut s = String::new();
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && chars[i] != '{'
+                    && chars[i] != '}'
+                    && chars[i] != '"'
+                {
+                    s.push(chars[i]);
+                    i += 1;
+                }
+                if !s.is_empty() {
+                    tokens.push(Token::Str(s));
+                }
+            }
+        }
+    }
+
+    tokens
+}
+
+fn parse_vdf_map(tokens: &[Token], idx: &mut usize) -> HashMap<String, VdfValue> {
+    let mut map = HashMap::new();
+    while *idx < tokens.len() {
+        match &tokens[*idx] {
+            Token::RBrace => {
+                *idx += 1;
+                break;
+            }
+            Token::Str(key) => {
+                let key = key.clone();
+                *idx += 1;
+                if *idx >= tokens.len() {
+                    break;
+                }
+                match &tokens[*idx] {
+                    Token::LBrace => {
+                        *idx += 1;
+                        let nested = parse_vdf_map(tokens, idx);
+                        map.insert(key, VdfValue::Map(nested));
+                    }
+                    Token::Str(val) => {
+                        map.insert(key, VdfValue::Str(val.clone()));
+                        *idx += 1;
+                    }
+                    Token::RBrace => {
+                        break;
+                    }
+                }
+            }
+            Token::LBrace => {
+                *idx += 1;
+                let _ = parse_vdf_map(tokens, idx);
+            }
+        }
+    }
+    map
+}
+
+/// Extracts Steam library folder paths from `libraryfolders.vdf`.
+pub fn parse_library_folders(vdf_content: &str) -> Vec<PathBuf> {
+    let root = parse_vdf(vdf_content);
+    let section = root
+        .get_ci("libraryfolders")
+        .or_else(|| root.get_ci("LibraryFolders"))
+        .unwrap_or(&root);
+
+    let mut folders = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(map) = section.as_map() {
+        for (key, value) in map {
+            // Only inspect numeric entries ("0", "1", "2", ...).
+            if !key.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let path_str = match value {
+                VdfValue::Str(s) => Some(s.as_str()),
+                VdfValue::Map(_) => value.get_str_ci("path"),
+            };
+            if let Some(p) = path_str {
+                let normalized = p.trim().to_string();
+                if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
+                    folders.push(PathBuf::from(normalized));
+                }
+            }
+        }
+    }
+
+    folders
+}
+
+/// Returns `true` if a Steam app ID or name corresponds to a known non-game
+/// (Proton, Steamworks redistributables, runtimes, tools, soundtracks, servers).
+pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
+    const KNOWN_NON_GAME_IDS: &[&str] = &[
+        "228980",  // Steamworks Common Redistributables
+        "1070560", // Steam Linux Runtime
+        "1391110", // Steam Linux Runtime - Soldier
+        "1628350", // Steam Linux Runtime - Sniper
+        "250820",  // SteamVR
+        "1007",    // Steamworks SDK Redist
+        "1493710", // Proton Experimental
+        "1580130", // Proton 6.3
+        "1887720", // Proton 7.0
+        "2348590", // Proton 8.0
+        "2805730", // Proton 9.0
+        "2180100", // Proton Hotfix
+        "2230260", // Proton Next
+    ];
+
+    if KNOWN_NON_GAME_IDS.contains(&app_id) {
+        return true;
+    }
+
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+
+    let prefixes = [
+        "proton ",
+        "steam linux runtime",
+        "steamworks common redistributables",
+    ];
+    if prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+
+    let keywords = [
+        "dedicated server",
+        "soundtrack",
+        "original score",
+        "ost",
+        "redistributable",
+        "benchmark tool",
+        "modding tool",
+        "creation kit",
+        "sdk",
+        "authoring tools",
+    ];
+    keywords.iter().any(|kw| {
+        if *kw == "ost" || *kw == "sdk" {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == *kw)
+        } else {
+            lower.contains(kw)
+        }
+    })
+}
+
+/// Parses a single `appmanifest_*.acf` file into a `DiscoveredGame`, skipping
+/// non-games and unparseable manifests.
+pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<DiscoveredGame> {
+    let root = parse_vdf(acf_content);
+    let state = root.get_ci("AppState")?;
+
+    let app_id = state.get_str_ci("appid")?.trim();
+    if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let name = state.get_str_ci("name")?.trim();
+    if is_steam_non_game(app_id, name) {
+        return None;
+    }
+
+    let install_dir_name = state.get_str_ci("installdir").unwrap_or("").trim();
+    let install_dir = if !install_dir_name.is_empty() {
+        Some(
+            steamapps_dir
+                .join("common")
+                .join(install_dir_name)
+                .to_string_lossy()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let state_flags: u64 = state
+        .get_str_ci("StateFlags")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let is_installed = (state_flags & 4) != 0;
+
+    let size_bytes: Option<i64> = state
+        .get_str_ci("SizeOnDisk")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&n| n > 0);
+
+    Some(DiscoveredGame {
+        title: name.to_string(),
+        launcher_type: "steam".to_string(),
+        external_app_id: Some(app_id.to_string()),
+        edition_label: None,
+        platform_label: "PC".to_string(),
+        emulator_id: None,
+        rom_path: None,
+        install_dir,
+        executable_path: None,
+        launch_uri: Some(format!("steam://rungameid/{app_id}")),
+        install_uri: Some(format!("steam://install/{app_id}")),
+        launch_args: None,
+        is_installed,
+        install_size_bytes: size_bytes,
+        playtime_sec: None,
+        release_date: None,
+        controller_support: None,
+    })
+}
+
+/// Scans local Steam libraries and optionally merges owned games from the Steam Web API.
+pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
+    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
+
+    for steam_root in detect_steam_roots() {
+        let steamapps = steam_root.join("steamapps");
+        let mut library_roots = vec![steam_root.clone()];
+
+        let lib_vdf = steamapps.join("libraryfolders.vdf");
+        if let Ok(content) = std::fs::read_to_string(&lib_vdf) {
+            for lib in parse_library_folders(&content) {
+                if !library_roots.contains(&lib) {
+                    library_roots.push(lib);
+                }
+            }
+        }
+
+        for lib in library_roots {
+            let apps_dir = lib.join("steamapps");
+            let entries = match std::fs::read_dir(&apps_dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with("appmanifest_") && fname.ends_with(".acf") {
+                    if let Ok(acf) = std::fs::read_to_string(entry.path()) {
+                        if let Some(game) = parse_app_manifest(&acf, &apps_dir) {
+                            if let Some(ref id) = game.external_app_id {
+                                games_by_id.insert(id.clone(), game);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if include_owned {
+        if let (Ok(Some(api_key)), Ok(Some(steam_id))) = (
+            credentials::get_secret("steam_api_key"),
+            credentials::get_secret("steam_id"),
+        ) {
+            if !api_key.trim().is_empty() && !steam_id.trim().is_empty() {
+                if let Ok(owned) = fetch_owned_games(api_key.trim(), steam_id.trim()).await {
+                    for mut g in owned {
+                        if let Some(ref id) = g.external_app_id {
+                            if let Some(existing) = games_by_id.get_mut(id) {
+                                // Merge playtime onto the locally detected installed entry.
+                                if g.playtime_sec.is_some() {
+                                    existing.playtime_sec = g.playtime_sec;
+                                }
+                            } else {
+                                g.is_installed = false;
+                                games_by_id.insert(id.clone(), g);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
+    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    Ok(out)
+}
+
+#[cfg(target_os = "windows")]
+fn detect_steam_roots() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    let mut roots = Vec::new();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey(r"SOFTWARE\Valve\Steam") {
+        if let Ok(path) = key.get_value::<String, _>("SteamPath") {
+            let p = PathBuf::from(path);
+            if p.exists() {
+                roots.push(p);
+            }
+        }
+    }
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for sub in [r"SOFTWARE\WOW6432Node\Valve\Steam", r"SOFTWARE\Valve\Steam"] {
+        if let Ok(key) = hklm.open_subkey(sub) {
+            if let Ok(path) = key.get_value::<String, _>("InstallPath") {
+                let p = PathBuf::from(path);
+                if p.exists() && !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+    }
+    for default_path in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
+        let p = PathBuf::from(default_path);
+        if p.exists() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_steam_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[derive(Deserialize)]
+struct SteamOwnedGamesResponse {
+    response: Option<SteamOwnedGamesBody>,
+}
+
+#[derive(Deserialize)]
+struct SteamOwnedGamesBody {
+    games: Option<Vec<SteamOwnedGame>>,
+}
+
+#[derive(Deserialize)]
+struct SteamOwnedGame {
+    appid: u64,
+    name: Option<String>,
+    playtime_forever: Option<i64>,
+}
+
+async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<DiscoveredGame>, String> {
+    let url = format!(
+        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={}&steamid={}&include_appinfo=1&include_played_free_games=1&format=json",
+        api_key, steam_id
+    );
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Steam GetOwnedGames request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Steam GetOwnedGames returned HTTP {}",
+            resp.status()
+        ));
+    }
+
+    let body: SteamOwnedGamesResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Steam GetOwnedGames response: {e}"))?;
+
+    let mut out = Vec::new();
+    if let Some(games) = body.response.and_then(|r| r.games) {
+        for g in games {
+            let app_id = g.appid.to_string();
+            let title = g.name.unwrap_or_default().trim().to_string();
+            if is_steam_non_game(&app_id, &title) {
+                continue;
+            }
+            let playtime_sec = g.playtime_forever.map(|mins| mins * 60);
+            out.push(DiscoveredGame {
+                title,
+                launcher_type: "steam".to_string(),
+                external_app_id: Some(app_id.clone()),
+                edition_label: None,
+                platform_label: "PC".to_string(),
+                emulator_id: None,
+                rom_path: None,
+                install_dir: None,
+                executable_path: None,
+                launch_uri: Some(format!("steam://rungameid/{app_id}")),
+                install_uri: Some(format!("steam://install/{app_id}")),
+                launch_args: None,
+                is_installed: false,
+                install_size_bytes: None,
+                playtime_sec,
+                release_date: None,
+                controller_support: None,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_libraryfolders_vdf_new_format() {
+        let sample = r#"
+        "libraryfolders"
+        {
+            "0"
+            {
+                "path"      "C:\\Program Files (x86)\\Steam"
+                "label"     ""
+                "apps"
+                {
+                    "228980" "123456"
+                    "1145360" "15000000"
+                }
+            }
+            "1"
+            {
+                "path"      "D:\\Games\\SteamLibrary"
+                "label"     "NVMe"
+            }
+        }
+        "#;
+        let folders = parse_library_folders(sample);
+        assert_eq!(folders.len(), 2);
+        assert!(folders.iter().any(|p| p.to_string_lossy().contains(r"C:\Program Files (x86)\Steam")));
+        assert!(folders.iter().any(|p| p.to_string_lossy().contains(r"D:\Games\SteamLibrary")));
+    }
+
+    #[test]
+    fn parses_libraryfolders_vdf_legacy_format() {
+        let sample = r#"
+        "LibraryFolders"
+        {
+            "TimeNextStatsReport" "1624486401"
+            "1" "E:\\SteamLib"
+            "2" "F:\\SteamLib2"
+        }
+        "#;
+        let folders = parse_library_folders(sample);
+        assert_eq!(folders.len(), 2);
+        assert!(folders.iter().any(|p| p.to_string_lossy().contains(r"E:\SteamLib")));
+        assert!(folders.iter().any(|p| p.to_string_lossy().contains(r"F:\SteamLib2")));
+    }
+
+    #[test]
+    fn parses_app_manifest_and_filters_non_games() {
+        let game_acf = r#"
+        "AppState"
+        {
+            "appid"       "1145360"
+            "name"        "Hades"
+            "StateFlags"  "4"
+            "installdir"  "Hades"
+            "SizeOnDisk"  "15938355200"
+        }
+        "#;
+        let game = parse_app_manifest(game_acf, Path::new("D:\\Steam\\steamapps")).unwrap();
+        assert_eq!(game.title, "Hades");
+        assert_eq!(game.external_app_id.as_deref(), Some("1145360"));
+        assert_eq!(game.launch_uri.as_deref(), Some("steam://rungameid/1145360"));
+        assert_eq!(game.install_uri.as_deref(), Some("steam://install/1145360"));
+        assert!(game.is_installed);
+        assert_eq!(game.install_size_bytes, Some(15_938_355_200));
+
+        let redist_acf = r#"
+        "AppState"
+        {
+            "appid"       "228980"
+            "name"        "Steamworks Common Redistributables"
+            "StateFlags"  "4"
+            "installdir"  "Steamworks Shared"
+        }
+        "#;
+        assert!(parse_app_manifest(redist_acf, Path::new("C:\\Steam\\steamapps")).is_none());
+
+        assert!(is_steam_non_game("99999", "Proton Experimental"));
+        assert!(is_steam_non_game("99998", "Elden Ring Original Soundtrack"));
+        assert!(is_steam_non_game("99997", "Valheim Dedicated Server"));
+        assert!(!is_steam_non_game("1091500", "Cyberpunk 2077"));
+        assert!(!is_steam_non_game("1245620", "ELDEN RING"));
+        // Make sure substring "ost" inside a word like "Ghost" isn't falsely skipped.
+        assert!(!is_steam_non_game("2215430", "Ghost of Tsushima"));
+    }
+}

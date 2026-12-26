@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+
+# Rust / Tauri build output
+src-tauri/target/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# Environment / local overrides
+.env
+.env.local
+*.log
