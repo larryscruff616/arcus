@@ -78,7 +78,6 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             launch_args: None,
             is_installed: true,
             install_size_bytes: None,
-            playtime_sec: None,
             release_date: None,
             controller_support: None,
         });

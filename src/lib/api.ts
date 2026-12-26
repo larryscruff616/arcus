@@ -1,89 +1,206 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppSettings,
+  ArtworkCandidates,
+  ArtworkPaths,
+  BackupResult,
   BannerManifest,
+  BannerUpdateStatus,
   BlacklistedItem,
+  BulkUpdateGamesRequest,
   Category,
+  DetectedEmulator,
   Emulator,
+  EmulatorPresetDatabase,
+  EmulatorUpdateInfo,
+  FetchedMetadata,
   Game,
   LauncherType,
+  LibraryPayload,
   Series,
+  StoreSyncStatus,
 } from '../types/arcus';
 
-export interface LibraryPayload {
-  series: Series[];
-  games: Game[];
-}
-
-export interface BannerUpdateStatus {
-  current_commit: string | null;
-  latest_commit: string | null;
-  update_available: boolean;
-  checked_at: string;
-  error: string | null;
-}
-
-/**
- * Detect whether the app is running inside the native Tauri v2 WebView2 runtime.
- * When opened in a standalone browser (vite dev / preview), Arcus uses the local mock bridge.
- */
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-async function tryInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
-  if (!isTauriRuntime()) return null;
-  try {
-    return await invoke<T>(cmd, args);
-  } catch (err) {
-    console.warn(`[Arcus IPC] "${cmd}" unavailable or failed; falling back to local state.`, err);
-    return null;
+async function callIpc<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error(`Tauri desktop runtime is required for "${cmd}".`);
   }
+  return invoke<T>(cmd, args);
 }
 
 export const arcusApi = {
-  loadLibrary: () => tryInvoke<LibraryPayload>('load_library'),
-  listCategories: () => tryInvoke<Category[]>('list_categories'),
-  listEmulators: () => tryInvoke<Emulator[]>('list_emulators'),
-  listBlacklistedItems: () => tryInvoke<BlacklistedItem[]>('list_blacklisted_items'),
-  getAppSettings: () => tryInvoke<AppSettings>('get_app_settings'),
-  loadBannerManifest: () => tryInvoke<BannerManifest>('load_banner_manifest'),
-
-  launchGame: (gameId: string, sourceId?: string) =>
-    tryInvoke<void>('launch_game', { gameId, sourceId }),
-
-  installGame: (gameId: string, sourceId?: string) =>
-    tryInvoke<void>('install_game', { gameId, sourceId }),
-
-  openInstallFolder: (path: string) =>
-    tryInvoke<void>('open_install_folder', { path }),
-
-  syncStore: (store: LauncherType | 'all', includeOwned = false) =>
-    store === 'all'
-      ? tryInvoke<void>('sync_all_stores', { includeOwned })
-      : tryInvoke<void>('sync_store', { store, includeOwned }),
-
-  saveGame: (game: Game) =>
-    tryInvoke<void>('update_game', { game }),
-
-  saveSeries: (series: Series) =>
-    tryInvoke<void>('update_series', { series }),
-
-  unmergeSubSeries: (seriesId: string) =>
-    tryInvoke<void>('unmerge_sub_series', { seriesId }),
-
+  // Library & Settings hydration
+  loadLibrary: () => callIpc<LibraryPayload>('load_library'),
+  loadBannerManifest: () => callIpc<BannerManifest>('load_banner_manifest'),
+  getAppSettings: () => callIpc<AppSettings>('get_app_settings'),
   saveSettings: (settings: AppSettings) =>
-    tryInvoke<void>('save_app_settings', { settings }),
+    callIpc<void>('save_app_settings', { settings }),
 
+  // Native dialogs
+  pickFile: (title: string, extensions: string[]) =>
+    callIpc<string | null>('pick_file', { title, extensions }),
+  pickFolder: (title: string) =>
+    callIpc<string | null>('pick_folder', { title }),
+
+  // Games
+  createManualGame: (input: {
+    title: string;
+    executablePath: string;
+    launchArgs: string;
+    platform: string;
+  }) =>
+    callIpc<Game>('create_manual_game', {
+      request: {
+        title: input.title,
+        executable_path: input.executablePath,
+        launch_args: input.launchArgs || null,
+        working_dir: null,
+        platform_label: input.platform || 'PC',
+        series_id: null,
+      },
+    }),
+  updateGame: (game: Game) =>
+    callIpc<void>('update_game', { game }),
+  bulkUpdateGames: (request: BulkUpdateGamesRequest) =>
+    callIpc<void>('bulk_update_games', { request }),
+  setGameCategories: (gameId: string, categoryIds: string[]) =>
+    callIpc<void>('set_game_categories', { gameId, categoryIds }),
+  removeGame: (gameId: string) =>
+    callIpc<void>('remove_game', { gameId }),
+  blacklistGame: (input: {
+    gameId: string;
+    sourceType: string;
+    identifier: string;
+    title: string;
+  }) =>
+    callIpc<BlacklistedItem>('blacklist_game', {
+      gameId: input.gameId,
+      sourceType: input.sourceType,
+      identifier: input.identifier,
+      title: input.title,
+    }),
+  listBlacklistedItems: () =>
+    callIpc<BlacklistedItem[]>('list_blacklisted_items'),
+  removeBlacklistedItem: (id: string) =>
+    callIpc<void>('remove_blacklisted_item', { id }),
+  launchGame: (gameId: string, sourceId?: string) =>
+    callIpc<void>('launch_game', { gameId, sourceId: sourceId ?? null }),
+  installGame: (gameId: string, sourceId?: string) =>
+    callIpc<void>('install_game', { gameId, sourceId: sourceId ?? null }),
+  openInstallFolder: (path: string) =>
+    callIpc<void>('open_install_folder', { path }),
+
+  // Collections & Sub-Collections (Series IPC)
+  createSeries: (name: string, parentSeriesId: string | null = null) =>
+    callIpc<Series>('create_series', {
+      name,
+      parentSeriesId,
+      displayMode: 'cards',
+      sortMode: 'release_date',
+    }),
+  updateSeries: (series: Series) =>
+    callIpc<void>('update_series', { series }),
+  deleteSeries: (seriesId: string) =>
+    callIpc<void>('delete_series', { seriesId }),
+  unmergeSubSeries: (seriesId: string) =>
+    callIpc<void>('unmerge_sub_series', { seriesId }),
+  moveGameToSeries: (gameId: string, seriesId: string | null, lockManualOverride = true) =>
+    callIpc<void>('move_game_to_series', {
+      gameId,
+      seriesId,
+      position: null,
+      lockManualOverride,
+    }),
+  reorderGamesInSeries: (orderedGameIds: string[]) =>
+    callIpc<void>('reorder_games_in_series', { orderedGameIds }),
+
+  // Categories
+  listCategories: () => callIpc<Category[]>('list_categories'),
+  createCategory: (name: string, pinToHome = false) =>
+    callIpc<Category>('create_category', {
+      name,
+      isSmartFilter: false,
+      filterRulesJson: null,
+      pinToHome,
+    }),
+  updateCategory: (category: Category) =>
+    callIpc<void>('update_category', { category }),
+  deleteCategory: (categoryId: string) =>
+    callIpc<void>('delete_category', { categoryId }),
+  addGamesToCategory: (gameIds: string[], categoryId: string) =>
+    callIpc<void>('add_games_to_category', { categoryId, gameIds }),
+
+  // Store Auth & Real Sync
+  openStoreLogin: (store: string) =>
+    callIpc<void>('open_store_login', { store }),
+  saveStoreConnection: (
+    store: string,
+    connected: boolean,
+    token?: string | null,
+    accountId?: string | null
+  ) =>
+    callIpc<void>('save_store_connection', {
+      store,
+      connected,
+      token: token ?? null,
+      accountId: accountId ?? null,
+    }),
+  syncStore: (store: LauncherType | 'all', includeOwned = true) =>
+    store === 'all'
+      ? callIpc<StoreSyncStatus[]>('sync_all_stores', { includeOwned })
+      : callIpc<StoreSyncStatus>('sync_store', { store, includeOwned }),
+
+  // Metadata & Artwork
   saveCredential: (key: string, value: string) =>
-    tryInvoke<void>('save_credential', { key, value }),
-
+    callIpc<void>('save_credential', { key, value }),
   testIgdbConnection: () =>
-    tryInvoke<boolean>('test_igdb_connection'),
-
+    callIpc<boolean>('test_igdb_connection'),
   testSteamGridDbConnection: () =>
-    tryInvoke<boolean>('test_steamgriddb_connection'),
-
+    callIpc<boolean>('test_steamgriddb_connection'),
+  fetchArtworkBySource: (title: string, source: string, steamAppId?: string | null) =>
+    callIpc<ArtworkCandidates>('fetch_artwork_by_source', {
+      title,
+      source,
+      steamAppId: steamAppId ?? null,
+    }),
+  importArtworkUrl: (entityId: string, kind: 'poster' | 'hero' | 'logo', url: string) =>
+    callIpc<ArtworkPaths>('import_artwork_url', { url, kind, entityId }),
+  importArtworkLocal: (entityId: string, kind: 'poster' | 'hero' | 'logo', sourcePath: string) =>
+    callIpc<ArtworkPaths>('import_artwork_local', { sourcePath, kind, entityId }),
+  generateSeriesCollage: (seriesId: string) =>
+    callIpc<ArtworkPaths>('generate_series_collage', { seriesId }),
+  refetchGameMetadata: (gameId: string) =>
+    callIpc<FetchedMetadata>('refetch_game_metadata', { gameId }),
+  uploadCustomBanner: (platformId: string, sourcePath: string) =>
+    callIpc<ArtworkPaths>('upload_custom_banner', { platformId, sourcePath }),
   checkBannerUpdates: () =>
-    tryInvoke<BannerUpdateStatus>('check_banner_updates'),
+    callIpc<BannerUpdateStatus>('check_banner_updates'),
+
+  // Emulators (Playnite 96+ database)
+  listEmulators: () => callIpc<Emulator[]>('list_emulators'),
+  listEmulatorPresets: () => callIpc<EmulatorPresetDatabase>('list_emulator_presets'),
+  refreshEmulatorDefinitions: () => callIpc<number>('refresh_emulator_definitions'),
+  saveEmulator: (emulator: Emulator) =>
+    callIpc<Emulator>('save_emulator', { emulator }),
+  deleteEmulator: (emulatorId: string) =>
+    callIpc<void>('delete_emulator', { emulatorId }),
+  detectEmulators: (searchDirs: string[]) =>
+    callIpc<DetectedEmulator[]>('detect_emulators', { searchDirs }),
+  scanEmulatorRoms: (emulatorId: string) =>
+    callIpc<number>('scan_emulator_roms', { emulatorId }),
+  checkEmulatorUpdate: (updateRepo: string, installedVersion?: string | null) =>
+    callIpc<EmulatorUpdateInfo>('check_emulator_update', {
+      updateRepo,
+      installedVersion: installedVersion ?? null,
+    }),
+
+  // Backup / Restore
+  backupLibrary: (destPath: string, includeArtwork = false) =>
+    callIpc<BackupResult>('backup_library', { destPath, includeArtwork }),
+  restoreLibrary: (srcPath: string) =>
+    callIpc<number>('restore_library', { srcPath }),
 };

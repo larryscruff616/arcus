@@ -320,7 +320,6 @@ pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<Dis
         launch_args: None,
         is_installed,
         install_size_bytes: size_bytes,
-        playtime_sec: None,
         release_date: None,
         controller_support: None,
     })
@@ -373,12 +372,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                 if let Ok(owned) = fetch_owned_games(api_key.trim(), steam_id.trim()).await {
                     for mut g in owned {
                         if let Some(ref id) = g.external_app_id {
-                            if let Some(existing) = games_by_id.get_mut(id) {
-                                // Merge playtime onto the locally detected installed entry.
-                                if g.playtime_sec.is_some() {
-                                    existing.playtime_sec = g.playtime_sec;
-                                }
-                            } else {
+                            if !games_by_id.contains_key(id) {
                                 g.is_installed = false;
                                 games_by_id.insert(id.clone(), g);
                             }
@@ -448,7 +442,6 @@ struct SteamOwnedGamesBody {
 struct SteamOwnedGame {
     appid: u64,
     name: Option<String>,
-    playtime_forever: Option<i64>,
 }
 
 async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<DiscoveredGame>, String> {
@@ -487,7 +480,6 @@ async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<Discover
             if is_steam_non_game(&app_id, &title) {
                 continue;
             }
-            let playtime_sec = g.playtime_forever.map(|mins| mins * 60);
             out.push(DiscoveredGame {
                 title,
                 launcher_type: "steam".to_string(),
@@ -503,7 +495,6 @@ async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<Discover
                 launch_args: None,
                 is_installed: false,
                 install_size_bytes: None,
-                playtime_sec,
                 release_date: None,
                 controller_support: None,
             });

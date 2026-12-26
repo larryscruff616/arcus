@@ -20,14 +20,112 @@ struct EmulatorDefinitionsFile {
 struct EmulatorDefinition {
     id: String,
     name: String,
-    exe_patterns: Vec<String>,
     #[serde(default)]
     #[allow(dead_code)]
+    website: Option<String>,
+    #[serde(default)]
+    exe_patterns: Vec<String>,
+    #[serde(default)]
     product_name_hints: Vec<String>,
+    #[serde(default)]
     default_args: String,
+    #[serde(default)]
     platforms: Vec<String>,
+    #[serde(default)]
     file_extensions: Vec<String>,
+    #[serde(default)]
     update_repo: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct PeVersionInfo {
+    file_version: Option<String>,
+    product_name: Option<String>,
+    original_filename: Option<String>,
+}
+
+fn parse_emulator_definitions(definitions_json: &str) -> Result<Vec<EmulatorDefinition>, String> {
+    if let Ok(wrapped) = serde_json::from_str::<EmulatorDefinitionsFile>(definitions_json) {
+        return Ok(wrapped.emulators);
+    }
+    serde_json::from_str::<Vec<EmulatorDefinition>>(definitions_json)
+        .map_err(|e| format!("Invalid emulators.json definitions: {e}"))
+}
+
+fn is_ignored_exe(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.starts_with("unins")
+        || lower.starts_with("vc_redist")
+        || lower.starts_with("dxsetup")
+    {
+        return true;
+    }
+    const IGNORED_SUBSTRINGS: &[&str] = &[
+        "uninstall",
+        "crashpad",
+        "crashreport",
+        "crash_report",
+        "crash-handler",
+        "bugsplat",
+        "updater",
+        "auto-update",
+        "autoupdate",
+        "redist",
+        "vcredist",
+        "helper_setup",
+        "qtwebengineprocess",
+        "createdump",
+    ];
+    IGNORED_SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
+
+fn pattern_matches_exe(pattern: &str, file_name: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+
+    // Try simple glob match first for wildcard patterns like `pcsx2-*.exe`.
+    if simple_glob_match(pat, file_name) {
+        return true;
+    }
+
+    // Compile as case-insensitive regex (Playnite `exe_patterns` style).
+    // Guard against bare glob `*` at the start which isn't valid regex.
+    let regex_pat = if pat.starts_with('*') {
+        format!("(?i)^{}$", regex::escape(pat).replace(r"\*", ".*").replace(r"\?", "."))
+    } else if pat.starts_with("(?") {
+        pat.to_string()
+    } else {
+        format!("(?i){pat}")
+    };
+
+    Regex::new(&regex_pat)
+        .map(|re| re.is_match(file_name))
+        .unwrap_or(false)
+}
+
+fn hints_match_pe(hints: &[String], pe: &PeVersionInfo) -> bool {
+    if hints.is_empty() {
+        return false;
+    }
+    let prod = pe
+        .product_name
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let orig = pe
+        .original_filename
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if prod.is_empty() && orig.is_empty() {
+        return false;
+    }
+    hints.iter().any(|hint| {
+        let h = hint.trim().to_ascii_lowercase();
+        !h.is_empty() && (prod.contains(&h) || orig.contains(&h))
+    })
 }
 
 /// Auto-detects installed emulators by scanning `search_dirs` plus standard
@@ -36,8 +134,7 @@ pub fn detect_emulators(
     search_dirs: Vec<String>,
     definitions_json: &str,
 ) -> Result<Vec<DetectedEmulator>, String> {
-    let defs: EmulatorDefinitionsFile = serde_json::from_str(definitions_json)
-        .map_err(|e| format!("Invalid emulators.json definitions: {e}"))?;
+    let defs = parse_emulator_definitions(definitions_json)?;
 
     let mut dirs_to_scan: Vec<PathBuf> = search_dirs
         .into_iter()
@@ -71,38 +168,51 @@ pub fn detect_emulators(
             if !file_name.to_ascii_lowercase().ends_with(".exe") {
                 continue;
             }
+            if is_ignored_exe(file_name) {
+                continue;
+            }
 
             let canonical = path.to_string_lossy().to_ascii_lowercase();
             if seen_paths.contains(&canonical) {
                 continue;
             }
 
-            for def in &defs.emulators {
-                if def
-                    .exe_patterns
+            let mut matched_def = defs.iter().find(|def| {
+                def.exe_patterns
                     .iter()
-                    .any(|pat| simple_glob_match(pat, file_name))
-                {
-                    seen_paths.insert(canonical.clone());
-                    let working_dir = path
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let installed_version = read_pe_file_version(path);
+                    .any(|pat| pattern_matches_exe(pat, file_name))
+            });
 
-                    detected.push(DetectedEmulator {
-                        preset_id: def.id.clone(),
-                        name: def.name.clone(),
-                        executable_path: path.to_string_lossy().to_string(),
-                        working_dir,
-                        launch_args_template: def.default_args.clone(),
-                        platforms: def.platforms.clone(),
-                        file_extensions: def.file_extensions.clone(),
-                        installed_version,
-                        update_repo: def.update_repo.clone(),
-                    });
-                    break;
-                }
+            let pe_info = if matched_def.is_some() || cfg!(target_os = "windows") {
+                read_pe_version_info(path)
+            } else {
+                PeVersionInfo::default()
+            };
+
+            if matched_def.is_none() {
+                matched_def = defs
+                    .iter()
+                    .find(|def| hints_match_pe(&def.product_name_hints, &pe_info));
+            }
+
+            if let Some(def) = matched_def {
+                seen_paths.insert(canonical);
+                let working_dir = path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+
+                detected.push(DetectedEmulator {
+                    preset_id: def.id.clone(),
+                    name: def.name.clone(),
+                    executable_path: path.to_string_lossy().to_string(),
+                    working_dir,
+                    launch_args_template: def.default_args.clone(),
+                    platforms: def.platforms.clone(),
+                    file_extensions: def.file_extensions.clone(),
+                    installed_version: pe_info.file_version,
+                    update_repo: def.update_repo.clone(),
+                });
             }
         }
     }
@@ -133,23 +243,45 @@ fn standard_emulator_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn read_pe_file_version(exe_path: &Path) -> Option<String> {
+fn read_pe_version_info(exe_path: &Path) -> PeVersionInfo {
     let escaped = exe_path.to_string_lossy().replace('\'', "''");
-    let script = format!("(Get-Item -LiteralPath '{escaped}').VersionInfo.FileVersion");
-    let output = Command::new("powershell")
+    let script = format!(
+        "$vi = (Get-Item -LiteralPath '{escaped}').VersionInfo; \
+         [PSCustomObject]@{{ \
+           FileVersion = $vi.FileVersion; \
+           ProductName = $vi.ProductName; \
+           OriginalFilename = $vi.OriginalFilename \
+         }} | ConvertTo-Json -Compress"
+    );
+    let Ok(output) = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
-        .ok()?;
+    else {
+        return PeVersionInfo::default();
+    };
     if !output.status.success() {
-        return None;
+        return PeVersionInfo::default();
     }
-    let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!ver.is_empty()).then_some(ver)
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return PeVersionInfo::default();
+    };
+    let clean = |k: &str| {
+        val.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    PeVersionInfo {
+        file_version: clean("FileVersion"),
+        product_name: clean("ProductName"),
+        original_filename: clean("OriginalFilename"),
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn read_pe_file_version(_exe_path: &Path) -> Option<String> {
-    None
+fn read_pe_version_info(_exe_path: &Path) -> PeVersionInfo {
+    PeVersionInfo::default()
 }
 
 /// Scans all configured platform ROM folders for an emulator profile.
@@ -357,9 +489,8 @@ pub fn filter_and_group_roms(
             launch_args: None,
             is_installed: true,
             install_size_bytes,
-            playtime_sec: None,
             release_date: None,
-            controller_support: Some("full".to_string()),
+            controller_support: Some("controller".to_string()),
         });
     }
 
@@ -403,7 +534,41 @@ pub fn clean_rom_title(stem: &str) -> String {
         .to_string()
 }
 
-/// Spawns an emulator with the ROM path substituted into `{rom_path}`.
+/// Expands `{rom_path}`, `{rom_dir}`, and `{rom_name}` placeholders in an emulator
+/// launch argument template.
+pub fn expand_rom_args(template: &str, rom_path: &str) -> String {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return format!("\"{rom_path}\"");
+    }
+
+    let path = Path::new(rom_path);
+    let rom_dir = path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let rom_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    let has_placeholder = trimmed.contains("{rom_path}")
+        || trimmed.contains("{rom_dir}")
+        || trimmed.contains("{rom_name}");
+
+    let mut expanded = trimmed
+        .replace("{rom_path}", rom_path)
+        .replace("{rom_dir}", &rom_dir)
+        .replace("{rom_name}", &rom_name);
+
+    if !has_placeholder {
+        expanded.push_str(&format!(" \"{rom_path}\""));
+    }
+    expanded
+}
+
+/// Spawns an emulator with the ROM path placeholders expanded.
 pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Option<u32>, String> {
     let emu = emulator.ok_or_else(|| {
         format!(
@@ -426,13 +591,7 @@ pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Op
         .filter(|s| !s.is_empty())
         .unwrap_or(emu.launch_args_template.as_str());
 
-    let expanded = if template.contains("{rom_path}") {
-        template.replace("{rom_path}", rom_path)
-    } else if template.is_empty() {
-        format!("\"{rom_path}\"")
-    } else {
-        format!("{template} \"{rom_path}\"")
-    };
+    let expanded = expand_rom_args(template, rom_path);
 
     let mut cmd = Command::new(&emu.executable_path);
     if let Some(ref wd) = emu.working_dir {
@@ -626,7 +785,7 @@ mod tests {
         assert_eq!(games.len(), 2);
         assert_eq!(games[0].title, "Final Fantasy VII");
         assert_eq!(games[0].platform_label, "PlayStation");
-        assert_eq!(games[0].controller_support.as_deref(), Some("full"));
+        assert_eq!(games[0].controller_support.as_deref(), Some("controller"));
         assert!(games[0].rom_path.as_deref().unwrap().ends_with("(Disc 1).cue"));
         assert_eq!(games[1].title, "Spyro the Dragon");
         assert!(games[1].rom_path.as_deref().unwrap().ends_with("Spyro the Dragon (USA).cue"));
@@ -650,6 +809,7 @@ mod tests {
 
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].title, "Chrono Cross");
+        assert_eq!(games[0].controller_support.as_deref(), Some("controller"));
         assert_eq!(games[0].rom_path.as_deref(), Some(m3u.to_string_lossy().as_ref()));
     }
 
@@ -658,5 +818,77 @@ mod tests {
         assert!(simple_glob_match("pcsx2-*.exe", "PCSX2-qt.exe"));
         assert!(simple_glob_match("*bios*", "scph1001_bios.bin"));
         assert!(!simple_glob_match("dolphin.exe", "retroarch.exe"));
+    }
+
+    #[test]
+    fn detects_playnite_wrapped_and_array_schemas_and_skips_junk_exes() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu_detect_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("PCSX2-qt.exe"), b"").unwrap();
+        std::fs::write(tmp.join("unins000.exe"), b"").unwrap();
+        std::fs::write(tmp.join("CrashReport.exe"), b"").unwrap();
+        std::fs::write(tmp.join("pcsx2-updater.exe"), b"").unwrap();
+        std::fs::write(tmp.join("Dolphin.exe"), b"").unwrap();
+
+        let wrapped = r#"{
+            "emulators": [
+                {
+                    "id": "pcsx2",
+                    "name": "PCSX2",
+                    "website": "https://pcsx2.net",
+                    "exe_patterns": ["^pcsx2(-qt|x64)?\\.exe$"],
+                    "product_name_hints": ["PCSX2"],
+                    "default_args": "-batch -fullscreen \"{rom_path}\"",
+                    "platforms": ["PlayStation 2"],
+                    "file_extensions": [".iso", ".chd"],
+                    "update_repo": "PCSX2/pcsx2"
+                },
+                {
+                    "id": "dolphin",
+                    "name": "Dolphin",
+                    "exe_patterns": ["dolphin*.exe"],
+                    "default_args": "-b -e \"{rom_path}\"",
+                    "platforms": ["GameCube", "Wii"],
+                    "file_extensions": [".rvz", ".iso"]
+                }
+            ]
+        }"#;
+
+        let found = detect_emulators(vec![tmp.to_string_lossy().to_string()], wrapped).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].preset_id, "dolphin");
+        assert_eq!(found[1].preset_id, "pcsx2");
+
+        let array_json = r#"[
+            {
+                "id": "pcsx2",
+                "name": "PCSX2",
+                "exe_patterns": ["pcsx2-*.exe"],
+                "default_args": "\"{rom_path}\"",
+                "platforms": ["PlayStation 2"],
+                "file_extensions": [".iso"]
+            }
+        ]"#;
+        let found_arr = detect_emulators(vec![tmp.to_string_lossy().to_string()], array_json).unwrap();
+        assert_eq!(found_arr.len(), 1);
+        assert_eq!(found_arr[0].preset_id, "pcsx2");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn expands_rom_placeholders() {
+        let out = expand_rom_args(
+            "--dir \"{rom_dir}\" --name \"{rom_name}\" \"{rom_path}\"",
+            "/roms/ps2/Metal Gear Solid 2.iso",
+        );
+        assert_eq!(
+            out,
+            "--dir \"/roms/ps2\" --name \"Metal Gear Solid 2\" \"/roms/ps2/Metal Gear Solid 2.iso\""
+        );
+        assert_eq!(
+            expand_rom_args("-fullscreen", "/roms/gba/Metroid.gba"),
+            "-fullscreen \"/roms/gba/Metroid.gba\""
+        );
     }
 }

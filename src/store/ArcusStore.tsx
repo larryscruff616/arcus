@@ -1,9 +1,17 @@
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type {
   AppSettings,
   BannerManifest,
   BlacklistedItem,
-  BlacklistSourceType,
+  BulkUpdateGamesRequest,
   Category,
   CategoryItem,
   CompletionStatus,
@@ -11,25 +19,43 @@ import type {
   Game,
   LauncherType,
   LibraryFilterState,
-  PlaySession,
   Series,
+  StoreLauncherType,
   SyncStatus,
 } from '../types/arcus';
-import { arcusApi } from '../lib/api';
-import { makeHero, makePoster } from '../lib/artwork';
-import { LAUNCHER_LABELS, STORE_LAUNCHERS } from '../lib/format';
-import { createInitialMockData } from '../lib/mockData';
+import { arcusApi, isTauriRuntime } from '../lib/api';
+import {
+  DEFAULT_METADATA_SOURCES,
+  LAUNCHER_LABELS,
+  normalizeControllerSupport,
+  STORE_LAUNCHERS,
+} from '../lib/format';
 
-export type AppView = 'library' | 'home' | 'series' | 'series_hub' | 'game_detail' | 'settings';
+export type ActiveView =
+  | 'library'
+  | 'home'
+  | 'series'
+  | 'series_hub'
+  | 'game_detail'
+  | 'settings';
 
-export type SettingsTab = 'general' | 'sync' | 'emulators' | 'metadata' | 'backup';
+export type SettingsTab =
+  | 'general'
+  | 'sync'
+  | 'metadata'
+  | 'emulators'
+  | 'backup'
+  | 'blacklist';
 
-export interface ToastItem {
-  id: string;
-  title: string;
-  description?: string;
-  tone: 'info' | 'success' | 'warning';
-}
+export type ActiveModal =
+  | { type: 'none' }
+  | { type: 'edit_game'; gameId: string }
+  | { type: 'bulk_edit_games'; gameIds: string[] }
+  | { type: 'edit_series'; seriesId: string }
+  | { type: 'edit_category'; categoryId: string }
+  | { type: 'add_manual_game' }
+  | { type: 'create_sub_series'; parentSeriesId: string }
+  | { type: 'create_category' };
 
 export interface ContextMenuState {
   x: number;
@@ -37,20 +63,57 @@ export interface ContextMenuState {
   gameId: string;
 }
 
-export type ActiveModal =
-  | { type: 'none' }
-  | { type: 'edit_game'; gameId: string }
-  | { type: 'edit_series'; seriesId: string }
-  | { type: 'edit_category'; categoryId: string }
-  | { type: 'add_manual_game' }
-  | { type: 'create_sub_series'; parentSeriesId: string }
-  | { type: 'create_category' };
+export interface ToastMessage {
+  id: string;
+  message: string;
+  tone: 'info' | 'success' | 'warning' | 'error';
+}
+
+interface NavEntry {
+  view: ActiveView;
+  selectedGameId: string | null;
+  selectedSeriesId: string | null;
+  activeSettingsTab: SettingsTab;
+  libraryScrollTop: number;
+}
+
+function makeEmptyStores(): AppSettings['stores'] {
+  return {
+    steam: { enabled: false, connected: false, last_synced_at: null, last_game_count: 0 },
+    epic: { enabled: false, connected: false, last_synced_at: null, last_game_count: 0 },
+    gog: { enabled: false, connected: false, last_synced_at: null, last_game_count: 0 },
+    ea: { enabled: false, connected: false, last_synced_at: null, last_game_count: 0 },
+    xbox: { enabled: false, connected: false, last_synced_at: null, last_game_count: 0 },
+    ubisoft: { enabled: false, connected: false, last_synced_at: null, last_game_count: 0 },
+  };
+}
+
+const DEFAULT_SETTINGS: AppSettings = {
+  library_view_mode: 'series_merged',
+  close_to_tray: true,
+  start_with_windows: false,
+  on_game_launch: 'minimize_to_tray',
+  show_platform_banners: true,
+  selected_platform_banners: {},
+  custom_platform_banners: {},
+  poster_zoom: 165,
+  metadata_sources: DEFAULT_METADATA_SOURCES,
+  stores: makeEmptyStores(),
+  has_igdb_credentials: false,
+  has_steamgriddb_key: false,
+};
+
+const EMPTY_SYNC_STATUS: SyncStatus = {
+  is_syncing: false,
+  active_store: null,
+  stores: {},
+};
 
 const DEFAULT_FILTERS: LibraryFilterState = {
   search_query: '',
   show_installed: true,
   show_uninstalled: true,
-  controller_support: [],
+  controller_mode: 'both',
   sources: [],
   platforms: [],
   completion_statuses: [],
@@ -61,135 +124,418 @@ const DEFAULT_FILTERS: LibraryFilterState = {
   view_mode: 'series_merged',
 };
 
+function normalizeGame(g: Game): Game {
+  return {
+    ...g,
+    controller_support: normalizeControllerSupport(g.controller_support),
+    sources: g.sources ?? [],
+  };
+}
+
+function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
+  if (!incoming) return DEFAULT_SETTINGS;
+  const stores = makeEmptyStores();
+  for (const key of STORE_LAUNCHERS) {
+    if (incoming.stores?.[key]) {
+      stores[key] = { ...stores[key], ...incoming.stores[key] };
+    }
+  }
+  const metadataSources =
+    Array.isArray(incoming.metadata_sources) && incoming.metadata_sources.length > 0
+      ? incoming.metadata_sources
+      : DEFAULT_METADATA_SOURCES;
+  return {
+    ...DEFAULT_SETTINGS,
+    ...incoming,
+    metadata_sources: metadataSources,
+    stores,
+    selected_platform_banners: incoming.selected_platform_banners ?? {},
+    custom_platform_banners: incoming.custom_platform_banners ?? {},
+  };
+}
+
 interface ArcusContextValue {
-  // Navigation
-  activeView: AppView;
+  // Hydration status
+  isLoading: boolean;
+  loadError: string | null;
+
+  // Navigation & history
+  activeView: ActiveView;
   selectedGameId: string | null;
   selectedSeriesId: string | null;
   activeSettingsTab: SettingsTab;
+  setActiveSettingsTab: (tab: SettingsTab) => void;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  goBack: () => void;
+  goForward: () => void;
+  libraryScrollTopRef: React.MutableRefObject<number>;
+  pendingLibraryScrollRestore: number | null;
+  clearPendingLibraryScrollRestore: () => void;
+
   navigateLibrary: (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => void;
   navigateHome: () => void;
   navigateSeriesList: () => void;
   navigateSeriesHub: (seriesId: string) => void;
   navigateGameDetail: (gameId: string) => void;
   navigateSettings: (tab?: SettingsTab) => void;
-  setActiveSettingsTab: (tab: SettingsTab) => void;
 
-  // Data
+  // Data (100% SQLite-backed)
   games: Game[];
   series: Series[];
   categories: Category[];
   categoryItems: CategoryItem[];
-  playSessions: PlaySession[];
   emulators: Emulator[];
   blacklist: BlacklistedItem[];
   settings: AppSettings;
-  bannerManifest: BannerManifest;
   syncStatus: SyncStatus;
+  bannerManifest: BannerManifest | null;
+  refreshLibrary: () => Promise<void>;
+  refreshBannerManifest: () => Promise<void>;
 
   // Filters & Selection
   filters: LibraryFilterState;
   updateFilters: (patch: Partial<LibraryFilterState>) => void;
   resetFilters: () => void;
+  selectedKeys: string[];
   selectedGameIds: string[];
-  toggleSelectGame: (gameId: string, opts: { ctrl: boolean; shift: boolean; visibleIds?: string[] }) => void;
+  toggleSelectKey: (key: string, opts?: { ctrl?: boolean; shift?: boolean; visibleKeys?: string[] }) => void;
   clearSelection: () => void;
 
-  // Modals / Popovers / Toasts
+  // Modals / Context Menu / Toasts
   activeModal: ActiveModal;
   setActiveModal: (modal: ActiveModal) => void;
   contextMenu: ContextMenuState | null;
   openContextMenu: (x: number, y: number, gameId: string) => void;
   closeContextMenu: () => void;
-  toasts: ToastItem[];
-  pushToast: (title: string, description?: string, tone?: ToastItem['tone']) => void;
+  toasts: ToastMessage[];
+  pushToast: (message: string, tone?: ToastMessage['tone']) => void;
   dismissToast: (id: string) => void;
 
-  // Helper queries
-  isGameInstalled: (game: Game) => boolean;
+  // Derived helpers
+  getSeriesMembers: (seriesId: string, includeSubSeries?: boolean) => Game[];
+  getSubSeries: (parentId: string) => Series[];
   getGameCategoryIds: (gameId: string) => string[];
   getCategoryGameCount: (categoryId: string) => number;
-  getSeriesMembers: (seriesId: string, includeSubSeries?: boolean) => Game[];
-  getSubSeries: (parentSeriesId: string) => Series[];
+  isGameInstalled: (game: Game) => boolean;
 
-  // Game & Series actions
-  launchGame: (gameId: string, sourceId?: string) => void;
-  installGame: (gameId: string, sourceId?: string) => void;
-  openInstallFolder: (gameId: string) => void;
-  updateGame: (game: Game) => void;
-  addManualGame: (payload: { title: string; executablePath: string; launchArgs: string; platform: string }) => void;
-  toggleFavorite: (gameId: string) => void;
-  setGameStatus: (gameId: string, status: CompletionStatus) => void;
-  toggleHideGame: (gameIds: string[], hide: boolean) => void;
-  removeOrBlacklistGames: (gameIds: string[], blacklist: boolean) => void;
-  restoreBlacklistedItem: (id: string) => void;
+  // Real IPC Mutations
+  addManualGame: (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => Promise<void>;
+  updateGame: (game: Game, categoryIds?: string[]) => Promise<void>;
+  bulkUpdateGames: (req: BulkUpdateGamesRequest) => Promise<void>;
+  setGameStatus: (gameId: string, status: CompletionStatus) => Promise<void>;
+  toggleFavorite: (gameId: string) => Promise<void>;
+  toggleHideGame: (gameIds: string[], hidden: boolean) => Promise<void>;
+  removeOrBlacklistGames: (gameIds: string[], blacklist: boolean) => Promise<void>;
+  restoreBlacklistedItem: (itemId: string) => Promise<void>;
 
-  // Series & Categories mutations
-  moveGamesToSeries: (gameIds: string[], targetSeriesId: string | null) => void;
-  reorderGameInSeries: (seriesId: string, draggedGameId: string, targetGameId: string) => void;
-  createSeries: (name: string, parentSeriesId?: string | null) => Series;
-  updateSeries: (series: Series) => void;
-  unmergeSubSeries: (seriesId: string) => void;
-  createCategory: (name: string) => Category;
-  updateCategory: (category: Category) => void;
-  deleteCategory: (categoryId: string) => void;
-  setGameCategories: (gameId: string, categoryIds: string[]) => void;
-  addGamesToCategory: (gameIds: string[], categoryId: string) => void;
+  createSeries: (name: string, parentSeriesId?: string | null) => Promise<void>;
+  updateSeries: (seriesItem: Series) => Promise<void>;
+  deleteSeries: (seriesId: string) => Promise<void>;
+  unmergeSubSeries: (seriesId: string) => Promise<void>;
+  moveGamesToSeries: (gameIds: string[], seriesId: string | null) => Promise<void>;
+  reorderGameInSeries: (seriesId: string, draggedId: string, targetId: string) => Promise<void>;
 
-  // Settings, Sync & Emulators
-  updateSettings: (patch: Partial<AppSettings>) => void;
-  toggleStoreEnabled: (store: Exclude<LauncherType, 'emulator' | 'custom'>) => void;
-  toggleStoreConnected: (store: Exclude<LauncherType, 'emulator' | 'custom'>) => void;
-  triggerSync: (store: LauncherType | 'all') => void;
-  checkBannerUpdates: () => void;
-  saveEmulator: (emulator: Emulator) => void;
-  deleteEmulator: (emulatorId: string) => void;
-  addDetectedEmulators: (emulators: Emulator[]) => void;
+  createCategory: (name: string) => Promise<void>;
+  updateCategory: (cat: Category) => Promise<void>;
+  deleteCategory: (categoryId: string) => Promise<void>;
+  addGamesToCategory: (gameIds: string[], categoryId: string) => Promise<void>;
+
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  toggleStoreEnabled: (store: StoreLauncherType, enabled: boolean) => Promise<void>;
+  connectStore: (store: StoreLauncherType, options?: { openPopup?: boolean; token?: string; accountId?: string }) => Promise<void>;
+  disconnectStore: (store: StoreLauncherType) => Promise<void>;
+  triggerSync: (target: LauncherType | 'all', includeOwned?: boolean) => Promise<void>;
+
+  launchGame: (gameId: string, sourceId?: string) => Promise<void>;
+  installGame: (gameId: string, sourceId?: string) => Promise<void>;
+  openInstallFolder: (gameId: string) => Promise<void>;
+
+  saveEmulator: (emu: Emulator) => Promise<void>;
+  deleteEmulator: (emuId: string) => Promise<void>;
+  scanEmulatorRoms: (emuId: string) => Promise<number>;
 }
 
 const ArcusContext = createContext<ArcusContextValue | null>(null);
 
+function errMessage(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object' && 'message' in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err);
+}
+
 export function ArcusProvider({ children }: { children: React.ReactNode }) {
-  const initial = useMemo(() => createInitialMockData(), []);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [activeView, setActiveView] = useState<AppView>('library');
-  const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
-  const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(null);
-  const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsTab>('general');
+  // Navigation history stack
+  const [history, setHistory] = useState<NavEntry[]>([
+    {
+      view: 'library',
+      selectedGameId: null,
+      selectedSeriesId: null,
+      activeSettingsTab: 'general',
+      libraryScrollTop: 0,
+    },
+  ]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const libraryScrollTopRef = useRef(0);
+  const [pendingLibraryScrollRestore, setPendingLibraryScrollRestore] = useState<number | null>(null);
 
-  const [games, setGames] = useState<Game[]>(initial.games);
-  const [series, setSeries] = useState<Series[]>(initial.series);
-  const [categories, setCategories] = useState<Category[]>(initial.categories);
-  const [categoryItems, setCategoryItems] = useState<CategoryItem[]>(initial.categoryItems);
-  const [playSessions, setPlaySessions] = useState<PlaySession[]>(initial.playSessions);
-  const [emulators, setEmulators] = useState<Emulator[]>(initial.emulators);
-  const [blacklist, setBlacklist] = useState<BlacklistedItem[]>(initial.blacklist);
-  const [settings, setSettings] = useState<AppSettings>(initial.settings);
-  const [bannerManifest, setBannerManifest] = useState<BannerManifest>(initial.bannerManifest);
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>(initial.syncStatus);
+  const currentNav = history[historyIndex] ?? history[0];
+  const activeView = currentNav.view;
+  const selectedGameId = currentNav.selectedGameId;
+  const selectedSeriesId = currentNav.selectedSeriesId;
+  const activeSettingsTab = currentNav.activeSettingsTab;
 
-  const [filters, setFilters] = useState<LibraryFilterState>({
-    ...DEFAULT_FILTERS,
-    view_mode: initial.settings.library_view_mode,
-  });
-  const [selectedGameIds, setSelectedGameIds] = useState<string[]>([]);
-  const lastClickedIdRef = useRef<string | null>(null);
+  // Real SQLite-backed state (starts completely empty)
+  const [games, setGames] = useState<Game[]>([]);
+  const [series, setSeries] = useState<Series[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [categoryItems, setCategoryItems] = useState<CategoryItem[]>([]);
+  const [emulators, setEmulators] = useState<Emulator[]>([]);
+  const [blacklist, setBlacklist] = useState<BlacklistedItem[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(EMPTY_SYNC_STATUS);
+  const [bannerManifest, setBannerManifest] = useState<BannerManifest | null>(null);
 
+  const [filters, setFilters] = useState<LibraryFilterState>(DEFAULT_FILTERS);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>({ type: 'none' });
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const pushToast = useCallback((title: string, description?: string, tone: ToastItem['tone'] = 'info') => {
+  const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'info') => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, title, description, tone }]);
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+    }, tone === 'error' ? 5500 : 3200);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  const refreshLibrary = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setIsLoading(false);
+      return;
+    }
+    try {
+      const payload = await arcusApi.loadLibrary();
+      setGames((payload.games ?? []).map(normalizeGame));
+      setSeries(payload.series ?? []);
+      setCategories(payload.categories ?? []);
+      setCategoryItems(payload.category_items ?? []);
+      setEmulators(payload.emulators ?? []);
+      setBlacklist(payload.blacklist ?? []);
+      const normSettings = normalizeSettings(payload.settings);
+      setSettings(normSettings);
+      setFilters((f) => ({ ...f, view_mode: normSettings.library_view_mode }));
+      if (payload.sync_status) {
+        setSyncStatus(payload.sync_status);
+      }
+      setLoadError(null);
+    } catch (err) {
+      const msg = errMessage(err);
+      setLoadError(msg);
+      pushToast(`Failed to load library: ${msg}`, 'error');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [pushToast]);
+
+  const refreshBannerManifest = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const manifest = await arcusApi.loadBannerManifest();
+      setBannerManifest(manifest);
+    } catch (err) {
+      console.warn('[Arcus] Banner manifest load failed:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLibrary();
+    void refreshBannerManifest();
+  }, [refreshLibrary, refreshBannerManifest]);
+
+  // Helper to push a new history entry while capturing current Library scroll position
+  const pushNav = useCallback(
+    (next: Omit<NavEntry, 'libraryScrollTop'>) => {
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIndex + 1);
+        const current = sliced[sliced.length - 1];
+        if (current && current.view === 'library') {
+          sliced[sliced.length - 1] = {
+            ...current,
+            libraryScrollTop: libraryScrollTopRef.current,
+          };
+        }
+        const entry: NavEntry = {
+          ...next,
+          libraryScrollTop: next.view === 'library' ? 0 : libraryScrollTopRef.current,
+        };
+        return [...sliced.slice(-49), entry];
+      });
+      setHistoryIndex((i) => Math.min(49, i + 1));
+      if (next.view !== 'library') {
+        setSelectedKeys([]);
+        setLastSelectedKey(null);
+      }
+    },
+    [historyIndex]
+  );
+
+  const canGoBack = historyIndex > 0;
+  const canGoForward = historyIndex < history.length - 1;
+
+  const goBack = useCallback(() => {
+    if (historyIndex <= 0) return;
+    const targetIdx = historyIndex - 1;
+    const target = history[targetIdx];
+    setHistoryIndex(targetIdx);
+    if (target?.view === 'library') {
+      setPendingLibraryScrollRestore(target.libraryScrollTop ?? 0);
+    }
+  }, [history, historyIndex]);
+
+  const goForward = useCallback(() => {
+    if (historyIndex >= history.length - 1) return;
+    const targetIdx = historyIndex + 1;
+    const target = history[targetIdx];
+    setHistoryIndex(targetIdx);
+    if (target?.view === 'library') {
+      setPendingLibraryScrollRestore(target.libraryScrollTop ?? 0);
+    }
+  }, [history, historyIndex]);
+
+  const clearPendingLibraryScrollRestore = useCallback(() => {
+    setPendingLibraryScrollRestore(null);
+  }, []);
+
+  // Global mouse Back/Forward buttons + Alt+ArrowLeft/Right
+  useEffect(() => {
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        goBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        goForward();
+      }
+    };
+    const onAuxClick = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        goBack();
+      } else if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        goForward();
+      }
+    };
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('auxclick', onAuxClick);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('auxclick', onAuxClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [goBack, goForward]);
+
+  const setActiveSettingsTab = useCallback(
+    (tab: SettingsTab) => {
+      setHistory((prev) =>
+        prev.map((entry, idx) =>
+          idx === historyIndex ? { ...entry, activeSettingsTab: tab } : entry
+        )
+      );
+    },
+    [historyIndex]
+  );
+
+  const navigateLibrary = useCallback(
+    (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => {
+      if (opts) {
+        setFilters((prev) => ({
+          ...prev,
+          sources: opts.resetSource ? [] : prev.sources,
+          category_id: opts.resetCategory ? null : prev.category_id,
+          favorites_only: opts.favoritesOnly !== undefined ? opts.favoritesOnly : prev.favorites_only,
+        }));
+      }
+      if (activeView !== 'library') {
+        const lastLib = [...history]
+          .slice(0, historyIndex)
+          .reverse()
+          .find((h) => h.view === 'library');
+        if (lastLib) {
+          setPendingLibraryScrollRestore(lastLib.libraryScrollTop);
+        }
+        pushNav({
+          view: 'library',
+          selectedGameId: null,
+          selectedSeriesId: null,
+          activeSettingsTab,
+        });
+      }
+    },
+    [activeView, activeSettingsTab, history, historyIndex, pushNav]
+  );
+
+  const navigateHome = useCallback(() => {
+    pushNav({ view: 'home', selectedGameId: null, selectedSeriesId: null, activeSettingsTab });
+  }, [activeSettingsTab, pushNav]);
+
+  const navigateSeriesList = useCallback(() => {
+    pushNav({ view: 'series', selectedGameId: null, selectedSeriesId: null, activeSettingsTab });
+  }, [activeSettingsTab, pushNav]);
+
+  const navigateSeriesHub = useCallback(
+    (seriesId: string) => {
+      pushNav({
+        view: 'series_hub',
+        selectedGameId: null,
+        selectedSeriesId: seriesId,
+        activeSettingsTab,
+      });
+    },
+    [activeSettingsTab, pushNav]
+  );
+
+  const navigateGameDetail = useCallback(
+    (gameId: string) => {
+      pushNav({
+        view: 'game_detail',
+        selectedGameId: gameId,
+        selectedSeriesId,
+        activeSettingsTab,
+      });
+    },
+    [activeSettingsTab, pushNav, selectedSeriesId]
+  );
+
+  const navigateSettings = useCallback(
+    (tab?: SettingsTab) => {
+      pushNav({
+        view: 'settings',
+        selectedGameId,
+        selectedSeriesId,
+        activeSettingsTab: tab ?? activeSettingsTab,
+      });
+    },
+    [activeSettingsTab, pushNav, selectedGameId, selectedSeriesId]
+  );
 
   const updateFilters = useCallback((patch: Partial<LibraryFilterState>) => {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -198,100 +544,41 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const resetFilters = useCallback(() => {
     setFilters((prev) => ({
       ...DEFAULT_FILTERS,
-      view_mode: settings.library_view_mode,
-      search_query: prev.search_query,
+      view_mode: prev.view_mode,
+      category_id: prev.category_id,
+      favorites_only: prev.favorites_only,
     }));
-  }, [settings.library_view_mode]);
+  }, []);
 
-  const navigateLibrary = useCallback(
-    (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => {
-      setActiveView('library');
-      setSelectedGameId(null);
-      setSelectedSeriesId(null);
-      setContextMenu(null);
-      if (opts) {
-        setFilters((prev) => ({
-          ...prev,
-          sources: opts.resetSource ? [] : prev.sources,
-          category_id: opts.resetCategory ? null : prev.category_id,
-          favorites_only: opts.favoritesOnly ?? false,
-        }));
-      }
-    },
-    []
+  // Derived helpers
+  const isGameInstalled = useCallback((game: Game): boolean => {
+    const sources = game.sources ?? [];
+    if (sources.length === 0) return false;
+    return sources.some((s) => s.is_installed);
+  }, []);
+
+  const getSubSeries = useCallback(
+    (parentId: string) =>
+      series
+        .filter((s) => s.parent_series_id === parentId)
+        .sort((a, b) => a.sort_position - b.sort_position || a.name.localeCompare(b.name)),
+    [series]
   );
 
-  const navigateHome = useCallback(() => {
-    setActiveView('home');
-    setContextMenu(null);
-  }, []);
-
-  const navigateSeriesList = useCallback(() => {
-    setActiveView('series');
-    setContextMenu(null);
-  }, []);
-
-  const navigateSeriesHub = useCallback((seriesId: string) => {
-    setSelectedSeriesId(seriesId);
-    setActiveView('series_hub');
-    setContextMenu(null);
-    setSelectedGameIds([]);
-  }, []);
-
-  const navigateGameDetail = useCallback((gameId: string) => {
-    setSelectedGameId(gameId);
-    setActiveView('game_detail');
-    setContextMenu(null);
-  }, []);
-
-  const navigateSettings = useCallback((tab?: SettingsTab) => {
-    if (tab) setActiveSettingsTab(tab);
-    setActiveView('settings');
-    setContextMenu(null);
-  }, []);
-
-  const openContextMenu = useCallback((x: number, y: number, gameId: string) => {
-    const clampedX = Math.min(x, window.innerWidth - 235);
-    const clampedY = Math.min(y, window.innerHeight - 310);
-    setContextMenu({ x: Math.max(8, clampedX), y: Math.max(8, clampedY), gameId });
-  }, []);
-
-  const closeContextMenu = useCallback(() => {
-    setContextMenu(null);
-  }, []);
-
-  const toggleSelectGame = useCallback(
-    (gameId: string, opts: { ctrl: boolean; shift: boolean; visibleIds?: string[] }) => {
-      if (opts.shift && lastClickedIdRef.current && opts.visibleIds?.length) {
-        const start = opts.visibleIds.indexOf(lastClickedIdRef.current);
-        const end = opts.visibleIds.indexOf(gameId);
-        if (start !== -1 && end !== -1) {
-          const [from, to] = start < end ? [start, end] : [end, start];
-          const range = opts.visibleIds.slice(from, to + 1);
-          setSelectedGameIds((prev) => Array.from(new Set([...prev, ...range])));
-          return;
+  const getSeriesMembers = useCallback(
+    (seriesId: string, includeSubSeries = true): Game[] => {
+      const ids = new Set<string>([seriesId]);
+      if (includeSubSeries) {
+        for (const s of series) {
+          if (s.parent_series_id === seriesId) ids.add(s.id);
         }
       }
-      lastClickedIdRef.current = gameId;
-      if (opts.ctrl) {
-        setSelectedGameIds((prev) =>
-          prev.includes(gameId) ? prev.filter((id) => id !== gameId) : [...prev, gameId]
-        );
-      } else {
-        setSelectedGameIds([gameId]);
-      }
+      return games
+        .filter((g) => g.series_id && ids.has(g.series_id))
+        .sort((a, b) => a.series_position - b.series_position || a.sort_title.localeCompare(b.sort_title));
     },
-    []
+    [games, series]
   );
-
-  const clearSelection = useCallback(() => {
-    setSelectedGameIds([]);
-    lastClickedIdRef.current = null;
-  }, []);
-
-  const isGameInstalled = useCallback((game: Game) => {
-    return (game.sources ?? []).some((s) => s.is_installed);
-  }, []);
 
   const getGameCategoryIds = useCallback(
     (gameId: string) => categoryItems.filter((ci) => ci.game_id === gameId).map((ci) => ci.category_id),
@@ -303,612 +590,719 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [categoryItems]
   );
 
-  const getSubSeries = useCallback(
-    (parentSeriesId: string) =>
-      series
-        .filter((s) => s.parent_series_id === parentSeriesId)
-        .sort((a, b) => a.sort_position - b.sort_position || a.name.localeCompare(b.name)),
-    [series]
+  // Multi-select supporting both 'game:<id>' and 'series:<id>'
+  const toggleSelectKey = useCallback(
+    (key: string, opts?: { ctrl?: boolean; shift?: boolean; visibleKeys?: string[] }) => {
+      const { ctrl = false, shift = false, visibleKeys = [] } = opts ?? {};
+      if (shift && lastSelectedKey && visibleKeys.length > 0) {
+        const start = visibleKeys.indexOf(lastSelectedKey);
+        const end = visibleKeys.indexOf(key);
+        if (start !== -1 && end !== -1) {
+          const [lo, hi] = start < end ? [start, end] : [end, start];
+          const range = visibleKeys.slice(lo, hi + 1);
+          setSelectedKeys((prev) => Array.from(new Set([...prev, ...range])));
+          setLastSelectedKey(key);
+          return;
+        }
+      }
+      if (ctrl) {
+        setSelectedKeys((prev) =>
+          prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+        );
+        setLastSelectedKey(key);
+        return;
+      }
+      setSelectedKeys([key]);
+      setLastSelectedKey(key);
+    },
+    [lastSelectedKey]
   );
 
-  const getSeriesMembers = useCallback(
-    (seriesId: string, includeSubSeries = true) => {
-      const subIds = includeSubSeries
-        ? series.filter((s) => s.parent_series_id === seriesId).map((s) => s.id)
-        : [];
-      const targetIds = new Set([seriesId, ...subIds]);
-      return games.filter((g) => g.series_id && targetIds.has(g.series_id));
+  const clearSelection = useCallback(() => {
+    setSelectedKeys([]);
+    setLastSelectedKey(null);
+  }, []);
+
+  // Expand selected keys (including merged collections) into unique game IDs
+  const selectedGameIds = useMemo(() => {
+    const out = new Set<string>();
+    for (const key of selectedKeys) {
+      if (key.startsWith('game:')) {
+        out.add(key.slice(5));
+      } else if (key.startsWith('series:')) {
+        const sid = key.slice(7);
+        for (const m of getSeriesMembers(sid, true)) {
+          out.add(m.id);
+        }
+      }
+    }
+    return Array.from(out);
+  }, [selectedKeys, getSeriesMembers]);
+
+  const openContextMenu = useCallback((x: number, y: number, gameId: string) => {
+    const clampedX = Math.min(x, window.innerWidth - 230);
+    const clampedY = Math.min(y, window.innerHeight - 280);
+    setContextMenu({ x: clampedX, y: clampedY, gameId });
+  }, []);
+
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+
+  // ── Real IPC Mutations ─────────────────────────────────────────────
+  const addManualGame = useCallback(
+    async (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => {
+      try {
+        await arcusApi.createManualGame(input);
+        await refreshLibrary();
+        pushToast(`Added "${input.title}" to library`, 'success');
+      } catch (err) {
+        pushToast(`Failed to add game: ${errMessage(err)}`, 'error');
+        throw err;
+      }
     },
-    [games, series]
+    [refreshLibrary, pushToast]
+  );
+
+  const updateGame = useCallback(
+    async (updated: Game, categoryIds?: string[]) => {
+      try {
+        await arcusApi.updateGame(normalizeGame(updated));
+        if (categoryIds !== undefined) {
+          await arcusApi.setGameCategories(updated.id, categoryIds);
+        }
+        await refreshLibrary();
+        pushToast(`Saved "${updated.title}"`, 'success');
+      } catch (err) {
+        pushToast(`Failed to save game: ${errMessage(err)}`, 'error');
+        throw err;
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const bulkUpdateGames = useCallback(
+    async (req: BulkUpdateGamesRequest) => {
+      try {
+        await arcusApi.bulkUpdateGames(req);
+        await refreshLibrary();
+        pushToast(`Updated ${req.game_ids.length} game${req.game_ids.length === 1 ? '' : 's'}`, 'success');
+      } catch (err) {
+        pushToast(`Bulk update failed: ${errMessage(err)}`, 'error');
+        throw err;
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const setGameStatus = useCallback(
+    async (gameId: string, status: CompletionStatus) => {
+      const target = games.find((g) => g.id === gameId);
+      if (!target) return;
+      try {
+        await arcusApi.updateGame({ ...target, completion_status: status });
+        await refreshLibrary();
+      } catch (err) {
+        pushToast(`Failed to update status: ${errMessage(err)}`, 'error');
+      }
+    },
+    [games, refreshLibrary, pushToast]
+  );
+
+  const toggleFavorite = useCallback(
+    async (gameId: string) => {
+      const target = games.find((g) => g.id === gameId);
+      if (!target) return;
+      try {
+        await arcusApi.updateGame({ ...target, is_favorite: !target.is_favorite });
+        await refreshLibrary();
+      } catch (err) {
+        pushToast(`Failed to toggle favorite: ${errMessage(err)}`, 'error');
+      }
+    },
+    [games, refreshLibrary, pushToast]
+  );
+
+  const toggleHideGame = useCallback(
+    async (gameIds: string[], hidden: boolean) => {
+      try {
+        for (const id of gameIds) {
+          const target = games.find((g) => g.id === id);
+          if (target) {
+            await arcusApi.updateGame({ ...target, is_hidden: hidden });
+          }
+        }
+        await refreshLibrary();
+        clearSelection();
+        pushToast(
+          `${hidden ? 'Hidden' : 'Unhidden'} ${gameIds.length} game${gameIds.length === 1 ? '' : 's'}`,
+          'info'
+        );
+      } catch (err) {
+        pushToast(`Failed to update visibility: ${errMessage(err)}`, 'error');
+      }
+    },
+    [games, refreshLibrary, clearSelection, pushToast]
+  );
+
+  const removeOrBlacklistGames = useCallback(
+    async (gameIds: string[], shouldBlacklist: boolean) => {
+      try {
+        for (const id of gameIds) {
+          if (shouldBlacklist) {
+            const game = games.find((g) => g.id === id);
+            const src = game?.sources?.[0];
+            const sourceType = src?.launcher_type === 'emulator' ? 'rom' : (src?.launcher_type ?? 'steam');
+            const identifier = src?.external_app_id ?? src?.rom_path ?? src?.executable_path ?? id;
+            await arcusApi.blacklistGame({
+              gameId: id,
+              sourceType,
+              identifier,
+              title: game?.title ?? id,
+            });
+          } else {
+            await arcusApi.removeGame(id);
+          }
+        }
+        await refreshLibrary();
+        clearSelection();
+        if (selectedGameId && gameIds.includes(selectedGameId)) {
+          navigateLibrary();
+        }
+        pushToast(
+          shouldBlacklist
+            ? `Removed & blacklisted ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} (files untouched)`
+            : `Removed ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} from Arcus`,
+          'warning'
+        );
+      } catch (err) {
+        pushToast(`Failed to remove game(s): ${errMessage(err)}`, 'error');
+      }
+    },
+    [games, refreshLibrary, clearSelection, selectedGameId, navigateLibrary, pushToast]
+  );
+
+  const restoreBlacklistedItem = useCallback(
+    async (itemId: string) => {
+      try {
+        await arcusApi.removeBlacklistedItem(itemId);
+        await refreshLibrary();
+        pushToast('Removed from blacklist — will reappear on next sync', 'success');
+      } catch (err) {
+        pushToast(`Failed to restore item: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const createSeries = useCallback(
+    async (name: string, parentSeriesId: string | null = null) => {
+      try {
+        await arcusApi.createSeries(name.trim(), parentSeriesId);
+        await refreshLibrary();
+        pushToast(`Created "${name}"`, 'success');
+      } catch (err) {
+        pushToast(`Failed to create collection: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const updateSeries = useCallback(
+    async (updated: Series) => {
+      try {
+        await arcusApi.updateSeries({ ...updated, is_manual_override: true });
+        await refreshLibrary();
+        pushToast(`Updated "${updated.name}"`, 'success');
+      } catch (err) {
+        pushToast(`Failed to update collection: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const deleteSeries = useCallback(
+    async (seriesId: string) => {
+      try {
+        await arcusApi.deleteSeries(seriesId);
+        await refreshLibrary();
+        if (selectedSeriesId === seriesId) navigateSeriesList();
+        pushToast('Deleted collection', 'info');
+      } catch (err) {
+        pushToast(`Failed to delete collection: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, selectedSeriesId, navigateSeriesList, pushToast]
+  );
+
+  const unmergeSubSeries = useCallback(
+    async (seriesId: string) => {
+      const target = series.find((s) => s.id === seriesId);
+      try {
+        await arcusApi.unmergeSubSeries(seriesId);
+        await refreshLibrary();
+        pushToast(`Unmerged "${target?.name ?? 'Sub-Collection'}" to top-level Collection`, 'success');
+      } catch (err) {
+        pushToast(`Failed to unmerge sub-collection: ${errMessage(err)}`, 'error');
+      }
+    },
+    [series, refreshLibrary, pushToast]
+  );
+
+  const moveGamesToSeries = useCallback(
+    async (gameIds: string[], targetSeriesId: string | null) => {
+      try {
+        for (const gid of gameIds) {
+          await arcusApi.moveGameToSeries(gid, targetSeriesId, true);
+        }
+        await refreshLibrary();
+        clearSelection();
+        const dest = targetSeriesId
+          ? series.find((s) => s.id === targetSeriesId)?.name ?? 'Collection'
+          : 'Standalone';
+        pushToast(`Moved ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} to ${dest}`, 'success');
+      } catch (err) {
+        pushToast(`Failed to move game(s): ${errMessage(err)}`, 'error');
+      }
+    },
+    [series, refreshLibrary, clearSelection, pushToast]
+  );
+
+  const reorderGameInSeries = useCallback(
+    async (seriesId: string, draggedId: string, targetId: string) => {
+      const members = games
+        .filter((g) => g.series_id === seriesId)
+        .sort((a, b) => a.series_position - b.series_position);
+      const fromIdx = members.findIndex((g) => g.id === draggedId);
+      const toIdx = members.findIndex((g) => g.id === targetId);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+      const reordered = [...members];
+      const [moved] = reordered.splice(fromIdx, 1);
+      reordered.splice(toIdx, 0, moved);
+      try {
+        await arcusApi.reorderGamesInSeries(reordered.map((g) => g.id));
+        await refreshLibrary();
+      } catch (err) {
+        pushToast(`Failed to reorder: ${errMessage(err)}`, 'error');
+      }
+    },
+    [games, refreshLibrary, pushToast]
+  );
+
+  const createCategory = useCallback(
+    async (name: string) => {
+      try {
+        await arcusApi.createCategory(name.trim(), false);
+        await refreshLibrary();
+        pushToast(`Created category "${name}"`, 'success');
+      } catch (err) {
+        pushToast(`Failed to create category: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const updateCategory = useCallback(
+    async (cat: Category) => {
+      try {
+        await arcusApi.updateCategory(cat);
+        await refreshLibrary();
+        pushToast(`Updated category "${cat.name}"`, 'success');
+      } catch (err) {
+        pushToast(`Failed to update category: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const deleteCategory = useCallback(
+    async (categoryId: string) => {
+      try {
+        await arcusApi.deleteCategory(categoryId);
+        await refreshLibrary();
+        if (filters.category_id === categoryId) {
+          setFilters((f) => ({ ...f, category_id: null }));
+        }
+        pushToast('Deleted category', 'info');
+      } catch (err) {
+        pushToast(`Failed to delete category: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, filters.category_id, pushToast]
+  );
+
+  const addGamesToCategory = useCallback(
+    async (gameIds: string[], categoryId: string) => {
+      try {
+        await arcusApi.addGamesToCategory(gameIds, categoryId);
+        await refreshLibrary();
+        clearSelection();
+        const catName = categories.find((c) => c.id === categoryId)?.name ?? 'Category';
+        pushToast(`Added ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} to ${catName}`, 'success');
+      } catch (err) {
+        pushToast(`Failed to add to category: ${errMessage(err)}`, 'error');
+      }
+    },
+    [categories, refreshLibrary, clearSelection, pushToast]
+  );
+
+  const updateSettings = useCallback(
+    async (patch: Partial<AppSettings>) => {
+      const next: AppSettings = { ...settings, ...patch };
+      setSettings(next);
+      if (patch.library_view_mode) {
+        setFilters((f) => ({ ...f, view_mode: patch.library_view_mode! }));
+      }
+      if (!isTauriRuntime()) return;
+      try {
+        await arcusApi.saveSettings(next);
+      } catch (err) {
+        pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
+      }
+    },
+    [settings, pushToast]
+  );
+
+  const toggleStoreEnabled = useCallback(
+    async (store: StoreLauncherType, enabled: boolean) => {
+      const nextStores = {
+        ...settings.stores,
+        [store]: { ...settings.stores[store], enabled },
+      };
+      await updateSettings({ stores: nextStores });
+    },
+    [settings.stores, updateSettings]
+  );
+
+  const connectStore = useCallback(
+    async (
+      store: StoreLauncherType,
+      options?: { openPopup?: boolean; token?: string; accountId?: string }
+    ) => {
+      try {
+        if (options?.openPopup) {
+          await arcusApi.openStoreLogin(store);
+          pushToast(`Opened ${LAUNCHER_LABELS[store]} sign-in window`, 'info');
+          return;
+        }
+        await arcusApi.saveStoreConnection(
+          store,
+          true,
+          options?.token ?? null,
+          options?.accountId ?? null
+        );
+        await refreshLibrary();
+        pushToast(`Connected ${LAUNCHER_LABELS[store]}`, 'success');
+      } catch (err) {
+        pushToast(`Failed to connect ${LAUNCHER_LABELS[store]}: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const disconnectStore = useCallback(
+    async (store: StoreLauncherType) => {
+      try {
+        await arcusApi.saveStoreConnection(store, false, null, null);
+        await refreshLibrary();
+        pushToast(`Disconnected ${LAUNCHER_LABELS[store]}`, 'info');
+      } catch (err) {
+        pushToast(`Failed to disconnect ${LAUNCHER_LABELS[store]}: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const triggerSync = useCallback(
+    async (target: LauncherType | 'all', includeOwned = true) => {
+      setSyncStatus((prev) => ({
+        ...prev,
+        is_syncing: true,
+        active_store: target,
+        stores:
+          target === 'all'
+            ? prev.stores
+            : {
+                ...prev.stores,
+                [target]: {
+                  store: target,
+                  phase: 'scanning_installed',
+                  is_running: true,
+                  progress_current: 0,
+                  progress_total: 0,
+                  last_synced_at: prev.stores[target]?.last_synced_at ?? null,
+                  game_count: prev.stores[target]?.game_count ?? 0,
+                  error_message: null,
+                },
+              },
+      }));
+
+      try {
+        await arcusApi.syncStore(target, includeOwned);
+        await refreshLibrary();
+        setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
+        pushToast(
+          target === 'all'
+            ? 'Library sync complete'
+            : `${LAUNCHER_LABELS[target]} sync complete`,
+          'success'
+        );
+      } catch (err) {
+        setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
+        pushToast(`Sync failed: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
   );
 
   const launchGame = useCallback(
-    (gameId: string, sourceId?: string) => {
+    async (gameId: string, sourceId?: string) => {
       const game = games.find((g) => g.id === gameId);
-      if (!game) return;
-      const source = (game.sources ?? []).find((s) => s.id === sourceId) ?? (game.sources ?? []).find((s) => s.is_default) ?? game.sources?.[0];
-      void arcusApi.launchGame(gameId, source?.id);
-      const now = new Date().toISOString();
-      setGames((prev) =>
-        prev.map((g) => (g.id === gameId ? { ...g, last_played_at: now } : g))
-      );
-      if (source) {
-        setPlaySessions((prev) => [
-          {
-            id: `ps-${Date.now()}`,
-            game_id: gameId,
-            source_id: source.id,
-            started_at: now,
-            ended_at: now,
-            duration_sec: 120,
-          },
-          ...prev,
-        ]);
+      try {
+        await arcusApi.launchGame(gameId, sourceId);
+        pushToast(`Launching ${game?.title ?? 'game'}`, 'success');
+      } catch (err) {
+        pushToast(`Launch failed: ${errMessage(err)}`, 'error');
       }
-      pushToast(`Launching ${game.title}`, source ? `via ${LAUNCHER_LABELS[source.launcher_type]}` : undefined, 'success');
     },
     [games, pushToast]
   );
 
   const installGame = useCallback(
-    (gameId: string, sourceId?: string) => {
+    async (gameId: string, sourceId?: string) => {
       const game = games.find((g) => g.id === gameId);
-      if (!game) return;
-      const source = (game.sources ?? []).find((s) => s.id === sourceId) ?? game.sources?.[0];
-      void arcusApi.installGame(gameId, source?.id);
-      setGames((prev) =>
-        prev.map((g) => {
-          if (g.id !== gameId) return g;
-          return {
-            ...g,
-            sources: (g.sources ?? []).map((s) =>
-              !source || s.id === source.id ? { ...s, is_installed: true } : s
-            ),
-          };
-        })
-      );
-      pushToast(`Installing ${game.title}`, source ? `Queued in ${LAUNCHER_LABELS[source.launcher_type]}` : 'Marked installed', 'info');
+      try {
+        await arcusApi.installGame(gameId, sourceId);
+        pushToast(`Opening installer for ${game?.title ?? 'game'}`, 'info');
+      } catch (err) {
+        pushToast(`Install failed: ${errMessage(err)}`, 'error');
+      }
     },
     [games, pushToast]
   );
 
   const openInstallFolder = useCallback(
-    (gameId: string) => {
+    async (gameId: string) => {
       const game = games.find((g) => g.id === gameId);
-      const dir = game?.sources?.find((s) => s.install_dir)?.install_dir;
-      if (dir) {
-        void arcusApi.openInstallFolder(dir);
-        pushToast('Opening install folder', dir, 'info');
-      } else {
-        pushToast('No local folder', 'Game is not installed locally yet.', 'warning');
+      const src = game?.sources?.find((s) => s.install_dir || s.executable_path || s.rom_path);
+      const path = src?.install_dir ?? src?.executable_path ?? src?.rom_path;
+      if (!path) {
+        pushToast('No local install folder recorded for this game', 'warning');
+        return;
+      }
+      try {
+        await arcusApi.openInstallFolder(path);
+      } catch (err) {
+        pushToast(`Failed to open folder: ${errMessage(err)}`, 'error');
       }
     },
     [games, pushToast]
   );
 
-  const updateGame = useCallback(
-    (updated: Game) => {
-      void arcusApi.saveGame(updated);
-      setGames((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
-      pushToast('Saved changes', updated.title, 'success');
-    },
-    [pushToast]
-  );
-
-  const addManualGame = useCallback(
-    (payload: { title: string; executablePath: string; launchArgs: string; platform: string }) => {
-      const id = `game-manual-${Date.now()}`;
-      const newGame: Game = {
-        id,
-        series_id: null,
-        series_position: 0,
-        title: payload.title.trim(),
-        sort_title: payload.title.trim(),
-        description: 'Added manually as a standalone executable.',
-        release_date: new Date().toISOString().slice(0, 10),
-        developer: 'Custom',
-        publisher: 'Local',
-        controller_support: 'full',
-        completion_status: 'unplayed',
-        is_favorite: false,
-        is_hidden: false,
-        total_playtime_sec: 0,
-        last_played_at: null,
-        poster_path: makePoster({
-          title: payload.title.trim(),
-          subtitle: payload.platform,
-          year: String(new Date().getFullYear()),
-          accentA: '#06C8C8',
-          accentB: '#1E293B',
-          motif: 'sigil',
-        }),
-        hero_path: makeHero({ title: payload.title.trim(), accentA: '#06C8C8', accentB: '#1E293B' }),
-        logo_path: null,
-        metadata_json: null,
-        added_at: new Date().toISOString(),
-        sources: [
-          {
-            id: `src-${id}`,
-            game_id: id,
-            launcher_type: 'custom',
-            external_app_id: null,
-            edition_label: 'Standalone .exe',
-            platform_label: payload.platform || 'PC',
-            emulator_id: null,
-            rom_path: null,
-            install_dir: payload.executablePath.replace(/\\[^\\]+$/, ''),
-            executable_path: payload.executablePath,
-            launch_uri: null,
-            install_uri: null,
-            launch_args: payload.launchArgs || null,
-            is_installed: true,
-            is_default: true,
-            install_size_bytes: null,
-          },
-        ],
-      };
-      setGames((prev) => [newGame, ...prev]);
-      pushToast('Added manual game', newGame.title, 'success');
-    },
-    [pushToast]
-  );
-
-  const toggleFavorite = useCallback((gameId: string) => {
-    setGames((prev) =>
-      prev.map((g) => (g.id === gameId ? { ...g, is_favorite: !g.is_favorite } : g))
-    );
-  }, []);
-
-  const setGameStatus = useCallback(
-    (gameId: string, status: CompletionStatus) => {
-      setGames((prev) =>
-        prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g))
-      );
-      pushToast('Status updated', undefined, 'info');
-    },
-    [pushToast]
-  );
-
-  const toggleHideGame = useCallback(
-    (gameIds: string[], hide: boolean) => {
-      const idSet = new Set(gameIds);
-      setGames((prev) =>
-        prev.map((g) => (idSet.has(g.id) ? { ...g, is_hidden: hide } : g))
-      );
-      setSelectedGameIds([]);
-      pushToast(
-        hide ? `Hidden ${gameIds.length} game${gameIds.length > 1 ? 's' : ''}` : `Unhidden ${gameIds.length} game${gameIds.length > 1 ? 's' : ''}`,
-        hide ? 'Toggle "Show Hidden" in Library to view.' : undefined,
-        'info'
-      );
-    },
-    [pushToast]
-  );
-
-  const removeOrBlacklistGames = useCallback(
-    (gameIds: string[], shouldBlacklist: boolean) => {
-      const idSet = new Set(gameIds);
-      const targets = games.filter((g) => idSet.has(g.id));
-      if (shouldBlacklist) {
-        const newEntries: BlacklistedItem[] = targets.map((g) => {
-          const defaultSource = g.sources?.[0];
-          const sourceType: BlacklistSourceType =
-            defaultSource?.launcher_type === 'emulator'
-              ? 'rom'
-              : defaultSource?.launcher_type === 'custom'
-              ? 'steam'
-              : defaultSource?.launcher_type ?? 'steam';
-          return {
-            id: `bl-${Date.now()}-${g.id}`,
-            source_type: sourceType,
-            identifier: defaultSource?.external_app_id ?? defaultSource?.rom_path ?? g.id,
-            title: g.title,
-            added_at: new Date().toISOString(),
-          };
-        });
-        setBlacklist((prev) => [...newEntries, ...prev]);
-      }
-      setGames((prev) => prev.filter((g) => !idSet.has(g.id)));
-      setCategoryItems((prev) => prev.filter((ci) => !idSet.has(ci.game_id)));
-      setSelectedGameIds([]);
-      if (selectedGameId && idSet.has(selectedGameId)) {
-        setActiveView('library');
-        setSelectedGameId(null);
-      }
-      pushToast(
-        shouldBlacklist ? 'Removed & blacklisted' : 'Removed from library',
-        'Local disk files were never deleted.',
-        'warning'
-      );
-    },
-    [games, pushToast, selectedGameId]
-  );
-
-  const restoreBlacklistedItem = useCallback(
-    (id: string) => {
-      setBlacklist((prev) => prev.filter((b) => b.id !== id));
-      pushToast('Restored from blacklist', 'Will reappear on next manual sync.', 'success');
-    },
-    [pushToast]
-  );
-
-  const moveGamesToSeries = useCallback(
-    (gameIds: string[], targetSeriesId: string | null) => {
-      const idSet = new Set(gameIds);
-      setGames((prev) =>
-        prev.map((g) =>
-          idSet.has(g.id) ? { ...g, series_id: targetSeriesId } : g
-        )
-      );
-      if (targetSeriesId) {
-        setSeries((prev) =>
-          prev.map((s) => (s.id === targetSeriesId ? { ...s, is_manual_override: true } : s))
-        );
-      }
-      const targetName = targetSeriesId ? series.find((s) => s.id === targetSeriesId)?.name ?? 'Series' : 'Standalone';
-      pushToast(`Moved ${gameIds.length} game${gameIds.length > 1 ? 's' : ''}`, `Destination: ${targetName}`, 'success');
-      setSelectedGameIds([]);
-    },
-    [pushToast, series]
-  );
-
-  const reorderGameInSeries = useCallback(
-    (seriesId: string, draggedGameId: string, targetGameId: string) => {
-      if (draggedGameId === targetGameId) return;
-      setGames((prev) => {
-        const members = prev
-          .filter((g) => g.series_id === seriesId)
-          .sort((a, b) => a.series_position - b.series_position);
-        const fromIdx = members.findIndex((g) => g.id === draggedGameId);
-        const toIdx = members.findIndex((g) => g.id === targetGameId);
-        if (fromIdx === -1 || toIdx === -1) return prev;
-        const nextOrder = [...members];
-        const [moved] = nextOrder.splice(fromIdx, 1);
-        nextOrder.splice(toIdx, 0, moved);
-        const posMap = new Map(nextOrder.map((g, idx) => [g.id, idx + 1]));
-        return prev.map((g) => (posMap.has(g.id) ? { ...g, series_position: posMap.get(g.id)! } : g));
-      });
-      setSeries((prev) =>
-        prev.map((s) => (s.id === seriesId ? { ...s, sort_mode: 'custom', is_manual_override: true } : s))
-      );
-    },
-    []
-  );
-
-  const createSeries = useCallback(
-    (name: string, parentSeriesId: string | null = null): Series => {
-      const clean = name.trim();
-      const newSeries: Series = {
-        id: `series-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        parent_series_id: parentSeriesId,
-        name: clean,
-        sort_title: clean,
-        overview: null,
-        display_mode: 'cards',
-        sort_mode: 'release_date',
-        sort_position: series.length + 1,
-        poster_path: null,
-        hero_path: null,
-        logo_path: null,
-        external_franchise_id: null,
-        is_manual_override: true,
-        collapse_in_library: true,
-      };
-      setSeries((prev) => [...prev, newSeries]);
-      pushToast(parentSeriesId ? 'Sub-Series created' : 'Series created', clean, 'success');
-      return newSeries;
-    },
-    [pushToast, series.length]
-  );
-
-  const updateSeries = useCallback(
-    (updated: Series) => {
-      void arcusApi.saveSeries(updated);
-      setSeries((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-      pushToast('Series updated', updated.name, 'success');
-    },
-    [pushToast]
-  );
-
-  const unmergeSubSeries = useCallback(
-    (seriesId: string) => {
-      void arcusApi.unmergeSubSeries(seriesId);
-      const target = series.find((s) => s.id === seriesId);
-      setSeries((prev) =>
-        prev.map((s) =>
-          s.id === seriesId ? { ...s, parent_series_id: null, is_manual_override: true } : s
-        )
-      );
-      pushToast('Unmerged sub-series', `${target?.name ?? 'Sub-series'} is now a top-level Series in Library.`, 'success');
-    },
-    [pushToast, series]
-  );
-
-  const createCategory = useCallback(
-    (name: string): Category => {
-      const clean = name.trim();
-      const newCat: Category = {
-        id: `cat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        name: clean,
-        is_smart_filter: false,
-        filter_rules_json: null,
-        pin_to_home: false,
-      };
-      setCategories((prev) => [...prev, newCat]);
-      pushToast('Category created', clean, 'success');
-      return newCat;
-    },
-    [pushToast]
-  );
-
-  const updateCategory = useCallback(
-    (updated: Category) => {
-      setCategories((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-      pushToast('Category updated', updated.name, 'success');
-    },
-    [pushToast]
-  );
-
-  const deleteCategory = useCallback(
-    (categoryId: string) => {
-      setCategories((prev) => prev.filter((c) => c.id !== categoryId));
-      setCategoryItems((prev) => prev.filter((ci) => ci.category_id !== categoryId));
-      if (filters.category_id === categoryId) {
-        setFilters((prev) => ({ ...prev, category_id: null }));
-      }
-      pushToast('Category deleted', undefined, 'info');
-    },
-    [filters.category_id, pushToast]
-  );
-
-  const setGameCategories = useCallback((gameId: string, categoryIds: string[]) => {
-    setCategoryItems((prev) => {
-      const rest = prev.filter((ci) => ci.game_id !== gameId);
-      const next = categoryIds.map((catId, idx) => ({
-        category_id: catId,
-        game_id: gameId,
-        position: idx + 1,
-      }));
-      return [...rest, ...next];
-    });
-  }, []);
-
-  const addGamesToCategory = useCallback(
-    (gameIds: string[], categoryId: string) => {
-      setCategoryItems((prev) => {
-        const existing = new Set(prev.filter((ci) => ci.category_id === categoryId).map((ci) => ci.game_id));
-        const additions = gameIds
-          .filter((id) => !existing.has(id))
-          .map((game_id, idx) => ({ category_id: categoryId, game_id, position: existing.size + idx + 1 }));
-        return [...prev, ...additions];
-      });
-      const catName = categories.find((c) => c.id === categoryId)?.name ?? 'Category';
-      pushToast(`Added to ${catName}`, `${gameIds.length} game${gameIds.length > 1 ? 's' : ''}`, 'success');
-      setSelectedGameIds([]);
-    },
-    [categories, pushToast]
-  );
-
-  const updateSettings = useCallback(
-    (patch: Partial<AppSettings>) => {
-      setSettings((prev) => {
-        const next = { ...prev, ...patch };
-        void arcusApi.saveSettings(next);
-        if (patch.library_view_mode) {
-          setFilters((f) => ({ ...f, view_mode: patch.library_view_mode! }));
-        }
-        return next;
-      });
-    },
-    []
-  );
-
-  const toggleStoreEnabled = useCallback((store: Exclude<LauncherType, 'emulator' | 'custom'>) => {
-    setSettings((prev) => ({
-      ...prev,
-      stores: {
-        ...prev.stores,
-        [store]: { ...prev.stores[store], enabled: !prev.stores[store].enabled },
-      },
-    }));
-  }, []);
-
-  const toggleStoreConnected = useCallback(
-    (store: Exclude<LauncherType, 'emulator' | 'custom'>) => {
-      setSettings((prev) => {
-        const current = prev.stores[store];
-        const nextConnected = !current.connected;
-        pushToast(
-          nextConnected ? `Signed in to ${LAUNCHER_LABELS[store]}` : `Signed out of ${LAUNCHER_LABELS[store]}`,
-          nextConnected ? 'Token stored securely in Windows Credential Manager (DPAPI).' : undefined,
-          nextConnected ? 'success' : 'info'
-        );
-        return {
-          ...prev,
-          stores: {
-            ...prev.stores,
-            [store]: {
-              ...current,
-              enabled: nextConnected ? true : current.enabled,
-              connected: nextConnected,
-              last_game_count: nextConnected ? Math.max(current.last_game_count, 24) : 0,
-            },
-          },
-        };
-      });
-    },
-    [pushToast]
-  );
-
-  const triggerSync = useCallback(
-    (store: LauncherType | 'all') => {
-      void arcusApi.syncStore(store);
-      const targets =
-        store === 'all'
-          ? [...STORE_LAUNCHERS.filter((s) => settings.stores[s].enabled), 'emulator' as LauncherType]
-          : [store];
-
-      setSyncStatus((prev) => {
-        const nextStores = { ...prev.stores };
-        for (const t of targets) {
-          nextStores[t] = {
-            ...(nextStores[t] ?? {
-              store: t,
-              phase: 'idle',
-              is_running: false,
-              progress_current: 0,
-              progress_total: 0,
-              last_synced_at: null,
-              game_count: 0,
-              error_message: null,
-            }),
-            phase: 'syncing_owned',
-            is_running: true,
-          };
-        }
-        return { is_syncing: true, active_store: store, stores: nextStores };
-      });
-
-      window.setTimeout(() => {
-        const now = new Date().toISOString();
-        setSyncStatus((prev) => {
-          const nextStores = { ...prev.stores };
-          for (const t of targets) {
-            nextStores[t] = {
-              ...nextStores[t],
-              phase: 'complete',
-              is_running: false,
-              last_synced_at: now,
-            };
-          }
-          return { is_syncing: false, active_store: null, stores: nextStores };
-        });
-        setSettings((prev) => {
-          const nextStores = { ...prev.stores };
-          for (const t of targets) {
-            if (t !== 'emulator' && t !== 'custom') {
-              nextStores[t] = { ...nextStores[t], last_synced_at: now };
-            }
-          }
-          return { ...prev, stores: nextStores };
-        });
-        pushToast(
-          store === 'all' ? 'Library sync complete' : `${LAUNCHER_LABELS[store]} synced`,
-          'All installed games and owned titles are up to date.',
-          'success'
-        );
-      }, 950);
-    },
-    [pushToast, settings.stores]
-  );
-
-  const checkBannerUpdates = useCallback(() => {
-    void arcusApi.checkBannerUpdates();
-    setBannerManifest((prev) => ({ ...prev, updated_at: new Date().toISOString() }));
-    pushToast('Platform banners up to date', 'Checked Banner Depot (EU defaults preserved).', 'success');
-  }, [pushToast]);
-
   const saveEmulator = useCallback(
-    (emulator: Emulator) => {
-      setEmulators((prev) => {
-        const exists = prev.some((e) => e.id === emulator.id);
-        return exists ? prev.map((e) => (e.id === emulator.id ? emulator : e)) : [...prev, emulator];
-      });
-      pushToast('Emulator saved', emulator.name, 'success');
+    async (emu: Emulator) => {
+      try {
+        await arcusApi.saveEmulator(emu);
+        await refreshLibrary();
+        pushToast(`Saved emulator "${emu.name}"`, 'success');
+      } catch (err) {
+        pushToast(`Failed to save emulator: ${errMessage(err)}`, 'error');
+        throw err;
+      }
     },
-    [pushToast]
+    [refreshLibrary, pushToast]
   );
 
   const deleteEmulator = useCallback(
-    (emulatorId: string) => {
-      setEmulators((prev) => prev.filter((e) => e.id !== emulatorId));
-      pushToast('Emulator removed', undefined, 'info');
+    async (emuId: string) => {
+      try {
+        await arcusApi.deleteEmulator(emuId);
+        await refreshLibrary();
+        pushToast('Removed emulator profile', 'info');
+      } catch (err) {
+        pushToast(`Failed to delete emulator: ${errMessage(err)}`, 'error');
+      }
     },
-    [pushToast]
+    [refreshLibrary, pushToast]
   );
 
-  const addDetectedEmulators = useCallback(
-    (detected: Emulator[]) => {
-      setEmulators((prev) => {
-        const existingNames = new Set(prev.map((e) => e.name.toLowerCase()));
-        const fresh = detected.filter((d) => !existingNames.has(d.name.toLowerCase()));
-        return [...prev, ...fresh];
-      });
-      pushToast(`Added ${detected.length} emulator${detected.length === 1 ? '' : 's'}`, 'Presets applied offline from emulators.json.', 'success');
+  const scanEmulatorRoms = useCallback(
+    async (emuId: string) => {
+      try {
+        const count = await arcusApi.scanEmulatorRoms(emuId);
+        await refreshLibrary();
+        pushToast(`Found ${count} ROM${count === 1 ? '' : 's'}`, 'success');
+        return count;
+      } catch (err) {
+        pushToast(`ROM scan failed: ${errMessage(err)}`, 'error');
+        return 0;
+      }
     },
-    [pushToast]
+    [refreshLibrary, pushToast]
   );
 
-  const value: ArcusContextValue = {
-    activeView,
-    selectedGameId,
-    selectedSeriesId,
-    activeSettingsTab,
-    navigateLibrary,
-    navigateHome,
-    navigateSeriesList,
-    navigateSeriesHub,
-    navigateGameDetail,
-    navigateSettings,
-    setActiveSettingsTab,
-    games,
-    series,
-    categories,
-    categoryItems,
-    playSessions,
-    emulators,
-    blacklist,
-    settings,
-    bannerManifest,
-    syncStatus,
-    filters,
-    updateFilters,
-    resetFilters,
-    selectedGameIds,
-    toggleSelectGame,
-    clearSelection,
-    activeModal,
-    setActiveModal,
-    contextMenu,
-    openContextMenu,
-    closeContextMenu,
-    toasts,
-    pushToast,
-    dismissToast,
-    isGameInstalled,
-    getGameCategoryIds,
-    getCategoryGameCount,
-    getSeriesMembers,
-    getSubSeries,
-    launchGame,
-    installGame,
-    openInstallFolder,
-    updateGame,
-    addManualGame,
-    toggleFavorite,
-    setGameStatus,
-    toggleHideGame,
-    removeOrBlacklistGames,
-    restoreBlacklistedItem,
-    moveGamesToSeries,
-    reorderGameInSeries,
-    createSeries,
-    updateSeries,
-    unmergeSubSeries,
-    createCategory,
-    updateCategory,
-    deleteCategory,
-    setGameCategories,
-    addGamesToCategory,
-    updateSettings,
-    toggleStoreEnabled,
-    toggleStoreConnected,
-    triggerSync,
-    checkBannerUpdates,
-    saveEmulator,
-    deleteEmulator,
-    addDetectedEmulators,
-  };
+  const value = useMemo<ArcusContextValue>(
+    () => ({
+      isLoading,
+      loadError,
+      activeView,
+      selectedGameId,
+      selectedSeriesId,
+      activeSettingsTab,
+      setActiveSettingsTab,
+      canGoBack,
+      canGoForward,
+      goBack,
+      goForward,
+      libraryScrollTopRef,
+      pendingLibraryScrollRestore,
+      clearPendingLibraryScrollRestore,
+      navigateLibrary,
+      navigateHome,
+      navigateSeriesList,
+      navigateSeriesHub,
+      navigateGameDetail,
+      navigateSettings,
+      games,
+      series,
+      categories,
+      categoryItems,
+      emulators,
+      blacklist,
+      settings,
+      syncStatus,
+      bannerManifest,
+      refreshLibrary,
+      refreshBannerManifest,
+      filters,
+      updateFilters,
+      resetFilters,
+      selectedKeys,
+      selectedGameIds,
+      toggleSelectKey,
+      clearSelection,
+      activeModal,
+      setActiveModal,
+      contextMenu,
+      openContextMenu,
+      closeContextMenu,
+      toasts,
+      pushToast,
+      dismissToast,
+      getSeriesMembers,
+      getSubSeries,
+      getGameCategoryIds,
+      getCategoryGameCount,
+      isGameInstalled,
+      addManualGame,
+      updateGame,
+      bulkUpdateGames,
+      setGameStatus,
+      toggleFavorite,
+      toggleHideGame,
+      removeOrBlacklistGames,
+      restoreBlacklistedItem,
+      createSeries,
+      updateSeries,
+      deleteSeries,
+      unmergeSubSeries,
+      moveGamesToSeries,
+      reorderGameInSeries,
+      createCategory,
+      updateCategory,
+      deleteCategory,
+      addGamesToCategory,
+      updateSettings,
+      toggleStoreEnabled,
+      connectStore,
+      disconnectStore,
+      triggerSync,
+      launchGame,
+      installGame,
+      openInstallFolder,
+      saveEmulator,
+      deleteEmulator,
+      scanEmulatorRoms,
+    }),
+    [
+      isLoading,
+      loadError,
+      activeView,
+      selectedGameId,
+      selectedSeriesId,
+      activeSettingsTab,
+      setActiveSettingsTab,
+      canGoBack,
+      canGoForward,
+      goBack,
+      goForward,
+      pendingLibraryScrollRestore,
+      clearPendingLibraryScrollRestore,
+      navigateLibrary,
+      navigateHome,
+      navigateSeriesList,
+      navigateSeriesHub,
+      navigateGameDetail,
+      navigateSettings,
+      games,
+      series,
+      categories,
+      categoryItems,
+      emulators,
+      blacklist,
+      settings,
+      syncStatus,
+      bannerManifest,
+      refreshLibrary,
+      refreshBannerManifest,
+      filters,
+      updateFilters,
+      resetFilters,
+      selectedKeys,
+      selectedGameIds,
+      toggleSelectKey,
+      clearSelection,
+      activeModal,
+      contextMenu,
+      openContextMenu,
+      closeContextMenu,
+      toasts,
+      pushToast,
+      dismissToast,
+      getSeriesMembers,
+      getSubSeries,
+      getGameCategoryIds,
+      getCategoryGameCount,
+      isGameInstalled,
+      addManualGame,
+      updateGame,
+      bulkUpdateGames,
+      setGameStatus,
+      toggleFavorite,
+      toggleHideGame,
+      removeOrBlacklistGames,
+      restoreBlacklistedItem,
+      createSeries,
+      updateSeries,
+      deleteSeries,
+      unmergeSubSeries,
+      moveGamesToSeries,
+      reorderGameInSeries,
+      createCategory,
+      updateCategory,
+      deleteCategory,
+      addGamesToCategory,
+      updateSettings,
+      toggleStoreEnabled,
+      connectStore,
+      disconnectStore,
+      triggerSync,
+      launchGame,
+      installGame,
+      openInstallFolder,
+      saveEmulator,
+      deleteEmulator,
+      scanEmulatorRoms,
+    ]
+  );
 
   return <ArcusContext.Provider value={value}>{children}</ArcusContext.Provider>;
 }

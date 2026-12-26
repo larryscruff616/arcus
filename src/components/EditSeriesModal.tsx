@@ -1,11 +1,12 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { Grid2x2, Link2, Link2Off, Trash2, Upload, X } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
+import { arcusApi } from '../lib/api';
 import type { SeriesDisplayMode, SeriesSortMode } from '../types/arcus';
 
 /**
- * Shared editor modal for Series, Sub-Series, and Categories.
- * Per DESIGN.md: Series/Sub-Series/Category artwork uses 2x2 Collage / Image URL / Local File ONLY (NO SteamGridDB).
+ * Shared editor modal for Collections, Sub-Collections, and Categories.
+ * Collection artwork uses 2x2 Collage / Image URL / Local File (cached locally as WebP).
  */
 export function EditSeriesModal({
   seriesId,
@@ -14,7 +15,14 @@ export function EditSeriesModal({
   seriesId: string;
   onClose: () => void;
 }) {
-  const { series, updateSeries, unmergeSubSeries, pushToast } = useArcus();
+  const {
+    series,
+    updateSeries,
+    deleteSeries,
+    unmergeSubSeries,
+    refreshLibrary,
+    pushToast,
+  } = useArcus();
   const target = series.find((s) => s.id === seriesId);
 
   const [name, setName] = useState(target?.name ?? '');
@@ -25,29 +33,72 @@ export function EditSeriesModal({
   const [heroPath, setHeroPath] = useState<string | null>(target?.hero_path ?? null);
   const [urlInput, setUrlInput] = useState('');
   const [urlTarget, setUrlTarget] = useState<'poster' | 'hero' | null>(null);
-
-  const fileRef = useRef<HTMLInputElement>(null);
-  const fileTargetRef = useRef<'poster' | 'hero'>('poster');
+  const [busy, setBusy] = useState(false);
 
   if (!target) return null;
 
-  const isSubSeries = Boolean(target.parent_series_id);
+  const isSubCollection = Boolean(target.parent_series_id);
 
-  const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (fileTargetRef.current === 'poster') setPosterPath(String(reader.result));
-      else setHeroPath(String(reader.result));
-      pushToast('Artwork loaded', file.name, 'success');
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+  const handleLocalFile = async (kind: 'poster' | 'hero') => {
+    try {
+      const file = await arcusApi.pickFile(`Select collection ${kind} image`, [
+        'png',
+        'jpg',
+        'jpeg',
+        'webp',
+      ]);
+      if (!file) return;
+      setBusy(true);
+      const paths = await arcusApi.importArtworkLocal(target.id, kind, file);
+      if (kind === 'poster') setPosterPath(paths.full_path);
+      else setHeroPath(paths.full_path);
+      await refreshLibrary();
+      pushToast(`Imported local ${kind} image`, 'success');
+    } catch (err) {
+      pushToast(`Artwork import failed: ${String(err)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleSave = () => {
-    updateSeries({
+  const handleApplyUrl = async () => {
+    if (!urlTarget || !urlInput.trim()) return;
+    setBusy(true);
+    try {
+      const paths = await arcusApi.importArtworkUrl(
+        target.id,
+        urlTarget,
+        urlInput.trim()
+      );
+      if (urlTarget === 'poster') setPosterPath(paths.full_path);
+      else setHeroPath(paths.full_path);
+      await refreshLibrary();
+      pushToast(`Downloaded ${urlTarget} from URL`, 'success');
+      setUrlTarget(null);
+      setUrlInput('');
+    } catch (err) {
+      pushToast(`URL import failed: ${String(err)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCollage = async () => {
+    setBusy(true);
+    try {
+      const paths = await arcusApi.generateSeriesCollage(target.id);
+      setPosterPath(paths.full_path || null);
+      await refreshLibrary();
+      pushToast('Generated 2×2 collection collage', 'success');
+    } catch (err) {
+      pushToast(`Collage generation failed: ${String(err)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSave = async () => {
+    await updateSeries({
       ...target,
       name: name.trim() || target.name,
       sort_title: name.trim() || target.sort_title,
@@ -67,14 +118,12 @@ export function EditSeriesModal({
       onClick={onClose}
     >
       <div
-        className="arcus-animate-in flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleFile} />
-
-        <div className="flex items-center justify-between border-b border-white/[0.07] px-6 py-4">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-6 py-4">
           <h2 className="text-base font-semibold text-slate-100">
-            Edit {isSubSeries ? 'Sub-Series' : 'Series'}: {target.name}
+            Edit {isSubCollection ? 'Sub-Collection' : 'Collection'}: {target.name}
           </h2>
           <button
             type="button"
@@ -85,7 +134,7 @@ export function EditSeriesModal({
           </button>
         </div>
 
-        <div className="space-y-5 p-6">
+        <div className="space-y-5 overflow-y-auto p-6">
           <div className="grid grid-cols-2 gap-4">
             <label className="col-span-2 block">
               <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
@@ -100,7 +149,7 @@ export function EditSeriesModal({
 
             <label className="block">
               <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                Sub-Series Display Mode
+                Sub-Collection Display Mode
               </span>
               <select
                 value={displayMode}
@@ -143,9 +192,9 @@ export function EditSeriesModal({
           {/* Artwork — strictly 2x2 Collage / Image URL / Local File (NO SteamGridDB) */}
           <div className="rounded-xl border border-white/[0.08] bg-[#0E1015]/70 p-4">
             <span className="mb-3 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-              Series Artwork
+              Collection Artwork
             </span>
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <p className="mb-2 text-xs text-slate-300">
                   Poster: {posterPath ? 'Custom Image' : '2×2 Collage (Default)'}
@@ -153,7 +202,8 @@ export function EditSeriesModal({
                 <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setPosterPath(null)}
+                    disabled={busy}
+                    onClick={() => void handleCollage()}
                     className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs ${
                       !posterPath
                         ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
@@ -164,6 +214,7 @@ export function EditSeriesModal({
                   </button>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => {
                       setUrlTarget('poster');
                       setUrlInput('');
@@ -174,10 +225,8 @@ export function EditSeriesModal({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      fileTargetRef.current = 'poster';
-                      fileRef.current?.click();
-                    }}
+                    disabled={busy}
+                    onClick={() => void handleLocalFile('poster')}
                     className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
                   >
                     <Upload className="h-3.5 w-3.5" /> Local File
@@ -192,6 +241,7 @@ export function EditSeriesModal({
                 <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => setHeroPath(null)}
                     className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
                   >
@@ -199,6 +249,7 @@ export function EditSeriesModal({
                   </button>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => {
                       setUrlTarget('hero');
                       setUrlInput('');
@@ -209,10 +260,8 @@ export function EditSeriesModal({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      fileTargetRef.current = 'hero';
-                      fileRef.current?.click();
-                    }}
+                    disabled={busy}
+                    onClick={() => void handleLocalFile('hero')}
                     className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
                   >
                     <Upload className="h-3.5 w-3.5" /> Local File
@@ -231,14 +280,9 @@ export function EditSeriesModal({
                 />
                 <button
                   type="button"
-                  onClick={() => {
-                    if (urlInput.trim()) {
-                      if (urlTarget === 'poster') setPosterPath(urlInput.trim());
-                      else setHeroPath(urlInput.trim());
-                    }
-                    setUrlTarget(null);
-                  }}
-                  className="rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214]"
+                  disabled={busy}
+                  onClick={() => void handleApplyUrl()}
+                  className="rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] disabled:opacity-50"
                 >
                   Apply
                 </button>
@@ -247,22 +291,33 @@ export function EditSeriesModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-6 py-3.5">
-          {isSubSeries ? (
+        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-6 py-3.5">
+          <div className="flex items-center gap-2">
+            {isSubCollection && (
+              <button
+                type="button"
+                onClick={() => {
+                  void unmergeSubSeries(target.id);
+                  onClose();
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+              >
+                <Link2Off className="h-3.5 w-3.5" />
+                Unmerge to Top-Level
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
-                unmergeSubSeries(target.id);
+                void deleteSeries(target.id);
                 onClose();
               }}
-              className="flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-3.5 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+              className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
             >
-              <Link2Off className="h-3.5 w-3.5" />
-              Unmerge to Top-Level Series
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete
             </button>
-          ) : (
-            <span />
-          )}
+          </div>
 
           <div className="flex gap-2">
             <button
@@ -274,8 +329,9 @@ export function EditSeriesModal({
             </button>
             <button
               type="button"
-              onClick={handleSave}
-              className="rounded-lg bg-[#06C8C8] px-5 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+              disabled={busy}
+              onClick={() => void handleSave()}
+              className="rounded-lg bg-[#06C8C8] px-5 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
             >
               Save Changes
             </button>
@@ -342,7 +398,7 @@ export function EditCategoryModal({
           <button
             type="button"
             onClick={() => {
-              deleteCategory(target.id);
+              void deleteCategory(target.id);
               onClose();
             }}
             className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/12"
@@ -361,7 +417,11 @@ export function EditCategoryModal({
             <button
               type="button"
               onClick={() => {
-                updateCategory({ ...target, name: name.trim() || target.name, pin_to_home: pinToHome });
+                void updateCategory({
+                  ...target,
+                  name: name.trim() || target.name,
+                  pin_to_home: pinToHome,
+                });
                 onClose();
               }}
               className="rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214]"

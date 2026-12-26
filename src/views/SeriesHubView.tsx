@@ -9,8 +9,9 @@ import {
   Plus,
 } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
+import { toAssetUrl } from '../lib/artwork';
 import type { Game, SeriesSortMode } from '../types/arcus';
-import { extractYear, formatPlaytimeHours } from '../lib/format';
+import { extractYear } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
 
 export function SeriesListView() {
@@ -27,9 +28,9 @@ export function SeriesListView() {
     <div className="flex-1 overflow-y-auto bg-[#0E1015] px-7 py-6">
       <div className="mb-6 flex items-center justify-between">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-100">Series</h1>
+          <h1 className="text-xl font-bold tracking-tight text-slate-100">Collections</h1>
           <p className="mt-1 text-xs text-slate-400">
-            {topSeries.length} franchise hubs with smart-matched entries and customizable sub-series.
+            {topSeries.length} collection hub{topSeries.length === 1 ? '' : 's'} with smart-matched entries and customizable sub-collections.
           </p>
         </div>
         <button
@@ -38,25 +39,36 @@ export function SeriesListView() {
           className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3.5 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
         >
           <Plus className="h-3.5 w-3.5" />
-          New Series
+          New Collection
         </button>
       </div>
 
-      <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-        {topSeries.map((s) => {
-          const members = getSeriesMembers(s.id, true);
-          return (
-            <SeriesPosterCard
-              key={s.id}
-              seriesItem={s}
-              posters={members.map((m) => m.poster_path).filter(Boolean) as string[]}
-              badgeText={String(members.length)}
-              subtitle={`${members.length} game${members.length === 1 ? '' : 's'}`}
-              onClick={() => navigateSeriesHub(s.id)}
-            />
-          );
-        })}
-      </div>
+      {topSeries.length === 0 ? (
+        <div className="flex h-64 items-center justify-center rounded-xl border border-dashed border-white/10 p-8 text-center">
+          <div>
+            <p className="text-sm font-semibold text-slate-200">No Collections Yet</p>
+            <p className="mt-1 text-xs text-slate-500">
+              Sync a store to auto-group franchises, or create a collection manually.
+            </p>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          {topSeries.map((s) => {
+            const members = getSeriesMembers(s.id, true);
+            return (
+              <SeriesPosterCard
+                key={s.id}
+                seriesItem={s}
+                posters={members.map((m) => m.poster_path).filter(Boolean) as string[]}
+                badgeText={String(members.length)}
+                subtitle={`${members.length} game${members.length === 1 ? '' : 's'}`}
+                onClick={() => navigateSeriesHub(s.id)}
+              />
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -91,7 +103,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
   if (!currentSeries) {
     return (
       <div className="flex flex-1 items-center justify-center bg-[#0E1015] text-sm text-slate-400">
-        Series not found.
+        Collection not found.
       </div>
     );
   }
@@ -114,15 +126,14 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
   const mainGames = sortGames(directMembers);
   const installedCount = allMembers.filter((g) => isGameInstalled(g)).length;
   const completedCount = allMembers.filter((g) => g.completion_status === 'completed').length;
-  const totalPlaytimeSec = allMembers.reduce((acc, g) => acc + g.total_playtime_sec, 0);
   const progressPct = allMembers.length > 0 ? Math.round((completedCount / allMembers.length) * 100) : 0;
 
   const handleSortChange = (mode: SeriesSortMode) => {
-    updateSeries({ ...currentSeries, sort_mode: mode });
+    void updateSeries({ ...currentSeries, sort_mode: mode });
   };
 
   const handleDisplayMode = (mode: 'cards' | 'sections') => {
-    updateSeries({ ...currentSeries, display_mode: mode });
+    void updateSeries({ ...currentSeries, display_mode: mode });
   };
 
   return (
@@ -164,7 +175,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
               className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#06C8C8]/50"
             >
               <Plus className="h-3.5 w-3.5" />
-              New Sub-Series
+              New Sub-Collection
             </button>
           )}
 
@@ -174,7 +185,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
             className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#06C8C8]/50"
           >
             <Pencil className="h-3.5 w-3.5" />
-            Edit Series
+            Edit Collection
           </button>
 
           {/* [Cards | Sections] toggle */}
@@ -209,12 +220,12 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
         </div>
       </div>
 
-      {/* Hero Header (dark gradient when no custom hero set — NEVER inherits member game hero) */}
+      {/* Hero Header (dark gradient when no custom hero set) */}
       <div className="relative overflow-hidden border-b border-white/[0.06]">
         {currentSeries.hero_path ? (
           <>
             <img
-              src={currentSeries.hero_path}
+              src={toAssetUrl(currentSeries.hero_path)}
               alt=""
               className="absolute inset-0 h-full w-full object-cover opacity-55"
             />
@@ -229,7 +240,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
           <div className="max-w-2xl">
             {currentSeries.logo_path ? (
               <img
-                src={currentSeries.logo_path}
+                src={toAssetUrl(currentSeries.logo_path)}
                 alt={currentSeries.name}
                 className="mb-3 max-h-16 w-auto object-contain"
               />
@@ -246,10 +257,6 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
               <span className="text-slate-600">•</span>
               <span>
                 <strong className="text-white">{installedCount}</strong> Installed
-              </span>
-              <span className="text-slate-600">•</span>
-              <span>
-                <strong className="text-white">{formatPlaytimeHours(totalPlaytimeSec)}</strong> Total Playtime
               </span>
               <span className="text-slate-600">•</span>
               <span>
@@ -291,11 +298,11 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
 
       {/* Content Sections */}
       <div className="space-y-8 px-7 py-6">
-        {/* Sub-Series */}
+        {/* Sub-Collections */}
         {subSeriesList.length > 0 && currentSeries.display_mode === 'cards' && (
           <section>
             <h2 className="mb-3 text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase">
-              Sub-Series
+              Sub-Collections
             </h2>
             <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
               {subSeriesList.map((sub) => {
@@ -306,13 +313,13 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                     seriesItem={sub}
                     posters={subGames.map((g) => g.poster_path).filter(Boolean) as string[]}
                     badgeText={String(subGames.length)}
-                    subtitle={`${subGames.length} game${subGames.length === 1 ? '' : 's'} • Sub-series`}
+                    subtitle={`${subGames.length} game${subGames.length === 1 ? '' : 's'} • Sub-collection`}
                     onClick={() => navigateSeriesHub(sub.id)}
-                    onUnmerge={() => unmergeSubSeries(sub.id)}
+                    onUnmerge={() => void unmergeSubSeries(sub.id)}
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={() => {
                       if (draggedGameId) {
-                        moveGamesToSeries([draggedGameId], sub.id);
+                        void moveGamesToSeries([draggedGameId], sub.id);
                         setDraggedGameId(null);
                       }
                     }}
@@ -323,7 +330,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
           </section>
         )}
 
-        {/* Inline Sections Mode for Sub-Series */}
+        {/* Inline Sections Mode for Sub-Collections */}
         {subSeriesList.length > 0 &&
           currentSeries.display_mode === 'sections' &&
           subSeriesList.map((sub) => {
@@ -348,7 +355,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => unmergeSubSeries(sub.id)}
+                    onClick={() => void unmergeSubSeries(sub.id)}
                     className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[11px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
                   >
                     Unmerge
@@ -368,7 +375,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                         onDrop={() => {
                           if (draggedGameId) {
                             if (draggedGameId !== game.id) {
-                              reorderGameInSeries(sub.id, draggedGameId, game.id);
+                              void reorderGameInSeries(sub.id, draggedGameId, game.id);
                             }
                             setDraggedGameId(null);
                           }
@@ -379,7 +386,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                           openContextMenu(e.clientX, e.clientY, game.id);
                         }}
                         onPlay={() =>
-                          isGameInstalled(game) ? launchGame(game.id) : installGame(game.id)
+                          void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
                         }
                         onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
                       />
@@ -390,29 +397,29 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
             );
           })}
 
-        {/* Main Series / Current Group Games */}
+        {/* Main Collection / Current Group Games */}
         <section
           onDragOver={(e) => e.preventDefault()}
           onDrop={() => {
             if (draggedGameId && !mainGames.some((g) => g.id === draggedGameId)) {
-              moveGamesToSeries([draggedGameId], currentSeries.id);
+              void moveGamesToSeries([draggedGameId], currentSeries.id);
               setDraggedGameId(null);
             }
           }}
         >
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase">
-              {parentSeries ? currentSeries.name : 'Main Series'} — {mainGames.length} game
+              {parentSeries ? currentSeries.name : 'Main Collection'} — {mainGames.length} game
               {mainGames.length === 1 ? '' : 's'}
             </h2>
             <span className="text-[11px] text-slate-500">
-              Drag cards to reorder or drop onto a Sub-Series
+              Drag cards to reorder or drop onto a Sub-Collection
             </span>
           </div>
 
           {mainGames.length === 0 ? (
             <div className="rounded-xl border border-dashed border-white/10 p-10 text-center text-xs text-slate-500">
-              No games directly in this group yet. Drag games here or use Edit Game → Series & Categories.
+              No games directly in this group yet. Drag games here or use Edit Game → Collection & Categories.
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
@@ -428,7 +435,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                   onDrop={(e) => {
                     e.stopPropagation();
                     if (draggedGameId && draggedGameId !== game.id) {
-                      reorderGameInSeries(currentSeries.id, draggedGameId, game.id);
+                      void reorderGameInSeries(currentSeries.id, draggedGameId, game.id);
                     }
                     setDraggedGameId(null);
                   }}
@@ -438,7 +445,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                     openContextMenu(e.clientX, e.clientY, game.id);
                   }}
                   onPlay={() =>
-                    isGameInstalled(game) ? launchGame(game.id) : installGame(game.id)
+                    void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
                   }
                   onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
                 />

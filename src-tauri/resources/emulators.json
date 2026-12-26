@@ -1,132 +1,3165 @@
 {
-  "version": "1.0.0",
+  "source": "https://github.com/JosefNemec/Playnite/tree/master/source/Playnite/Emulation/Emulators",
+  "repo_commit": "4bd8314f74b8cf9a4fb2001263e7629b93cd6169",
+  "emulator_count": 96,
   "emulators": [
     {
-      "id": "retroarch",
-      "name": "RetroArch",
-      "exe_patterns": ["retroarch.exe"],
-      "product_name_hints": ["RetroArch"],
-      "default_args": "-f -L \"{core_path}\" \"{rom_path}\"",
-      "platforms": [
-        "NES",
-        "SNES",
-        "Nintendo 64",
-        "Game Boy",
-        "Game Boy Color",
-        "Game Boy Advance",
-        "Nintendo DS",
-        "Sega Master System",
-        "Sega Genesis",
-        "Sega CD",
-        "Sega 32X",
-        "Sega Saturn",
-        "Sega Dreamcast",
-        "PlayStation",
-        "TurboGrafx-16",
-        "Arcade"
+      "id": "4do",
+      "name": "4DO",
+      "website": "https://sourceforge.net/projects/fourdo/",
+      "exe_patterns": [
+        "^4do\\.exe$"
       ],
-      "file_extensions": [".nes", ".sfc", ".smc", ".z64", ".n64", ".v64", ".gb", ".gbc", ".gba", ".nds", ".sms", ".md", ".gen", ".cue", ".chd", ".iso", ".bin", ".zip", ".7z", ".m3u", ".pce"],
-      "update_repo": "libretro/RetroArch"
+      "product_name_hints": [
+        "4DO"
+      ],
+      "default_args": "-StartLoadFile \"{rom_path}\" --StartFullScreen",
+      "platforms": [
+        "3DO Interactive Multiplayer"
+      ],
+      "file_extensions": [
+        ".cue",
+        ".bin",
+        ".iso"
+      ],
+      "update_repo": null
     },
     {
-      "id": "dolphin",
-      "name": "Dolphin",
-      "exe_patterns": ["Dolphin.exe", "dolphin.exe"],
-      "product_name_hints": ["Dolphin", "Dolphin Emulator"],
-      "default_args": "-b -e \"{rom_path}\"",
-      "platforms": ["GameCube", "Wii"],
-      "file_extensions": [".iso", ".rvz", ".gcz", ".wia", ".wbfs", ".ciso", ".m3u", ".dol", ".elf"],
-      "update_repo": "dolphin-emu/dolphin"
+      "id": "altirra",
+      "name": "Altirra",
+      "website": "http://www.virtualdub.org/altirra.html",
+      "exe_patterns": [
+        "^altirra\\.exe$"
+      ],
+      "product_name_hints": [
+        "Altirra"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Atari 8-bit",
+        "Atari 5200"
+      ],
+      "file_extensions": [
+        ".atr",
+        ".atx",
+        ".xfd",
+        ".dcm",
+        ".pro",
+        ".cas",
+        ".wav",
+        ".rom",
+        ".bin",
+        ".car",
+        ".xex",
+        ".obx",
+        ".com",
+        ".arc",
+        ".sap",
+        ".zip",
+        ".a52"
+      ],
+      "update_repo": null
     },
     {
-      "id": "pcsx2",
-      "name": "PCSX2",
-      "exe_patterns": ["pcsx2-qt.exe", "pcsx2-qtx64.exe", "pcsx2.exe"],
-      "product_name_hints": ["PCSX2", "PCSX2 Emulator"],
-      "default_args": "-fullscreen -batch -- \"{rom_path}\"",
-      "platforms": ["PlayStation 2"],
-      "file_extensions": [".iso", ".chd", ".cso", ".zso", ".bin", ".mdf", ".gz", ".m3u"],
-      "update_repo": "PCSX2/pcsx2"
+      "id": "ares",
+      "name": "ares",
+      "website": "https://ares-emu.net/",
+      "exe_patterns": [
+        "^ares\\.exe$"
+      ],
+      "product_name_hints": [
+        "ares"
+      ],
+      "default_args": "--system \"Atari 2600\" \"{rom_path}\" --fullscreen",
+      "platforms": [
+        "Atari 2600",
+        "Bandai WonderSwan",
+        "Bandai WonderSwan Color",
+        "Coleco ColecoVision",
+        "Microsoft MSX",
+        "Microsoft MSX2",
+        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-CD",
+        "NEC SuperGrafx",
+        "Nintendo 64",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Advance",
+        "Nintendo Game Boy Color",
+        "Nintendo Entertainment System",
+        "Nintendo SNES",
+        "Sega Game Gear",
+        "Sega Master System",
+        "Sega 32X",
+        "Sega CD",
+        "Sega Genesis",
+        "Sega Saturn",
+        "Sega SG-1000",
+        "SNK Neo Geo AES",
+        "SNK Neo Geo Pocket",
+        "SNK Neo Geo Pocket Color",
+        "Sony PlayStation"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".a26",
+        ".ws",
+        ".wsc",
+        ".cv",
+        ".col",
+        ".msx",
+        ".rom",
+        ".dsk",
+        ".m3u",
+        ".msx2",
+        ".pce",
+        ".cue",
+        ".chd",
+        ".sgx",
+        ".n64",
+        ".v64",
+        ".z64",
+        ".n64dd",
+        ".ndd",
+        ".gb",
+        ".gba",
+        ".gbc",
+        ".fc",
+        ".nes",
+        ".unf",
+        ".unif",
+        ".fds",
+        ".st",
+        ".sfc",
+        ".smc",
+        ".swc",
+        ".fig",
+        ".gg",
+        ".ms",
+        ".sms",
+        ".32x",
+        ".md",
+        ".smd",
+        ".gen",
+        ".bin",
+        ".sg1000",
+        ".sg",
+        ".ng",
+        ".ngp",
+        ".ngpc",
+        ".ngc",
+        ".exe"
+      ],
+      "update_repo": "ares-emulator/ares"
     },
     {
-      "id": "rpcs3",
-      "name": "RPCS3",
-      "exe_patterns": ["rpcs3.exe"],
-      "product_name_hints": ["RPCS3"],
-      "default_args": "--no-gui \"{rom_path}\"",
-      "platforms": ["PlayStation 3"],
-      "file_extensions": [".bin", ".iso", ".ps3", ".pkg", ".sfb"],
-      "update_repo": "RPCS3/rpcs3-binaries-win"
+      "id": "atari800",
+      "name": "Atari800",
+      "website": "https://atari800.github.io/",
+      "exe_patterns": [
+        "^atari800\\.exe$"
+      ],
+      "product_name_hints": [
+        "Atari800"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Atari 8-bit",
+        "Atari 5200"
+      ],
+      "file_extensions": [
+        ".xfd",
+        ".atr",
+        ".atx",
+        ".cdm",
+        ".cas",
+        ".bin",
+        ".a52"
+      ],
+      "update_repo": null
     },
     {
-      "id": "duckstation",
-      "name": "DuckStation",
-      "exe_patterns": ["duckstation-qt-x64-ReleaseLTCG.exe", "duckstation-qt.exe", "duckstation-nogui-x64-ReleaseLTCG.exe"],
-      "product_name_hints": ["DuckStation"],
-      "default_args": "-fullscreen -batch -- \"{rom_path}\"",
-      "platforms": ["PlayStation"],
-      "file_extensions": [".cue", ".chd", ".iso", ".pbp", ".m3u", ".ccd", ".ecm", ".exe"],
-      "update_repo": "stenzek/duckstation"
+      "id": "azahar",
+      "name": "Azahar",
+      "website": "https://azahar-emu.org/",
+      "exe_patterns": [
+        "^azahar\\.exe$"
+      ],
+      "product_name_hints": [
+        "Azahar"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo 3DS"
+      ],
+      "file_extensions": [
+        ".3ds",
+        ".3dsx",
+        ".cci",
+        ".zcci",
+        ".cxi",
+        ".elf",
+        ".cia",
+        ".app"
+      ],
+      "update_repo": "azahar-emu/azahar"
+    },
+    {
+      "id": "bgb",
+      "name": "BGB",
+      "website": "https://bgb.bircd.org",
+      "exe_patterns": [
+        "^bgb\\.exe$",
+        "^bgb64\\.exe$"
+      ],
+      "product_name_hints": [
+        "BGB"
+      ],
+      "default_args": "-rom \"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".gb",
+        ".gbc"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "bigpemu",
+      "name": "BigPEmu",
+      "website": "https://www.richwhitehouse.com/jaguar/",
+      "exe_patterns": [
+        "^BigPEmu\\.exe$"
+      ],
+      "product_name_hints": [
+        "BigPEmu"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Atari Jaguar"
+      ],
+      "file_extensions": [
+        ".j64",
+        ".cof",
+        ".rom",
+        ".jag",
+        ".abs",
+        ".zip",
+        ".cue",
+        ".cdi"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "bizhawk",
+      "name": "BizHawk",
+      "website": "http://tasvideos.org/Bizhawk.html/",
+      "exe_patterns": [
+        "^EmuHawk\\.exe$"
+      ],
+      "product_name_hints": [
+        "BizHawk"
+      ],
+      "default_args": "\"{rom_path}\" --fullscreen",
+      "platforms": [
+        "Apple II",
+        "Atari 2600",
+        "Atari 7800",
+        "Atari Jaguar",
+        "Atari Lynx",
+        "Coleco ColecoVision",
+        "Commodore 64",
+        "GCE Vectrex",
+        "Magnavox Odyssey 2",
+        "Mattel Intellivision",
+        "NEC PC-FX",
+        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-CD",
+        "Nintendo DS",
+        "Nintendo DSi",
+        "Nintendo Entertainment System",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Nintendo Game Boy Advance",
+        "Nintendo Virtual Boy",
+        "Nintendo 3DS",
+        "Nintendo 64",
+        "NEC SuperGrafx",
+        "Sega Game Gear",
+        "Sega SG-1000",
+        "Sega Genesis",
+        "Sega 32X",
+        "Sega CD",
+        "Sega Master System",
+        "Sega Saturn",
+        "SNK Neo Geo Pocket",
+        "SNK Neo Geo Pocket Color",
+        "Sony PlayStation",
+        "Nintendo SNES",
+        "Uzebox",
+        "Bandai WonderSwan",
+        "Bandai WonderSwan Color",
+        "Sinclair ZX Spectrum",
+        "Texas Instruments TI-83",
+        "TIC-80"
+      ],
+      "file_extensions": [
+        ".dsk",
+        ".do",
+        ".po",
+        ".zip",
+        ".rar",
+        ".7z",
+        ".gz",
+        ".a26",
+        ".bin",
+        ".a78",
+        ".j64",
+        ".jag",
+        ".lnx",
+        ".col",
+        ".prg",
+        ".d64",
+        ".g64",
+        ".crt",
+        ".tap",
+        ".vec",
+        ".o2",
+        ".int",
+        ".rom",
+        ".ccd",
+        ".chd",
+        ".cue",
+        ".toc",
+        ".pce",
+        ".mds",
+        ".nds",
+        ".nes",
+        ".fds",
+        ".unf",
+        ".nsf",
+        ".gb",
+        ".sgb",
+        ".gbc",
+        ".gba",
+        ".vb",
+        ".3ds",
+        ".3dsx",
+        ".cia",
+        ".cxi",
+        ".z64",
+        ".v64",
+        ".n64",
+        ".sgx",
+        ".gg",
+        ".sg1000",
+        ".sg",
+        ".gen",
+        ".md",
+        ".smd",
+        ".32x",
+        ".sms",
+        ".iso",
+        ".ngp",
+        ".ngc",
+        ".m3u",
+        ".smc",
+        ".sfc",
+        ".xml",
+        ".uze",
+        ".ws",
+        ".wsc",
+        ".tzx",
+        ".pzx",
+        ".csw",
+        ".wav",
+        ".83g",
+        ".83l",
+        ".83p",
+        ".tic"
+      ],
+      "update_repo": "TASEmulators/BizHawk"
+    },
+    {
+      "id": "blastem",
+      "name": "BlastEm",
+      "website": "https://www.retrodev.com/blastem/",
+      "exe_patterns": [
+        "^blastem\\.exe$"
+      ],
+      "product_name_hints": [
+        "BlastEm"
+      ],
+      "default_args": "-fullscreen \"{rom_path}\"",
+      "platforms": [
+        "Sega Genesis"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".md",
+        ".zip"
+      ],
+      "update_repo": "libretro/blastem"
+    },
+    {
+      "id": "bluemsx",
+      "name": "blueMSX",
+      "website": "http://bluemsx.msxblue.com/index.htm",
+      "exe_patterns": [
+        "^blueMSX\\.exe$"
+      ],
+      "product_name_hints": [
+        "blueMSX"
+      ],
+      "default_args": "/rom1 \"{rom_path}\" /fullscreen /machine \"COL - ColecoVision\"",
+      "platforms": [
+        "Coleco ColecoVision",
+        "Microsoft MSX",
+        "Microsoft MSX2"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".col",
+        ".rom"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "borked3ds",
+      "name": "Borked3DS",
+      "website": "https://github.com/Borked3DS/Borked3DS",
+      "exe_patterns": [
+        "^borked3ds\\.exe$"
+      ],
+      "product_name_hints": [
+        "Borked3DS"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo 3DS"
+      ],
+      "file_extensions": [
+        ".3ds",
+        ".3dsx",
+        ".cci",
+        ".cxi",
+        ".elf",
+        ".cia"
+      ],
+      "update_repo": "Borked3DS/Borked3DS"
+    },
+    {
+      "id": "bsnes",
+      "name": "bsnes",
+      "website": "https://bsnes.dev/",
+      "exe_patterns": [
+        "^bsnes\\.exe$"
+      ],
+      "product_name_hints": [
+        "bsnes"
+      ],
+      "default_args": "--fullscreen \"{rom_path}\"",
+      "platforms": [
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".sfc",
+        ".smc",
+        ".zip",
+        ".7z"
+      ],
+      "update_repo": "bsnes-emu/bsnes"
+    },
+    {
+      "id": "bsnes-hd",
+      "name": "bsnes-hd",
+      "website": "https://github.com/DerKoun/bsnes-hd",
+      "exe_patterns": [
+        "^bsnes_hd\\.exe$"
+      ],
+      "product_name_hints": [
+        "bsnes-hd"
+      ],
+      "default_args": "--fullscreen \"{rom_path}\"",
+      "platforms": [
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".sfc",
+        ".smc",
+        ".zip"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "bsnes-mt",
+      "name": "bsnes-mt",
+      "website": "https://tanalin.com/en/projects/bsnes-mt/",
+      "exe_patterns": [
+        "^bsnes-mt\\.exe$"
+      ],
+      "product_name_hints": [
+        "bsnes-mt"
+      ],
+      "default_args": "--fullscreen \"{rom_path}\"",
+      "platforms": [
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".sfc",
+        ".smc",
+        ".zip",
+        ".7z"
+      ],
+      "update_repo": null
     },
     {
       "id": "cemu",
       "name": "Cemu",
-      "exe_patterns": ["Cemu.exe", "cemu.exe"],
-      "product_name_hints": ["Cemu", "Cemu Emulator"],
-      "default_args": "-f -g \"{rom_path}\"",
-      "platforms": ["Wii U"],
-      "file_extensions": [".wua", ".wud", ".wux", ".rpx", ".wuhb"],
+      "website": "https://cemu.info/",
+      "exe_patterns": [
+        "^cemu.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "Cemu"
+      ],
+      "default_args": "-g \"{rom_path}\" -f",
+      "platforms": [
+        "Nintendo Wii U"
+      ],
+      "file_extensions": [
+        ".wud",
+        ".wux",
+        ".rpx",
+        ".wua"
+      ],
       "update_repo": "cemu-project/Cemu"
     },
     {
-      "id": "ppsspp",
-      "name": "PPSSPP",
-      "exe_patterns": ["PPSSPPWindows64.exe", "PPSSPPWindows.exe"],
-      "product_name_hints": ["PPSSPP"],
-      "default_args": "--fullscreen \"{rom_path}\"",
-      "platforms": ["PSP"],
-      "file_extensions": [".iso", ".cso", ".chd", ".pbp", ".elf", ".prx"],
-      "update_repo": "hrydgard/ppsspp"
+      "id": "citra",
+      "name": "Citra",
+      "website": "https://citra-emu.org/",
+      "exe_patterns": [
+        "^citra-qt\\.exe$"
+      ],
+      "product_name_hints": [
+        "Citra"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo 3DS"
+      ],
+      "file_extensions": [
+        ".3ds",
+        ".3dsx",
+        ".cci",
+        ".cxi",
+        ".elf",
+        ".cia"
+      ],
+      "update_repo": null
     },
     {
-      "id": "ryujinx",
-      "name": "Ryujinx",
-      "exe_patterns": ["Ryujinx.exe", "ryujinx.exe"],
-      "product_name_hints": ["Ryujinx"],
+      "id": "citron",
+      "name": "Citron",
+      "website": "https://citron-emu.org/",
+      "exe_patterns": [
+        "^citron\\.exe$"
+      ],
+      "product_name_hints": [
+        "Citron"
+      ],
       "default_args": "\"{rom_path}\"",
-      "platforms": ["Nintendo Switch"],
-      "file_extensions": [".nsp", ".xci", ".nca", ".nro", ".nso"],
-      "update_repo": "Ryubing/Ryujinx"
+      "platforms": [
+        "Nintendo Switch"
+      ],
+      "file_extensions": [
+        ".nso",
+        ".nro",
+        ".nca",
+        ".xci",
+        ".nsp"
+      ],
+      "update_repo": null
     },
     {
-      "id": "melonds",
-      "name": "melonDS",
-      "exe_patterns": ["melonDS.exe", "melonds.exe"],
-      "product_name_hints": ["melonDS"],
+      "id": "cxbx-reloaded",
+      "name": "Cxbx-Reloaded",
+      "website": "https://cxbx-reloaded.co.uk",
+      "exe_patterns": [
+        "^cxbx\\.exe$"
+      ],
+      "product_name_hints": [
+        "Cxbx-Reloaded"
+      ],
       "default_args": "\"{rom_path}\"",
-      "platforms": ["Nintendo DS", "Nintendo DSi"],
-      "file_extensions": [".nds", ".dsi", ".zip", ".7z"],
-      "update_repo": "melonDS-emu/melonDS"
+      "platforms": [
+        "Microsoft Xbox"
+      ],
+      "file_extensions": [
+        ".xbe"
+      ],
+      "update_repo": "Cxbx-Reloaded/Cxbx-Reloaded"
+    },
+    {
+      "id": "decaf-emu",
+      "name": "decaf-emu",
+      "website": "https://github.com/decaf-emu/decaf-emu",
+      "exe_patterns": [
+        "^decaf-sdl\\.exe$"
+      ],
+      "product_name_hints": [
+        "decaf-emu"
+      ],
+      "default_args": "play \"{rom_path}\"",
+      "platforms": [
+        "Nintendo Wii U"
+      ],
+      "file_extensions": [
+        ".wud",
+        ".rpx"
+      ],
+      "update_repo": "decaf-emu/decaf-emu"
+    },
+    {
+      "id": "desmume",
+      "name": "DeSmuME",
+      "website": "https://desmume.org/",
+      "exe_patterns": [
+        "^DeSmuME.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "DeSmuME"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo DS"
+      ],
+      "file_extensions": [
+        ".nds",
+        ".zip",
+        ".7z",
+        ".rar",
+        ".gz"
+      ],
+      "update_repo": "TASEmulators/desmume"
+    },
+    {
+      "id": "dolphin",
+      "name": "Dolphin",
+      "website": "https://dolphin-emu.org/",
+      "exe_patterns": [
+        "^Dolphin\\.exe$"
+      ],
+      "product_name_hints": [
+        "Dolphin"
+      ],
+      "default_args": "--exec=\"{rom_path}\" --batch",
+      "platforms": [
+        "Nintendo GameCube",
+        "Nintendo Wii"
+      ],
+      "file_extensions": [
+        ".elf",
+        ".dol",
+        ".gcm",
+        ".tgc",
+        ".ciso",
+        ".gcz",
+        ".iso",
+        ".wad",
+        ".dff",
+        ".rvz",
+        ".m3u",
+        ".wbfs",
+        ".wia"
+      ],
+      "update_repo": "dolphin-emu/dolphin"
+    },
+    {
+      "id": "dosbox",
+      "name": "DOSBox",
+      "website": "https://www.dosbox.com/",
+      "exe_patterns": [
+        "^dosbox\\.exe$"
+      ],
+      "product_name_hints": [
+        "DOSBox"
+      ],
+      "default_args": "-conf \"{rom_path}\" -noconsole",
+      "platforms": [
+        "PC (DOS)"
+      ],
+      "file_extensions": [
+        ".conf"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "dosbox_x",
+      "name": "DOSBox-X",
+      "website": "https://dosbox-x.com/",
+      "exe_patterns": [
+        "^dosbox-x\\.exe$"
+      ],
+      "product_name_hints": [
+        "DOSBox-X"
+      ],
+      "default_args": "-conf \"{rom_path}\" -noconsole",
+      "platforms": [
+        "PC (DOS)"
+      ],
+      "file_extensions": [
+        ".conf"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "dosbox_staging",
+      "name": "DOSBox Staging",
+      "website": "https://www.dosbox-staging.org",
+      "exe_patterns": [
+        "^dosbox\\.exe$"
+      ],
+      "product_name_hints": [
+        "DOSBox Staging"
+      ],
+      "default_args": "--conf \"{rom_path}\"",
+      "platforms": [
+        "PC (DOS)"
+      ],
+      "file_extensions": [
+        ".conf"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "duckstation",
+      "name": "DuckStation",
+      "website": "https://github.com/stenzek/duckstation",
+      "exe_patterns": [
+        "^duckstation-qt-x64-ReleaseLTCG\\.exe$"
+      ],
+      "product_name_hints": [
+        "DuckStation"
+      ],
+      "default_args": "-batch -fullscreen \"{rom_path}\"",
+      "platforms": [
+        "Sony PlayStation"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".img",
+        ".exe",
+        ".chd",
+        ".psexe",
+        ".m3u",
+        ".cue",
+        ".pbp",
+        ".iso"
+      ],
+      "update_repo": "stenzek/duckstation"
+    },
+    {
+      "id": "eden",
+      "name": "Eden",
+      "website": "https://eden-emu.dev/",
+      "exe_patterns": [
+        "^eden\\.exe$"
+      ],
+      "product_name_hints": [
+        "Eden"
+      ],
+      "default_args": "-f -g \"{rom_path}\"",
+      "platforms": [
+        "Nintendo Switch"
+      ],
+      "file_extensions": [
+        ".nso",
+        ".nro",
+        ".nca",
+        ".xci",
+        ".xcz",
+        ".nsp",
+        ".nsz"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "epsxe",
+      "name": "ePSXe",
+      "website": "https://www.epsxe.com/",
+      "exe_patterns": [
+        "^ePSXe\\.exe$"
+      ],
+      "product_name_hints": [
+        "ePSXe"
+      ],
+      "default_args": "-nogui -slowboot -loadbin \"{rom_path}\"",
+      "platforms": [
+        "Sony PlayStation"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".iso",
+        ".img",
+        ".pbp",
+        ".zip",
+        ".cue"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "fceux",
+      "name": "FCEUX",
+      "website": "http://www.fceux.com",
+      "exe_patterns": [
+        "^fceux\\.exe$",
+        "^fceux64\\.exe$",
+        "^qfceux\\.exe$"
+      ],
+      "product_name_hints": [
+        "FCEUX"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Entertainment System"
+      ],
+      "file_extensions": [
+        ".7z",
+        ".zip",
+        ".rar",
+        ".tar",
+        ".nes",
+        ".fds",
+        ".nsf",
+        ".unf",
+        ".nez",
+        ".unif"
+      ],
+      "update_repo": "TASEmulators/fceux"
+    },
+    {
+      "id": "fbneo",
+      "name": "FinalBurn Neo",
+      "website": "https://github.com/finalburnneo/FBNeo",
+      "exe_patterns": [
+        "^fbneo64\\.exe$",
+        "^fbneo\\.exe$"
+      ],
+      "product_name_hints": [
+        "FinalBurn Neo"
+      ],
+      "default_args": "\"{rom_name}\"",
+      "platforms": [
+        "Arcade",
+        "Fairchild Channel F",
+        "Coleco ColecoVision",
+        "Microsoft MSX",
+        "NEC SuperGrafx",
+        "NEC TurboGrafx 16",
+        "Nintendo Entertainment System",
+        "Nintendo Family Computer Disk System",
+        "Nintendo SNES",
+        "Sega Game Gear",
+        "Sega Genesis",
+        "Sega Master System",
+        "Sega SG-1000",
+        "SNK Neo Geo CD",
+        "SNK Neo Geo Pocket",
+        "Sinclair ZX Spectrum"
+      ],
+      "file_extensions": [
+        ".7z",
+        ".zip"
+      ],
+      "update_repo": "finalburnneo/FBNeo"
+    },
+    {
+      "id": "flashplayerprojector",
+      "name": "Flash Player Projector",
+      "website": "https://www.adobe.com/support/flashplayer/debug_downloads.html",
+      "exe_patterns": [
+        "^flashplayer.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "Flash Player Projector"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Adobe Flash"
+      ],
+      "file_extensions": [
+        ".swf"
+      ],
+      "update_repo": null
     },
     {
       "id": "flycast",
       "name": "Flycast",
-      "exe_patterns": ["flycast.exe", "Flycast.exe"],
-      "product_name_hints": ["Flycast"],
+      "website": "https://github.com/flyinghead/flycast",
+      "exe_patterns": [
+        "^flycast\\.exe$"
+      ],
+      "product_name_hints": [
+        "Flycast"
+      ],
       "default_args": "\"{rom_path}\"",
-      "platforms": ["Sega Dreamcast", "Naomi", "Atomiswave"],
-      "file_extensions": [".chd", ".cdi", ".gdi", ".cue", ".zip", ".7z", ".m3u"],
+      "platforms": [
+        "Sega Dreamcast",
+        "Arcade"
+      ],
+      "file_extensions": [
+        ".gdi",
+        ".cdi",
+        ".chd",
+        ".cue",
+        ".zip",
+        ".7z",
+        ".dat",
+        ".lst"
+      ],
       "update_repo": "flyinghead/flycast"
+    },
+    {
+      "id": "fs-uae",
+      "name": "FS-UAE",
+      "website": "https://fs-uae.net/",
+      "exe_patterns": [
+        "^fs-uae\\.exe$"
+      ],
+      "product_name_hints": [
+        "FS-UAE"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Commodore Amiga",
+        "Commodore Amiga CD32"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".ccd",
+        ".cue",
+        ".chd",
+        ".mds",
+        ".nrg",
+        ".adf",
+        ".adz",
+        ".gz",
+        ".dms",
+        ".ipf",
+        ".scp",
+        ".fdi",
+        ".lha",
+        ".lzx"
+      ],
+      "update_repo": "FrodeSolheim/fs-uae"
+    },
+    {
+      "id": "fuse",
+      "name": "Fuse",
+      "website": "http://fuse-emulator.sourceforge.net/",
+      "exe_patterns": [
+        "^fuse\\.exe$"
+      ],
+      "product_name_hints": [
+        "Fuse"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Sinclair ZX Spectrum",
+        "Sinclair ZX Spectrum +3"
+      ],
+      "file_extensions": [
+        ".tzx",
+        ".tap",
+        ".z80",
+        ".rzx",
+        ".scl",
+        ".trd"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "gambatte",
+      "name": "Gambatte",
+      "website": "https://github.com/sinamas/gambatte",
+      "exe_patterns": [
+        "^gambatte\\.exe$"
+      ],
+      "product_name_hints": [
+        "Gambatte"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color"
+      ],
+      "file_extensions": [
+        ".gb",
+        ".dmg",
+        ".zip",
+        ".gz",
+        ".gbc",
+        ".sgb"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "gbe+",
+      "name": "GBE+",
+      "website": "https://github.com/shonumi/gbe-plus",
+      "exe_patterns": [
+        "^gbe_plus_qt*\\.exe$"
+      ],
+      "product_name_hints": [
+        "GBE+"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Nintendo Game Boy Advance",
+        "Nintendo DS"
+      ],
+      "file_extensions": [
+        ".gb",
+        ".gbc",
+        ".gba",
+        ".nds"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "gearsystem",
+      "name": "Gearsystem",
+      "website": "https://github.com/drhelius/gearsystem",
+      "exe_patterns": [
+        "^gearsystem\\.exe$"
+      ],
+      "product_name_hints": [
+        "Gearsystem"
+      ],
+      "default_args": "-f \"{rom_path}\"",
+      "platforms": [
+        "Sega Game Gear",
+        "Sega SG-1000",
+        "Sega Master System"
+      ],
+      "file_extensions": [
+        ".sms",
+        ".gg",
+        ".sg",
+        ".mv",
+        ".zip"
+      ],
+      "update_repo": "drhelius/Gearsystem"
+    },
+    {
+      "id": "gopher64",
+      "name": "gopher64",
+      "website": "https://github.com/gopher64/gopher64",
+      "exe_patterns": [
+        "^gopher64-windows-x86_64\\.exe$"
+      ],
+      "product_name_hints": [
+        "gopher64"
+      ],
+      "default_args": "\"{rom_path}\" -f",
+      "platforms": [
+        "Nintendo 64"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".7z",
+        ".z64",
+        ".n64",
+        ".v64"
+      ],
+      "update_repo": "gopher64/gopher64"
+    },
+    {
+      "id": "higan",
+      "name": "higan",
+      "website": "https://higan.dev/",
+      "exe_patterns": [
+        "^higan.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "higan"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Entertainment System",
+        "Nintendo SNES",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Nintendo Game Boy Advance",
+        "Sega Master System",
+        "Sega Genesis",
+        "Sega Game Gear",
+        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-CD",
+        "NEC SuperGrafx",
+        "Bandai WonderSwan",
+        "Bandai WonderSwan Color"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".nes",
+        ".sfc",
+        ".smc",
+        ".bs",
+        ".gb",
+        ".gbc",
+        ".gba",
+        ".sms",
+        ".bin",
+        ".smd",
+        ".md",
+        ".gg",
+        ".pce",
+        ".cue",
+        ".ccd",
+        ".chd",
+        ".ws",
+        ".wsc"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "jgenesis",
+      "name": "jgenesis",
+      "website": "https://github.com/jsgroth/jgenesis",
+      "exe_patterns": [
+        "^jgenesis(-cli)?\\.exe$"
+      ],
+      "product_name_hints": [
+        "jgenesis"
+      ],
+      "default_args": "--hardware MasterSystem --fullscreen -f \"{rom_path}\"",
+      "platforms": [
+        "Sega Master System",
+        "Sega Game Gear",
+        "Sega Genesis",
+        "Sega CD",
+        "Sega 32X",
+        "Nintendo Entertainment System",
+        "Nintendo SNES",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color"
+      ],
+      "file_extensions": [
+        ".sms",
+        ".zip",
+        ".7z",
+        ".gg",
+        ".gen",
+        ".md",
+        ".bin",
+        ".smd",
+        ".cue",
+        ".chd",
+        ".32x",
+        ".nes",
+        ".sfc",
+        ".smc",
+        ".gb",
+        ".gbc"
+      ],
+      "update_repo": "jsgroth/jgenesis"
+    },
+    {
+      "id": "kegafusion",
+      "name": "Kega Fusion",
+      "website": "https://www.carpeludum.com/kega-fusion/",
+      "exe_patterns": [
+        "^Fusion\\.exe$"
+      ],
+      "product_name_hints": [
+        "Kega Fusion"
+      ],
+      "default_args": "\"{rom_path}\" -auto -fullscreen",
+      "platforms": [
+        "Sega Genesis",
+        "Sega 32X",
+        "Sega CD",
+        "Sega Master System",
+        "Sega Game Gear"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".smd",
+        ".md",
+        ".raw",
+        ".gen",
+        ".zip",
+        ".32x",
+        ".cue",
+        ".iso",
+        ".sms",
+        ".sg",
+        ".sc",
+        ".mv",
+        ".gg"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "kytyps5",
+      "name": "KytyPS5",
+      "website": "https://github.com/KytyPS5/KytyPS5",
+      "exe_patterns": [
+        "^kyty_emulator\\.exe$"
+      ],
+      "product_name_hints": [
+        "KytyPS5"
+      ],
+      "default_args": "--game \"{rom_path}\" --fullscreen",
+      "platforms": [
+        "Sony PlayStation 5"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".zar"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "lime3ds",
+      "name": "Lime3DS",
+      "website": "https://github.com/Lime3DS/lime3ds-archive",
+      "exe_patterns": [
+        "^lime3ds\\.exe$"
+      ],
+      "product_name_hints": [
+        "Lime3DS"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo 3DS"
+      ],
+      "file_extensions": [
+        ".3ds",
+        ".3dsx",
+        ".cci",
+        ".cxi",
+        ".elf",
+        ".cia"
+      ],
+      "update_repo": "Lime3DS/Lime3DS"
+    },
+    {
+      "id": "localeemulator",
+      "name": "Locale Emulator",
+      "website": "https://pooi.moe/Locale-Emulator/",
+      "exe_patterns": [
+        "^LEProc\\.exe$"
+      ],
+      "product_name_hints": [
+        "Locale Emulator"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "PC (Windows)"
+      ],
+      "file_extensions": [
+        ".exe"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "m64p",
+      "name": "m64p",
+      "website": "https://m64p.github.io/",
+      "exe_patterns": [
+        "^mupen64plus-gui\\.exe$"
+      ],
+      "product_name_hints": [
+        "m64p"
+      ],
+      "default_args": "--nogui \"{rom_path}\"",
+      "platforms": [
+        "Nintendo 64"
+      ],
+      "file_extensions": [
+        ".n64",
+        ".v64",
+        ".z64",
+        ".zip",
+        ".7z"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "m64py",
+      "name": "M64Py",
+      "website": "https://m64py.sourceforge.net/",
+      "exe_patterns": [
+        "^m64py\\.exe$"
+      ],
+      "product_name_hints": [
+        "M64Py"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo 64"
+      ],
+      "file_extensions": [
+        ".gzip",
+        ".bzip2",
+        ".zip",
+        ".rar",
+        ".7z",
+        ".n64",
+        ".z64",
+        ".v64",
+        ".ndd",
+        ".d64"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "mame",
+      "name": "MAME",
+      "website": "https://www.mamedev.org/",
+      "exe_patterns": [
+        "^mame\\.exe$"
+      ],
+      "product_name_hints": [
+        "MAME"
+      ],
+      "default_args": "{rom_name}",
+      "platforms": [
+        "Arcade"
+      ],
+      "file_extensions": [
+        ".zip"
+      ],
+      "update_repo": "mamedev/mame"
+    },
+    {
+      "id": "mednafen",
+      "name": "Mednafen",
+      "website": "https://mednafen.github.io/",
+      "exe_patterns": [
+        "^mednafen\\.exe$"
+      ],
+      "product_name_hints": [
+        "Mednafen"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Apple II",
+        "Atari Lynx",
+        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-CD",
+        "NEC PC-FX",
+        "Nintendo Entertainment System",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Nintendo Game Boy Advance",
+        "Nintendo Virtual Boy",
+        "NEC SuperGrafx",
+        "Sega Game Gear",
+        "Sega Genesis",
+        "Sega Master System",
+        "Sega Saturn",
+        "SNK Neo Geo Pocket",
+        "SNK Neo Geo Pocket Color",
+        "Sony PlayStation",
+        "Nintendo SNES",
+        "Bandai WonderSwan",
+        "Bandai WonderSwan Color"
+      ],
+      "file_extensions": [
+        ".d13",
+        ".sk",
+        ".do",
+        ".po",
+        ".woz",
+        ".zip",
+        ".lnx",
+        ".pce",
+        ".m3u",
+        ".cue",
+        ".ccd",
+        ".chd",
+        ".nes",
+        ".gb",
+        ".gbc",
+        ".gba",
+        ".vb",
+        ".sgx",
+        ".sgg",
+        ".gen",
+        ".md",
+        ".bin",
+        ".sms",
+        ".iso",
+        ".ngp",
+        ".ngc",
+        ".mds",
+        ".smc",
+        ".sfc",
+        ".ws",
+        ".wsc"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "melonds",
+      "name": "melonDS",
+      "website": "http://melonds.kuribo64.net/",
+      "exe_patterns": [
+        "^melonDS\\.exe$"
+      ],
+      "product_name_hints": [
+        "melonDS"
+      ],
+      "default_args": "\"{rom_path}\" -f",
+      "platforms": [
+        "Nintendo DS",
+        "Nintendo DSi"
+      ],
+      "file_extensions": [
+        ".nds",
+        ".zip"
+      ],
+      "update_repo": "melonDS-emu/melonDS"
+    },
+    {
+      "id": "mesen",
+      "name": "Mesen",
+      "website": "https://www.mesen.ca/",
+      "exe_patterns": [
+        "^Mesen\\.exe$"
+      ],
+      "product_name_hints": [
+        "Mesen"
+      ],
+      "default_args": "/fullscreen \"{rom_path}\"",
+      "platforms": [
+        "Nintendo Entertainment System",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-CD",
+        "NEC SuperGrafx",
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".nes",
+        ".unf",
+        ".fds",
+        ".nsf",
+        ".nsfe",
+        ".zip",
+        ".7z",
+        ".ips",
+        ".bps",
+        ".ups",
+        ".gb",
+        ".gbs",
+        ".gbc",
+        ".unif",
+        ".studybox",
+        ".pce",
+        ".hes",
+        ".cue",
+        ".sgx",
+        ".sfc",
+        ".fig",
+        ".smc",
+        ".spc"
+      ],
+      "update_repo": "SourMesen/Mesen2"
+    },
+    {
+      "id": "mesen-s",
+      "name": "Mesen-S",
+      "website": "https://github.com/SourMesen/Mesen-S",
+      "exe_patterns": [
+        "^Mesen-S\\.exe$"
+      ],
+      "product_name_hints": [
+        "Mesen-S"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".sfc",
+        ".smc",
+        ".zip",
+        ".7z"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "mgba",
+      "name": "mGBA",
+      "website": "https://mgba.io/",
+      "exe_patterns": [
+        "^mGBA.exe$"
+      ],
+      "product_name_hints": [
+        "mGBA"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Nintendo Game Boy Advance"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".7z",
+        ".rar",
+        ".bin",
+        ".gb",
+        ".dmg",
+        ".gbc",
+        ".cgb",
+        ".sgb",
+        ".elf",
+        ".mb",
+        ".gba",
+        ".agb"
+      ],
+      "update_repo": "mgba-emu/mgba"
+    },
+    {
+      "id": "model2emulator",
+      "name": "Model 2 Emulator",
+      "website": "https://segaretro.org/Model_2_Emulator",
+      "exe_patterns": [
+        "^emulator_multicpu\\.exe$"
+      ],
+      "product_name_hints": [
+        "Model 2 Emulator"
+      ],
+      "default_args": "{rom_name}",
+      "platforms": [
+        "Arcade"
+      ],
+      "file_extensions": [
+        ".zip"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "nanoboyadvance",
+      "name": "NanoboyAdvance",
+      "website": "https://github.com/fleroviux/NanoboyAdvance",
+      "exe_patterns": [
+        "^NanoboyAdvance\\.exe$"
+      ],
+      "product_name_hints": [
+        "NanoboyAdvance"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy Advance"
+      ],
+      "file_extensions": [
+        ".gba",
+        ".zip"
+      ],
+      "update_repo": "nba-emu/NanoBoyAdvance"
+    },
+    {
+      "id": "nestopia",
+      "name": "Nestopia",
+      "website": "http://nestopia.sourceforge.net/",
+      "exe_patterns": [
+        "^nestopia\\.exe$"
+      ],
+      "product_name_hints": [
+        "Nestopia"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Entertainment System"
+      ],
+      "file_extensions": [
+        ".nes",
+        ".unf",
+        ".fds",
+        ".nsf",
+        ".zip"
+      ],
+      "update_repo": "0ldsk00l/nestopia"
+    },
+    {
+      "id": "nulldc",
+      "name": "NullDC",
+      "website": "http://segaretro.org/NullDC",
+      "exe_patterns": [
+        "^nullDC.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "NullDC"
+      ],
+      "default_args": "-config nullDC_GUI:Fullscreen=1 -config nullDC:Emulator.Autostart=1 -config ImageReader:LoadDefaultImage=1 -config ImageReader:DefaultImage=\"{rom_path}\"",
+      "platforms": [
+        "Sega Dreamcast"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".bwt",
+        ".cdi",
+        ".b5t",
+        ".b6t",
+        ".ccd",
+        ".cue",
+        ".mds",
+        ".nrg",
+        ".pdi",
+        ".gdi"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "pcem",
+      "name": "PCem",
+      "website": "https://pcem-emulator.co.uk/",
+      "exe_patterns": [
+        "^pcem\\.exe$"
+      ],
+      "product_name_hints": [
+        "PCem"
+      ],
+      "default_args": "--config \"{rom_path}\"",
+      "platforms": [
+        "PC (Windows)",
+        "PC (DOS)"
+      ],
+      "file_extensions": [
+        ".cfg"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "pcsx2",
+      "name": "PCSX2",
+      "website": "https://pcsx2.net/",
+      "exe_patterns": [
+        "^pcsx2\\.exe$",
+        "^pcsx2x64\\.exe$",
+        "^pcsx2-qt\\.exe$",
+        "^pcsx2x64-avx2\\.exe$",
+        "^pcsx2-qtx64-avx2\\.exe$",
+        "^pcsx2-qtx64\\.exe$"
+      ],
+      "product_name_hints": [
+        "PCSX2"
+      ],
+      "default_args": "\"{rom_path}\" --nogui --fullboot --fullscreen",
+      "platforms": [
+        "Sony PlayStation 2"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".bin",
+        ".mdf",
+        ".nrg",
+        ".img",
+        ".gz",
+        ".cso",
+        ".chd",
+        ".m3u"
+      ],
+      "update_repo": "PCSX2/pcsx2"
+    },
+    {
+      "id": "pcsxr-pgxp",
+      "name": "PCSXR-PGXP",
+      "website": "https://github.com/iCatButler/pcsxr/",
+      "exe_patterns": [
+        "^pcsxr-pgxp\\.exe$"
+      ],
+      "product_name_hints": [
+        "PCSXR-PGXP"
+      ],
+      "default_args": "-cdfile \"{rom_path}\" -nogui -slowboot",
+      "platforms": [
+        "Sony PlayStation"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".iso",
+        ".img",
+        ".cue"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "ppsspp",
+      "name": "PPSSPP",
+      "website": "https://www.ppsspp.org/",
+      "exe_patterns": [
+        "^PPSSPPWindows64\\.exe$",
+        "^PPSSPPWindows\\.exe$"
+      ],
+      "product_name_hints": [
+        "PPSSPP"
+      ],
+      "default_args": "\"{rom_path}\" --pause-menu-exit --fullscreen",
+      "platforms": [
+        "Sony PlayStation Portable"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".cso",
+        ".pbp",
+        ".chd"
+      ],
+      "update_repo": "hrydgard/ppsspp"
+    },
+    {
+      "id": "project64",
+      "name": "Project64",
+      "website": "https://www.pj64-emu.com/",
+      "exe_patterns": [
+        "^Project64\\.exe$"
+      ],
+      "product_name_hints": [
+        "Project64"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo 64"
+      ],
+      "file_extensions": [
+        ".rom",
+        ".n64",
+        ".v64",
+        ".z64",
+        ".jap",
+        ".pal",
+        ".usa",
+        ".zip",
+        ".7z"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "punes",
+      "name": "puNES",
+      "website": "https://github.com/punesemu/puNES",
+      "exe_patterns": [
+        "^punes64\\.exe$"
+      ],
+      "product_name_hints": [
+        "puNES"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Entertainment System"
+      ],
+      "file_extensions": [
+        ".7zip",
+        ".rar",
+        ".nes",
+        ".unf",
+        ".unif",
+        ".fds",
+        ".nsf",
+        ".nfse",
+        ".fm2",
+        ".zip"
+      ],
+      "update_repo": "punesemu/puNES"
+    },
+    {
+      "id": "ralibretro",
+      "name": "RALibRetro",
+      "website": "https://retroachievements.org/download.php#ralibretro",
+      "exe_patterns": [
+        "^RALibretro\\.exe$",
+        "^RALibretro\\.exe\\\\$"
+      ],
+      "product_name_hints": [
+        "RALibRetro"
+      ],
+      "default_args": "--core 81_libretro --system 31 --game \"{rom_path}\"",
+      "platforms": [
+        "Sinclair ZX81",
+        "Arduboy",
+        "Atari 5200",
+        "Atari 8-bit",
+        "Sega Genesis",
+        "Coleco ColecoVision",
+        "Sega SG-1000",
+        "Microsoft MSX",
+        "Nintendo SNES",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Amstrad CPC",
+        "Nintendo 3DS",
+        "Nintendo DS",
+        "Nintendo GameCube",
+        "Nintendo Wii",
+        "PC (DOS)",
+        "Sony PlayStation",
+        "Arcade",
+        "Nintendo Entertainment System",
+        "Sega Dreamcast",
+        "Fairchild Channel F",
+        "Mattel Intellivision",
+        "Commodore 64",
+        "Sinclair ZX Spectrum",
+        "Sinclair ZX Spectrum +3",
+        "Sega Master System",
+        "Sega Game Gear",
+        "Sega CD",
+        "Nintendo Game Boy Advance",
+        "Nintendo Game & Watch",
+        "Sega Saturn",
+        "Atari Lynx",
+        "Atari ST/STE",
+        "SNK Neo Geo Pocket",
+        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-CD",
+        "NEC PC-FX",
+        "Nintendo Virtual Boy",
+        "Bandai WonderSwan",
+        "Nintendo DSi",
+        "Nintendo 64",
+        "NEC PC-98",
+        "SNK Neo Geo CD",
+        "Magnavox Odyssey 2",
+        "3DO Interactive Multiplayer",
+        "Sony PlayStation 2",
+        "Sega 32X",
+        "Pokémon mini",
+        "Watara Supervision",
+        "Sony PlayStation Portable",
+        "Atari 7800",
+        "Commodore Amiga",
+        "Sharp X68000",
+        "NEC PC-88",
+        "Mega Duck",
+        "Atari 2600",
+        "Thomson TO7",
+        "TIC-80",
+        "Uzebox",
+        "GCE Vectrex",
+        "Commodore VIC20",
+        "Atari Jaguar",
+        "WASM-4",
+        "Sharp X1"
+      ],
+      "file_extensions": [
+        ".7z",
+        ".p",
+        ".t81",
+        ".tzx",
+        ".zip",
+        ".hex",
+        ".arduboy",
+        ".a52",
+        ".atr",
+        ".atx",
+        ".bin",
+        ".car",
+        ".cas",
+        ".cdm",
+        ".com",
+        ".xex",
+        ".xfd",
+        ".68k",
+        ".gen",
+        ".md",
+        ".sgd",
+        ".smd",
+        ".col",
+        ".rom",
+        ".sg",
+        ".dsk",
+        ".mx1",
+        ".mx2",
+        ".ri",
+        ".m3u",
+        ".bml",
+        ".sfc",
+        ".smc",
+        ".gb",
+        ".gbc",
+        ".cdt",
+        ".cpr",
+        ".sna",
+        ".tap",
+        ".voc",
+        ".3ds",
+        ".3dsx",
+        ".app",
+        ".axf",
+        ".cci",
+        ".cxi",
+        ".elf",
+        ".kcr",
+        ".nds",
+        ".iso",
+        ".dosz",
+        ".cue",
+        ".chd",
+        ".fds",
+        ".nes",
+        ".unf",
+        ".unif",
+        ".gdi",
+        ".int",
+        ".d64",
+        ".lnx",
+        ".p00",
+        ".t64",
+        ".x64",
+        ".rzx",
+        ".scl",
+        ".trd",
+        ".z80",
+        ".dmg",
+        ".sgb",
+        ".cgb",
+        ".sms",
+        ".gg",
+        ".gba",
+        ".mgw",
+        ".o",
+        ".dim",
+        ".ipf",
+        ".msa",
+        ".st",
+        ".stx",
+        ".ciso",
+        ".dff",
+        ".dol",
+        ".gcm",
+        ".gcz",
+        ".tgc",
+        ".wad",
+        ".wbfs",
+        ".agb",
+        ".ngc",
+        ".ngp",
+        ".ngpc",
+        ".npc",
+        ".pce",
+        ".sgx",
+        ".bsx",
+        ".dx2",
+        ".fig",
+        ".gd3",
+        ".gd7",
+        ".swc",
+        ".vb",
+        ".vboy",
+        ".pc2",
+        ".ws",
+        ".wsc",
+        ".bs",
+        ".n64",
+        ".u1",
+        ".v64",
+        ".z64",
+        ".2hd",
+        ".88d",
+        ".98d",
+        ".cmd",
+        ".d88",
+        ".d98",
+        ".dup",
+        ".fdd",
+        ".fdi",
+        ".hdd",
+        ".hdi",
+        ".hdm",
+        ".nhd",
+        ".tfd",
+        ".thd",
+        ".xdf",
+        ".hdn",
+        ".ndd",
+        ".32x",
+        ".cso",
+        ".isz",
+        ".sv",
+        ".a78",
+        ".adf",
+        ".adz",
+        ".ccd",
+        ".dms",
+        ".hdf",
+        ".hdz",
+        ".info",
+        ".lha",
+        ".mds",
+        ".nrg",
+        ".rp9",
+        ".slave",
+        ".uae",
+        ".img",
+        ".u88",
+        ".a26",
+        ".fd",
+        ".k7",
+        ".m5",
+        ".m7",
+        ".sap",
+        ".tic",
+        ".uze",
+        ".vec",
+        ".crt",
+        ".d2m",
+        ".d4m",
+        ".d6z",
+        ".d71",
+        ".d7z",
+        ".d80",
+        ".d81",
+        ".d82",
+        ".d8z",
+        ".g41",
+        ".g4z",
+        ".g64",
+        ".g6z",
+        ".gz",
+        ".nbz",
+        ".nib",
+        ".prg",
+        ".vfl",
+        ".vsf",
+        ".x6z",
+        ".20",
+        ".40",
+        ".60",
+        ".a0",
+        ".b0",
+        ".j64",
+        ".wasm"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "raproject64",
+      "name": "RAProject64",
+      "website": "https://github.com/RetroAchievements/RAProject64",
+      "exe_patterns": [
+        "^RAProject64\\.exe$"
+      ],
+      "product_name_hints": [
+        "RAProject64"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo 64"
+      ],
+      "file_extensions": [
+        ".rom",
+        ".n64",
+        ".v64",
+        ".z64",
+        ".jap",
+        ".pal",
+        ".usa",
+        ".zip",
+        ".7z"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "redream",
+      "name": "redream",
+      "website": "https://redream.io/",
+      "exe_patterns": [
+        "^redream\\.exe$"
+      ],
+      "product_name_hints": [
+        "redream"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Sega Dreamcast"
+      ],
+      "file_extensions": [
+        ".cdi",
+        ".gdi",
+        ".chd",
+        ".cue"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "reicast",
+      "name": "Reicast",
+      "website": "https://reicast.com/",
+      "exe_patterns": [
+        "^reicast.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "Reicast"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Sega Dreamcast"
+      ],
+      "file_extensions": [
+        ".gdi",
+        ".cdi",
+        ".chd"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "retroarch",
+      "name": "RetroArch",
+      "website": "http://www.retroarch.com/",
+      "exe_patterns": [
+        "^retroarch\\.exe$"
+      ],
+      "product_name_hints": [
+        "RetroArch"
+      ],
+      "default_args": "-L \".\\cores\\4do_libretro.dll\" \"{rom_path}\"",
+      "platforms": [
+        "3DO Interactive Multiplayer",
+        "Atari 5200",
+        "Arduboy",
+        "Atari 8-bit",
+        "Nintendo SNES",
+        "Nintendo Game Boy Advance",
+        "Atari Lynx",
+        "SNK Neo Geo Pocket",
+        "SNK Neo Geo Pocket Color",
+        "NEC PC-FX",
+        "NEC SuperGrafx",
+        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-CD",
+        "Sony PlayStation",
+        "Sega Saturn",
+        "Nintendo Virtual Boy",
+        "Bandai WonderSwan",
+        "Bandai WonderSwan Color",
+        "Sega Genesis",
+        "Microsoft MSX",
+        "Microsoft MSX2",
+        "Nintendo Entertainment System",
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Amstrad CPC",
+        "Nintendo 3DS",
+        "Nintendo DS",
+        "Microsoft Xbox",
+        "Nintendo GameCube",
+        "Nintendo Wii",
+        "PC (DOS)",
+        "Sega Master System",
+        "Nintendo Family Computer Disk System",
+        "Arcade",
+        "Sega Dreamcast",
+        "Mattel Intellivision",
+        "Commodore 64",
+        "Commodore Amiga",
+        "Sinclair ZX Spectrum",
+        "Sinclair ZX Spectrum +3",
+        "Coleco ColecoVision",
+        "Sega Game Gear",
+        "Sega SG-1000",
+        "Sega CD",
+        "SNK Neo Geo AES",
+        "Atari Falcon030",
+        "Atari ST/STE",
+        "Nintendo 64",
+        "NEC PC-98",
+        "SNK Neo Geo CD",
+        "Texas Instruments TI-83",
+        "Sony PlayStation 2",
+        "Sega 32X",
+        "Watara Supervision",
+        "Sony PlayStation Portable",
+        "Atari 7800",
+        "Sharp X68000",
+        "PC (Windows)",
+        "Sinclair ZX81",
+        "Atari 2600",
+        "Thomson MO5",
+        "Thomson TO7",
+        "GCE Vectrex",
+        "Commodore CBM-II",
+        "Commodore CBM-5x0",
+        "Commodore PET",
+        "Commodore VIC20",
+        "Atari Jaguar"
+      ],
+      "file_extensions": [
+        ".7z",
+        ".bin",
+        ".chd",
+        ".cue",
+        ".iso",
+        ".zip",
+        ".a52",
+        ".hex",
+        ".arduboy",
+        ".atr",
+        ".atx",
+        ".car",
+        ".cas",
+        ".com",
+        ".dcm",
+        ".m3u",
+        ".rom",
+        ".xex",
+        ".xfd",
+        ".bs",
+        ".fig",
+        ".sfc",
+        ".smc",
+        ".st",
+        ".agb",
+        ".gba",
+        ".lnx",
+        ".lyx",
+        ".o",
+        ".ngc",
+        ".ngp",
+        ".ngpc",
+        ".npc",
+        ".ccd",
+        ".toc",
+        ".pce",
+        ".sgx",
+        ".exe",
+        ".pbp",
+        ".bsx",
+        ".dx2",
+        ".gd3",
+        ".gd7",
+        ".swc",
+        ".vb",
+        ".vboy",
+        ".pc2",
+        ".pcv2",
+        ".ws",
+        ".wsc",
+        ".68k",
+        ".gen",
+        ".md",
+        ".sgd",
+        ".smd",
+        ".col",
+        ".dsk",
+        ".mx1",
+        ".mx2",
+        ".ri",
+        ".sc",
+        ".sf",
+        ".sg",
+        ".nes",
+        ".gb",
+        ".gbc",
+        ".bml",
+        ".cdt",
+        ".cpr",
+        ".sna",
+        ".tap",
+        ".voc",
+        ".3ds",
+        ".3dsx",
+        ".app",
+        ".axf",
+        ".cci",
+        ".cxi",
+        ".elf",
+        ".kcr",
+        ".ids",
+        ".nds",
+        ".ciso",
+        ".dff",
+        ".dol",
+        ".gcm",
+        ".gcz",
+        ".rvz",
+        ".tgc",
+        ".wad",
+        ".wbfs",
+        ".wia",
+        ".bat",
+        ".conf",
+        ".img",
+        ".dosz",
+        ".ima",
+        ".ins",
+        ".jrc",
+        ".m3u8",
+        ".tc",
+        ".vhd",
+        ".cgb",
+        ".dmg",
+        ".sgb",
+        ".ecm",
+        ".mds",
+        ".psexe",
+        ".psf",
+        ".bms",
+        ".sms",
+        ".fds",
+        ".unf",
+        ".unif",
+        ".gbs",
+        ".nsf",
+        ".qd",
+        ".cdi",
+        ".dat",
+        ".gdi",
+        ".lst",
+        ".fdi",
+        ".int",
+        ".d64",
+        ".p00",
+        ".t64",
+        ".x64",
+        ".adf",
+        ".fs-uae",
+        ".ipf",
+        ".dck",
+        ".rzx",
+        ".scl",
+        ".szx",
+        ".trd",
+        ".tzx",
+        ".z80",
+        ".cv",
+        ".gg",
+        ".mdx",
+        ".neo",
+        ".dim",
+        ".gem",
+        ".ide",
+        ".msa",
+        ".stx",
+        ".cdh",
+        ".dsi",
+        ".n64",
+        ".ndd",
+        ".u1",
+        ".v64",
+        ".z64",
+        ".2hd",
+        ".88d",
+        ".98d",
+        ".cmd",
+        ".d88",
+        ".d98",
+        ".dup",
+        ".fdd",
+        ".hdd",
+        ".hdi",
+        ".hdm",
+        ".nhd",
+        ".tfd",
+        ".thd",
+        ".xdf",
+        ".hdn",
+        ".8xp",
+        ".8xk",
+        ".8xg",
+        ".cbn",
+        ".mdf",
+        ".cso",
+        ".dump",
+        ".gz",
+        ".nrg",
+        ".32x",
+        ".pco",
+        ".isz",
+        ".sv",
+        ".prx",
+        ".a78",
+        ".cdf",
+        ".adz",
+        ".dms",
+        ".hdf",
+        ".hdz",
+        ".info",
+        ".lha",
+        ".rp9",
+        ".slave",
+        ".uae",
+        ".scummvm",
+        ".p",
+        ".t81",
+        ".a26",
+        ".gbz",
+        ".fd",
+        ".k7",
+        ".m5",
+        ".m7",
+        ".sap",
+        ".wrp",
+        ".vec",
+        ".crt",
+        ".d6z",
+        ".d71",
+        ".d7z",
+        ".d80",
+        ".d81",
+        ".d82",
+        ".d8z",
+        ".g41",
+        ".g4z",
+        ".g64",
+        ".g6z",
+        ".prg",
+        ".x6z",
+        ".d2m",
+        ".d4m",
+        ".nbz",
+        ".nib",
+        ".vfl",
+        ".vsf",
+        ".20",
+        ".40",
+        ".60",
+        ".a0",
+        ".b0",
+        ".abs",
+        ".cof",
+        ".j64",
+        ".jag"
+      ],
+      "update_repo": "libretro/RetroArch"
+    },
+    {
+      "id": "rosaliesmupengui",
+      "name": "Rosalie's Mupen GUI",
+      "website": "https://github.com/Rosalie241/RMG",
+      "exe_patterns": [
+        "^RMG\\.exe$"
+      ],
+      "product_name_hints": [
+        "Rosalie's Mupen GUI"
+      ],
+      "default_args": "--fullscreen --quit-after-emulation \"{rom_path}\"",
+      "platforms": [
+        "Nintendo 64"
+      ],
+      "file_extensions": [
+        ".n64",
+        ".z64",
+        ".v64",
+        ".ndd",
+        ".d64",
+        ".zip"
+      ],
+      "update_repo": "Rosalie241/RMG"
+    },
+    {
+      "id": "rpcs3",
+      "name": "RPCS3",
+      "website": "https://rpcs3.net/",
+      "exe_patterns": [
+        "^rpcs3.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "RPCS3"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Sony PlayStation 3"
+      ],
+      "file_extensions": [],
+      "update_repo": "RPCS3/rpcs3"
+    },
+    {
+      "id": "ruffle",
+      "name": "Ruffle",
+      "website": "https://ruffle.rs/",
+      "exe_patterns": [
+        "^ruffle\\.exe$"
+      ],
+      "product_name_hints": [
+        "Ruffle"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Adobe Flash"
+      ],
+      "file_extensions": [
+        ".swf"
+      ],
+      "update_repo": "ruffle-rs/ruffle"
+    },
+    {
+      "id": "ryujinx",
+      "name": "Ryujinx",
+      "website": "https://ryujinx.org/",
+      "exe_patterns": [
+        "^ryujinx\\.exe$",
+        "^ryujinx\\.ava\\.exe$"
+      ],
+      "product_name_hints": [
+        "Ryujinx"
+      ],
+      "default_args": "--fullscreen \"{rom_path}\"",
+      "platforms": [
+        "Nintendo Switch"
+      ],
+      "file_extensions": [
+        ".xci",
+        ".nsp"
+      ],
+      "update_repo": "Ryubing/Ryujinx"
+    },
+    {
+      "id": "sameboy",
+      "name": "SameBoy",
+      "website": "https://sameboy.github.io/",
+      "exe_patterns": [
+        "^sameboy\\.exe$"
+      ],
+      "product_name_hints": [
+        "SameBoy"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color"
+      ],
+      "file_extensions": [
+        ".gb",
+        ".gbc"
+      ],
+      "update_repo": "LIJI32/SameBoy"
+    },
+    {
+      "id": "scummvm",
+      "name": "ScummVM",
+      "website": "https://www.scummvm.org/",
+      "exe_patterns": [
+        "^scummvm\\.exe$"
+      ],
+      "product_name_hints": [
+        "ScummVM"
+      ],
+      "default_args": "-f {rom_name_ext}",
+      "platforms": [
+        "PC (DOS)",
+        "PC (Windows)"
+      ],
+      "file_extensions": [],
+      "update_repo": "scummvm/scummvm"
+    },
+    {
+      "id": "shadps4",
+      "name": "shadPS4",
+      "website": "https://shadps4.net/",
+      "exe_patterns": [
+        "^shadPS4.*\\.exe$",
+        "^shadPS4QtLauncher\\.exe$"
+      ],
+      "product_name_hints": [
+        "shadPS4"
+      ],
+      "default_args": "-d -g \"{rom_path}\"",
+      "platforms": [
+        "Sony PlayStation 4"
+      ],
+      "file_extensions": [],
+      "update_repo": "shadps4-emu/shadPS4"
+    },
+    {
+      "id": "simple64",
+      "name": "simple64",
+      "website": "https://simple64.github.io/",
+      "exe_patterns": [
+        "^simple64-gui\\.exe$"
+      ],
+      "product_name_hints": [
+        "simple64"
+      ],
+      "default_args": "--nogui \"{rom_path}\"",
+      "platforms": [
+        "Nintendo 64"
+      ],
+      "file_extensions": [
+        ".n64",
+        ".v64",
+        ".z64",
+        ".rom",
+        ".zip",
+        ".7z"
+      ],
+      "update_repo": "simple64/simple64"
+    },
+    {
+      "id": "snes9x",
+      "name": "Snes9X",
+      "website": "http://www.snes9x.com/",
+      "exe_patterns": [
+        "^snes9x.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "Snes9X"
+      ],
+      "default_args": "\"{rom_path}\" -fullscreen",
+      "platforms": [
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".gz",
+        ".jma",
+        ".sfc",
+        ".smc"
+      ],
+      "update_repo": "snes9xgit/snes9x"
+    },
+    {
+      "id": "stella",
+      "name": "Stella",
+      "website": "https://stella-emu.github.io/",
+      "exe_patterns": [
+        "^Stella\\.exe$"
+      ],
+      "product_name_hints": [
+        "Stella"
+      ],
+      "default_args": "-fullscreen 1 \"{rom_path}\"",
+      "platforms": [
+        "Atari 2600"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".a26",
+        ".zip"
+      ],
+      "update_repo": "stella-emu/stella"
+    },
+    {
+      "id": "sudachi",
+      "name": "Sudachi",
+      "website": "https://github.com/sudachi-emu/sudachi/",
+      "exe_patterns": [
+        "^sudachi\\.exe$"
+      ],
+      "product_name_hints": [
+        "Sudachi"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Switch"
+      ],
+      "file_extensions": [
+        ".nso",
+        ".nro",
+        ".nca",
+        ".xci",
+        ".nsp"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "supermodel",
+      "name": "Supermodel",
+      "website": "https://github.com/trzy/Supermodel",
+      "exe_patterns": [
+        "^supermodel\\.exe$"
+      ],
+      "product_name_hints": [
+        "Supermodel"
+      ],
+      "default_args": "\"{rom_path}\" -fullscreen",
+      "platforms": [
+        "Arcade"
+      ],
+      "file_extensions": [
+        ".zip"
+      ],
+      "update_repo": "trzy/Supermodel"
+    },
+    {
+      "id": "super_zsnes",
+      "name": "SUPER ZSNES",
+      "website": "https://www.zsnes.com/",
+      "exe_patterns": [
+        "^SUPERZSNES\\.exe$"
+      ],
+      "product_name_hints": [
+        "SUPER ZSNES"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".smc",
+        ".sfc",
+        ".swc",
+        ".ufo"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "suyu",
+      "name": "Suyu",
+      "website": "https://suyu.dev/",
+      "exe_patterns": [
+        "^suyu\\.exe$"
+      ],
+      "product_name_hints": [
+        "Suyu"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Switch"
+      ],
+      "file_extensions": [
+        ".nso",
+        ".nro",
+        ".nca",
+        ".xci",
+        ".nsp"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "teknoparrot",
+      "name": "TeknoParrot",
+      "website": "https://teknoparrot.com",
+      "exe_patterns": [
+        "^TeknoParrotUi\\.exe$"
+      ],
+      "product_name_hints": [
+        "TeknoParrot"
+      ],
+      "default_args": "--profile={rom_name}.xml --startMinimized",
+      "platforms": [
+        "Arcade"
+      ],
+      "file_extensions": [
+        ".teknoparrot",
+        ".parrot",
+        ".zip",
+        ".game",
+        ".7z",
+        ".xml"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "virtualjaguar",
+      "name": "Virtual Jaguar",
+      "website": "https://icculus.org/virtualjaguar/",
+      "exe_patterns": [
+        "^virtualjaguar\\.exe$"
+      ],
+      "product_name_hints": [
+        "Virtual Jaguar"
+      ],
+      "default_args": "\"{rom_path}\" --fullscreen",
+      "platforms": [
+        "Atari Jaguar"
+      ],
+      "file_extensions": [
+        ".abs",
+        ".rom",
+        ".jag",
+        ".bin"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "visualboyadvance",
+      "name": "VisualBoyAdvance",
+      "website": "https://sourceforge.net/projects/vba/",
+      "exe_patterns": [
+        "^visualboyadvance\\.exe$"
+      ],
+      "product_name_hints": [
+        "VisualBoyAdvance"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Nintendo Game Boy Advance"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".7z",
+        ".rar",
+        ".bin",
+        ".elf",
+        ".mb",
+        ".gba",
+        ".agb",
+        ".dmg",
+        ".gb",
+        ".gbc",
+        ".cgb",
+        ".sgb"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "visualboyadvance-m",
+      "name": "VisualBoyAdvance-M",
+      "website": "https://vba-m.com/",
+      "exe_patterns": [
+        "^visualboyadvance-m\\.exe$"
+      ],
+      "product_name_hints": [
+        "VisualBoyAdvance-M"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Game Boy",
+        "Nintendo Game Boy Color",
+        "Nintendo Game Boy Advance"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".7z",
+        ".rar",
+        ".bin",
+        ".elf",
+        ".mb",
+        ".gba",
+        ".agb",
+        ".dmg",
+        ".gb",
+        ".gbc",
+        ".cgb",
+        ".sgb"
+      ],
+      "update_repo": "visualboyadvance-m/visualboyadvance-m"
+    },
+    {
+      "id": "visualpinballx",
+      "name": "Visual Pinball X",
+      "website": null,
+      "exe_patterns": [
+        "^VPinballX64\\.exe$"
+      ],
+      "product_name_hints": [
+        "Visual Pinball X"
+      ],
+      "default_args": "-Minimized -Play \"{rom_path}\"",
+      "platforms": [
+        "Arcade"
+      ],
+      "file_extensions": [
+        ".vpx"
+      ],
+      "update_repo": "vpinball/vpinball"
+    },
+    {
+      "id": "vita3k",
+      "name": "Vita3K",
+      "website": "https://vita3k.org/",
+      "exe_patterns": [
+        "^Vita3K\\.exe$",
+        "^Vita3K.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "Vita3K"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Sony PlayStation Vita"
+      ],
+      "file_extensions": [
+        ".bin",
+        ".vpk"
+      ],
+      "update_repo": "Vita3K/Vita3K"
+    },
+    {
+      "id": "winuae",
+      "name": "WinUAE",
+      "website": "http://www.winuae.net/",
+      "exe_patterns": [
+        "^winuae.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "WinUAE"
+      ],
+      "default_args": "-s use_gui=no -s gfx_fullscreen_amiga=true -0 \"{rom_path}\"",
+      "platforms": [
+        "Commodore Amiga",
+        "Commodore Amiga CD32"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".ccd",
+        ".cue",
+        ".chd",
+        ".mds",
+        ".nrg",
+        ".adf",
+        ".adz",
+        ".gz",
+        ".dms",
+        ".ipf",
+        ".scp",
+        ".fdi",
+        ".lha"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "winvice",
+      "name": "WinVice",
+      "website": "https://vice-emu.sourceforge.io/",
+      "exe_patterns": [
+        "^x128\\.exe$",
+        "^x64\\.exe$",
+        "^x64sc\\.exe$",
+        "^xplus4\\.exe$",
+        "^xvic\\.exe$"
+      ],
+      "product_name_hints": [
+        "WinVice"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Commodore 64",
+        "Commodore Plus/4",
+        "Commodore VIC20"
+      ],
+      "file_extensions": [
+        ".d64",
+        ".d71",
+        ".d80",
+        ".d81",
+        ".d82",
+        ".g64",
+        ".g41",
+        ".x64",
+        ".d1m",
+        ".d2m",
+        ".d4m",
+        ".p64",
+        ".t64",
+        ".tap",
+        ".prg",
+        ".p00",
+        ".crt",
+        ".bin",
+        ".zip",
+        ".gz",
+        ".d6z",
+        ".d7z",
+        ".d8z",
+        ".g6z",
+        ".g4z",
+        ".x6z"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "xbased",
+      "name": "xbased",
+      "website": "https://github.com/crazyriddler/xbased",
+      "exe_patterns": [
+        "^xbased\\.exe$"
+      ],
+      "product_name_hints": [
+        "xbased"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Microsoft Xbox"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".xiso"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "xemu",
+      "name": "Xemu",
+      "website": "https://xemu.app/",
+      "exe_patterns": [
+        "^xemu\\.exe$"
+      ],
+      "product_name_hints": [
+        "Xemu"
+      ],
+      "default_args": "-dvd_path \"{rom_path}\" -full-screen",
+      "platforms": [
+        "Microsoft Xbox"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".xiso"
+      ],
+      "update_repo": "xemu-project/xemu"
     },
     {
       "id": "xenia",
       "name": "Xenia",
-      "exe_patterns": ["xenia_canary.exe", "xenia.exe"],
-      "product_name_hints": ["Xenia", "Xenia Canary"],
-      "default_args": "--fullscreen \"{rom_path}\"",
-      "platforms": ["Xbox 360"],
-      "file_extensions": [".iso", ".xex", ".zar"],
-      "update_repo": "xenia-canary/xenia-canary-releases"
+      "website": "https://xenia.jp/",
+      "exe_patterns": [
+        "^xenia\\.exe$",
+        "^xenia_canary\\.exe$",
+        "^xenia_canary_netplay\\.exe$"
+      ],
+      "product_name_hints": [
+        "Xenia"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Microsoft Xbox 360"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".xex",
+        ".cci",
+        ".cxi",
+        ".elf",
+        ".zar"
+      ],
+      "update_repo": "xenia-canary/xenia-canary"
+    },
+    {
+      "id": "xenia_edge",
+      "name": "Xenia Edge",
+      "website": "https://github.com/has207/xenia-edge",
+      "exe_patterns": [
+        "^xenia_edge\\.exe$"
+      ],
+      "product_name_hints": [
+        "Xenia Edge"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Microsoft Xbox 360"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".xex",
+        ".cci",
+        ".cxi",
+        ".elf",
+        ".zar"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "yabuse",
+      "name": "Yabause",
+      "website": "https://yabause.org/",
+      "exe_patterns": [
+        "^yabause.*\\.exe$"
+      ],
+      "product_name_hints": [
+        "Yabause"
+      ],
+      "default_args": "--iso=\"{rom_path}\"",
+      "platforms": [
+        "Sega Saturn"
+      ],
+      "file_extensions": [
+        ".iso",
+        ".cue",
+        ".bin",
+        ".mds"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "ymir",
+      "name": "Ymir",
+      "website": "https://github.com/StrikerX3/Ymir",
+      "exe_patterns": [
+        "^ymir-sdl3\\.exe$"
+      ],
+      "product_name_hints": [
+        "Ymir"
+      ],
+      "default_args": "-d \"{rom_path}\" -f",
+      "platforms": [
+        "Sega Saturn"
+      ],
+      "file_extensions": [
+        ".chd",
+        ".cue",
+        ".ccd",
+        ".mdf",
+        ".iso"
+      ],
+      "update_repo": "StrikerX3/Ymir"
+    },
+    {
+      "id": "yuzu",
+      "name": "yuzu",
+      "website": "https://yuzu-emu.org/",
+      "exe_patterns": [
+        "^yuzu\\.exe$"
+      ],
+      "product_name_hints": [
+        "yuzu"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo Switch"
+      ],
+      "file_extensions": [
+        ".nso",
+        ".nro",
+        ".nca",
+        ".xci",
+        ".nsp"
+      ],
+      "update_repo": null
+    },
+    {
+      "id": "zsnes",
+      "name": "ZSNES",
+      "website": "https://www.zsnes.com/old/",
+      "exe_patterns": [
+        "^zsnesw\\.exe$"
+      ],
+      "product_name_hints": [
+        "ZSNES"
+      ],
+      "default_args": "\"{rom_path}\"",
+      "platforms": [
+        "Nintendo SNES"
+      ],
+      "file_extensions": [
+        ".zip",
+        ".smc",
+        ".sfc",
+        ".swc",
+        ".fig",
+        ".mgd",
+        ".mgh",
+        ".ufo",
+        ".bin",
+        ".gd3",
+        ".gd7",
+        ".dx2",
+        ".usa",
+        ".eur",
+        ".jap",
+        ".aus",
+        ".st",
+        ".bs",
+        ".048",
+        ".058",
+        ".078"
+      ],
+      "update_repo": null
     }
   ]
 }

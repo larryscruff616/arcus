@@ -1,24 +1,50 @@
 import { useState } from 'react';
 import { FolderOpen, Plus, X } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
+import { arcusApi } from '../lib/api';
 
 export function AddManualGameModal({ onClose }: { onClose: () => void }) {
-  const { addManualGame } = useArcus();
+  const { addManualGame, pushToast } = useArcus();
   const [title, setTitle] = useState('');
   const [executablePath, setExecutablePath] = useState('');
   const [launchArgs, setLaunchArgs] = useState('');
   const [platform, setPlatform] = useState('PC');
+  const [saving, setSaving] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleBrowse = async () => {
+    try {
+      const picked = await arcusApi.pickFile('Select Game Executable', ['exe', 'bat', 'cmd', 'lnk']);
+      if (picked) {
+        setExecutablePath(picked);
+        if (!title.trim()) {
+          const base = picked.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') ?? '';
+          if (base) setTitle(base);
+        }
+      }
+    } catch (err) {
+      pushToast(`File picker failed: ${String(err)}`, 'error');
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
-    addManualGame({
-      title: title.trim(),
-      executablePath: executablePath.trim() || `C:\\Games\\${title.trim()}\\game.exe`,
-      launchArgs: launchArgs.trim(),
-      platform: platform.trim() || 'PC',
-    });
-    onClose();
+    if (!executablePath.trim()) {
+      pushToast('Please select or enter an executable path.', 'warning');
+      return;
+    }
+    setSaving(true);
+    try {
+      await addManualGame({
+        title: title.trim(),
+        executablePath: executablePath.trim(),
+        launchArgs: launchArgs.trim(),
+        platform: platform.trim() || 'PC',
+      });
+      onClose();
+    } catch {
+      setSaving(false);
+    }
   };
 
   return (
@@ -49,6 +75,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
             </span>
             <div className="flex gap-2">
               <input
+                required
                 value={executablePath}
                 onChange={(e) => setExecutablePath(e.target.value)}
                 placeholder="C:\Games\MyGame\MyGame.exe"
@@ -56,11 +83,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
               />
               <button
                 type="button"
-                onClick={() => {
-                  const sample = 'C:\\Games\\Starlight\\Starlight.exe';
-                  setExecutablePath(sample);
-                  if (!title) setTitle('Starlight');
-                }}
+                onClick={() => void handleBrowse()}
                 className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-2 text-xs text-slate-200 hover:border-[#06C8C8]/50"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" />
@@ -117,10 +140,11 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
           </button>
           <button
             type="submit"
-            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+            disabled={saving}
+            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
-            Add to Library
+            {saving ? 'Adding...' : 'Add to Library'}
           </button>
         </div>
       </form>

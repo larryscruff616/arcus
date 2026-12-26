@@ -51,7 +51,6 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
         launch_args: None,
         is_installed: true,
         install_size_bytes: None,
-        playtime_sec: None,
         release_date: None,
         controller_support: None,
     })

@@ -1,14 +1,15 @@
-import { CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
+import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
 import type { Game, Series } from '../types/arcus';
 import { useArcus } from '../store/ArcusStore';
-import { platformKeyFromLabel } from '../lib/format';
+import { resolvePlatformBannerUrl, toAssetUrl } from '../lib/artwork';
 
 interface SeriesCardProps {
   seriesItem: Series;
   posters: string[];
   badgeText: string;
   subtitle?: string;
-  onClick: () => void;
+  selected?: boolean;
+  onClick: (e: React.MouseEvent) => void;
   onUnmerge?: () => void;
   onDragOver?: (e: React.DragEvent) => void;
   onDrop?: (e: React.DragEvent) => void;
@@ -19,12 +20,17 @@ export function SeriesPosterCard({
   posters,
   badgeText,
   subtitle,
+  selected = false,
   onClick,
   onUnmerge,
   onDragOver,
   onDrop,
 }: SeriesCardProps) {
-  const collagePosters = posters.slice(0, 4);
+  const collagePosters = posters
+    .map((p) => toAssetUrl(p))
+    .filter((u): u is string => Boolean(u))
+    .slice(0, 4);
+  const customPoster = toAssetUrl(seriesItem.poster_path);
 
   return (
     <div
@@ -34,10 +40,14 @@ export function SeriesPosterCard({
       onDrop={onDrop}
     >
       <div className="arcus-series-stack pt-2">
-        <div className="arcus-card relative aspect-[2/3] w-full overflow-hidden">
-          {seriesItem.poster_path ? (
+        <div
+          className={`arcus-card relative aspect-[2/3] w-full overflow-hidden ${
+            selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
+          }`}
+        >
+          {customPoster ? (
             <img
-              src={seriesItem.poster_path}
+              src={customPoster}
               alt={seriesItem.name}
               loading="lazy"
               className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
@@ -73,12 +83,19 @@ export function SeriesPosterCard({
             </div>
           )}
 
+          {/* Multi-select checkmark badge */}
+          {selected && (
+            <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
+              <Check className="h-3.5 w-3.5 stroke-[3]" />
+            </span>
+          )}
+
           {/* Glowing turquoise count badge */}
           <span className="absolute top-2.5 right-2.5 z-10 rounded-full bg-[#06C8C8] px-2 py-0.5 text-[11px] font-bold text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.6)]">
             {badgeText}
           </span>
 
-          {/* Subtle gradient footer inside poster for optional unmerge pill */}
+          {/* Optional unmerge pill for sub-collections */}
           {onUnmerge && (
             <button
               type="button"
@@ -87,7 +104,7 @@ export function SeriesPosterCard({
                 onUnmerge();
               }}
               className="absolute right-2 bottom-2 z-10 flex items-center gap-1 rounded-full border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
-              title="Promote sub-series to top-level Series in Library"
+              title="Promote sub-collection to top-level Collection in Library"
             >
               <Link2Off className="h-3 w-3" />
               Unmerge
@@ -138,14 +155,15 @@ export function GamePosterCard({
   const { settings, bannerManifest } = useArcus();
 
   const platformLabel = game.sources?.[0]?.platform_label ?? 'PC';
-  const platformKey = platformKeyFromLabel(platformLabel);
-  const bannerEntry = bannerManifest.platforms[platformKey];
-  const selectedVariantId = settings.selected_platform_banners[platformKey] ?? bannerEntry?.default_banner;
-  const bannerUrl =
-    settings.show_platform_banners && bannerEntry
-      ? bannerEntry.variants.find((v) => v.id === selectedVariantId)?.file_path ??
-        bannerEntry.variants[0]?.file_path
-      : null;
+  const bannerUrl = settings.show_platform_banners
+    ? resolvePlatformBannerUrl(
+        bannerManifest,
+        platformLabel,
+        settings.selected_platform_banners,
+        settings.custom_platform_banners
+      )
+    : undefined;
+  const posterUrl = toAssetUrl(game.poster_path);
 
   return (
     <div
@@ -160,12 +178,12 @@ export function GamePosterCard({
       <div className="pt-2">
         <div
           className={`arcus-card relative aspect-[2/3] w-full overflow-hidden ${
-            selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/65' : ''
+            selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
           }`}
         >
-          {game.poster_path ? (
+          {posterUrl ? (
             <img
-              src={game.poster_path}
+              src={posterUrl}
               alt={game.title}
               loading="lazy"
               className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${
@@ -178,17 +196,25 @@ export function GamePosterCard({
             </div>
           )}
 
-          {/* Optional Platform Banner Overlay (EU Default from Banner Depot) */}
+          {/* Real Banner Depot WebP Platform Banner Overlay */}
           {bannerUrl && (
             <img
               src={bannerUrl}
               alt={`${platformLabel} banner`}
+              loading="lazy"
               className="pointer-events-none absolute top-0 right-0 left-0 z-10 h-6 w-full object-cover shadow"
             />
           )}
 
+          {/* Multi-select checkmark badge */}
+          {selected && (
+            <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
+              <Check className="h-3.5 w-3.5 stroke-[3]" />
+            </span>
+          )}
+
           {/* Hidden indicator */}
-          {game.is_hidden && (
+          {game.is_hidden && !selected && (
             <span className="absolute top-2 left-2 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
               <EyeOff className="h-3 w-3" />
               Hidden

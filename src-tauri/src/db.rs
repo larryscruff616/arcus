@@ -9,9 +9,9 @@
 //! - `is_series_manual_override` and `is_manual_override` flags protect user edits from Smart Match.
 
 use crate::models::{
-    AppSettings, BlacklistedItem, Category, CategoryItem, CreateManualGameRequest, DiscoveredGame,
-    Emulator, EmulatorPlatform, Game, GameSource, LibraryPayload, PlaySession, Series,
-    SmartMatchResult, StoreSyncStatus, SyncStatus,
+    normalize_controller_support, AppSettings, BlacklistedItem, BulkUpdateGamesRequest, Category,
+    CategoryItem, CreateManualGameRequest, DiscoveredGame, Emulator, EmulatorPlatform, Game,
+    GameSource, LibraryPayload, Series, SmartMatchResult, StoreSyncStatus, SyncStatus,
 };
 use crate::smart_match;
 use chrono::Utc;
@@ -92,12 +92,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             release_date TEXT NULL,
             developer TEXT NULL,
             publisher TEXT NULL,
-            controller_support TEXT NOT NULL DEFAULT 'full',
+            controller_support TEXT NOT NULL DEFAULT 'km_only',
             completion_status TEXT NOT NULL DEFAULT 'unplayed',
             is_favorite INTEGER NOT NULL DEFAULT 0,
             is_hidden INTEGER NOT NULL DEFAULT 0,
-            total_playtime_sec INTEGER NOT NULL DEFAULT 0,
-            last_played_at TEXT NULL,
             poster_path TEXT NULL,
             hero_path TEXT NULL,
             logo_path TEXT NULL,
@@ -147,15 +145,6 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             install_size_bytes INTEGER NULL
         );
 
-        CREATE TABLE IF NOT EXISTS play_sessions (
-            id TEXT PRIMARY KEY,
-            game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-            source_id TEXT NOT NULL REFERENCES game_sources(id) ON DELETE CASCADE,
-            started_at TEXT NOT NULL,
-            ended_at TEXT NULL,
-            duration_sec INTEGER NOT NULL DEFAULT 0
-        );
-
         CREATE TABLE IF NOT EXISTS categories (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -196,13 +185,11 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_games_series ON games(series_id);
         CREATE INDEX IF NOT EXISTS idx_games_sort_title ON games(sort_title);
         CREATE INDEX IF NOT EXISTS idx_games_release_date ON games(release_date);
-        CREATE INDEX IF NOT EXISTS idx_games_last_played ON games(last_played_at);
         CREATE INDEX IF NOT EXISTS idx_games_hidden ON games(is_hidden);
         CREATE INDEX IF NOT EXISTS idx_sources_game ON game_sources(game_id);
         CREATE INDEX IF NOT EXISTS idx_sources_launcher_ext ON game_sources(launcher_type, external_app_id);
         CREATE INDEX IF NOT EXISTS idx_sources_rom_path ON game_sources(rom_path);
         CREATE INDEX IF NOT EXISTS idx_emu_platforms_emu ON emulator_platforms(emulator_id);
-        CREATE INDEX IF NOT EXISTS idx_play_sessions_game ON play_sessions(game_id);
         CREATE INDEX IF NOT EXISTS idx_category_items_game ON category_items(game_id);
 
         -- FTS5 full-text search index for instant global search
@@ -272,15 +259,19 @@ pub fn load_library_payload(conn: &Connection) -> Result<LibraryPayload, String>
     let categories = list_categories(conn)?;
     let category_items = list_all_category_items(conn)?;
     let emulators = list_emulators(conn)?;
+    let blacklist = list_blacklisted_items(conn)?;
     let settings = get_app_settings(conn)?;
+    let sync_status = get_sync_status(conn)?;
 
     Ok(LibraryPayload {
-        games,
         series,
+        games,
         categories,
         category_items,
         emulators,
+        blacklist,
         settings,
+        sync_status,
         banner_summary: None, // Populated by command handler from artwork::load_banner_summary
     })
 }
@@ -310,8 +301,8 @@ pub fn search_games_fts(conn: &Connection, query: &str) -> Result<Vec<Game>, Str
         .prepare(
             "SELECT g.id, g.series_id, g.series_position, g.title, g.sort_title, g.description,
                     g.release_date, g.developer, g.publisher, g.controller_support,
-                    g.completion_status, g.is_favorite, g.is_hidden, g.total_playtime_sec,
-                    g.last_played_at, g.poster_path, g.hero_path, g.logo_path, g.metadata_json,
+                    g.completion_status, g.is_favorite, g.is_hidden,
+                    g.poster_path, g.hero_path, g.logo_path, g.metadata_json,
                     g.added_at, g.is_series_manual_override
              FROM games g
              INNER JOIN games_fts f ON f.id = g.id
@@ -554,15 +545,15 @@ pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, 
     let sql = if include_hidden {
         "SELECT id, series_id, series_position, title, sort_title, description,
                 release_date, developer, publisher, controller_support,
-                completion_status, is_favorite, is_hidden, total_playtime_sec,
-                last_played_at, poster_path, hero_path, logo_path, metadata_json,
+                completion_status, is_favorite, is_hidden,
+                poster_path, hero_path, logo_path, metadata_json,
                 added_at, is_series_manual_override
          FROM games ORDER BY sort_title ASC"
     } else {
         "SELECT id, series_id, series_position, title, sort_title, description,
                 release_date, developer, publisher, controller_support,
-                completion_status, is_favorite, is_hidden, total_playtime_sec,
-                last_played_at, poster_path, hero_path, logo_path, metadata_json,
+                completion_status, is_favorite, is_hidden,
+                poster_path, hero_path, logo_path, metadata_json,
                 added_at, is_series_manual_override
          FROM games WHERE is_hidden = 0 ORDER BY sort_title ASC"
     };
@@ -582,8 +573,8 @@ pub fn get_game(conn: &Connection, game_id: &str) -> Result<Option<Game>, String
         .query_row(
             "SELECT id, series_id, series_position, title, sort_title, description,
                     release_date, developer, publisher, controller_support,
-                    completion_status, is_favorite, is_hidden, total_playtime_sec,
-                    last_played_at, poster_path, hero_path, logo_path, metadata_json,
+                    completion_status, is_favorite, is_hidden,
+                    poster_path, hero_path, logo_path, metadata_json,
                     added_at, is_series_manual_override
              FROM games WHERE id = ?1",
             params![game_id],
@@ -599,6 +590,7 @@ pub fn get_game(conn: &Connection, game_id: &str) -> Result<Option<Game>, String
 }
 
 fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
+    let raw_controller: Option<String> = row.get(9)?;
     Ok(Game {
         id: row.get(0)?,
         series_id: row.get(1)?,
@@ -609,18 +601,16 @@ fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
         release_date: row.get(6)?,
         developer: row.get(7)?,
         publisher: row.get(8)?,
-        controller_support: row.get(9)?,
+        controller_support: normalize_controller_support(raw_controller.as_deref()),
         completion_status: row.get(10)?,
         is_favorite: row.get::<_, i32>(11)? != 0,
         is_hidden: row.get::<_, i32>(12)? != 0,
-        total_playtime_sec: row.get(13)?,
-        last_played_at: row.get(14)?,
-        poster_path: row.get(15)?,
-        hero_path: row.get(16)?,
-        logo_path: row.get(17)?,
-        metadata_json: row.get(18)?,
-        added_at: row.get(19)?,
-        is_series_manual_override: row.get::<_, i32>(20)? != 0,
+        poster_path: row.get(13)?,
+        hero_path: row.get(14)?,
+        logo_path: row.get(15)?,
+        metadata_json: row.get(16)?,
+        added_at: row.get(17)?,
+        is_series_manual_override: row.get::<_, i32>(18)? != 0,
         sources: None,
     })
 }
@@ -639,9 +629,9 @@ pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> R
     conn.execute(
         "INSERT INTO games (
             id, series_id, series_position, title, sort_title, controller_support,
-            completion_status, is_favorite, is_hidden, total_playtime_sec, added_at,
+            completion_status, is_favorite, is_hidden, added_at,
             is_series_manual_override
-         ) VALUES (?1, ?2, 0, ?3, ?4, 'full', 'unplayed', 0, 0, 0, ?5, ?6)",
+         ) VALUES (?1, ?2, 0, ?3, ?4, 'km_only', 'unplayed', 0, 0, ?5, ?6)",
         params![
             game_id,
             req.series_id,
@@ -673,6 +663,7 @@ pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> R
 }
 
 pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
+    let controller = normalize_controller_support(Some(&game.controller_support));
     conn.execute(
         "UPDATE games SET
             series_id = ?2,
@@ -687,13 +678,11 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             completion_status = ?11,
             is_favorite = ?12,
             is_hidden = ?13,
-            total_playtime_sec = ?14,
-            last_played_at = ?15,
-            poster_path = ?16,
-            hero_path = ?17,
-            logo_path = ?18,
-            metadata_json = ?19,
-            is_series_manual_override = ?20
+            poster_path = ?14,
+            hero_path = ?15,
+            logo_path = ?16,
+            metadata_json = ?17,
+            is_series_manual_override = ?18
          WHERE id = ?1",
         params![
             game.id,
@@ -705,12 +694,10 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             game.release_date,
             game.developer,
             game.publisher,
-            game.controller_support,
+            controller,
             game.completion_status,
             if game.is_favorite { 1 } else { 0 },
             if game.is_hidden { 1 } else { 0 },
-            game.total_playtime_sec,
-            game.last_played_at,
             game.poster_path,
             game.hero_path,
             game.logo_path,
@@ -719,6 +706,99 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("Failed to update game: {}", e))?;
+    Ok(())
+}
+
+/// Bulk-updates shared metadata/organization fields for multiple games.
+/// NEVER modifies `title`, `sort_title`, `release_date`, `description`,
+/// `poster_path`, `hero_path`, `logo_path`, or `game_sources`.
+pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Result<(), String> {
+    if req.game_ids.is_empty() {
+        return Ok(());
+    }
+
+    let normalized_controller = req
+        .controller_support
+        .as_deref()
+        .map(|c| normalize_controller_support(Some(c)));
+
+    for gid in &req.game_ids {
+        if let Some(ref series_opt) = req.series_id {
+            let sid = series_opt.as_deref();
+            let pos = if let Some(s) = sid {
+                conn.query_row(
+                    "SELECT COALESCE(MAX(series_position), -1) + 1 FROM games WHERE series_id = ?1",
+                    params![s],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some(lock) = req.lock_series {
+                conn.execute(
+                    "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = ?4 WHERE id = ?1",
+                    params![gid, sid, pos, if lock { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = 1 WHERE id = ?1",
+                    params![gid, sid, pos],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        } else if let Some(lock) = req.lock_series {
+            conn.execute(
+                "UPDATE games SET is_series_manual_override = ?2 WHERE id = ?1",
+                params![gid, if lock { 1 } else { 0 }],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        if let Some(ref dev) = req.developer {
+            conn.execute("UPDATE games SET developer = ?2 WHERE id = ?1", params![gid, dev])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(ref pub_name) = req.publisher {
+            conn.execute("UPDATE games SET publisher = ?2 WHERE id = ?1", params![gid, pub_name])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(ref cs) = normalized_controller {
+            conn.execute(
+                "UPDATE games SET controller_support = ?2 WHERE id = ?1",
+                params![gid, cs],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(ref status) = req.completion_status {
+            conn.execute(
+                "UPDATE games SET completion_status = ?2 WHERE id = ?1",
+                params![gid, status],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(ref cat_ids) = req.category_ids_set {
+            set_game_categories(conn, gid, cat_ids)?;
+        }
+        if let Some(ref cat_ids) = req.category_ids_add {
+            for cid in cat_ids {
+                let pos: i32 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                conn.execute(
+                    "INSERT OR IGNORE INTO category_items (category_id, game_id, position) VALUES (?1, ?2, ?3)",
+                    params![cid, gid, pos],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -858,14 +938,6 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
             ],
         )
         .map_err(|e| e.to_string())?;
-
-        if let Some(pt) = discovered.playtime_sec {
-            conn.execute(
-                "UPDATE games SET total_playtime_sec = MAX(total_playtime_sec, ?2) WHERE id = ?1",
-                params![game_id, pt],
-            )
-            .map_err(|e| e.to_string())?;
-        }
         return Ok(Some(game_id));
     }
 
@@ -891,23 +963,23 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
 
     if is_new_game {
         let sort_title = make_sort_title(&discovered.title);
-        let controller = discovered
-            .controller_support
-            .as_deref()
-            .unwrap_or(if discovered.launcher_type == "emulator" { "full" } else { "full" });
+        let controller = if discovered.launcher_type == "emulator" {
+            normalize_controller_support(discovered.controller_support.as_deref().or(Some("controller")))
+        } else {
+            normalize_controller_support(discovered.controller_support.as_deref())
+        };
         conn.execute(
             "INSERT INTO games (
                 id, title, sort_title, release_date, controller_support,
-                completion_status, is_favorite, is_hidden, total_playtime_sec, added_at,
+                completion_status, is_favorite, is_hidden, added_at,
                 is_series_manual_override
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, ?7, 0)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, 0)",
             params![
                 game_id,
                 discovered.title,
                 sort_title,
                 discovered.release_date,
                 controller,
-                discovered.playtime_sec.unwrap_or(0),
                 now_iso(),
             ],
         )
@@ -943,6 +1015,58 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
     .map_err(|e| format!("Failed to insert game source: {}", e))?;
 
     Ok(Some(game_id))
+}
+
+/// Reconciles `is_installed` state for a store after a scan:
+/// any previously installed source for `launcher_type` whose `external_app_id`
+/// (or `rom_path` for emulators) was not seen in the current installed scan is marked `is_installed = 0`.
+pub fn reconcile_store_installed_state(
+    conn: &Connection,
+    launcher_type: &str,
+    seen_installed_ids: &[String],
+) -> Result<usize, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, external_app_id, rom_path
+             FROM game_sources
+             WHERE launcher_type = ?1 AND is_installed = 1",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![launcher_type], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let seen_set: std::collections::HashSet<&str> =
+        seen_installed_ids.iter().map(String::as_str).collect();
+    let mut unmarked = 0usize;
+
+    for row in rows {
+        let (source_id, ext_id, rom_path) = row.map_err(|e| e.to_string())?;
+        let key = if launcher_type == "emulator" {
+            rom_path.as_deref()
+        } else {
+            ext_id.as_deref()
+        };
+        if let Some(k) = key {
+            if !seen_set.contains(k) {
+                conn.execute(
+                    "UPDATE game_sources SET is_installed = 0 WHERE id = ?1",
+                    params![source_id],
+                )
+                .map_err(|e| e.to_string())?;
+                unmarked += 1;
+            }
+        }
+    }
+
+    Ok(unmarked)
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1315,26 @@ pub fn remove_game_from_category(conn: &Connection, category_id: &str, game_id: 
     Ok(())
 }
 
+pub fn set_game_categories(conn: &Connection, game_id: &str, category_ids: &[String]) -> Result<(), String> {
+    conn.execute("DELETE FROM category_items WHERE game_id = ?1", params![game_id])
+        .map_err(|e| e.to_string())?;
+    for cid in category_ids {
+        let pos: i32 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        conn.execute(
+            "INSERT OR IGNORE INTO category_items (category_id, game_id, position) VALUES (?1, ?2, ?3)",
+            params![cid, game_id, pos],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Emulators CRUD
 // ---------------------------------------------------------------------------
@@ -1431,68 +1575,6 @@ pub fn is_blacklisted(conn: &Connection, source_type: &str, identifier: &str) ->
 }
 
 // ---------------------------------------------------------------------------
-// Play Sessions
-// ---------------------------------------------------------------------------
-
-pub fn log_play_session(
-    conn: &Connection,
-    game_id: &str,
-    source_id: &str,
-    started_at: &str,
-    ended_at: Option<&str>,
-    duration_sec: i64,
-) -> Result<PlaySession, String> {
-    let id = Uuid::new_v4().to_string();
-    conn.execute(
-        "INSERT INTO play_sessions (id, game_id, source_id, started_at, ended_at, duration_sec)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, game_id, source_id, started_at, ended_at, duration_sec],
-    )
-    .map_err(|e| e.to_string())?;
-
-    conn.execute(
-        "UPDATE games SET total_playtime_sec = total_playtime_sec + ?2, last_played_at = ?3 WHERE id = ?1",
-        params![game_id, duration_sec, ended_at.unwrap_or(started_at)],
-    )
-    .map_err(|e| e.to_string())?;
-
-    Ok(PlaySession {
-        id,
-        game_id: game_id.to_string(),
-        source_id: source_id.to_string(),
-        started_at: started_at.to_string(),
-        ended_at: ended_at.map(|s| s.to_string()),
-        duration_sec,
-    })
-}
-
-pub fn list_play_sessions(conn: &Connection, game_id: &str) -> Result<Vec<PlaySession>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, game_id, source_id, started_at, ended_at, duration_sec
-             FROM play_sessions WHERE game_id = ?1 ORDER BY started_at DESC LIMIT 50",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![game_id], |r| {
-            Ok(PlaySession {
-                id: r.get(0)?,
-                game_id: r.get(1)?,
-                source_id: r.get(2)?,
-                started_at: r.get(3)?,
-                ended_at: r.get(4)?,
-                duration_sec: r.get(5)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(|e| e.to_string())?);
-    }
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
 // App Settings & Sync State
 // ---------------------------------------------------------------------------
 
@@ -1726,12 +1808,6 @@ mod tests {
         let refreshed = get_game(&conn, &g1.id).unwrap().unwrap();
         assert_eq!(refreshed.series_id.as_deref(), Some(sub.id.as_str()));
 
-        // Play session logging increments playtime
-        let sid = refreshed.sources.as_ref().unwrap()[0].id.clone();
-        log_play_session(&conn, &g1.id, &sid, "2026-12-26T10:00:00Z", Some("2026-12-26T11:00:00Z"), 3600).unwrap();
-        let refreshed2 = get_game(&conn, &g1.id).unwrap().unwrap();
-        assert_eq!(refreshed2.total_playtime_sec, 3600);
-
         // Blacklist prevents future upsert
         add_blacklisted_item(&conn, "steam", "12345", "Blocked Game").unwrap();
         let blocked = DiscoveredGame {
@@ -1749,10 +1825,164 @@ mod tests {
             launch_args: None,
             is_installed: false,
             install_size_bytes: None,
-            playtime_sec: None,
             release_date: None,
             controller_support: Some("full".into()),
         };
         assert_eq!(upsert_discovered_game(&conn, &blocked).unwrap(), None);
+    }
+
+    #[test]
+    fn bulk_update_and_controller_normalization_and_standalone_json() {
+        let conn = open_in_memory().unwrap();
+        let series = create_series(&conn, "Test Series", None, None, None, true).unwrap();
+        let cat1 = create_category(&conn, "Favorites", false, None, false).unwrap();
+        let cat2 = create_category(&conn, "Co-op", false, None, false).unwrap();
+
+        let g1 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Game One".into(),
+                executable_path: "/g1.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(series.id.clone()),
+            },
+        )
+        .unwrap();
+        let mut g1_edit = g1.clone();
+        g1_edit.poster_path = Some("/poster1.webp".into());
+        update_game(&conn, &g1_edit).unwrap();
+
+        let g2 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Game Two".into(),
+                executable_path: "/g2.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(series.id.clone()),
+            },
+        )
+        .unwrap();
+
+        // Parse JSON with explicit `series_id: null` -> Some(None) -> move to Standalone
+        let req_json = serde_json::json!({
+            "game_ids": [g1.id, g2.id],
+            "series_id": null,
+            "developer": "Studio X",
+            "publisher": "Pub Y",
+            "controller_support": "partial",
+            "completion_status": "completed",
+            "category_ids_set": [cat1.id],
+            "category_ids_add": [cat2.id],
+        });
+        let req: BulkUpdateGamesRequest = serde_json::from_value(req_json).unwrap();
+        assert_eq!(req.series_id, Some(None));
+        bulk_update_games(&conn, &req).unwrap();
+
+        let updated1 = get_game(&conn, &g1.id).unwrap().unwrap();
+        assert_eq!(updated1.title, "Game One"); // title never touched
+        assert_eq!(updated1.poster_path.as_deref(), Some("/poster1.webp")); // artwork never touched
+        assert!(updated1.series_id.is_none()); // moved to Standalone
+        assert!(updated1.is_series_manual_override);
+        assert_eq!(updated1.developer.as_deref(), Some("Studio X"));
+        assert_eq!(updated1.publisher.as_deref(), Some("Pub Y"));
+        assert_eq!(updated1.controller_support, "controller"); // partial -> controller
+        assert_eq!(updated1.completion_status, "completed");
+
+        let cats = list_all_category_items(&conn).unwrap();
+        let g1_cats: Vec<_> = cats.iter().filter(|c| c.game_id == g1.id).collect();
+        assert_eq!(g1_cats.len(), 2);
+
+        // Omitted series_id leaves series_id untouched
+        let req2: BulkUpdateGamesRequest = serde_json::from_value(serde_json::json!({
+            "game_ids": [g2.id],
+            "controller_support": "unknown_value"
+        }))
+        .unwrap();
+        assert_eq!(req2.series_id, None);
+        bulk_update_games(&conn, &req2).unwrap();
+        let updated2 = get_game(&conn, &g2.id).unwrap().unwrap();
+        assert_eq!(updated2.controller_support, "km_only");
+    }
+
+    #[test]
+    fn opens_v010_db_with_legacy_columns_and_normalizes() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE games (
+                id TEXT PRIMARY KEY,
+                series_id TEXT NULL,
+                series_position INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                sort_title TEXT NOT NULL,
+                description TEXT NULL,
+                release_date TEXT NULL,
+                developer TEXT NULL,
+                publisher TEXT NULL,
+                controller_support TEXT NOT NULL DEFAULT 'full',
+                completion_status TEXT NOT NULL DEFAULT 'unplayed',
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                total_playtime_sec INTEGER NOT NULL DEFAULT 0,
+                last_played_at TEXT NULL,
+                poster_path TEXT NULL,
+                hero_path TEXT NULL,
+                logo_path TEXT NULL,
+                metadata_json TEXT NULL,
+                added_at TEXT NOT NULL,
+                is_series_manual_override INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO games (id, title, sort_title, controller_support, total_playtime_sec, added_at)
+            VALUES ('legacy1', 'Legacy Game', 'Legacy Game', 'partial', 9999, '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+
+        let g = get_game(&conn, "legacy1").unwrap().unwrap();
+        assert_eq!(g.title, "Legacy Game");
+        assert_eq!(g.controller_support, "controller");
+    }
+
+    #[test]
+    fn reconciles_uninstalled_store_games() {
+        let conn = open_in_memory().unwrap();
+        let d1 = DiscoveredGame {
+            title: "Installed Game".into(),
+            launcher_type: "steam".into(),
+            external_app_id: Some("100".into()),
+            edition_label: None,
+            platform_label: "PC".into(),
+            emulator_id: None,
+            rom_path: None,
+            install_dir: Some("C:/Games/100".into()),
+            executable_path: None,
+            launch_uri: Some("steam://rungameid/100".into()),
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("full".into()),
+        };
+        let d2 = DiscoveredGame {
+            title: "Uninstalled Later".into(),
+            external_app_id: Some("200".into()),
+            ..d1.clone()
+        };
+        upsert_discovered_game(&conn, &d1).unwrap();
+        upsert_discovered_game(&conn, &d2).unwrap();
+
+        let unmarked = reconcile_store_installed_state(&conn, "steam", &["100".to_string()]).unwrap();
+        assert_eq!(unmarked, 1);
+
+        let all = list_all_sources(&conn).unwrap();
+        let s100 = all.iter().find(|s| s.external_app_id.as_deref() == Some("100")).unwrap();
+        let s200 = all.iter().find(|s| s.external_app_id.as_deref() == Some("200")).unwrap();
+        assert!(s100.is_installed);
+        assert!(!s200.is_installed);
     }
 }

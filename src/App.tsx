@@ -60,6 +60,13 @@ function ArcusShell() {
         />
       )}
 
+      {activeModal.type === 'bulk_edit_games' && (
+        <EditGameModal
+          gameIds={activeModal.gameIds}
+          onClose={() => setActiveModal({ type: 'none' })}
+        />
+      )}
+
       {activeModal.type === 'edit_series' && (
         <EditSeriesModal
           seriesId={activeModal.seriesId}
@@ -80,7 +87,11 @@ function ArcusShell() {
 
       {activeModal.type === 'create_sub_series' && (
         <SimpleNameModal
-          title={activeModal.parentSeriesId ? 'Create Sub-Series' : 'Create New Series'}
+          title={
+            activeModal.parentSeriesId
+              ? 'Create Sub-Collection'
+              : 'Create New Collection'
+          }
           placeholder={
             activeModal.parentSeriesId
               ? 'e.g. Spin-offs & Side Stories'
@@ -88,7 +99,7 @@ function ArcusShell() {
           }
           confirmLabel="Create"
           onConfirm={(name) =>
-            createSeries(name, activeModal.parentSeriesId || null)
+            void createSeries(name, activeModal.parentSeriesId || null)
           }
           onClose={() => setActiveModal({ type: 'none' })}
         />
@@ -99,7 +110,7 @@ function ArcusShell() {
           title="Create Category"
           placeholder="e.g. Weekend RPGs"
           confirmLabel="Create"
-          onConfirm={(name) => createCategory(name)}
+          onConfirm={(name) => void createCategory(name)}
           onClose={() => setActiveModal({ type: 'none' })}
         />
       )}

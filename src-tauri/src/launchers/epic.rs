@@ -94,7 +94,6 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
         launch_args: None,
         is_installed: true,
         install_size_bytes: manifest.install_size.filter(|&n| n > 0),
-        playtime_sec: None,
         release_date: None,
         controller_support: None,
     })
@@ -223,7 +222,6 @@ async fn fetch_owned_games(token: &str, account_id: &str) -> Result<Vec<Discover
             launch_args: None,
             is_installed: false,
             install_size_bytes: None,
-            playtime_sec: None,
             release_date: None,
             controller_support: None,
         });

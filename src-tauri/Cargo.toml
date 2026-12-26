@@ -1,6 +1,6 @@
 [package]
 name = "arcus"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone Plex-style PC game launcher with nested series and smart matching"
 authors = ["Arcus"]
 edition = "2021"
@@ -14,7 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [features]
 default = ["gui"]
-gui = ["dep:tauri"]
+gui = ["dep:tauri", "dep:rfd"]
 
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"], optional = true }
@@ -30,6 +30,7 @@ regex = "1"
 walkdir = "2"
 thiserror = "2"
 dirs = "5"
+rfd = { version = "0.15", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

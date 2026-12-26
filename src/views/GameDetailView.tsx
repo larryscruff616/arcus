@@ -10,14 +10,12 @@ import {
   Star,
 } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
+import { toAssetUrl } from '../lib/artwork';
 import type { CompletionStatus } from '../types/arcus';
 import {
   CONTROLLER_LABELS,
   extractYear,
   formatBytes,
-  formatPlaytime,
-  formatRelativeDate,
-  formatSessionDate,
   LAUNCHER_LABELS,
   STATUS_LABELS,
 } from '../lib/format';
@@ -29,7 +27,6 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     games,
     series,
     categories,
-    playSessions,
     getGameCategoryIds,
     getSeriesMembers,
     isGameInstalled,
@@ -65,11 +62,6 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     window.addEventListener('mousedown', onOutside);
     return () => window.removeEventListener('mousedown', onOutside);
   }, []);
-
-  const gameSessions = useMemo(
-    () => playSessions.filter((ps) => ps.game_id === gameId).slice(0, 6),
-    [playSessions, gameId]
-  );
 
   const parentSeries = game?.series_id ? series.find((s) => s.id === game.series_id) : null;
   const moreInSeries = useMemo(() => {
@@ -108,7 +100,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
         <div className="pointer-events-none absolute inset-x-0 top-0 h-[440px] overflow-hidden">
           {game.hero_path && (
             <img
-              src={game.hero_path}
+              src={toAssetUrl(game.hero_path)}
               alt=""
               className="h-full w-full object-cover opacity-55"
             />
@@ -137,7 +129,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
             <div className="w-52 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-[#161B26] shadow-2xl">
               {game.poster_path ? (
                 <img
-                  src={game.poster_path}
+                  src={toAssetUrl(game.poster_path)}
                   alt={game.title}
                   className="aspect-[2/3] w-full object-cover"
                 />
@@ -148,11 +140,11 @@ export function GameDetailView({ gameId }: { gameId: string }) {
               )}
             </div>
 
-            {/* Metadata & Actions (Strictly NO genres, ratings, or HLTB) */}
+            {/* Metadata & Actions */}
             <div className="min-w-0 flex-1 pb-1">
               {game.logo_path ? (
                 <img
-                  src={game.logo_path}
+                  src={toAssetUrl(game.logo_path)}
                   alt={game.title}
                   className="mb-2 max-h-20 w-auto object-contain"
                 />
@@ -171,9 +163,9 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                 <button
                   type="button"
                   onClick={() =>
-                    isActiveInstalled
+                    void (isActiveInstalled
                       ? launchGame(game.id, activeSource?.id)
-                      : installGame(game.id, activeSource?.id)
+                      : installGame(game.id, activeSource?.id))
                   }
                   className="flex items-center gap-2 rounded-lg bg-[#06C8C8] px-6 py-2.5 text-sm font-bold text-[#081214] shadow-[0_0_22px_rgba(6,200,200,0.4)] transition-colors hover:bg-[#1ADADA]"
                 >
@@ -241,7 +233,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
 
                 <button
                   type="button"
-                  onClick={() => toggleFavorite(game.id)}
+                  onClick={() => void toggleFavorite(game.id)}
                   title={game.is_favorite ? 'Remove from Favorites' : 'Add to Favorites'}
                   className={`flex h-9.5 w-9.5 items-center justify-center rounded-lg border backdrop-blur transition-colors ${
                     game.is_favorite
@@ -262,7 +254,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                 </button>
               </div>
 
-              {/* Status & Playtime Pills */}
+              {/* Controller & Status Pills (NO playtime) */}
               <div className="mb-4 flex flex-wrap items-center gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-3 py-1 font-medium text-[#2DD4BF]">
                   <Gamepad2 className="h-3.5 w-3.5" />
@@ -273,7 +265,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                   <span className="text-slate-400">Status:</span>
                   <select
                     value={game.completion_status}
-                    onChange={(e) => setGameStatus(game.id, e.target.value as CompletionStatus)}
+                    onChange={(e) => void setGameStatus(game.id, e.target.value as CompletionStatus)}
                     className="bg-transparent font-medium text-[#2DD4BF] outline-none"
                   >
                     {(['unplayed', 'playing', 'completed', 'dropped'] as CompletionStatus[]).map((st) => (
@@ -283,14 +275,6 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                     ))}
                   </select>
                 </label>
-
-                <span className="rounded-full border border-white/10 bg-[#161B26]/90 px-3 py-1 text-slate-300">
-                  Playtime: <strong className="text-white">{formatPlaytime(game.total_playtime_sec)}</strong>
-                </span>
-
-                <span className="rounded-full border border-white/10 bg-[#161B26]/90 px-3 py-1 text-slate-300">
-                  Last Played: <strong className="text-white">{formatRelativeDate(game.last_played_at)}</strong>
-                </span>
               </div>
 
               {/* Short Synopsis */}
@@ -304,16 +288,23 @@ export function GameDetailView({ gameId }: { gameId: string }) {
         </div>
       </div>
 
-      {/* Linked Sources & Sessions */}
+      {/* Linked Sources & Categories */}
       <div className="border-t border-white/[0.06] px-8 py-6">
         <div className="mb-4 flex flex-wrap items-center gap-3">
           <h2 className="text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase">
-            Linked Sources & Sessions
+            Linked Sources & Categories
           </h2>
           {gameCategoryNames.length > 0 && (
-            <span className="rounded-full border border-white/10 bg-[#161B26] px-2.5 py-0.5 text-[10px] font-medium tracking-wider text-slate-300 uppercase">
-              Categories: {gameCategoryNames.join(' • ')}
-            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {gameCategoryNames.map((name) => (
+                <span
+                  key={name}
+                  className="rounded-full border border-white/10 bg-[#161B26] px-2.5 py-0.5 text-[10px] font-medium tracking-wider text-slate-300 uppercase"
+                >
+                  {name}
+                </span>
+              ))}
+            </div>
           )}
         </div>
 
@@ -354,27 +345,10 @@ export function GameDetailView({ gameId }: { gameId: string }) {
               )}
             </div>
           ))}
-
-          {/* Recent Play Sessions */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#161B26] p-4">
-            <h3 className="mb-2 text-xs font-semibold text-slate-200">Recent Sessions</h3>
-            {gameSessions.length === 0 ? (
-              <p className="text-xs text-slate-500">No recorded sessions yet.</p>
-            ) : (
-              <div className="space-y-1.5">
-                {gameSessions.map((ps) => (
-                  <div key={ps.id} className="flex items-center justify-between text-xs text-slate-400">
-                    <span>Session: {formatSessionDate(ps.started_at)}</span>
-                    <span className="font-medium text-slate-200">{formatPlaytime(ps.duration_sec)}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
         </div>
       </div>
 
-      {/* More in [Series] rail */}
+      {/* More in [Collection] rail */}
       {moreInSeries.length > 0 && parentSeries && (
         <div className="border-t border-white/[0.06] px-8 py-6">
           <div className="mb-4 flex items-center justify-between">
@@ -386,7 +360,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
               onClick={() => navigateSeriesHub(parentSeries.id)}
               className="text-xs font-medium text-[#2DD4BF] hover:text-[#5EEAD4]"
             >
-              View Series Hub →
+              View Collection Hub →
             </button>
           </div>
 
@@ -403,7 +377,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                     openContextMenu(e.clientX, e.clientY, item.id);
                   }}
                   onPlay={() =>
-                    isGameInstalled(item) ? launchGame(item.id) : installGame(item.id)
+                    void (isGameInstalled(item) ? launchGame(item.id) : installGame(item.id))
                   }
                   onEdit={() => setActiveModal({ type: 'edit_game', gameId: item.id })}
                 />

@@ -101,7 +101,7 @@ export function Sidebar() {
             <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8] shadow-[0_0_8px_#06C8C8]" />
           )}
           <Layers className="h-4 w-4 shrink-0" />
-          <span>Series</span>
+          <span>Collections</span>
         </button>
 
         <button
@@ -119,7 +119,7 @@ export function Sidebar() {
         </button>
       </nav>
 
-      {/* CATEGORIES (explicitly NOT "Collections") */}
+      {/* CATEGORIES (user playlists) */}
       <div className="mt-6">
         <div className="mb-1.5 flex items-center justify-between px-3">
           <span className="text-[10px] font-semibold tracking-[0.12em] text-slate-500 uppercase">
@@ -137,44 +137,48 @@ export function Sidebar() {
         </div>
 
         <div className="space-y-0.5">
-          {categories.map((cat) => {
-            const active = activeView === 'library' && filters.category_id === cat.id;
-            const count = getCategoryGameCount(cat.id);
-            return (
-              <div key={cat.id} className="group flex items-center">
-                <button
-                  type="button"
-                  onClick={() => selectCategory(cat.id)}
-                  className={navItemClass(active)}
-                >
-                  {active && (
-                    <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
-                  )}
-                  <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                  <span className="flex-1 truncate text-left">{cat.name}</span>
-                  <span className="text-[10px] text-slate-500 group-hover:hidden">{count}</span>
-                  <span
-                    role="button"
-                    tabIndex={0}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setActiveModal({ type: 'edit_category', categoryId: cat.id });
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
+          {categories.length === 0 ? (
+            <p className="px-3 py-1 text-[11px] text-slate-600">No categories yet</p>
+          ) : (
+            categories.map((cat) => {
+              const active = activeView === 'library' && filters.category_id === cat.id;
+              const count = getCategoryGameCount(cat.id);
+              return (
+                <div key={cat.id} className="group flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => selectCategory(cat.id)}
+                    className={navItemClass(active)}
+                  >
+                    {active && (
+                      <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
+                    )}
+                    <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                    <span className="flex-1 truncate text-left">{cat.name}</span>
+                    <span className="text-[10px] text-slate-500 group-hover:hidden">{count}</span>
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
                         e.stopPropagation();
                         setActiveModal({ type: 'edit_category', categoryId: cat.id });
-                      }
-                    }}
-                    className="hidden rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white group-hover:inline-flex"
-                    title={`Edit ${cat.name}`}
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </span>
-                </button>
-              </div>
-            );
-          })}
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.stopPropagation();
+                          setActiveModal({ type: 'edit_category', categoryId: cat.id });
+                        }
+                      }}
+                      className="hidden rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white group-hover:inline-flex"
+                      title={`Edit ${cat.name}`}
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </span>
+                  </button>
+                </div>
+              );
+            })
+          )}
         </div>
       </div>
 

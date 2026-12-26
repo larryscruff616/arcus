@@ -6,10 +6,311 @@ pub mod smart_match;
 pub mod artwork;
 pub mod credentials;
 pub mod metadata;
-pub mod process_tracker;
 pub mod launchers;
 #[cfg(feature = "gui")]
 pub mod commands;
+
+/// Lightweight parser for Playnite's `Platforms.yaml` and `Emulators/*/emulator.yaml`
+/// used by `commands::refresh_emulator_definitions` so refreshing never wipes rich metadata.
+pub mod playnite_yaml {
+    use std::collections::{HashMap, HashSet};
+
+    fn unquote_yaml(s: &str) -> String {
+        let trimmed = s.trim();
+        if trimmed.len() >= 2
+            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        {
+            trimmed[1..trimmed.len() - 1]
+                .replace("\\\"", "\"")
+                .replace("''", "'")
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn normalize_playnite_args(raw: &str) -> String {
+        raw.replace("{ImagePath}", "{rom_path}")
+            .replace("{ImageDir}", "{rom_dir}")
+            .replace("{ImageNameNoExt}", "{rom_name}")
+    }
+
+    pub fn normalize_ext(raw: &str) -> Option<String> {
+        let clean = unquote_yaml(raw).trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return None;
+        }
+        if clean.starts_with('.') {
+            Some(clean)
+        } else {
+            Some(format!(".{}", clean))
+        }
+    }
+
+    /// Parses Playnite's `Platforms.yaml` into a map of `id -> display Name`.
+    pub fn parse_platforms_yaml(yaml_text: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let mut current_id: Option<String> = None;
+        let mut current_name: Option<String> = None;
+
+        for line in yaml_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with("- ") {
+                if let (Some(id), Some(name)) = (current_id.take(), current_name.take()) {
+                    map.insert(id, name);
+                }
+                let rest = trimmed[2..].trim();
+                if let Some(v) = rest.strip_prefix("Id:") {
+                    current_id = Some(unquote_yaml(v));
+                } else if let Some(v) = rest.strip_prefix("Name:") {
+                    current_name = Some(unquote_yaml(v));
+                }
+            } else if let Some(v) = trimmed.strip_prefix("Id:") {
+                current_id = Some(unquote_yaml(v));
+            } else if let Some(v) = trimmed.strip_prefix("Name:") {
+                current_name = Some(unquote_yaml(v));
+            }
+        }
+        if let (Some(id), Some(name)) = (current_id, current_name) {
+            map.insert(id, name);
+        }
+        map
+    }
+
+    /// Extracts known `id -> update_repo` mappings from bundled `resources/emulators.json`.
+    pub fn extract_update_repos(emulators_json: &str) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(emulators_json) else {
+            return out;
+        };
+        let list = val
+            .get("emulators")
+            .and_then(|v| v.as_array())
+            .or_else(|| val.as_array());
+        if let Some(items) = list {
+            for item in items {
+                if let (Some(id), Some(repo)) = (
+                    item.get("id").and_then(|v| v.as_str()),
+                    item.get("update_repo").and_then(|v| v.as_str()),
+                ) {
+                    if !repo.trim().is_empty() {
+                        out.insert(id.to_string(), repo.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Parses a Playnite `Emulators/<id>/emulator.yaml` preserving profiles, executable patterns,
+    /// normalized launch args, mapped platform names, normalized file extensions, and `update_repo`.
+    pub fn parse_emulator_yaml(
+        id: &str,
+        yaml_text: &str,
+        platform_names: &HashMap<String, String>,
+        known_update_repos: &HashMap<String, String>,
+    ) -> Option<serde_json::Value> {
+        let mut name = String::new();
+        let mut website: Option<String> = None;
+        let mut in_profiles = false;
+        let mut active_list: Option<&'static str> = None; // "platforms" | "extensions"
+
+        let mut exe_patterns: Vec<String> = Vec::new();
+        let mut exe_seen: HashSet<String> = HashSet::new();
+        let mut platforms: Vec<String> = Vec::new();
+        let mut plat_seen: HashSet<String> = HashSet::new();
+        let mut extensions: Vec<String> = Vec::new();
+        let mut ext_seen: HashSet<String> = HashSet::new();
+        let mut default_args: Option<String> = None;
+
+        for line in yaml_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+
+            if indent == 0 {
+                active_list = None;
+                if trimmed == "Profiles:" {
+                    in_profiles = true;
+                    continue;
+                } else if trimmed.starts_with("Name:") && name.is_empty() {
+                    in_profiles = false;
+                    name = unquote_yaml(&trimmed["Name:".len()..]);
+                    continue;
+                } else if trimmed.starts_with("Website:") && website.is_none() {
+                    in_profiles = false;
+                    let w = unquote_yaml(&trimmed["Website:".len()..]);
+                    if !w.is_empty() {
+                        website = Some(w);
+                    }
+                    continue;
+                } else {
+                    in_profiles = false;
+                    continue;
+                }
+            }
+
+            if !in_profiles {
+                continue;
+            }
+
+            if let Some(list_kind) = active_list {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let val = unquote_yaml(item);
+                    if !val.is_empty() {
+                        match list_kind {
+                            "platforms" => {
+                                let mapped = platform_names
+                                    .get(&val)
+                                    .cloned()
+                                    .unwrap_or(val);
+                                if plat_seen.insert(mapped.clone()) {
+                                    platforms.push(mapped);
+                                }
+                            }
+                            "extensions" => {
+                                if let Some(ext) = normalize_ext(&val) {
+                                    if ext_seen.insert(ext.clone()) {
+                                        extensions.push(ext);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                } else {
+                    active_list = None;
+                }
+            }
+
+            let key_val = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            if let Some(v) = key_val.strip_prefix("StartupExecutable:") {
+                let pat = unquote_yaml(v);
+                if !pat.is_empty() && exe_seen.insert(pat.clone()) {
+                    exe_patterns.push(pat);
+                }
+            } else if let Some(v) = key_val.strip_prefix("StartupArguments:") {
+                if default_args.is_none() {
+                    let args = normalize_playnite_args(&unquote_yaml(v));
+                    if !args.is_empty() {
+                        default_args = Some(args);
+                    }
+                }
+            } else if key_val.starts_with("Platforms:") {
+                let rest = key_val["Platforms:".len()..].trim();
+                if rest.is_empty() {
+                    active_list = Some("platforms");
+                } else if rest.starts_with('[') && rest.ends_with(']') {
+                    for part in rest[1..rest.len() - 1].split(',') {
+                        let pid = unquote_yaml(part);
+                        if !pid.is_empty() {
+                            let mapped = platform_names.get(&pid).cloned().unwrap_or(pid);
+                            if plat_seen.insert(mapped.clone()) {
+                                platforms.push(mapped);
+                            }
+                        }
+                    }
+                }
+            } else if key_val.starts_with("ImageExtensions:") {
+                let rest = key_val["ImageExtensions:".len()..].trim();
+                if rest.is_empty() {
+                    active_list = Some("extensions");
+                } else if rest.starts_with('[') && rest.ends_with(']') {
+                    for part in rest[1..rest.len() - 1].split(',') {
+                        if let Some(ext) = normalize_ext(part) {
+                            if ext_seen.insert(ext.clone()) {
+                                extensions.push(ext);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if name.is_empty() {
+            return None;
+        }
+
+        let update_repo = known_update_repos.get(id).cloned();
+
+        Some(serde_json::json!({
+            "id": id,
+            "name": name,
+            "website": website,
+            "exe_patterns": exe_patterns,
+            "product_name_hints": [name],
+            "default_args": default_args.unwrap_or_else(|| "\"{rom_path}\"".to_string()),
+            "platforms": platforms,
+            "file_extensions": extensions,
+            "update_repo": update_repo,
+        }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_playnite_platforms_and_emulator_profiles_and_preserves_update_repo() {
+            let platforms_yaml = r#"
+- Id: nintendo_gamecube
+  Name: Nintendo GameCube
+- Id: nintendo_wii
+  Name: Nintendo Wii
+"#;
+            let plat_map = parse_platforms_yaml(platforms_yaml);
+            assert_eq!(
+                plat_map.get("nintendo_gamecube").map(String::as_str),
+                Some("Nintendo GameCube")
+            );
+            assert_eq!(
+                plat_map.get("nintendo_wii").map(String::as_str),
+                Some("Nintendo Wii")
+            );
+
+            let emulator_yaml = r#"
+Id: dolphin
+Name: Dolphin
+Website: 'https://dolphin-emu.org/'
+Profiles:
+  - Name: Default
+    StartupArguments: '--exec="{ImagePath}" --batch --dir="{ImageDir}" --name="{ImageNameNoExt}"'
+    Platforms: [nintendo_gamecube, nintendo_wii]
+    ImageExtensions:
+      - iso
+      - .RVZ
+      - wbfs
+    StartupExecutable: '^Dolphin\.exe$'
+"#;
+            let mut repos = HashMap::new();
+            repos.insert("dolphin".to_string(), "dolphin-emu/dolphin".to_string());
+
+            let parsed = parse_emulator_yaml("dolphin", emulator_yaml, &plat_map, &repos)
+                .expect("should parse dolphin yaml");
+
+            assert_eq!(parsed["id"], "dolphin");
+            assert_eq!(parsed["name"], "Dolphin");
+            assert_eq!(parsed["website"], "https://dolphin-emu.org/");
+            assert_eq!(parsed["update_repo"], "dolphin-emu/dolphin");
+            assert_eq!(
+                parsed["default_args"],
+                "--exec=\"{rom_path}\" --batch --dir=\"{rom_dir}\" --name=\"{rom_name}\""
+            );
+            assert_eq!(parsed["exe_patterns"][0], r"^Dolphin\.exe$");
+            assert_eq!(parsed["platforms"][0], "Nintendo GameCube");
+            assert_eq!(parsed["platforms"][1], "Nintendo Wii");
+            assert_eq!(parsed["file_extensions"][0], ".iso");
+            assert_eq!(parsed["file_extensions"][1], ".rvz");
+            assert_eq!(parsed["file_extensions"][2], ".wbfs");
+        }
+    }
+}
 
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -20,17 +321,19 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::health_check,
+            commands::pick_file,
+            commands::pick_folder,
             commands::load_library,
             commands::search_games,
             commands::get_game,
             commands::create_manual_game,
             commands::update_game,
+            commands::bulk_update_games,
             commands::remove_game,
             commands::move_game_to_series,
             commands::reorder_games_in_series,
             commands::set_games_hidden,
             commands::set_games_completion_status,
-            commands::list_play_sessions,
             commands::set_default_game_source,
             commands::unlink_game_source,
             commands::update_game_source,
@@ -47,9 +350,14 @@ pub fn run() {
             commands::delete_category,
             commands::add_games_to_category,
             commands::remove_game_from_category,
+            commands::set_game_categories,
+            commands::open_store_login,
+            commands::save_store_connection,
             commands::list_emulators,
             commands::save_emulator,
             commands::delete_emulator,
+            commands::list_emulator_presets,
+            commands::refresh_emulator_definitions,
             commands::detect_emulators,
             commands::scan_emulator_roms,
             commands::check_emulator_update,
@@ -62,6 +370,7 @@ pub fn run() {
             commands::generate_series_collage,
             commands::generate_category_collage,
             commands::fetch_artwork_candidates,
+            commands::fetch_artwork_by_source,
             commands::load_banner_manifest,
             commands::check_banner_updates,
             commands::upload_custom_banner,

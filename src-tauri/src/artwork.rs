@@ -15,7 +15,6 @@ use chrono::Utc;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImage, RgbaImage};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -230,24 +229,54 @@ struct RawBannerVariant {
     file: String,
     label: String,
     region: String,
+    #[serde(default)]
+    source_path: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawPlatformBanner {
     id: String,
     name: String,
+    #[serde(default)]
+    category: String,
     default_banner: String,
+    #[serde(default)]
+    aliases: Vec<String>,
     variants: Vec<RawBannerVariant>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawBannerManifest {
     source_url: String,
+    #[serde(default)]
+    repo_url: String,
     repo_commit: String,
     default_region: String,
+    #[serde(default)]
+    format: String,
     platform_count: usize,
     banner_count: usize,
     platforms: Vec<RawPlatformBanner>,
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\`, `//?/`, `\\?\UNC\`)
+/// and normalizes separators to `/` so Tauri's `convertFileSrc` works cleanly in WebView2.
+pub fn normalize_asset_path(raw: &str) -> String {
+    let forward = raw.replace('\\', "/");
+    if let Some(rest) = forward.strip_prefix("//?/UNC/") {
+        format!("//{}", rest)
+    } else if let Some(rest) = forward.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        forward
+    }
+}
+
+fn resolve_banner_path(manifest_dir: &Path, rel: &str) -> String {
+    let joined = manifest_dir.join(rel);
+    normalize_asset_path(&joined.to_string_lossy())
 }
 
 pub fn load_banner_manifest(manifest_path: &Path) -> Result<BannerManifest, String> {
@@ -256,36 +285,52 @@ pub fn load_banner_manifest(manifest_path: &Path) -> Result<BannerManifest, Stri
     let raw: RawBannerManifest = serde_json::from_str(&raw_str)
         .map_err(|e| format!("Failed to parse banner manifest: {}", e))?;
 
-    let mut platforms = HashMap::new();
-    for p in raw.platforms {
-        let default_file = p.default_banner.clone();
-        let variants = p
-            .variants
-            .into_iter()
-            .enumerate()
-            .map(|(idx, v)| BannerVariant {
-                id: format!("{}-{}", p.id, idx),
-                region: v.region,
-                label: v.label,
-                is_default: v.file == default_file,
-                file_path: v.file,
-            })
-            .collect();
-        platforms.insert(
-            p.id.clone(),
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let platforms = raw
+        .platforms
+        .into_iter()
+        .map(|p| {
+            let resolved_default_path = resolve_banner_path(manifest_dir, &p.default_banner);
+            let variants = p
+                .variants
+                .into_iter()
+                .map(|v| {
+                    let resolved_file_path = resolve_banner_path(manifest_dir, &v.file);
+                    BannerVariant {
+                        file: v.file,
+                        label: v.label,
+                        region: v.region,
+                        source_path: v.source_path,
+                        artist: v.artist,
+                        resolved_file_path,
+                    }
+                })
+                .collect();
             PlatformBannerEntry {
-                platform_id: p.id,
-                display_name: p.name,
-                default_banner: default_file,
+                id: p.id,
+                name: p.name,
+                category: p.category,
+                default_banner: p.default_banner,
+                aliases: p.aliases,
                 variants,
-            },
-        );
-    }
+                resolved_default_path,
+            }
+        })
+        .collect();
 
     Ok(BannerManifest {
-        version: raw.repo_commit[..raw.repo_commit.len().min(7)].to_string(),
-        source: raw.source_url,
-        updated_at: Utc::now().to_rfc3339(),
+        source_url: raw.source_url,
+        repo_url: raw.repo_url,
+        repo_commit: raw.repo_commit,
+        default_region: raw.default_region,
+        format: if raw.format.is_empty() {
+            "webp".to_string()
+        } else {
+            raw.format
+        },
+        platform_count: raw.platform_count,
+        banner_count: raw.banner_count,
         platforms,
     })
 }
@@ -311,7 +356,7 @@ pub async fn check_banner_depot_updates(manifest_path: &Path) -> BannerUpdateSta
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
-        .user_agent("Arcus-Launcher/0.1")
+        .user_agent("Arcus-Launcher/0.2")
         .build()
     {
         Ok(c) => c,
@@ -384,6 +429,41 @@ mod tests {
         assert_eq!(summary.default_region, "EU");
 
         let manifest = load_banner_manifest(&path).expect("full manifest should load");
-        assert!(!manifest.platforms.is_empty());
+        assert_eq!(manifest.platforms.len(), manifest.platform_count);
+        assert_eq!(manifest.format, "webp");
+        let first = &manifest.platforms[0];
+        assert!(!first.resolved_default_path.is_empty());
+        assert!(
+            Path::new(&first.resolved_default_path).exists(),
+            "resolved default banner path should exist: {}",
+            first.resolved_default_path
+        );
+        assert!(!first.variants.is_empty());
+        assert!(!first.variants[0].resolved_file_path.is_empty());
+        assert!(
+            Path::new(&first.variants[0].resolved_file_path).exists(),
+            "resolved variant path should exist: {}",
+            first.variants[0].resolved_file_path
+        );
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            normalize_asset_path(r"\\?\C:\Program Files\Arcus\resources\banners\images\3do\3do-jib.webp"),
+            "C:/Program Files/Arcus/resources/banners/images/3do/3do-jib.webp"
+        );
+        assert_eq!(
+            normalize_asset_path("//?/C:/Users/Test/Arcus/banners/nes.webp"),
+            "C:/Users/Test/Arcus/banners/nes.webp"
+        );
+        assert_eq!(
+            normalize_asset_path(r"\\?\UNC\server\share\arcus\banner.webp"),
+            "//server/share/arcus/banner.webp"
+        );
+        assert_eq!(
+            normalize_asset_path("/home/antigravity/arcus/banner.webp"),
+            "/home/antigravity/arcus/banner.webp"
+        );
     }
 }

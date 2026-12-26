@@ -2,22 +2,10 @@ import type {
   CompletionStatus,
   ControllerSupport,
   LauncherType,
+  MetadataSourceConfig,
+  MetadataSourceId,
+  StoreLauncherType,
 } from '../types/arcus';
-
-export function formatPlaytime(seconds: number): string {
-  if (seconds <= 0) return '0m';
-  const totalMinutes = Math.floor(seconds / 60);
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (hours === 0) return `${minutes}m`;
-  if (minutes === 0) return `${hours}h`;
-  return `${hours}h ${minutes}m`;
-}
-
-export function formatPlaytimeHours(seconds: number): string {
-  const hours = Math.floor(seconds / 3600);
-  return `${hours}h`;
-}
 
 export function formatBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return 'Unknown size';
@@ -49,12 +37,6 @@ export function formatRelativeDate(iso: string | null | undefined): string {
   return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-export function formatSessionDate(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
-
 export const LAUNCHER_LABELS: Record<LauncherType, string> = {
   steam: 'Steam',
   epic: 'Epic Games',
@@ -66,7 +48,7 @@ export const LAUNCHER_LABELS: Record<LauncherType, string> = {
   custom: 'Manual',
 };
 
-export const STORE_LAUNCHERS: Exclude<LauncherType, 'emulator' | 'custom'>[] = [
+export const STORE_LAUNCHERS: StoreLauncherType[] = [
   'steam',
   'epic',
   'gog',
@@ -75,16 +57,27 @@ export const STORE_LAUNCHERS: Exclude<LauncherType, 'emulator' | 'custom'>[] = [
   'ubisoft',
 ];
 
-export const CONTROLLER_LABELS: Record<ControllerSupport, string> = {
-  full: 'Full Controller Support',
-  partial: 'Partial Controller',
-  km_only: 'K&M Only',
+export const STORE_LOGIN_URLS: Record<StoreLauncherType, string> = {
+  steam: 'https://store.steampowered.com/login/',
+  epic: 'https://www.epicgames.com/id/login',
+  gog: 'https://login.gog.com/',
+  ea: 'https://signin.ea.com/',
+  xbox: 'https://login.live.com/',
+  ubisoft: 'https://connect.ubisoft.com/',
 };
 
-export const CONTROLLER_SHORT_LABELS: Record<ControllerSupport, string> = {
-  full: 'Full',
-  partial: 'Partial',
-  km_only: 'K&M Only',
+export function normalizeControllerSupport(raw: string | null | undefined): ControllerSupport {
+  if (!raw) return 'km_only';
+  const norm = raw.trim().toLowerCase();
+  if (norm === 'controller' || norm === 'full' || norm === 'partial') {
+    return 'controller';
+  }
+  return 'km_only';
+}
+
+export const CONTROLLER_LABELS: Record<ControllerSupport, string> = {
+  controller: 'Controller Support',
+  km_only: 'Keyboard & Mouse',
 };
 
 export const STATUS_LABELS: Record<CompletionStatus, string> = {
@@ -94,65 +87,41 @@ export const STATUS_LABELS: Record<CompletionStatus, string> = {
   dropped: 'Dropped',
 };
 
-export const EMULATOR_PRESETS = [
-  {
-    id: 'pcsx2',
-    name: 'PCSX2',
-    defaultArgs: '-batch -fullscreen "{rom_path}"',
-    platforms: ['PS2'],
-    extensions: ['.iso', '.chd', '.cso', '.gz'],
+export const METADATA_SOURCE_META: Record<
+  MetadataSourceId,
+  { name: string; requiresKey: boolean; description: string }
+> = {
+  steam: {
+    name: 'Steam',
+    requiresKey: false,
+    description: 'Keyless — ready out of the box (metadata, controller support & official CDN art)',
   },
-  {
-    id: 'dolphin',
-    name: 'Dolphin',
-    defaultArgs: '-b -e "{rom_path}"',
-    platforms: ['GameCube', 'Wii'],
-    extensions: ['.rvz', '.iso', '.gcz', '.wbfs'],
+  igdb: {
+    name: 'IGDB',
+    requiresKey: true,
+    description: 'Requires Twitch Client ID & Client Secret (franchise series, metadata & artwork)',
   },
-  {
-    id: 'duckstation',
-    name: 'DuckStation',
-    defaultArgs: '-batch -fullscreen "{rom_path}"',
-    platforms: ['PS1'],
-    extensions: ['.chd', '.cue', '.pbp', '.m3u'],
+  launchbox: {
+    name: 'LaunchBox',
+    requiresKey: false,
+    description: 'Keyless — ready out of the box (retro & PC box art, fanart & clear logos)',
   },
-  {
-    id: 'rpcs3',
-    name: 'RPCS3',
-    defaultArgs: '--no-gui "{rom_path}"',
-    platforms: ['PS3'],
-    extensions: ['.bin', '.iso'],
+  gog: {
+    name: 'GOG',
+    requiresKey: false,
+    description: 'Keyless — ready out of the box (catalog metadata, covers & backgrounds)',
   },
-  {
-    id: 'cemu',
-    name: 'Cemu',
-    defaultArgs: '-f -g "{rom_path}"',
-    platforms: ['Wii U'],
-    extensions: ['.wua', '.wux', '.wud', '.rpx'],
+  steamgriddb: {
+    name: 'SteamGridDB',
+    requiresKey: true,
+    description: 'Requires SteamGridDB API Key (community 2:3 grids, heroes & transparent logos)',
   },
-  {
-    id: 'retroarch',
-    name: 'RetroArch',
-    defaultArgs: '-f -L cores/core.dll "{rom_path}"',
-    platforms: ['SNES', 'GBA', 'Mega Drive', 'N64'],
-    extensions: ['.sfc', '.smc', '.gba', '.md', '.z64', '.zip'],
-  },
-  {
-    id: 'ppsspp',
-    name: 'PPSSPP',
-    defaultArgs: '--fullscreen "{rom_path}"',
-    platforms: ['PSP'],
-    extensions: ['.iso', '.cso', '.chd'],
-  },
-];
+};
 
-export function platformKeyFromLabel(label: string): string {
-  const norm = label.trim().toLowerCase();
-  if (norm === 'pc' || norm === 'windows') return 'pc';
-  if (norm.includes('ps2') || norm.includes('playstation 2')) return 'ps2';
-  if (norm.includes('ps1') || norm.includes('playstation')) return 'ps1';
-  if (norm.includes('gamecube')) return 'gamecube';
-  if (norm.includes('wii')) return 'wii';
-  if (norm.includes('snes')) return 'snes';
-  return norm.replace(/\s+/g, '_');
-}
+export const DEFAULT_METADATA_SOURCES: MetadataSourceConfig[] = [
+  { id: 'steam', enabled: true },
+  { id: 'igdb', enabled: true },
+  { id: 'launchbox', enabled: true },
+  { id: 'gog', enabled: true },
+  { id: 'steamgriddb', enabled: true },
+];

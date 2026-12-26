@@ -1,20 +1,47 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Check, ChevronDown, Eye, EyeOff, RotateCcw } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Cpu,
+  Eye,
+  EyeOff,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+} from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
 import type {
   CompletionStatus,
-  ControllerSupport,
+  ControllerFilterMode,
   Game,
   LibrarySortField,
   Series,
 } from '../types/arcus';
-import { CONTROLLER_SHORT_LABELS, STATUS_LABELS } from '../lib/format';
+import { STATUS_LABELS } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
 
 type GridItem =
-  | { kind: 'series'; key: string; sortTitle: string; releaseTs: number; lastPlayedTs: number; addedTs: number; playtime: number; series: Series; matchingGames: Game[]; totalGames: number; posters: string[] }
-  | { kind: 'game'; key: string; sortTitle: string; releaseTs: number; lastPlayedTs: number; addedTs: number; playtime: number; game: Game; installed: boolean };
+  | {
+      kind: 'series';
+      key: string;
+      sortTitle: string;
+      releaseTs: number;
+      addedTs: number;
+      series: Series;
+      matchingGames: Game[];
+      totalGames: number;
+      posters: string[];
+    }
+  | {
+      kind: 'game';
+      key: string;
+      sortTitle: string;
+      releaseTs: number;
+      addedTs: number;
+      game: Game;
+      installed: boolean;
+    };
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
@@ -22,9 +49,13 @@ const SORT_OPTIONS: { value: LibrarySortField; label: string }[] = [
   { value: 'title', label: 'Title (A–Z)' },
   { value: 'release_date_desc', label: 'Release Date (Newest First)' },
   { value: 'release_date_asc', label: 'Release Date (Oldest First)' },
-  { value: 'recently_played', label: 'Recently Played' },
   { value: 'recently_added', label: 'Recently Added' },
-  { value: 'most_played', label: 'Most Played' },
+];
+
+const CONTROLLER_OPTIONS: { value: ControllerFilterMode; label: string }[] = [
+  { value: 'both', label: 'Both' },
+  { value: 'controller', label: 'Controller Support' },
+  { value: 'km_only', label: 'Keyboard & Mouse' },
 ];
 
 function ts(iso: string | null | undefined): number {
@@ -39,7 +70,11 @@ export function LibraryView() {
     series,
     filters,
     settings,
-    selectedGameIds,
+    selectedKeys,
+    isLoading,
+    libraryScrollTopRef,
+    pendingLibraryScrollRestore,
+    clearPendingLibraryScrollRestore,
     updateFilters,
     updateSettings,
     resetFilters,
@@ -48,7 +83,8 @@ export function LibraryView() {
     getSeriesMembers,
     navigateGameDetail,
     navigateSeriesHub,
-    toggleSelectGame,
+    navigateSettings,
+    toggleSelectKey,
     clearSelection,
     openContextMenu,
     launchGame,
@@ -83,6 +119,20 @@ export function LibraryView() {
     return () => ro.disconnect();
   }, []);
 
+  // Restore exact Library scrollTop when returning via mouse Back, breadcrumb, or sidebar
+  useEffect(() => {
+    if (pendingLibraryScrollRestore === null) return;
+    const targetScroll = pendingLibraryScrollRestore;
+    const raf = requestAnimationFrame(() => {
+      if (scrollParentRef.current) {
+        scrollParentRef.current.scrollTop = targetScroll;
+        libraryScrollTopRef.current = targetScroll;
+      }
+      clearPendingLibraryScrollRestore();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pendingLibraryScrollRestore, clearPendingLibraryScrollRestore, libraryScrollTopRef]);
+
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
     for (const g of games) {
@@ -100,10 +150,7 @@ export function LibraryView() {
     if (!filters.show_uninstalled && !installed) return false;
     if (filters.favorites_only && !game.is_favorite) return false;
     if (filters.category_id && !getGameCategoryIds(game.id).includes(filters.category_id)) return false;
-    if (
-      filters.controller_support.length > 0 &&
-      !filters.controller_support.includes(game.controller_support)
-    ) {
+    if (filters.controller_mode !== 'both' && game.controller_support !== filters.controller_mode) {
       return false;
     }
     if (
@@ -152,18 +199,14 @@ export function LibraryView() {
         const releaseDates = matching.map((g) => ts(g.release_date)).filter(Boolean);
         const newestRelease = releaseDates.length ? Math.max(...releaseDates) : 0;
         const oldestRelease = releaseDates.length ? Math.min(...releaseDates) : 0;
-        const lastPlayed = Math.max(0, ...matching.map((g) => ts(g.last_played_at)));
         const added = Math.max(0, ...matching.map((g) => ts(g.added_at)));
-        const playtime = matching.reduce((acc, g) => acc + g.total_playtime_sec, 0);
 
         items.push({
           kind: 'series',
           key: `series:${s.id}`,
           sortTitle: s.sort_title || s.name,
           releaseTs: filters.sort_by === 'release_date_asc' ? oldestRelease : newestRelease,
-          lastPlayedTs: lastPlayed,
           addedTs: added,
-          playtime,
           series: s,
           matchingGames: matching,
           totalGames: allMembers.length,
@@ -179,9 +222,7 @@ export function LibraryView() {
           key: `game:${g.id}`,
           sortTitle: g.sort_title || g.title,
           releaseTs: ts(g.release_date),
-          lastPlayedTs: ts(g.last_played_at),
           addedTs: ts(g.added_at),
-          playtime: g.total_playtime_sec,
           game: g,
           installed: isGameInstalled(g),
         });
@@ -194,9 +235,7 @@ export function LibraryView() {
           key: `game:${g.id}`,
           sortTitle: g.sort_title || g.title,
           releaseTs: ts(g.release_date),
-          lastPlayedTs: ts(g.last_played_at),
           addedTs: ts(g.added_at),
-          playtime: g.total_playtime_sec,
           game: g,
           installed: isGameInstalled(g),
         });
@@ -209,12 +248,8 @@ export function LibraryView() {
           return b.releaseTs - a.releaseTs || a.sortTitle.localeCompare(b.sortTitle);
         case 'release_date_asc':
           return a.releaseTs - b.releaseTs || a.sortTitle.localeCompare(b.sortTitle);
-        case 'recently_played':
-          return b.lastPlayedTs - a.lastPlayedTs || a.sortTitle.localeCompare(b.sortTitle);
         case 'recently_added':
           return b.addedTs - a.addedTs || a.sortTitle.localeCompare(b.sortTitle);
-        case 'most_played':
-          return b.playtime - a.playtime || a.sortTitle.localeCompare(b.sortTitle);
         case 'title':
         default:
           return a.sortTitle.localeCompare(b.sortTitle);
@@ -224,13 +259,10 @@ export function LibraryView() {
     return items;
   }, [games, series, filters, settings.library_view_mode]);
 
-  const visibleGameIds = useMemo(
-    () => gridItems.filter((i): i is Extract<GridItem, { kind: 'game' }> => i.kind === 'game').map((i) => i.game.id),
-    [gridItems]
-  );
+  const visibleKeys = useMemo(() => gridItems.map((i) => i.key), [gridItems]);
 
   const gap = 18;
-  const horizontalPad = 48; // leave room for A-Z strip
+  const horizontalPad = 48;
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cardWidth = settings.poster_zoom;
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
@@ -262,13 +294,6 @@ export function LibraryView() {
     }
   };
 
-  const toggleController = (val: ControllerSupport) => {
-    const next = filters.controller_support.includes(val)
-      ? filters.controller_support.filter((c) => c !== val)
-      : [...filters.controller_support, val];
-    updateFilters({ controller_support: next });
-  };
-
   const togglePlatform = (val: string) => {
     const next = filters.platforms.includes(val)
       ? filters.platforms.filter((p) => p !== val)
@@ -284,18 +309,25 @@ export function LibraryView() {
   };
 
   const hasActiveDropdownFilter =
-    filters.controller_support.length > 0 ||
+    filters.controller_mode !== 'both' ||
     filters.platforms.length > 0 ||
     filters.completion_statuses.length > 0 ||
     !filters.show_installed ||
     !filters.show_uninstalled ||
     filters.show_hidden;
 
-  const currentSortLabel = SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
+  const currentSortLabel =
+    SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
+  const currentControllerLabel =
+    filters.controller_mode === 'controller'
+      ? 'Controller Support'
+      : filters.controller_mode === 'km_only'
+      ? 'Keyboard & Mouse'
+      : 'Controller';
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col bg-[#0E1015]">
-      {/* Filter Toolbar — NO Series Merged vs Flat toggle here (lives in Settings → General) */}
+      {/* Filter Toolbar */}
       <div
         ref={toolbarRef}
         className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.05] px-6 py-3"
@@ -330,33 +362,39 @@ export function LibraryView() {
 
           <div className="mx-1 h-5 w-px bg-white/10" />
 
-          {/* Controller filter */}
+          {/* Simplified Controller filter: Both / Controller Support / Keyboard & Mouse */}
           <div className="relative">
             <button
               type="button"
               onClick={() => setOpenFilter((o) => (o === 'controller' ? 'none' : 'controller'))}
               className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                filters.controller_support.length > 0
+                filters.controller_mode !== 'both'
                   ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
             >
-              Controller
-              {filters.controller_support.length > 0 && ` (${filters.controller_support.length})`}
+              {currentControllerLabel}
               <ChevronDown className="h-3.5 w-3.5 opacity-75" />
             </button>
             {openFilter === 'controller' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
-                {(['full', 'partial', 'km_only'] as ControllerSupport[]).map((c) => {
-                  const active = filters.controller_support.includes(c);
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-48 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {CONTROLLER_OPTIONS.map((opt) => {
+                  const active = filters.controller_mode === opt.value;
                   return (
                     <button
-                      key={c}
+                      key={opt.value}
                       type="button"
-                      onClick={() => toggleController(c)}
-                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                      onClick={() => {
+                        updateFilters({ controller_mode: opt.value });
+                        setOpenFilter('none');
+                      }}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs ${
+                        active
+                          ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                          : 'text-slate-200 hover:bg-white/6'
+                      }`}
                     >
-                      <span>{CONTROLLER_SHORT_LABELS[c]}</span>
+                      <span>{opt.label}</span>
                       {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
                     </button>
                   );
@@ -381,21 +419,25 @@ export function LibraryView() {
               <ChevronDown className="h-3.5 w-3.5 opacity-75" />
             </button>
             {openFilter === 'platform' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
-                {availablePlatforms.map((p) => {
-                  const active = filters.platforms.includes(p);
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => togglePlatform(p)}
-                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
-                    >
-                      <span>{p}</span>
-                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
-                    </button>
-                  );
-                })}
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 max-h-60 w-44 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {availablePlatforms.length === 0 ? (
+                  <div className="px-2.5 py-1.5 text-[11px] text-slate-500">No platforms yet</div>
+                ) : (
+                  availablePlatforms.map((p) => {
+                    const active = filters.platforms.includes(p);
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => togglePlatform(p)}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                      >
+                        <span>{p}</span>
+                        {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                      </button>
+                    );
+                  })
+                )}
               </div>
             )}
           </div>
@@ -505,7 +547,7 @@ export function LibraryView() {
               max={240}
               step={6}
               value={settings.poster_zoom}
-              onChange={(e) => updateSettings({ poster_zoom: Number(e.target.value) })}
+              onChange={(e) => void updateSettings({ poster_zoom: Number(e.target.value) })}
               className="arcus-slider w-24"
               aria-label="Poster zoom"
             />
@@ -517,12 +559,54 @@ export function LibraryView() {
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
           ref={scrollParentRef}
+          onScroll={(e) => {
+            libraryScrollTopRef.current = e.currentTarget.scrollTop;
+          }}
           onClick={() => {
-            if (selectedGameIds.length > 0) clearSelection();
+            if (selectedKeys.length > 0) clearSelection();
           }}
           className="flex-1 overflow-y-auto px-6 py-4 pr-11"
         >
-          {gridItems.length === 0 ? (
+          {isLoading ? (
+            <div className="flex h-full items-center justify-center text-xs text-slate-500">
+              Loading library...
+            </div>
+          ) : games.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center p-10 text-center">
+              <div className="arcus-card max-w-lg p-8">
+                <h2 className="text-lg font-bold text-slate-100">Your Library is Empty</h2>
+                <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  Connect your PC storefronts, add a standalone game, or configure emulators to start building your local Arcus library.
+                </p>
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => navigateSettings('sync')}
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] shadow-[0_0_16px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Connect Stores
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal({ type: 'add_manual_game' })}
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-4 py-2 text-xs font-medium text-slate-100 hover:border-[#06C8C8]/50"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
+                    Add Manual Game
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateSettings('emulators')}
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-4 py-2 text-xs font-medium text-slate-100 hover:border-[#06C8C8]/50"
+                  >
+                    <Cpu className="h-3.5 w-3.5 text-[#06C8C8]" />
+                    Configure Emulators
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : gridItems.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center p-12 text-center">
               <div className="arcus-card max-w-md p-8">
                 <h2 className="text-base font-semibold text-slate-100">No Matching Games</h2>
@@ -556,6 +640,7 @@ export function LibraryView() {
                     }}
                   >
                     {rowItems.map((item) => {
+                      const selected = selectedKeys.includes(item.key);
                       if (item.kind === 'series') {
                         const badge =
                           item.matchingGames.length === item.totalGames
@@ -567,12 +652,24 @@ export function LibraryView() {
                             seriesItem={item.series}
                             posters={item.posters}
                             badgeText={badge}
-                            onClick={() => navigateSeriesHub(item.series.id)}
+                            selected={selected}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                                toggleSelectKey(item.key, {
+                                  ctrl: e.ctrlKey || e.metaKey,
+                                  shift: e.shiftKey,
+                                  visibleKeys,
+                                });
+                              } else {
+                                clearSelection();
+                                navigateSeriesHub(item.series.id);
+                              }
+                            }}
                           />
                         );
                       }
 
-                      const selected = selectedGameIds.includes(item.game.id);
                       return (
                         <GamePosterCard
                           key={item.key}
@@ -582,10 +679,10 @@ export function LibraryView() {
                           onClick={(e) => {
                             e.stopPropagation();
                             if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                              toggleSelectGame(item.game.id, {
+                              toggleSelectKey(item.key, {
                                 ctrl: e.ctrlKey || e.metaKey,
                                 shift: e.shiftKey,
-                                visibleIds: visibleGameIds,
+                                visibleKeys,
                               });
                             } else {
                               clearSelection();
@@ -599,8 +696,8 @@ export function LibraryView() {
                           }}
                           onPlay={() =>
                             item.installed
-                              ? launchGame(item.game.id)
-                              : installGame(item.game.id)
+                              ? void launchGame(item.game.id)
+                              : void installGame(item.game.id)
                           }
                           onEdit={() => setActiveModal({ type: 'edit_game', gameId: item.game.id })}
                         />
@@ -614,23 +711,25 @@ export function LibraryView() {
         </div>
 
         {/* Right-edge A–Z quick-jump strip */}
-        <div className="flex w-7 shrink-0 flex-col items-center justify-center py-2 text-[10px] font-semibold select-none">
-          {ALPHABET.map((letter) => {
-            const active = activeLetter === letter;
-            return (
-              <button
-                key={letter}
-                type="button"
-                onClick={() => handleJumpLetter(letter)}
-                className={`w-full py-[1.5px] text-center transition-colors ${
-                  active ? 'text-[#06C8C8]' : 'text-slate-500 hover:text-slate-200'
-                }`}
-              >
-                {letter}
-              </button>
-            );
-          })}
-        </div>
+        {games.length > 0 && (
+          <div className="flex w-7 shrink-0 flex-col items-center justify-center py-2 text-[10px] font-semibold select-none">
+            {ALPHABET.map((letter) => {
+              const active = activeLetter === letter;
+              return (
+                <button
+                  key={letter}
+                  type="button"
+                  onClick={() => handleJumpLetter(letter)}
+                  className={`w-full py-[1.5px] text-center transition-colors ${
+                    active ? 'text-[#06C8C8]' : 'text-slate-500 hover:text-slate-200'
+                  }`}
+                >
+                  {letter}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

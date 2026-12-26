@@ -1,6 +1,6 @@
 /**
- * Shared TypeScript contracts for Arcus.
- * Mirrors the local SQLite schema and Tauri v2 IPC payloads defined in docs/DESIGN.md.
+ * Shared TypeScript contracts for Arcus v0.2.0.
+ * Mirrors the local SQLite schema and Tauri v2 IPC payloads 1:1.
  */
 
 export type LauncherType =
@@ -13,6 +13,8 @@ export type LauncherType =
   | 'emulator'
   | 'custom';
 
+export type StoreLauncherType = Exclude<LauncherType, 'emulator' | 'custom'>;
+
 export type BlacklistSourceType =
   | 'steam'
   | 'epic'
@@ -22,7 +24,11 @@ export type BlacklistSourceType =
   | 'ubisoft'
   | 'rom';
 
-export type ControllerSupport = 'full' | 'partial' | 'km_only';
+/** Simplified controller support: controller-enabled vs Keyboard & Mouse only. */
+export type ControllerSupport = 'controller' | 'km_only';
+
+/** Filter option for the Library toolbar Controller dropdown (single-select). */
+export type ControllerFilterMode = 'both' | 'controller' | 'km_only';
 
 export type CompletionStatus = 'unplayed' | 'playing' | 'completed' | 'dropped';
 
@@ -36,11 +42,21 @@ export type OnGameLaunchBehavior = 'minimize_to_tray' | 'minimize' | 'stay_open'
 
 export type LibrarySortField =
   | 'title'
-  | 'recently_played'
-  | 'recently_added'
   | 'release_date_desc'
   | 'release_date_asc'
-  | 'most_played';
+  | 'recently_added';
+
+export type MetadataSourceId =
+  | 'steam'
+  | 'igdb'
+  | 'launchbox'
+  | 'gog'
+  | 'steamgriddb';
+
+export interface MetadataSourceConfig {
+  id: MetadataSourceId;
+  enabled: boolean;
+}
 
 export interface Series {
   id: string;
@@ -73,14 +89,11 @@ export interface Game {
   completion_status: CompletionStatus;
   is_favorite: boolean;
   is_hidden: boolean;
-  total_playtime_sec: number;
-  last_played_at: string | null;
   poster_path: string | null;
   hero_path: string | null;
   logo_path: string | null;
   metadata_json: string | null;
   added_at: string;
-  /** Hydrated sources when queried via library commands (optional on raw rows). */
   sources?: GameSource[];
 }
 
@@ -126,13 +139,44 @@ export interface EmulatorPlatform {
   exclude_patterns_json: string;
 }
 
-export interface PlaySession {
+export interface EmulatorPreset {
   id: string;
-  game_id: string;
-  source_id: string;
-  started_at: string;
-  ended_at: string | null;
-  duration_sec: number;
+  name: string;
+  website?: string | null;
+  exe_patterns?: string[];
+  product_name_hints?: string[];
+  default_args: string;
+  platforms: string[];
+  file_extensions: string[];
+  update_repo?: string | null;
+}
+
+export interface EmulatorPresetDatabase {
+  source?: string;
+  repo_commit?: string;
+  emulator_count: number;
+  emulators: EmulatorPreset[];
+}
+
+export interface DetectedEmulator {
+  preset_id: string;
+  name: string;
+  executable_path: string;
+  working_dir: string;
+  launch_args_template: string;
+  platforms: string[];
+  file_extensions: string[];
+  installed_version: string | null;
+  update_repo: string | null;
+}
+
+export interface EmulatorUpdateInfo {
+  update_repo: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean;
+  download_url: string | null;
+  release_notes: string | null;
 }
 
 export interface Category {
@@ -171,13 +215,21 @@ export interface AppSettings {
   on_game_launch: OnGameLaunchBehavior;
   show_platform_banners: boolean;
   selected_platform_banners: Record<string, string>;
+  custom_platform_banners?: Record<string, string>;
   poster_zoom: number;
-  stores: Record<Exclude<LauncherType, 'emulator' | 'custom'>, StoreConnectionSettings>;
+  metadata_sources: MetadataSourceConfig[];
+  stores: Record<StoreLauncherType, StoreConnectionSettings>;
   has_igdb_credentials: boolean;
   has_steamgriddb_key: boolean;
 }
 
-export type SyncPhase = 'idle' | 'scanning_installed' | 'syncing_owned' | 'fetching_metadata' | 'complete' | 'error';
+export type SyncPhase =
+  | 'idle'
+  | 'scanning_installed'
+  | 'syncing_owned'
+  | 'fetching_metadata'
+  | 'complete'
+  | 'error';
 
 export interface StoreSyncStatus {
   store: LauncherType;
@@ -196,33 +248,111 @@ export interface SyncStatus {
   stores: Record<string, StoreSyncStatus>;
 }
 
+/** Real Banner Depot manifest structure (265 platforms / 564 EU-default WebP banners). */
 export interface BannerVariant {
-  id: string;
-  region: string;
+  file: string;
+  resolved_file_path?: string;
   label: string;
-  file_path: string;
-  is_default: boolean;
+  region: string;
+  source_path?: string;
+  artist?: string;
 }
 
 export interface PlatformBannerEntry {
-  platform_id: string;
-  display_name: string;
+  id: string;
+  name: string;
+  category: string;
   default_banner: string;
+  resolved_default_path?: string;
+  aliases: string[];
   variants: BannerVariant[];
 }
 
 export interface BannerManifest {
-  version: string;
+  source_url: string;
+  repo_url: string;
+  repo_commit: string;
+  default_region: string;
+  format: string;
+  platform_count: number;
+  banner_count: number;
+  platforms: PlatformBannerEntry[];
+}
+
+export interface BannerUpdateStatus {
+  current_commit: string | null;
+  latest_commit: string | null;
+  update_available: boolean;
+  checked_at: string;
+  error: string | null;
+}
+
+export interface ArtworkPaths {
+  full_path: string;
+  thumb_path: string;
+}
+
+export interface BackupResult {
+  backup_path: string;
+  included_artwork: boolean;
+  size_bytes: number;
+}
+
+export interface FetchedMetadata {
+  title: string | null;
+  franchise_name: string | null;
+  external_franchise_id: string | null;
+  release_date: string | null;
+  release_year: number | null;
+  description: string | null;
+  developer: string | null;
+  publisher: string | null;
+  controller_support: string | null;
+  is_non_numbered_mainline: boolean;
+}
+
+export interface ArtworkCandidate {
+  url: string;
+  thumb_url: string | null;
+  width: number | null;
+  height: number | null;
   source: string;
-  updated_at: string;
-  platforms: Record<string, PlatformBannerEntry>;
+}
+
+export interface ArtworkCandidates {
+  posters: ArtworkCandidate[];
+  heroes: ArtworkCandidate[];
+  logos: ArtworkCandidate[];
+}
+
+export interface BulkUpdateGamesRequest {
+  game_ids: string[];
+  series_id?: string | null;
+  lock_series?: boolean;
+  category_ids_add?: string[];
+  category_ids_set?: string[];
+  developer?: string;
+  publisher?: string;
+  controller_support?: ControllerSupport;
+  completion_status?: CompletionStatus;
+}
+
+export interface LibraryPayload {
+  series: Series[];
+  games: Game[];
+  categories: Category[];
+  category_items: CategoryItem[];
+  emulators: Emulator[];
+  blacklist: BlacklistedItem[];
+  settings: AppSettings;
+  sync_status: SyncStatus;
 }
 
 export interface LibraryFilterState {
   search_query: string;
   show_installed: boolean;
   show_uninstalled: boolean;
-  controller_support: ControllerSupport[];
+  controller_mode: ControllerFilterMode;
   sources: LauncherType[];
   platforms: string[];
   completion_statuses: CompletionStatus[];
@@ -231,16 +361,4 @@ export interface LibraryFilterState {
   category_id: string | null;
   sort_by: LibrarySortField;
   view_mode: LibraryViewMode;
-}
-
-export interface SmartMatchResult {
-  game_id: string;
-  matched_series_id: string | null;
-  matched_series_name: string | null;
-  is_sub_group: boolean;
-  suggested_sub_group_name: string | null;
-  canonical_number: number | null;
-  confidence: number;
-  source: 'igdb' | 'wikidata' | 'title_prefix' | 'manual_override' | 'none';
-  release_year: number | null;
 }

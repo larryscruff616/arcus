@@ -1,5 +1,26 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+
+/// Normalizes controller support to the two canonical v0.2.0 values:
+/// `"controller"` (full/partial/any controller support) or `"km_only"` (Keyboard & Mouse default).
+pub fn normalize_controller_support(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("controller") | Some("full") | Some("partial") => "controller".to_string(),
+        _ => "km_only".to_string(),
+    }
+}
+
+/// Helper so `Option<Option<T>>` distinguishes:
+/// - omitted field -> `None`
+/// - explicit JSON `null` -> `Some(None)`
+/// - explicit value `v` -> `Some(Some(v))`
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 // ---------------------------------------------------------------------------
 // Core domain structs (mirror src/types/arcus.ts 1:1 with snake_case fields)
@@ -34,12 +55,10 @@ pub struct Game {
     pub release_date: Option<String>,
     pub developer: Option<String>,
     pub publisher: Option<String>,
-    pub controller_support: String, // "full" | "partial" | "km_only"
+    pub controller_support: String, // "controller" | "km_only"
     pub completion_status: String,  // "unplayed" | "playing" | "completed" | "dropped"
     pub is_favorite: bool,
     pub is_hidden: bool,
-    pub total_playtime_sec: i64,
-    pub last_played_at: Option<String>,
     pub poster_path: Option<String>,
     pub hero_path: Option<String>,
     pub logo_path: Option<String>,
@@ -98,16 +117,6 @@ pub struct EmulatorPlatform {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlaySession {
-    pub id: String,
-    pub game_id: String,
-    pub source_id: String,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub duration_sec: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Category {
     pub id: String,
     pub name: String,
@@ -145,7 +154,7 @@ pub struct StoreConnectionSettings {
 impl Default for StoreConnectionSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             connected: false,
             last_synced_at: None,
             last_game_count: 0,
@@ -154,16 +163,77 @@ impl Default for StoreConnectionSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetadataSourceConfig {
+    pub id: String, // "steam" | "igdb" | "launchbox" | "gog" | "steamgriddb"
+    pub enabled: bool,
+}
+
+pub fn default_metadata_sources() -> Vec<MetadataSourceConfig> {
+    vec![
+        MetadataSourceConfig {
+            id: "steam".to_string(),
+            enabled: true,
+        },
+        MetadataSourceConfig {
+            id: "igdb".to_string(),
+            enabled: true,
+        },
+        MetadataSourceConfig {
+            id: "launchbox".to_string(),
+            enabled: true,
+        },
+        MetadataSourceConfig {
+            id: "gog".to_string(),
+            enabled: true,
+        },
+        MetadataSourceConfig {
+            id: "steamgriddb".to_string(),
+            enabled: true,
+        },
+    ]
+}
+
+fn default_library_view_mode() -> String {
+    "series_merged".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_on_game_launch() -> String {
+    "minimize_to_tray".to_string()
+}
+
+fn default_poster_zoom() -> i32 {
+    165
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default = "default_library_view_mode")]
     pub library_view_mode: String, // "series_merged" | "flat"
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default)]
     pub start_with_windows: bool,
+    #[serde(default = "default_on_game_launch")]
     pub on_game_launch: String, // "minimize_to_tray" | "minimize" | "stay_open"
+    #[serde(default = "default_true")]
     pub show_platform_banners: bool,
+    #[serde(default)]
     pub selected_platform_banners: HashMap<String, String>,
+    #[serde(default)]
+    pub custom_platform_banners: HashMap<String, String>,
+    #[serde(default = "default_poster_zoom")]
     pub poster_zoom: i32,
+    #[serde(default)]
     pub stores: HashMap<String, StoreConnectionSettings>,
+    #[serde(default = "default_metadata_sources")]
+    pub metadata_sources: Vec<MetadataSourceConfig>,
+    #[serde(default)]
     pub has_igdb_credentials: bool,
+    #[serde(default)]
     pub has_steamgriddb_key: bool,
 }
 
@@ -174,14 +244,16 @@ impl Default for AppSettings {
             stores.insert(store.to_string(), StoreConnectionSettings::default());
         }
         Self {
-            library_view_mode: "series_merged".to_string(),
+            library_view_mode: default_library_view_mode(),
             close_to_tray: true,
             start_with_windows: false,
-            on_game_launch: "minimize_to_tray".to_string(),
+            on_game_launch: default_on_game_launch(),
             show_platform_banners: true,
             selected_platform_banners: HashMap::new(),
-            poster_zoom: 180,
+            custom_platform_banners: HashMap::new(),
+            poster_zoom: default_poster_zoom(),
             stores,
+            metadata_sources: default_metadata_sources(),
             has_igdb_credentials: false,
             has_steamgriddb_key: false,
         }
@@ -207,29 +279,47 @@ pub struct SyncStatus {
     pub stores: HashMap<String, StoreSyncStatus>,
 }
 
+// ---------------------------------------------------------------------------
+// Banner Depot Manifest (matches real resources/banners/manifest.json 1:1)
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BannerVariant {
-    pub id: String,
-    pub region: String,
+    pub file: String,
     pub label: String,
-    pub file_path: String,
-    pub is_default: bool,
+    pub region: String,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub resolved_file_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatformBannerEntry {
-    pub platform_id: String,
-    pub display_name: String,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
     pub default_banner: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub variants: Vec<BannerVariant>,
+    #[serde(default)]
+    pub resolved_default_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BannerManifest {
-    pub version: String,
-    pub source: String,
-    pub updated_at: String,
-    pub platforms: HashMap<String, PlatformBannerEntry>,
+    pub source_url: String,
+    pub repo_url: String,
+    pub repo_commit: String,
+    pub default_region: String,
+    pub format: String,
+    pub platform_count: usize,
+    pub banner_count: usize,
+    pub platforms: Vec<PlatformBannerEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,7 +336,7 @@ pub struct SmartMatchResult {
 }
 
 // ---------------------------------------------------------------------------
-// Shared interface structs used by `rust-launchers` and `commands.rs`
+// Shared interface structs used by `sources-v2` and `commands.rs`
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,7 +355,6 @@ pub struct DiscoveredGame {
     pub launch_args: Option<String>,
     pub is_installed: bool,
     pub install_size_bytes: Option<i64>,
-    pub playtime_sec: Option<i64>,
     pub release_date: Option<String>,
     pub controller_support: Option<String>,
 }
@@ -303,20 +392,29 @@ pub struct FetchedMetadata {
     pub description: Option<String>,
     pub developer: Option<String>,
     pub publisher: Option<String>,
-    pub controller_support: Option<String>, // "full" | "partial" | "km_only"
+    pub controller_support: Option<String>, // "controller" | "km_only"
     pub is_non_numbered_mainline: bool,
-    pub source: String, // "igdb" | "wikidata" | "steam_store" | "none"
+    pub source: String, // "steam" | "igdb" | "launchbox" | "gog" | "wikidata" | "steam_store" | "none"
     pub external_id: Option<String>,
     pub steam_poster_url: Option<String>,
     pub steam_hero_url: Option<String>,
     pub steam_logo_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtworkCandidate {
+    pub url: String,
+    pub thumb_url: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ArtworkCandidates {
-    pub posters: Vec<String>,
-    pub heroes: Vec<String>,
-    pub logos: Vec<String>,
+    pub posters: Vec<ArtworkCandidate>,
+    pub heroes: Vec<ArtworkCandidate>,
+    pub logos: Vec<ArtworkCandidate>,
 }
 
 // ---------------------------------------------------------------------------
@@ -335,12 +433,14 @@ pub struct BannerManifestSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryPayload {
-    pub games: Vec<Game>,
     pub series: Vec<Series>,
+    pub games: Vec<Game>,
     pub categories: Vec<Category>,
     pub category_items: Vec<CategoryItem>,
     pub emulators: Vec<Emulator>,
+    pub blacklist: Vec<BlacklistedItem>,
     pub settings: AppSettings,
+    pub sync_status: SyncStatus,
     pub banner_summary: Option<BannerManifestSummary>,
 }
 
@@ -352,6 +452,21 @@ pub struct CreateManualGameRequest {
     pub working_dir: Option<String>,
     pub platform_label: Option<String>,
     pub series_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BulkUpdateGamesRequest {
+    pub game_ids: Vec<String>,
+    /// Outer `None` = don't touch; `Some(None)` = set to Standalone; `Some(Some(id))` = move to Series/Sub-Series.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub series_id: Option<Option<String>>,
+    pub lock_series: Option<bool>,
+    pub category_ids_add: Option<Vec<String>>,
+    pub category_ids_set: Option<Vec<String>>,
+    pub developer: Option<String>,
+    pub publisher: Option<String>,
+    pub controller_support: Option<String>,
+    pub completion_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
