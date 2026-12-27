@@ -62,6 +62,8 @@ pub struct Game {
     pub poster_path: Option<String>,
     pub hero_path: Option<String>,
     pub logo_path: Option<String>,
+    #[serde(default)]
+    pub icon_path: Option<String>,
     pub metadata_json: Option<String>,
     pub added_at: String,
     #[serde(default)]
@@ -822,6 +824,8 @@ pub struct FetchedMetadata {
     pub steam_poster_url: Option<String>,
     pub steam_hero_url: Option<String>,
     pub steam_logo_url: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -838,6 +842,28 @@ pub struct ArtworkCandidates {
     pub posters: Vec<ArtworkCandidate>,
     pub heroes: Vec<ArtworkCandidate>,
     pub logos: Vec<ArtworkCandidate>,
+    #[serde(default)]
+    pub icons: Vec<ArtworkCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetadataSearchResult {
+    pub source: String, // "igdb" | "gog" | "steam" | "launchbox" | "steamgriddb"
+    pub external_id: String,
+    pub title: String,
+    pub release_date: Option<String>,
+    pub release_year: Option<i32>,
+    pub developer: Option<String>,
+    pub publisher: Option<String>,
+    pub description: Option<String>,
+    pub franchise_name: Option<String>,
+    pub external_franchise_id: Option<String>,
+    pub controller_support: Option<String>,
+    pub cover_url: Option<String>,
+    pub cover_thumb_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub logo_url: Option<String>,
+    pub icon_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

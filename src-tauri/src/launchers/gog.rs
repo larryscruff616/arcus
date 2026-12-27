@@ -6,6 +6,104 @@ use crate::models::DiscoveredGame;
 use serde::Deserialize;
 use std::collections::HashMap;
 
+/// Triggers installation of a GOG game via GOG Galaxy client (on Windows) or protocol URI.
+pub fn install_game(game_id: &str) -> Result<(), String> {
+    let gid = game_id.trim();
+    if gid.is_empty() {
+        return Err("Missing GOG game ID for install.".to_string());
+    }
+    let galaxy_uri = format!("goggalaxy://openGameView/{gid}");
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::Path;
+        use std::process::Command;
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let mut galaxy_exe = None;
+        for sub_path in [
+            r"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths",
+            r"SOFTWARE\GOG.com\GalaxyClient\paths",
+        ] {
+            if let Ok(key) = hklm.open_subkey(sub_path) {
+                if let Ok(client_dir) = key.get_value::<String, _>("client") {
+                    let candidate = Path::new(client_dir.trim()).join("GalaxyClient.exe");
+                    if candidate.is_file() {
+                        galaxy_exe = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(exe) = galaxy_exe {
+            if Command::new(&exe)
+                .args([format!("/gameId={gid}"), "/command=installGame".to_string()])
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    crate::launchers::open_uri(&galaxy_uri)
+        .or_else(|_| crate::launchers::open_uri("https://www.gog.com/account"))
+}
+
+/// Triggers uninstallation of a GOG game using its local Inno Setup uninstaller,
+/// Windows Uninstall registry entry, or GOG Galaxy protocol URI fallback.
+pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Result<(), String> {
+    if let Some(dir) = install_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let dir_path = std::path::Path::new(dir);
+        if dir_path.is_dir() {
+            for name in ["unins000.exe", "unins001.exe"] {
+                let unins = dir_path.join(name);
+                if unins.is_file() {
+                    std::process::Command::new(&unins)
+                        .spawn()
+                        .map_err(|e| format!("Failed to launch GOG uninstaller {}: {e}", unins.display()))?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(gid) = game_id.map(str::trim).filter(|s| !s.is_empty()) {
+        use std::process::Command;
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        for base in [
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            let key_path = format!(r"{base}\{gid}_is1");
+            if let Ok(sub) = hklm.open_subkey(&key_path) {
+                if let Ok(uninstall_str) = sub.get_value::<String, _>("UninstallString") {
+                    if let Some((exe, args)) = crate::launchers::parse_command_string(&uninstall_str) {
+                        Command::new(&exe)
+                            .args(&args)
+                            .spawn()
+                            .map_err(|e| format!("Failed to run GOG uninstaller '{exe}': {e}"))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(gid) = game_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::launchers::open_uri(&format!("goggalaxy://openGameView/{gid}"));
+    }
+
+    Err("Unable to uninstall GOG game: no uninstaller found and no GOG game ID configured.".to_string())
+}
+
 /// Scans installed GOG games and optionally fetches the owned library via OAuth.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
@@ -216,7 +314,7 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
                     install_dir: Some(dir_clean),
                     executable_path: exe_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                     launch_uri: Some(format!("goggalaxy://openGameView/{gid}")),
-                    install_uri: None,
+                    install_uri: Some(format!("goggalaxy://openGameView/{gid}")),
                     launch_args: launch_args.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                     is_installed: true,
                     install_size_bytes: None,
@@ -235,6 +333,9 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             continue;
         };
         for subkey_name in games_key.enum_keys().flatten() {
+            if subkey_name.to_ascii_uppercase().starts_with("GOGPACK") {
+                continue;
+            }
             let Ok(sub) = games_key.open_subkey(&subkey_name) else {
                 continue;
             };
@@ -372,7 +473,7 @@ pub fn parse_filtered_products_page(json_str: &str) -> Result<(Vec<DiscoveredGam
             install_dir: None,
             executable_path: None,
             launch_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
-            install_uri: None,
+            install_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
             launch_args: None,
             is_installed: false,
             install_size_bytes: None,
@@ -578,7 +679,7 @@ async fn fetch_owned_games(
                 install_dir: None,
                 executable_path: None,
                 launch_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
-                install_uri: None,
+                install_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
                 launch_args: None,
                 is_installed: false,
                 install_size_bytes: None,

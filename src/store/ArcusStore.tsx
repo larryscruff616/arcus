@@ -24,6 +24,7 @@ import type {
   Game,
   LauncherType,
   LibraryFilterState,
+  MetadataSourceId,
   Series,
   SidebarLayoutSettings,
   SmartCategoryRules,
@@ -70,7 +71,8 @@ export type ActiveModal =
   | { type: 'edit_category'; categoryId: string }
   | { type: 'add_manual_game' }
   | { type: 'create_sub_series'; parentSeriesId: string }
-  | { type: 'create_category'; initialRules?: SmartCategoryRules };
+  | { type: 'create_category'; initialRules?: SmartCategoryRules }
+  | { type: 'search_metadata'; gameId: string; initialSource: MetadataSourceId };
 
 export type ContextMenuState =
   | { kind: 'game'; x: number; y: number; gameId: string }
@@ -231,6 +233,68 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
 
 const EMPTY_BANNER_MAP: Record<string, string> = {};
 
+const STARTUP_CACHE_KEY = 'arcus_startup_cache_v1';
+
+interface StartupCacheSnapshot {
+  games: Game[];
+  series: Series[];
+  categories: Category[];
+  category_items: CategoryItem[];
+  settings: AppSettings;
+  bannerManifest: BannerManifest | null;
+}
+
+function readStartupCache(): StartupCacheSnapshot | null {
+  if (!isTauriRuntime()) return null;
+  try {
+    const raw = window.localStorage.getItem(STARTUP_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StartupCacheSnapshot>;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.games)) {
+      return null;
+    }
+    return {
+      games: parsed.games.map(normalizeGame),
+      series: Array.isArray(parsed.series) ? parsed.series : [],
+      categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+      category_items: Array.isArray(parsed.category_items) ? parsed.category_items : [],
+      settings: normalizeSettings(parsed.settings),
+      bannerManifest: parsed.bannerManifest ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStartupCache(snapshot: StartupCacheSnapshot): void {
+  if (!isTauriRuntime()) return;
+  try {
+    window.localStorage.setItem(STARTUP_CACHE_KEY, JSON.stringify(snapshot));
+  } catch (err) {
+    const isQuotaError =
+      err instanceof DOMException &&
+      (err.name === 'QuotaExceededError' ||
+        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        err.code === 22 ||
+        err.code === 1014);
+    if (isQuotaError) {
+      try {
+        const compact: StartupCacheSnapshot = {
+          ...snapshot,
+          games: snapshot.games.map((g) => ({
+            ...g,
+            description: null,
+            metadata_json: null,
+          })),
+        };
+        window.localStorage.setItem(STARTUP_CACHE_KEY, JSON.stringify(compact));
+      } catch {
+        // Ignore if even compact snapshot exceeds quota
+      }
+    }
+  }
+}
+
 interface SyncContextValue {
   syncStatus: SyncStatus;
   triggerSync: (target: LauncherType | 'all', includeOwned?: boolean) => Promise<void>;
@@ -370,6 +434,7 @@ interface ArcusCoreContextValue {
 
   launchGame: (gameId: string, sourceId?: string) => Promise<void>;
   installGame: (gameId: string, sourceId?: string) => Promise<void>;
+  uninstallGame: (gameId: string, sourceId?: string) => Promise<void>;
   openInstallFolder: (gameId: string) => Promise<void>;
 
   saveEmulator: (emu: Emulator) => Promise<void>;
@@ -398,7 +463,13 @@ function errMessage(err: unknown): string {
 }
 
 export function ArcusProvider({ children }: { children: React.ReactNode }) {
-  const [isLoading, setIsLoading] = useState(true);
+  const initialCacheRef = useRef<StartupCacheSnapshot | null | undefined>(undefined);
+  if (initialCacheRef.current === undefined) {
+    initialCacheRef.current = readStartupCache();
+  }
+  const initialCache = initialCacheRef.current;
+
+  const [isLoading, setIsLoading] = useState(initialCache === null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Navigation history stack
@@ -421,18 +492,28 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const selectedSeriesId = currentNav.selectedSeriesId;
   const activeSettingsTab = currentNav.activeSettingsTab;
 
-  // Real SQLite-backed state (starts completely empty)
-  const [games, setGames] = useState<Game[]>([]);
-  const [series, setSeries] = useState<Series[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [categoryItems, setCategoryItems] = useState<CategoryItem[]>([]);
+  // Real SQLite-backed state (seeded synchronously from startup cache when available)
+  const [games, setGames] = useState<Game[]>(() => initialCache?.games ?? []);
+  const [series, setSeries] = useState<Series[]>(() => initialCache?.series ?? []);
+  const [categories, setCategories] = useState<Category[]>(() => initialCache?.categories ?? []);
+  const [categoryItems, setCategoryItems] = useState<CategoryItem[]>(
+    () => initialCache?.category_items ?? []
+  );
   const [emulators, setEmulators] = useState<Emulator[]>([]);
   const [blacklist, setBlacklist] = useState<BlacklistedItem[]>([]);
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<AppSettings>(
+    () => initialCache?.settings ?? DEFAULT_SETTINGS
+  );
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(EMPTY_SYNC_STATUS);
-  const [bannerManifest, setBannerManifest] = useState<BannerManifest | null>(null);
+  const [bannerManifest, setBannerManifest] = useState<BannerManifest | null>(
+    () => initialCache?.bannerManifest ?? null
+  );
 
-  const [filters, setFilters] = useState<LibraryFilterState>(DEFAULT_FILTERS);
+  const [filters, setFilters] = useState<LibraryFilterState>(() =>
+    initialCache
+      ? { ...DEFAULT_FILTERS, view_mode: initialCache.settings.library_view_mode }
+      : DEFAULT_FILTERS
+  );
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>({ type: 'none' });
@@ -451,8 +532,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   seriesRef.current = series;
   const categoriesRef = useRef<Category[]>(categories);
   categoriesRef.current = categories;
+  const categoryItemsRef = useRef<CategoryItem[]>(categoryItems);
+  categoryItemsRef.current = categoryItems;
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
+  const bannerManifestRef = useRef<BannerManifest | null>(bannerManifest);
+  bannerManifestRef.current = bannerManifest;
   const selectedKeysRef = useRef<string[]>(selectedKeys);
   selectedKeysRef.current = selectedKeys;
   const lastSelectedKeyRef = useRef<string | null>(lastSelectedKey);
@@ -495,10 +580,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         do {
           refreshQueuedRef.current = false;
           const payload = await arcusApi.loadLibrary();
-          setGames((payload.games ?? []).map(normalizeGame));
-          setSeries(payload.series ?? []);
-          setCategories(payload.categories ?? []);
-          setCategoryItems(payload.category_items ?? []);
+          const normGames = (payload.games ?? []).map(normalizeGame);
+          const nextSeries = payload.series ?? [];
+          const nextCategories = payload.categories ?? [];
+          const nextCategoryItems = payload.category_items ?? [];
+          setGames(normGames);
+          setSeries(nextSeries);
+          setCategories(nextCategories);
+          setCategoryItems(nextCategoryItems);
           setEmulators(payload.emulators ?? []);
           setBlacklist(payload.blacklist ?? []);
           const normSettings = normalizeSettings(payload.settings);
@@ -508,6 +597,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
             setSyncStatus(payload.sync_status);
           }
           setLoadError(null);
+          writeStartupCache({
+            games: normGames,
+            series: nextSeries,
+            categories: nextCategories,
+            category_items: nextCategoryItems,
+            settings: normSettings,
+            bannerManifest: bannerManifestRef.current,
+          });
         } while (refreshQueuedRef.current);
       } catch (err) {
         const msg = errMessage(err);
@@ -528,7 +625,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     if (!isTauriRuntime()) return;
     try {
       const manifest = await arcusApi.loadBannerManifest();
+      bannerManifestRef.current = manifest;
       setBannerManifest(manifest);
+      const cached = readStartupCache();
+      if (cached) {
+        writeStartupCache({ ...cached, bannerManifest: manifest });
+      }
     } catch (err) {
       console.warn('[Arcus] Banner manifest load failed:', err);
     }
@@ -1549,6 +1651,19 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [pushToast]
   );
 
+  const uninstallGame = useCallback(
+    async (gameId: string, sourceId?: string) => {
+      const game = gamesRef.current.find((g) => g.id === gameId);
+      try {
+        await arcusApi.uninstallGame(gameId, sourceId);
+        pushToast(`Opening uninstaller for ${game?.title ?? 'game'}`, 'info');
+      } catch (err) {
+        pushToast(`Uninstall failed: ${errMessage(err)}`, 'error');
+      }
+    },
+    [pushToast]
+  );
+
   const openInstallFolder = useCallback(
     async (gameId: string) => {
       const game = gamesRef.current.find((g) => g.id === gameId);
@@ -1747,6 +1862,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       disconnectStore,
       launchGame,
       installGame,
+      uninstallGame,
       openInstallFolder,
       saveEmulator,
       deleteEmulator,
@@ -1836,6 +1952,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       disconnectStore,
       launchGame,
       installGame,
+      uninstallGame,
       openInstallFolder,
       saveEmulator,
       deleteEmulator,

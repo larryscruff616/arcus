@@ -242,17 +242,16 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
         return true;
     }
 
-    let keywords = [
+    let phrase_keywords = [
         "dedicated server",
         "soundtrack",
         "original soundtrack",
         "original score",
-        "ost",
         "redistributable",
-        "benchmark tool",
+        "benchmark",
+        "config tool",
         "modding tool",
         "creation kit",
-        "sdk",
         "authoring tools",
         "season pass",
         "expansion pass",
@@ -265,16 +264,18 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
         "digital deluxe upgrade",
         "dlc - ",
         " dlc",
+        " beta",
+        "(beta)",
+        "- beta",
+        " test",
     ];
-    keywords.iter().any(|kw| {
-        if *kw == "ost" || *kw == "sdk" {
-            lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|tok| tok == *kw)
-        } else {
-            lower.contains(kw)
-        }
-    })
+    if phrase_keywords.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest"))
 }
 
 /// Parses a single `appmanifest_*.acf` file into a `DiscoveredGame`, skipping
@@ -825,10 +826,18 @@ mod tests {
         assert!(is_steam_non_game("99999", "Proton Experimental"));
         assert!(is_steam_non_game("99998", "Elden Ring Original Soundtrack"));
         assert!(is_steam_non_game("99997", "Valheim Dedicated Server"));
+        assert!(is_steam_non_game("99996", "Half-Life 2 Demo"));
+        assert!(is_steam_non_game("99995", "Dota 2 Test"));
+        assert!(is_steam_non_game("99994", "Game Soundtrack"));
+        assert!(is_steam_non_game("99993", "Dedicated Server"));
+        assert!(is_steam_non_game("99992", "Foo Playtest"));
+        assert!(is_steam_non_game("99991", "Bar (Beta)"));
         assert!(!is_steam_non_game("1091500", "Cyberpunk 2077"));
         assert!(!is_steam_non_game("1245620", "ELDEN RING"));
-        // Make sure substring "ost" inside a word like "Ghost" isn't falsely skipped.
+        // Make sure substrings inside real words aren't falsely skipped.
         assert!(!is_steam_non_game("2215430", "Ghost of Tsushima"));
+        assert!(!is_steam_non_game("123456", "Demon's Souls"));
+        assert!(!is_steam_non_game("123457", "Alphabet"));
     }
 
     #[test]

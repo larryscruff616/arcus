@@ -10,8 +10,8 @@ use crate::models::{
     AppSettings, AppUpdateInfo, ArtworkCandidates, ArtworkPaths, BackupResult, BannerManifest,
     BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem, BulkUpdateGamesRequest, Category,
     CreateManualGameRequest, DetectedEmulator, Emulator, EmulatorUpdateInfo, FetchedMetadata, Game,
-    GameSource, GenerationRule, LibraryPayload, Series, SmartMatchResult, SourceMetadataRoute,
-    StoreConnectionSettings, StoreSyncStatus, SyncStatus,
+    GameSource, GenerationRule, LibraryPayload, MetadataSearchResult, Series, SmartMatchResult,
+    SourceMetadataRoute, StoreConnectionSettings, StoreSyncStatus, SyncStatus,
 };
 use crate::smart_match::{self, MatchCandidate};
 use crate::updater;
@@ -373,13 +373,31 @@ pub fn install_game(game_id: String, source_id: Option<String>) -> Result<(), St
             .ok_or_else(|| "No source found for this game".to_string())?
     };
 
-    let install_uri = source
-        .install_uri
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "No install URI available for this source".to_string())?;
+    launchers::install_source(&source)
+}
 
-    launchers::open_uri(install_uri)
+#[tauri::command]
+pub fn uninstall_game(game_id: String, source_id: Option<String>) -> Result<(), String> {
+    let conn = open_default_db()?;
+    let source = if let Some(sid) = source_id {
+        db::get_game_source(&conn, &sid)?
+            .ok_or_else(|| "Selected game source not found".to_string())?
+    } else {
+        let sources = db::list_sources_for_game(&conn, &game_id)?;
+        let is_store = |s: &GameSource| {
+            s.is_installed && s.launcher_type != "emulator" && s.launcher_type != "custom"
+        };
+        sources
+            .iter()
+            .find(|s| s.is_default && is_store(s))
+            .or_else(|| sources.iter().find(|s| is_store(s)))
+            .or_else(|| sources.iter().find(|s| s.is_default))
+            .or_else(|| sources.first())
+            .cloned()
+            .ok_or_else(|| "No source found for this game".to_string())?
+    };
+
+    launchers::uninstall_source(&source)
 }
 
 #[tauri::command]
@@ -893,10 +911,18 @@ async fn enrich_new_games_with_metadata(
             if let Ok(meta) = meta_res {
                 let poster_fut = async {
                     if let Some(ref url) = meta.steam_poster_url {
-                        artwork::import_auto_poster_from_url(url, &game_id)
-                            .await
-                            .ok()
-                            .map(|p| p.full_path)
+                        match artwork::import_auto_poster_from_url(url, &game_id).await {
+                            Ok(p) => Some(p.full_path),
+                            Err(_) if url.ends_with("library_600x900_2x.jpg") => {
+                                let fallback_url =
+                                    url.replace("library_600x900_2x.jpg", "library_600x900.jpg");
+                                artwork::import_auto_poster_from_url(&fallback_url, &game_id)
+                                    .await
+                                    .ok()
+                                    .map(|p| p.full_path)
+                            }
+                            Err(_) => None,
+                        }
                     } else {
                         None
                     }
@@ -921,9 +947,19 @@ async fn enrich_new_games_with_metadata(
                         None
                     }
                 };
+                let icon_fut = async {
+                    if let Some(ref url) = meta.icon_url {
+                        artwork::import_artwork_from_url(url, "icon", &game_id)
+                            .await
+                            .ok()
+                            .map(|p| p.full_path)
+                    } else {
+                        None
+                    }
+                };
 
-                let (poster_path, hero_path, logo_path) =
-                    tokio::join!(poster_fut, hero_fut, logo_fut);
+                let (poster_path, hero_path, logo_path, icon_path) =
+                    tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut);
 
                 if let Ok(conn) = open_default_db() {
                     if let Ok(Some(mut g)) = db::get_game(&conn, &game_id) {
@@ -958,6 +994,9 @@ async fn enrich_new_games_with_metadata(
                         }
                         if g.logo_path.is_none() {
                             g.logo_path = logo_path;
+                        }
+                        if g.icon_path.is_none() {
+                            g.icon_path = icon_path;
                         }
                         if !g.is_generation_manual_override {
                             g.generation_id = compute_game_generation(
@@ -1085,23 +1124,31 @@ async fn sync_store_inner(
             let (count, new_game_ids, routes, generations) = {
                 let conn = open_default_db()?;
                 let settings = db::get_app_settings(&conn)?;
-                let (count, new_ids) =
+                let (count, mut new_ids) =
                     db::upsert_discovered_games_batch(&conn, &discovered, &settings.generations)?;
 
-                let seen_installed: Vec<String> = discovered
-                    .iter()
-                    .filter(|d| d.is_installed)
-                    .filter_map(|d| {
-                        if store_key == "emulator" {
-                            d.rom_path.clone()
-                        } else {
-                            d.external_app_id.clone()
-                        }
-                    })
-                    .collect();
+                if store_key != "emulator" {
+                    let seen_installed: Vec<String> = discovered
+                        .iter()
+                        .filter(|d| d.is_installed)
+                        .filter_map(|d| d.external_app_id.clone())
+                        .collect();
 
-                // Reconcile previously installed sources that are no longer installed
-                let _ = db::reconcile_store_installed_state(&conn, &store_key, &seen_installed);
+                    // Reconcile previously installed sources that are no longer installed
+                    let _ =
+                        db::reconcile_store_installed_state(&conn, &store_key, &seen_installed);
+                }
+
+                // Also re-enrich games in this store that are still missing a poster
+                if let Ok(missing_ids) = db::list_store_game_ids_missing_poster(&conn, &store_key) {
+                    let mut seen: std::collections::HashSet<String> =
+                        new_ids.iter().cloned().collect();
+                    for mid in missing_ids {
+                        if seen.insert(mid.clone()) {
+                            new_ids.push(mid);
+                        }
+                    }
+                }
 
                 let routes = if settings.source_metadata_routes.is_empty() {
                     default_source_metadata_routes()
@@ -1478,6 +1525,182 @@ pub async fn refetch_game_metadata(
     db::update_game(&conn, &updated)?;
     emit_library_updated(&app);
     Ok(meta)
+}
+
+/// Runs one-time background repair for GOG games whose stale circular icon posters were cleared on migration.
+pub async fn run_pending_gog_poster_repair(app: AppHandle) {
+    let Ok(conn) = open_default_db() else {
+        return;
+    };
+    let Ok(ids) = db::take_pending_gog_poster_repair(&conn) else {
+        return;
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let settings = match db::get_app_settings(&conn) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let routes = if settings.source_metadata_routes.is_empty() {
+        default_source_metadata_routes()
+    } else {
+        settings.source_metadata_routes.clone()
+    };
+    drop(conn);
+
+    let _ = enrich_new_games_with_metadata(&app, "gog", &ids, &routes, &settings.generations).await;
+    emit_library_updated(&app);
+}
+
+#[tauri::command]
+pub async fn search_metadata_by_source(
+    query: String,
+    source: String,
+) -> Result<Vec<MetadataSearchResult>, String> {
+    metadata::search_metadata_by_source(&query, &source).await
+}
+
+#[tauri::command]
+pub async fn apply_metadata_search_result(
+    app: AppHandle,
+    game_id: String,
+    result: MetadataSearchResult,
+    apply_fields: bool,
+    apply_media: bool,
+) -> Result<Game, String> {
+    let enriched = metadata::enrich_search_result_details(&result).await;
+
+    let (poster_path, hero_path, logo_path, icon_path) = if apply_media {
+        let poster_fut = async {
+            if let Some(ref url) = enriched.cover_url {
+                match artwork::import_artwork_from_url(url, "poster", &game_id).await {
+                    Ok(p) => Some(p.full_path),
+                    Err(_) if url.ends_with("library_600x900_2x.jpg") => {
+                        let fallback_url =
+                            url.replace("library_600x900_2x.jpg", "library_600x900.jpg");
+                        artwork::import_artwork_from_url(&fallback_url, "poster", &game_id)
+                            .await
+                            .ok()
+                            .map(|p| p.full_path)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
+        let hero_fut = async {
+            if let Some(ref url) = enriched.hero_url {
+                artwork::import_artwork_from_url(url, "hero", &game_id)
+                    .await
+                    .ok()
+                    .map(|p| p.full_path)
+            } else {
+                None
+            }
+        };
+        let logo_fut = async {
+            if let Some(ref url) = enriched.logo_url {
+                artwork::import_artwork_from_url(url, "logo", &game_id)
+                    .await
+                    .ok()
+                    .map(|p| p.full_path)
+            } else {
+                None
+            }
+        };
+        let icon_fut = async {
+            if let Some(ref url) = enriched.icon_url {
+                artwork::import_artwork_from_url(url, "icon", &game_id)
+                    .await
+                    .ok()
+                    .map(|p| p.full_path)
+            } else {
+                None
+            }
+        };
+        tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut)
+    } else {
+        (None, None, None, None)
+    };
+
+    let conn = open_default_db()?;
+    let mut game = db::get_game(&conn, &game_id)?.ok_or_else(|| "Game not found".to_string())?;
+    let settings = db::get_app_settings(&conn)?;
+
+    let primary_src = game.sources.as_ref().and_then(|srcs| {
+        srcs.iter()
+            .find(|s| s.is_default)
+            .or_else(|| srcs.first())
+    });
+    let platform_label = primary_src
+        .map(|s| s.platform_label.clone())
+        .unwrap_or_default();
+    let is_rom = game
+        .sources
+        .as_ref()
+        .map(|srcs| srcs.iter().any(|s| s.launcher_type == "emulator"))
+        .unwrap_or(false);
+
+    if apply_fields {
+        let title_trimmed = enriched.title.trim();
+        if !title_trimmed.is_empty() {
+            game.title = title_trimmed.to_string();
+            game.sort_title = db::make_sort_title(title_trimmed);
+        }
+        if let Some(ref rd) = enriched.release_date {
+            if !rd.trim().is_empty() {
+                game.release_date = Some(rd.trim().to_string());
+            }
+        }
+        if let Some(ref dev) = enriched.developer {
+            if !dev.trim().is_empty() {
+                game.developer = Some(dev.trim().to_string());
+            }
+        }
+        if let Some(ref pub_name) = enriched.publisher {
+            if !pub_name.trim().is_empty() {
+                game.publisher = Some(pub_name.trim().to_string());
+            }
+        }
+        if let Some(ref desc) = enriched.description {
+            if !desc.trim().is_empty() {
+                game.description = Some(desc.trim().to_string());
+            }
+        }
+        if let Some(ref cs) = enriched.controller_support {
+            game.controller_support = normalize_controller_support(Some(cs));
+        }
+        if !game.is_generation_manual_override {
+            game.generation_id = compute_game_generation(
+                is_rom,
+                &platform_label,
+                game.release_date.as_deref(),
+                &settings.generations,
+            );
+        }
+    }
+
+    if apply_media {
+        if let Some(p) = poster_path {
+            game.poster_path = Some(p);
+        }
+        if let Some(h) = hero_path {
+            game.hero_path = Some(h);
+        }
+        if let Some(l) = logo_path {
+            game.logo_path = Some(l);
+        }
+        if let Some(i) = icon_path {
+            game.icon_path = Some(i);
+        }
+    }
+
+    db::update_game(&conn, &game)?;
+    let reloaded = db::get_game(&conn, &game_id)?.ok_or_else(|| "Game not found".to_string())?;
+    emit_library_updated(&app);
+    Ok(reloaded)
 }
 
 #[tauri::command]

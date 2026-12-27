@@ -171,6 +171,45 @@ pub fn parse_microsoft_game_config_title(xml: &str) -> Option<String> {
         .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("ms-resource:"))
 }
 
+/// Cleans trademark/copyright symbols and trailing PC/Windows platform suffixes
+/// from Xbox / Microsoft Store titles.
+pub fn clean_xbox_title(raw: &str) -> String {
+    let mut s = raw
+        .replace(['™', '®', '©'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    const TRAILING_SUFFIXES: &[&str] = &[
+        "(windows 11)",
+        "(windows 10)",
+        "(windows)",
+        "(pc)",
+        "- windows 10",
+        "- windows",
+        "for windows 10",
+        "for windows",
+    ];
+
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut stripped = false;
+        for suffix in TRAILING_SUFFIXES {
+            if lower.ends_with(suffix) {
+                let new_len = s.len() - suffix.len();
+                s = s[..new_len].trim().to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -236,14 +275,14 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             .ok()
             .and_then(|xml| parse_microsoft_game_config_title(&xml));
 
-        let title = config_title.unwrap_or_else(|| {
+        let title = clean_xbox_title(&config_title.unwrap_or_else(|| {
             let fallback = if raw_name.trim().is_empty() {
                 pfn.clone()
             } else {
                 raw_name.clone()
             };
             fallback.replace('.', " ").trim().to_string()
-        });
+        }));
 
         out.push(DiscoveredGame {
             title,
@@ -256,7 +295,7 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             install_dir: Some(install_dir),
             executable_path: None,
             launch_uri: Some(format!(r"shell:AppsFolder\{pfn}!App")),
-            install_uri: None,
+            install_uri: Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
             launch_args: None,
             is_installed: true,
             install_size_bytes: None,
@@ -367,9 +406,16 @@ pub fn filter_owned_pc_titles(
         } else {
             None
         };
+        let install_uri = if !pfn.is_empty() {
+            Some(format!("ms-windows-store://pdp/?PFN={pfn}"))
+        } else if !product_id.is_empty() {
+            Some(format!("ms-windows-store://pdp/?productid={product_id}"))
+        } else {
+            None
+        };
 
         out.push(DiscoveredGame {
-            title: name,
+            title: clean_xbox_title(&name),
             launcher_type: "xbox".to_string(),
             external_app_id: Some(external_id),
             edition_label: None,
@@ -379,7 +425,7 @@ pub fn filter_owned_pc_titles(
             install_dir: None,
             executable_path: None,
             launch_uri,
-            install_uri: None,
+            install_uri,
             launch_args: None,
             is_installed: false,
             install_size_bytes: None,
@@ -718,5 +764,19 @@ mod tests {
         let filtered = filter_owned_pc_titles(&candidates, &gp_pfns, &gp_product_ids, &owned_override);
         let titles: Vec<&str> = filtered.iter().map(|g| g.title.as_str()).collect();
         assert_eq!(titles, vec!["Age of Empires IV", "Forza Horizon 5"]);
+        assert_eq!(
+            filtered[0].install_uri.as_deref(),
+            Some("ms-windows-store://pdp/?PFN=Microsoft.Cardinal_8wekyb3d8bbwe")
+        );
+    }
+
+    #[test]
+    fn cleans_xbox_titles() {
+        assert_eq!(clean_xbox_title("Forza Horizon® 5 (PC)"), "Forza Horizon 5");
+        assert_eq!(clean_xbox_title("Halo Infinite™ - Windows 10"), "Halo Infinite");
+        assert_eq!(clean_xbox_title("Sea of Thieves© (Windows 11)"), "Sea of Thieves");
+        assert_eq!(clean_xbox_title("Minecraft for Windows"), "Minecraft");
+        assert_eq!(clean_xbox_title("Gears 5 (Windows) (PC)"), "Gears 5");
+        assert_eq!(clean_xbox_title("Starfield"), "Starfield");
     }
 }

@@ -69,6 +69,12 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
             encode_webp(&full_img, &full_path)?;
             encode_webp(&thumb_img, &thumb_path)?;
         }
+        "icon" => {
+            let full_img = img.resize(256, 256, FilterType::Lanczos3);
+            let thumb_img = full_img.resize(96, 96, FilterType::Triangle);
+            encode_webp(&full_img, &full_path)?;
+            encode_webp(&thumb_img, &thumb_path)?;
+        }
         _ => {
             // logos / banners: preserve aspect ratio and alpha channel
             let thumb_img = img.resize(480, 240, FilterType::Triangle);
@@ -81,6 +87,25 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
         full_path: full_path.to_string_lossy().to_string(),
         thumb_path: thumb_path.to_string_lossy().to_string(),
     })
+}
+
+/// Returns `true` if the image at `path` has transparent inset corners,
+/// which indicates a circular icon (e.g., GOG `sidebarIcon2x`) rather than
+/// opaque rectangular box art.
+pub fn is_likely_circular_icon_file(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return false;
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    if w < 16 || h < 16 {
+        return false;
+    }
+    let corners = [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)];
+    corners.iter().all(|&(x, y)| rgba.get_pixel(x, y)[3] < 32)
 }
 
 /// Imports artwork from a local file path, validates decoding, and caches as WebP (full + thumb).
@@ -534,5 +559,59 @@ mod tests {
             normalize_asset_path("/home/antigravity/arcus/banner.webp"),
             "/home/antigravity/arcus/banner.webp"
         );
+    }
+
+    #[test]
+    fn saves_two_tier_icon_preserving_aspect_and_bounds() {
+        let mut rgba = RgbaImage::new(512, 384);
+        for px in rgba.pixels_mut() {
+            *px = image::Rgba([20, 120, 220, 200]);
+        }
+        let stem = format!("test-{}", &Uuid::new_v4().to_string()[..8]);
+        let paths = save_two_tier(DynamicImage::ImageRgba8(rgba), "icon", &stem)
+            .expect("icon two-tier save should succeed");
+
+        let full = image::open(&paths.full_path).expect("full icon should decode");
+        let thumb = image::open(&paths.thumb_path).expect("thumb icon should decode");
+        assert_eq!((full.width(), full.height()), (256, 192));
+        assert_eq!((thumb.width(), thumb.height()), (96, 72));
+
+        let _ = std::fs::remove_file(&paths.full_path);
+        let _ = std::fs::remove_file(&paths.thumb_path);
+    }
+
+    #[test]
+    fn detects_circular_transparent_icon_vs_opaque_poster() {
+        let tmp = std::env::temp_dir().join(format!("arcus_icon_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let circle_path = tmp.join("circle.png");
+        let mut circle = RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let dx = x as f32 - 31.5;
+                let dy = y as f32 - 31.5;
+                let alpha = if dx * dx + dy * dy <= 28.0 * 28.0 { 255 } else { 0 };
+                circle.put_pixel(x, y, image::Rgba([200, 100, 50, alpha]));
+            }
+        }
+        DynamicImage::ImageRgba8(circle)
+            .save_with_format(&circle_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let rect_path = tmp.join("rect.png");
+        let mut rect = RgbaImage::new(64, 96);
+        for px in rect.pixels_mut() {
+            *px = image::Rgba([100, 150, 200, 255]);
+        }
+        DynamicImage::ImageRgba8(rect)
+            .save_with_format(&rect_path, image::ImageFormat::Png)
+            .unwrap();
+
+        assert!(is_likely_circular_icon_file(&circle_path));
+        assert!(!is_likely_circular_icon_file(&rect_path));
+        assert!(!is_likely_circular_icon_file(&tmp.join("missing.png")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

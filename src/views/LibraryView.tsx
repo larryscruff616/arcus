@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import {
+  observeElementRect as defaultObserveElementRect,
+  useVirtualizer,
+} from '@tanstack/react-virtual';
 import {
   BookmarkPlus,
   Check,
@@ -40,6 +43,7 @@ type GridItem =
       series: Series;
       matchingGames: Game[];
       totalGames: number;
+      hasInstalled: boolean;
       posters: string[];
     }
   | {
@@ -131,8 +135,9 @@ export function LibraryView() {
     const el = scrollParentRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? 1100;
-      setContainerWidth(Math.max(320, w));
+      const rect = entries[0]?.contentRect;
+      if (!rect || rect.width < 100 || rect.height < 100 || document.hidden) return;
+      setContainerWidth(Math.max(320, rect.width));
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -265,7 +270,8 @@ export function LibraryView() {
           series: s,
           matchingGames: matching,
           totalGames: visiblePool.length,
-          posters: matching.map((g) => g.poster_path).filter(Boolean) as string[],
+          hasInstalled: visiblePool.some((g) => isGameInstalled(g)),
+          posters: visiblePool.map((g) => g.poster_path).filter(Boolean) as string[],
         });
       }
 
@@ -384,7 +390,8 @@ export function LibraryView() {
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
-  const rowHeight = Math.round(exactCardWidth * 1.5 + 56);
+  const bannerExtraHeight = settings.show_platform_banners ? Math.ceil(exactCardWidth / 6) : 0;
+  const rowHeight = Math.round(exactCardWidth * 1.5 + bannerExtraHeight + 58);
 
   const rows = useMemo(() => {
     const out: GridItem[][] = [];
@@ -398,7 +405,12 @@ export function LibraryView() {
     count: rows.length,
     getScrollElement: () => scrollParentRef.current,
     estimateSize: () => rowHeight,
-    overscan: 3,
+    overscan: 5,
+    observeElementRect: (instance, cb) =>
+      defaultObserveElementRect(instance, (rect) => {
+        if (rect.width < 100 || rect.height < 100 || document.hidden) return;
+        cb(rect);
+      }),
   });
 
   useEffect(() => {
@@ -926,16 +938,13 @@ export function LibraryView() {
                     {rowItems.map((item) => {
                       const selected = selectedKeySet.has(item.key);
                       if (item.kind === 'series') {
-                        const badge =
-                          item.matchingGames.length === item.totalGames
-                            ? String(item.totalGames)
-                            : `${item.matchingGames.length} / ${item.totalGames}`;
                         return (
                           <SeriesPosterCard
                             key={item.key}
                             seriesItem={item.series}
                             posters={item.posters}
-                            badgeText={badge}
+                            badgeText={String(item.totalGames)}
+                            installed={item.hasInstalled}
                             selected={selected}
                             isHidden={item.matchingGames.every((g) => g.is_hidden)}
                             onClick={(e) => {

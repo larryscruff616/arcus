@@ -139,6 +139,7 @@ export interface Game {
   poster_path: string | null;
   hero_path: string | null;
   logo_path: string | null;
+  icon_path?: string | null;
   metadata_json: string | null;
   added_at: string;
   last_played_at: string | null;
@@ -384,10 +385,32 @@ export interface ArtworkCandidate {
   source: string;
 }
 
+export type ArtworkKind = 'poster' | 'hero' | 'logo' | 'icon';
+
 export interface ArtworkCandidates {
   posters: ArtworkCandidate[];
   heroes: ArtworkCandidate[];
   logos: ArtworkCandidate[];
+  icons: ArtworkCandidate[];
+}
+
+export interface MetadataSearchResult {
+  source: string;
+  external_id: string;
+  title: string;
+  release_date: string | null;
+  release_year: number | null;
+  developer: string | null;
+  publisher: string | null;
+  description: string | null;
+  franchise_name: string | null;
+  external_franchise_id: string | null;
+  controller_support: string | null;
+  cover_url: string | null;
+  cover_thumb_url: string | null;
+  hero_url: string | null;
+  logo_url: string | null;
+  icon_url: string | null;
 }
 
 export interface BulkUpdateGamesRequest {

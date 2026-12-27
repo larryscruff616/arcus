@@ -100,6 +100,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             poster_path TEXT NULL,
             hero_path TEXT NULL,
             logo_path TEXT NULL,
+            icon_path TEXT NULL,
             metadata_json TEXT NULL,
             added_at TEXT NOT NULL,
             is_series_manual_override INTEGER NOT NULL DEFAULT 0,
@@ -239,10 +240,11 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_3_store_reset(conn)?;
     migrate_v0_4_cleanup(conn)?;
     migrate_v0_5_updates(conn)?;
+    migrate_v0_6_updates(conn)?;
     Ok(())
 }
 
-/// Idempotently adds v0.4.0 columns to `games` for existing pre-0.4.0 databases.
+/// Idempotently adds v0.4.0+ columns to `games` for existing databases.
 fn migrate_game_columns(conn: &Connection) -> Result<(), String> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(games)")
@@ -266,6 +268,7 @@ fn migrate_game_columns(conn: &Connection) -> Result<(), String> {
             "is_generation_manual_override",
             "ALTER TABLE games ADD COLUMN is_generation_manual_override INTEGER NOT NULL DEFAULT 0",
         ),
+        ("icon_path", "ALTER TABLE games ADD COLUMN icon_path TEXT NULL"),
     ];
 
     for (name, sql) in required {
@@ -447,6 +450,182 @@ fn migrate_v0_5_updates(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// One-time v0.6.0 migration:
+/// 1. Marks all emulator ROM sources as installed (`is_installed = 1`).
+/// 2. Detects GOG games whose cached `poster_path` is a stale circular icon
+///    (from `metadata_json` or pixel inspection via `artwork::is_likely_circular_icon_file`),
+///    clears `poster_path`, and records their IDs in `app_settings` under `'pending_gog_poster_repair'`.
+fn migrate_v0_6_updates(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_6_updates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    // 1. Default all emulator ROM sources to installed (guard minimal legacy schemas)
+    let gs_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(game_sources)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if gs_cols.iter().any(|c| c.eq_ignore_ascii_case("is_installed")) {
+        conn.execute(
+            "UPDATE game_sources SET is_installed = 1 WHERE launcher_type = 'emulator'",
+            [],
+        )
+        .map_err(|e| format!("Failed to mark emulator sources installed: {e}"))?;
+    }
+
+    // 2. Find GOG games with stale circular icon posters (guard minimal legacy schemas)
+    let games_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(games)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let has_poster_repair_cols = games_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("poster_path"))
+        && games_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("metadata_json"));
+
+    let mut gog_rows: Vec<(String, String, Option<String>)> = Vec::new();
+    if has_poster_repair_cols && !gs_cols.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT g.id, g.poster_path, g.metadata_json
+                 FROM games g
+                 WHERE g.poster_path IS NOT NULL
+                   AND g.poster_path != ''
+                   AND EXISTS (
+                       SELECT 1 FROM game_sources gs
+                       WHERE gs.game_id = g.id AND gs.launcher_type = 'gog'
+                   )",
+            )
+            .map_err(|e| format!("Failed to query GOG games for poster repair: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            gog_rows.push(r.map_err(|e| e.to_string())?);
+        }
+    }
+
+    let mut repaired_ids: Vec<String> = Vec::new();
+    for (game_id, poster_path, metadata_json) in gog_rows {
+        let stale_meta = metadata_json
+            .as_deref()
+            .map(|m| {
+                let lower = m.to_ascii_lowercase();
+                lower.contains("_sbicon")
+                    || lower.contains("menu_notification_av")
+                    || lower.contains("sidebaricon")
+                    || lower.contains("_100.")
+                    || lower.contains("_196.")
+                    || lower.contains("_60.")
+            })
+            .unwrap_or(false);
+        let stale_file =
+            stale_meta || crate::artwork::is_likely_circular_icon_file(Path::new(&poster_path));
+        if stale_file {
+            conn.execute(
+                "UPDATE games SET poster_path = NULL WHERE id = ?1",
+                params![game_id],
+            )
+            .map_err(|e| format!("Failed to clear stale GOG poster for {game_id}: {e}"))?;
+            repaired_ids.push(game_id);
+        }
+    }
+
+    // 3. Queue repaired GOG game IDs for background metadata/cover repair
+    if !repaired_ids.is_empty() {
+        let json = serde_json::to_string(&repaired_ids)
+            .map_err(|e| format!("Failed to serialize pending_gog_poster_repair: {e}"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('pending_gog_poster_repair', ?1)",
+            params![json],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // 4. Mark migration complete
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_6_updates', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Returns distinct game IDs linked to a source of `launcher_type` whose `poster_path` is missing or empty.
+pub fn list_store_game_ids_missing_poster(
+    conn: &Connection,
+    launcher_type: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT g.id
+             FROM games g
+             INNER JOIN game_sources gs ON gs.game_id = g.id
+             WHERE gs.launcher_type = ?1
+               AND (g.poster_path IS NULL OR g.poster_path = '')",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![launcher_type], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Reads and clears the `pending_gog_poster_repair` game ID list from `app_settings`.
+pub fn take_pending_gog_poster_repair(conn: &Connection) -> Result<Vec<String>, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'pending_gog_poster_repair'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if raw.is_none() {
+        return Ok(Vec::new());
+    }
+    conn.execute(
+        "DELETE FROM app_settings WHERE key = 'pending_gog_poster_repair'",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    let ids: Vec<String> = raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Ok(ids)
+}
+
 fn migrate_v0_3_store_reset(conn: &Connection) -> Result<(), String> {
     let already_migrated: Option<String> = conn
         .query_row(
@@ -599,7 +778,7 @@ pub fn search_games_fts(conn: &Connection, query: &str) -> Result<Vec<Game>, Str
                     g.completion_status, g.is_favorite, g.is_hidden,
                     g.poster_path, g.hero_path, g.logo_path, g.metadata_json,
                     g.added_at, g.is_series_manual_override,
-                    g.last_played_at, g.generation_id, g.is_generation_manual_override
+                    g.last_played_at, g.generation_id, g.is_generation_manual_override, g.icon_path
              FROM games g
              INNER JOIN games_fts f ON f.id = g.id
              WHERE games_fts MATCH ?1
@@ -844,7 +1023,7 @@ pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, 
                 completion_status, is_favorite, is_hidden,
                 poster_path, hero_path, logo_path, metadata_json,
                 added_at, is_series_manual_override,
-                last_played_at, generation_id, is_generation_manual_override
+                last_played_at, generation_id, is_generation_manual_override, icon_path
          FROM games ORDER BY sort_title ASC"
     } else {
         "SELECT id, series_id, series_position, title, sort_title, description,
@@ -852,7 +1031,7 @@ pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, 
                 completion_status, is_favorite, is_hidden,
                 poster_path, hero_path, logo_path, metadata_json,
                 added_at, is_series_manual_override,
-                last_played_at, generation_id, is_generation_manual_override
+                last_played_at, generation_id, is_generation_manual_override, icon_path
          FROM games WHERE is_hidden = 0 ORDER BY sort_title ASC"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -874,7 +1053,7 @@ pub fn get_game(conn: &Connection, game_id: &str) -> Result<Option<Game>, String
                     completion_status, is_favorite, is_hidden,
                     poster_path, hero_path, logo_path, metadata_json,
                     added_at, is_series_manual_override,
-                    last_played_at, generation_id, is_generation_manual_override
+                    last_played_at, generation_id, is_generation_manual_override, icon_path
              FROM games WHERE id = ?1",
             params![game_id],
             map_game_row,
@@ -907,6 +1086,7 @@ fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
         poster_path: row.get(13)?,
         hero_path: row.get(14)?,
         logo_path: row.get(15)?,
+        icon_path: row.get(22).unwrap_or(None),
         metadata_json: row.get(16)?,
         added_at: row.get(17)?,
         is_series_manual_override: row.get::<_, i32>(18)? != 0,
@@ -987,7 +1167,8 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             is_series_manual_override = ?18,
             last_played_at = COALESCE(?19, last_played_at),
             generation_id = ?20,
-            is_generation_manual_override = ?21
+            is_generation_manual_override = ?21,
+            icon_path = ?22
          WHERE id = ?1",
         params![
             game.id,
@@ -1011,6 +1192,7 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             game.last_played_at,
             game.generation_id,
             if game.is_generation_manual_override { 1 } else { 0 },
+            game.icon_path,
         ],
     )
     .map_err(|e| format!("Failed to update game: {}", e))?;
@@ -1406,6 +1588,8 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
         None
     };
 
+    let effective_installed = discovered.is_installed || discovered.launcher_type == "emulator";
+
     if let Some((source_id, game_id)) = existing_source_game {
         conn.execute(
             "UPDATE game_sources SET
@@ -1418,7 +1602,7 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
              WHERE id = ?1",
             params![
                 source_id,
-                if discovered.is_installed { 1 } else { 0 },
+                if effective_installed { 1 } else { 0 },
                 discovered.install_dir,
                 discovered.executable_path,
                 discovered.launch_uri,
@@ -1507,7 +1691,7 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
             discovered.launch_uri,
             discovered.install_uri,
             discovered.launch_args,
-            if discovered.is_installed { 1 } else { 0 },
+            if effective_installed { 1 } else { 0 },
             if is_new_game { 1 } else { 0 },
             discovered.install_size_bytes,
         ],
@@ -1617,6 +1801,8 @@ pub fn upsert_discovered_games_batch(
             None
         };
 
+        let effective_installed = d.is_installed || d.launcher_type == "emulator";
+
         if let Some((source_id, game_id)) = existing_source_game {
             tx.execute(
                 "UPDATE game_sources SET
@@ -1629,7 +1815,7 @@ pub fn upsert_discovered_games_batch(
                  WHERE id = ?1",
                 params![
                     source_id,
-                    if d.is_installed { 1 } else { 0 },
+                    if effective_installed { 1 } else { 0 },
                     d.install_dir,
                     d.executable_path,
                     d.launch_uri,
@@ -1743,7 +1929,7 @@ pub fn upsert_discovered_games_batch(
                 d.launch_uri,
                 d.install_uri,
                 d.launch_args,
-                if d.is_installed { 1 } else { 0 },
+                if effective_installed { 1 } else { 0 },
                 if is_new_game { 1 } else { 0 },
                 d.install_size_bytes,
             ],
@@ -1778,7 +1964,7 @@ pub fn list_recently_played_games(conn: &Connection, limit: usize) -> Result<Vec
                     completion_status, is_favorite, is_hidden,
                     poster_path, hero_path, logo_path, metadata_json,
                     added_at, is_series_manual_override,
-                    last_played_at, generation_id, is_generation_manual_override
+                    last_played_at, generation_id, is_generation_manual_override, icon_path
              FROM games
              WHERE last_played_at IS NOT NULL
              ORDER BY last_played_at DESC
@@ -3310,5 +3496,138 @@ mod tests {
 
         let names: Vec<String> = list_series(&conn).unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["alan Wake", "BioShock", "Zelda"]);
+    }
+
+    #[test]
+    fn v060_icon_path_roundtrip() {
+        let conn = open_in_memory().unwrap();
+        let mut g = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Icon Test Game".into(),
+                executable_path: "/games/icon.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+        assert!(g.icon_path.is_none());
+
+        g.icon_path = Some("/cache/icons/icon-test.webp".into());
+        update_game(&conn, &g).unwrap();
+
+        let reloaded = get_game(&conn, &g.id).unwrap().unwrap();
+        assert_eq!(reloaded.icon_path.as_deref(), Some("/cache/icons/icon-test.webp"));
+
+        let fts_hits = search_games_fts(&conn, "Icon").unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].icon_path.as_deref(), Some("/cache/icons/icon-test.webp"));
+    }
+
+    #[test]
+    fn v060_emulator_defaults_to_installed_and_migration_repairs_gog_icons() {
+        let conn = open_in_memory().unwrap();
+
+        // Upsert an emulator ROM with is_installed = false -> must become true
+        let rom = DiscoveredGame {
+            title: "Chrono Trigger".into(),
+            launcher_type: "emulator".into(),
+            external_app_id: None,
+            edition_label: None,
+            platform_label: "SNES".into(),
+            emulator_id: None,
+            rom_path: Some("/roms/snes/chrono.sfc".into()),
+            install_dir: None,
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: false,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: None,
+        };
+        let rom_game_id = upsert_discovered_game(&conn, &rom).unwrap().unwrap();
+        let rom_sources = list_sources_for_game(&conn, &rom_game_id).unwrap();
+        assert!(rom_sources[0].is_installed);
+
+        // Simulate pre-v0.6 state: emulator marked uninstalled + GOG game with stale _sbicon metadata
+        conn.execute(
+            "UPDATE game_sources SET is_installed = 0 WHERE game_id = ?1",
+            params![rom_game_id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_6_updates'",
+            [],
+        )
+        .unwrap();
+
+        let gog_bad = DiscoveredGame {
+            title: "Baldur's Gate".into(),
+            launcher_type: "gog".into(),
+            external_app_id: Some("1207658886".into()),
+            edition_label: None,
+            platform_label: "PC".into(),
+            emulator_id: None,
+            rom_path: None,
+            install_dir: None,
+            executable_path: None,
+            launch_uri: Some("goggalaxy://openGameView/1207658886".into()),
+            install_uri: None,
+            launch_args: None,
+            is_installed: false,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: None,
+        };
+        let gog_bad_id = upsert_discovered_game(&conn, &gog_bad).unwrap().unwrap();
+        conn.execute(
+            "UPDATE games SET poster_path = '/nonexistent/bad.webp', metadata_json = ?2 WHERE id = ?1",
+            params![
+                gog_bad_id,
+                r#"{"steam_poster_url":"https://images.gog-statics.com/foo_sbicon.png"}"#
+            ],
+        )
+        .unwrap();
+
+        let gog_good = DiscoveredGame {
+            title: "Hollow Knight".into(),
+            external_app_id: Some("1308320804".into()),
+            launch_uri: Some("goggalaxy://openGameView/1308320804".into()),
+            ..gog_bad.clone()
+        };
+        let gog_good_id = upsert_discovered_game(&conn, &gog_good).unwrap().unwrap();
+        conn.execute(
+            "UPDATE games SET poster_path = '/nonexistent/good.webp', metadata_json = ?2 WHERE id = ?1",
+            params![
+                gog_good_id,
+                r#"{"steam_poster_url":"https://images.gog-statics.com/boxart.jpg"}"#
+            ],
+        )
+        .unwrap();
+
+        migrate_v0_6_updates(&conn).unwrap();
+        // Idempotent second call
+        migrate_v0_6_updates(&conn).unwrap();
+
+        let rom_sources_after = list_sources_for_game(&conn, &rom_game_id).unwrap();
+        assert!(rom_sources_after[0].is_installed);
+
+        let gog_bad_after = get_game(&conn, &gog_bad_id).unwrap().unwrap();
+        assert!(gog_bad_after.poster_path.is_none());
+
+        let gog_good_after = get_game(&conn, &gog_good_id).unwrap().unwrap();
+        assert_eq!(gog_good_after.poster_path.as_deref(), Some("/nonexistent/good.webp"));
+
+        let missing = list_store_game_ids_missing_poster(&conn, "gog").unwrap();
+        assert_eq!(missing, vec![gog_bad_id.clone()]);
+
+        let pending = take_pending_gog_poster_repair(&conn).unwrap();
+        assert_eq!(pending, vec![gog_bad_id]);
+        // Second call returns empty after clearing
+        assert!(take_pending_gog_poster_repair(&conn).unwrap().is_empty());
     }
 }

@@ -8,6 +8,7 @@ import {
   Pencil,
   Play,
   Star,
+  Trash2,
 } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
 import { toAssetUrl } from '../lib/artwork';
@@ -35,6 +36,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     navigateGameDetail,
     launchGame,
     installGame,
+    uninstallGame,
     toggleFavorite,
     setGameStatus,
     openContextMenu,
@@ -82,6 +84,11 @@ export function GameDetailView({ gameId }: { gameId: string }) {
 
   const activeSource = sources.find((s) => s.id === selectedSourceId) ?? defaultSource;
   const isActiveInstalled = activeSource ? activeSource.is_installed : isGameInstalled(game);
+  const canUninstall =
+    isActiveInstalled &&
+    Boolean(activeSource) &&
+    activeSource!.launcher_type !== 'emulator' &&
+    activeSource!.launcher_type !== 'custom';
   const gameCategoryNames = getGameCategoryIds(game.id)
     .map((cid) => categories.find((c) => c.id === cid)?.name)
     .filter(Boolean) as string[];
@@ -230,6 +237,17 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                   <Pencil className="h-3.5 w-3.5" />
                   Edit
                 </button>
+
+                {canUninstall && (
+                  <button
+                    type="button"
+                    onClick={() => void uninstallGame(game.id, activeSource?.id)}
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26]/90 px-3.5 py-2.5 text-xs font-medium text-slate-200 backdrop-blur transition-colors hover:border-rose-500/45 hover:bg-rose-500/12 hover:text-rose-200"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Uninstall
+                  </button>
+                )}
 
                 <button
                   type="button"

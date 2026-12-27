@@ -3,6 +3,7 @@ import type {
   AppSettings,
   AppUpdateInfo,
   ArtworkCandidates,
+  ArtworkKind,
   ArtworkPaths,
   BackupResult,
   BannerManifest,
@@ -19,6 +20,7 @@ import type {
   Game,
   LauncherType,
   LibraryPayload,
+  MetadataSearchResult,
   Series,
   StoreSyncStatus,
 } from '../types/arcus';
@@ -101,6 +103,8 @@ export const arcusApi = {
     callIpc<void>('launch_game', { gameId, sourceId: sourceId ?? null }),
   installGame: (gameId: string, sourceId?: string) =>
     callIpc<void>('install_game', { gameId, sourceId: sourceId ?? null }),
+  uninstallGame: (gameId: string, sourceId?: string) =>
+    callIpc<void>('uninstall_game', { gameId, sourceId: sourceId ?? null }),
   openInstallFolder: (path: string) =>
     callIpc<void>('open_install_folder', { path }),
 
@@ -191,14 +195,18 @@ export const arcusApi = {
       source,
       steamAppId: steamAppId ?? null,
     }),
-  importArtworkUrl: (entityId: string, kind: 'poster' | 'hero' | 'logo', url: string) =>
+  importArtworkUrl: (entityId: string, kind: ArtworkKind, url: string) =>
     callIpc<ArtworkPaths>('import_artwork_url', { url, kind, entityId }),
-  importArtworkLocal: (entityId: string, kind: 'poster' | 'hero' | 'logo', sourcePath: string) =>
+  importArtworkLocal: (entityId: string, kind: ArtworkKind, sourcePath: string) =>
     callIpc<ArtworkPaths>('import_artwork_local', { sourcePath, kind, entityId }),
   generateSeriesCollage: (seriesId: string) =>
     callIpc<ArtworkPaths>('generate_series_collage', { seriesId }),
   refetchGameMetadata: (gameId: string) =>
     callIpc<FetchedMetadata>('refetch_game_metadata', { gameId }),
+  searchMetadataBySource: (query: string, source: string) =>
+    callIpc<MetadataSearchResult[]>('search_metadata_by_source', { query, source }),
+  applyMetadataSearchResult: (gameId: string, result: MetadataSearchResult, applyFields = true, applyMedia = true) =>
+    callIpc<Game>('apply_metadata_search_result', { gameId, result, applyFields, applyMedia }),
   uploadCustomBanner: (platformId: string, sourcePath: string) =>
     callIpc<ArtworkPaths>('upload_custom_banner', { platformId, sourcePath }),
   checkBannerUpdates: () =>

@@ -5,6 +5,7 @@ import { ContextMenu } from './components/ContextMenu';
 import { BulkActionBar } from './components/BulkActionBar';
 import { RemoveConfirmModal } from './components/RemoveConfirmModal';
 import { EditGameModal } from './components/EditGameModal';
+import { MetadataSearchModal } from './components/MetadataSearchModal';
 import {
   CategoryEditorModal,
   EditSeriesModal,
@@ -20,6 +21,7 @@ import { SettingsView } from './views/SettingsView';
 
 function ArcusShell() {
   const {
+    games,
     activeView,
     selectedGameId,
     selectedSeriesId,
@@ -125,6 +127,19 @@ function ArcusShell() {
           onClose={() => setActiveModal({ type: 'none' })}
         />
       )}
+
+      {activeModal.type === 'search_metadata' && (() => {
+        const g = games.find((item) => item.id === activeModal.gameId);
+        if (!g) return null;
+        return (
+          <MetadataSearchModal
+            gameId={g.id}
+            initialTitle={g.title}
+            initialSource={activeModal.initialSource}
+            onClose={() => setActiveModal({ type: 'none' })}
+          />
+        );
+      })()}
     </div>
   );
 }

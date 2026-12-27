@@ -5,11 +5,8 @@ import {
   Image as ImageIcon,
   Layers,
   Link2,
-  Loader2,
   Lock,
-  RefreshCw,
   Search,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -17,12 +14,11 @@ import { useArcus } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
 import type {
-  ArtworkCandidate,
-  ArtworkCandidates,
+  ArtworkKind,
   BulkUpdateGamesRequest,
   CompletionStatus,
   ControllerSupport,
-  MetadataSourceId,
+  Game,
 } from '../types/arcus';
 import {
   compareNamesAZ,
@@ -33,16 +29,9 @@ import {
 } from '../lib/format';
 import { StoreIcon } from './StoreIcons';
 import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
+import { MediaSearchModal, MetadataSearchModal } from './MetadataSearchModal';
 
 type ModalTab = 'general' | 'collection' | 'artwork' | 'sources';
-
-const ARTWORK_SOURCE_OPTIONS: { id: MetadataSourceId; label: string }[] = [
-  { id: 'steamgriddb', label: 'SteamGridDB' },
-  { id: 'igdb', label: 'IGDB' },
-  { id: 'launchbox', label: 'LaunchBox' },
-  { id: 'gog', label: 'GOG' },
-  { id: 'steam', label: 'Steam' },
-];
 
 interface EditGameModalProps {
   gameId?: string;
@@ -105,6 +94,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [releaseDate, setReleaseDate] = useState(singleGame?.release_date ?? '');
   const [description, setDescription] = useState(singleGame?.description ?? '');
   const [posterPath, setPosterPath] = useState<string | null>(singleGame?.poster_path ?? null);
+  const [iconPath, setIconPath] = useState<string | null>(singleGame?.icon_path ?? null);
   const [heroPath, setHeroPath] = useState<string | null>(singleGame?.hero_path ?? null);
   const [logoPath, setLogoPath] = useState<string | null>(singleGame?.logo_path ?? null);
 
@@ -166,14 +156,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const catDropdownRef = useRef<HTMLDivElement | null>(null);
   const catTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  // Artwork picker state
-  const [artSource, setArtSource] = useState<MetadataSourceId>('steamgriddb');
-  const [searchingArt, setSearchingArt] = useState(false);
-  const [artCandidates, setArtCandidates] = useState<ArtworkCandidates | null>(null);
-  const [activeArtPickerKind, setActiveArtPickerKind] = useState<'poster' | 'hero' | 'logo' | null>(null);
-  const [urlPromptKind, setUrlPromptKind] = useState<'poster' | 'hero' | 'logo' | null>(null);
+  // Metadata & media search modals and inline URL prompt
+  const [showMetaSearch, setShowMetaSearch] = useState(false);
+  const [mediaSearchKind, setMediaSearchKind] = useState<ArtworkKind | null>(null);
+  const [urlPromptKind, setUrlPromptKind] = useState<ArtworkKind | null>(null);
   const [urlInput, setUrlInput] = useState('');
-  const [refetchingMeta, setRefetchingMeta] = useState(false);
 
   const autoDetectedGenId = useMemo(() => {
     if (!singleGame) return null;
@@ -233,6 +220,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (showMetaSearch || mediaSearchKind) return;
       if (mainDropdownOpen) {
         e.stopPropagation();
         setMainDropdownOpen(false);
@@ -252,7 +240,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, mainDropdownOpen, subDropdownOpen, catDropdownOpen]);
+  }, [onClose, mainDropdownOpen, subDropdownOpen, catDropdownOpen, showMetaSearch, mediaSearchKind]);
 
   useEffect(() => {
     if (!mainDropdownOpen && !subDropdownOpen && !catDropdownOpen) return;
@@ -396,6 +384,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           is_generation_manual_override: isManualGen,
           series_id: finalSeriesId,
           poster_path: posterPath,
+          icon_path: iconPath,
           hero_path: heroPath,
           logo_path: logoPath,
         },
@@ -407,46 +396,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     }
   };
 
-  const handleSearchArtwork = async () => {
-    if (!singleGame) return;
-    setSearchingArt(true);
-    try {
-      const steamAppId =
-        singleGame.sources?.find((s) => s.launcher_type === 'steam')?.external_app_id ?? null;
-      const res = await arcusApi.fetchArtworkBySource(
-        title.trim() || singleGame.title,
-        artSource,
-        steamAppId
-      );
-      setArtCandidates(res);
-      setActiveArtPickerKind('poster');
-      const total =
-        res.posters.length + res.heroes.length + res.logos.length;
-      if (total === 0) {
-        pushToast(`No artwork found on ${artSource} for "${singleGame.title}"`, 'warning');
-      }
-    } catch (err) {
-      pushToast(`Artwork search failed: ${String(err)}`, 'error');
-    } finally {
-      setSearchingArt(false);
-    }
+  const applyArtworkPath = (kind: ArtworkKind, fullPath: string) => {
+    if (kind === 'poster') setPosterPath(fullPath);
+    if (kind === 'icon') setIconPath(fullPath);
+    if (kind === 'hero') setHeroPath(fullPath);
+    if (kind === 'logo') setLogoPath(fullPath);
   };
 
-  const handleApplyCandidate = async (kind: 'poster' | 'hero' | 'logo', cand: ArtworkCandidate) => {
-    if (!singleGame) return;
-    try {
-      const paths = await arcusApi.importArtworkUrl(singleGame.id, kind, cand.url);
-      if (kind === 'poster') setPosterPath(paths.full_path);
-      if (kind === 'hero') setHeroPath(paths.full_path);
-      if (kind === 'logo') setLogoPath(paths.full_path);
-      await refreshLibrary();
-      pushToast(`Updated ${kind} from ${cand.source}`, 'success');
-    } catch (err) {
-      pushToast(`Failed to import artwork: ${String(err)}`, 'error');
-    }
-  };
-
-  const handleLocalFile = async (kind: 'poster' | 'hero' | 'logo') => {
+  const handleLocalFile = async (kind: ArtworkKind) => {
     if (!singleGame) return;
     try {
       const file = await arcusApi.pickFile(`Select ${kind} image`, [
@@ -455,12 +412,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         'jpeg',
         'webp',
         'gif',
+        'ico',
       ]);
       if (!file) return;
       const paths = await arcusApi.importArtworkLocal(singleGame.id, kind, file);
-      if (kind === 'poster') setPosterPath(paths.full_path);
-      if (kind === 'hero') setHeroPath(paths.full_path);
-      if (kind === 'logo') setLogoPath(paths.full_path);
+      applyArtworkPath(kind, paths.full_path);
       await refreshLibrary();
       pushToast(`Imported local ${kind} image`, 'success');
     } catch (err) {
@@ -476,9 +432,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         urlPromptKind,
         urlInput.trim()
       );
-      if (urlPromptKind === 'poster') setPosterPath(paths.full_path);
-      if (urlPromptKind === 'hero') setHeroPath(paths.full_path);
-      if (urlPromptKind === 'logo') setLogoPath(paths.full_path);
+      applyArtworkPath(urlPromptKind, paths.full_path);
       await refreshLibrary();
       pushToast(`Downloaded ${urlPromptKind} from URL`, 'success');
       setUrlPromptKind(null);
@@ -488,36 +442,16 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     }
   };
 
-  const handleRefetchMetadata = async () => {
-    if (!singleGame) return;
-    setRefetchingMeta(true);
-    try {
-      const fetched = await arcusApi.refetchGameMetadata(singleGame.id);
-      if (fetched.title) setTitle(fetched.title);
-      if (fetched.release_date) setReleaseDate(fetched.release_date);
-      if (fetched.developer) setDeveloper(fetched.developer);
-      if (fetched.publisher) setPublisher(fetched.publisher);
-      if (fetched.description) setDescription(fetched.description);
-      if (fetched.controller_support) setControllerSupport(fetched.controller_support);
-      await refreshLibrary();
-      pushToast('Metadata refreshed from enabled sources', 'success');
-    } catch (err) {
-      pushToast(`Metadata fetch failed: ${String(err)}`, 'error');
-    } finally {
-      setRefetchingMeta(false);
-    }
-  };
-
-  const activeCandidatesList: ArtworkCandidate[] =
-    artCandidates && activeArtPickerKind
-      ? activeArtPickerKind === 'poster'
-        ? artCandidates.posters
-        : activeArtPickerKind === 'hero'
-        ? artCandidates.heroes
-        : artCandidates.logos
-      : [];
+  const primaryLauncher =
+    (singleGame?.sources?.find((s) => s.is_default) ?? singleGame?.sources?.[0])
+      ?.launcher_type ?? 'custom';
+  const initialMetaSource =
+    settings.source_metadata_routes[primaryLauncher]?.primary ?? 'igdb';
+  const steamAppId =
+    singleGame?.sources?.find((s) => s.launcher_type === 'steam')?.external_app_id ?? null;
 
   return (
+    <>
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
       onClick={onClose}
@@ -556,7 +490,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               [
                 { id: 'general', label: 'General', disabled: false },
                 { id: 'collection', label: 'Collection & Categories', disabled: false },
-                { id: 'artwork', label: 'Artwork', disabled: isBulk },
+                { id: 'artwork', label: 'Metadata', disabled: isBulk },
                 { id: 'sources', label: 'Sources', disabled: isBulk },
               ] as { id: ModalTab; label: string; disabled: boolean }[]
             ).map((item) => (
@@ -586,7 +520,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
             {isBulk && (
               <p className="mt-3 px-2 text-[10px] leading-relaxed text-slate-500">
-                Artwork & Sources are locked during multi-game edit so individual posters and paths are never overwritten.
+                Metadata & Sources are locked during multi-game edit so individual posters and paths are never overwritten.
               </p>
             )}
           </nav>
@@ -595,19 +529,15 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           <div className="flex-1 overflow-y-auto p-6 pb-8">
             {tab === 'general' && (
               <div className="space-y-4">
-                {!isBulk && (
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs text-slate-400">
-                      Core metadata fields only (no playtime, genres, or ratings).
-                    </p>
+                {!isBulk && singleGame && (
+                  <div className="flex justify-end">
                     <button
                       type="button"
-                      disabled={refetchingMeta}
-                      onClick={() => void handleRefetchMetadata()}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-xs font-medium text-[#2DD4BF] hover:border-[#06C8C8]/50 disabled:opacity-50"
+                      onClick={() => setShowMetaSearch(true)}
+                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-xs font-medium text-[#2DD4BF] hover:border-[#06C8C8]/50"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${refetchingMeta ? 'animate-spin' : ''}`} />
-                      {refetchingMeta ? 'Fetching...' : 'Re-fetch Metadata'}
+                      <Search className="h-3.5 w-3.5" />
+                      Search Metadata
                     </button>
                   </div>
                 )}
@@ -1007,38 +937,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
             {tab === 'artwork' && !isBulk && singleGame && (
               <div className="space-y-5">
-                {/* Multi-source artwork search bar */}
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.08] bg-[#131722] p-3">
-                  <Sparkles className="h-4 w-4 shrink-0 text-[#06C8C8]" />
-                  <select
-                    value={artSource}
-                    onChange={(e) => setArtSource(e.target.value as MetadataSourceId)}
-                    className="rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                  >
-                    {ARTWORK_SOURCE_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={searchingArt}
-                    onClick={() => void handleSearchArtwork()}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
-                  >
-                    {searchingArt ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Search className="h-3.5 w-3.5" />
-                    )}
-                    Search Artwork
-                  </button>
-                  <span className="ml-auto text-[11px] text-slate-500">
-                    All selected images are cached locally as WebP.
-                  </span>
-                </div>
-
                 {/* Inline URL input prompt */}
                 {urlPromptKind && (
                   <div className="flex items-center gap-2 rounded-xl border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-3">
@@ -1046,13 +944,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     <input
                       value={urlInput}
                       onChange={(e) => setUrlInput(e.target.value)}
-                      placeholder={`Paste HTTPS image URL for ${urlPromptKind}...`}
-                      className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5 text-xs text-slate-100 outline-none"
+                      placeholder={`Paste HTTPS image URL for ${
+                        urlPromptKind === 'poster'
+                          ? 'cover art'
+                          : urlPromptKind === 'hero'
+                          ? 'background image'
+                          : urlPromptKind === 'logo'
+                          ? 'clear logo'
+                          : 'icon'
+                      }...`}
+                      className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                     <button
                       type="button"
                       onClick={() => void handleApplyUrl()}
-                      className="rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214]"
+                      className="rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
                     >
                       Download
                     </button>
@@ -1063,135 +969,124 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setUrlInput('');
                       }}
                       className="rounded-lg p-1.5 text-slate-400 hover:text-white"
+                      aria-label="Close URL prompt"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 )}
 
-                {/* Candidate thumbnail picker */}
-                {artCandidates && activeArtPickerKind && (
-                  <div className="rounded-xl border border-white/10 bg-[#131722] p-4">
-                    <div className="mb-3 flex items-center justify-between">
-                      <div className="flex gap-1.5">
-                        {(['poster', 'hero', 'logo'] as const).map((k) => {
-                          const count =
-                            k === 'poster'
-                              ? artCandidates.posters.length
-                              : k === 'hero'
-                              ? artCandidates.heroes.length
-                              : artCandidates.logos.length;
-                          return (
-                            <button
-                              key={k}
-                              type="button"
-                              onClick={() => setActiveArtPickerKind(k)}
-                              className={`rounded-lg px-2.5 py-1 text-xs font-medium capitalize ${
-                                activeArtPickerKind === k
-                                  ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
-                                  : 'text-slate-400 hover:text-white'
-                              }`}
-                            >
-                              {k}s ({count})
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setActiveArtPickerKind(null)}
-                        className="text-xs text-slate-400 hover:text-white"
-                      >
-                        Close picker
-                      </button>
-                    </div>
-                    {activeCandidatesList.length === 0 ? (
-                      <p className="py-4 text-center text-xs text-slate-500">
-                        No {activeArtPickerKind} candidates returned by {artSource}.
-                      </p>
-                    ) : (
-                      <div className="grid max-h-56 grid-cols-3 gap-2.5 overflow-y-auto sm:grid-cols-4">
-                        {activeCandidatesList.map((cand, i) => (
-                          <button
-                            key={`${cand.url}-${i}`}
-                            type="button"
-                            onClick={() => void handleApplyCandidate(activeArtPickerKind, cand)}
-                            className="group overflow-hidden rounded-lg border border-white/10 bg-[#0E1015] text-left hover:border-[#06C8C8]"
-                          >
-                            <div
-                              className={`overflow-hidden ${
-                                activeArtPickerKind === 'poster'
-                                  ? 'aspect-[2/3]'
-                                  : activeArtPickerKind === 'hero'
-                                  ? 'aspect-video'
-                                  : 'aspect-[3/1] p-2'
-                              }`}
-                            >
-                              <img
-                                src={cand.thumb_url || cand.url}
-                                alt=""
-                                loading="lazy"
-                                className={`h-full w-full ${
-                                  activeArtPickerKind === 'logo'
-                                    ? 'object-contain'
-                                    : 'object-cover'
-                                }`}
-                              />
-                            </div>
-                            <div className="px-2 py-1 text-[10px] text-slate-400">
-                              {(cand.width ?? 0) > 0 && (cand.height ?? 0) > 0
-                                ? `${cand.width}×${cand.height}`
-                                : cand.source}
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 gap-5 md:grid-cols-[200px_1fr]">
-                  {/* 2:3 Poster */}
-                  <div className="space-y-2.5">
-                    <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                      Poster (2:3)
-                    </span>
-                    <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0E1015]">
-                      {posterPath ? (
-                        <img
-                          src={toAssetUrl(posterPath)}
-                          alt=""
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full items-center justify-center text-slate-600">
-                          <ImageIcon className="h-6 w-6" />
-                        </div>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setUrlPromptKind('poster')}
-                        className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
-                      >
-                        <Link2 className="h-3 w-3" /> From URL
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleLocalFile('poster')}
-                        className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
-                      >
-                        <FolderOpen className="h-3 w-3" /> Local File
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Hero + Clear Logo */}
+                <div className="grid grid-cols-1 gap-5 md:grid-cols-[220px_1fr]">
+                  {/* Left column: Cover Art (2:3) + Icon */}
                   <div className="space-y-5">
                     <div className="space-y-2.5">
                       <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                        Hero Backdrop (16:9)
+                        Cover Art (2:3)
+                      </span>
+                      <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0E1015]">
+                        {posterPath ? (
+                          <img
+                            src={toAssetUrl(posterPath)}
+                            alt=""
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full items-center justify-center text-slate-600">
+                            <ImageIcon className="h-6 w-6" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setMediaSearchKind('poster')}
+                          className="flex items-center gap-1 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                        >
+                          <Search className="h-3 w-3" /> Search
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setUrlPromptKind('poster')}
+                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                        >
+                          <Link2 className="h-3 w-3" /> From URL
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleLocalFile('poster')}
+                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                        >
+                          <FolderOpen className="h-3 w-3" /> Local File
+                        </button>
+                        {posterPath && (
+                          <button
+                            type="button"
+                            onClick={() => setPosterPath(null)}
+                            className="flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3 w-3" /> Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                        Icon
+                      </span>
+                      <div className="flex items-center justify-center rounded-xl border border-white/10 bg-[#0E1015] p-4">
+                        <div className="flex h-24 w-24 items-center justify-center overflow-hidden rounded-xl border border-white/[0.06] bg-[#131722]">
+                          {iconPath ? (
+                            <img
+                              src={toAssetUrl(iconPath)}
+                              alt=""
+                              className="h-full w-full object-contain"
+                            />
+                          ) : (
+                            <ImageIcon className="h-6 w-6 text-slate-600" />
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setMediaSearchKind('icon')}
+                          className="flex items-center gap-1 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                        >
+                          <Search className="h-3 w-3" /> Search
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setUrlPromptKind('icon')}
+                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                        >
+                          <Link2 className="h-3 w-3" /> From URL
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleLocalFile('icon')}
+                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                        >
+                          <FolderOpen className="h-3 w-3" /> Local File
+                        </button>
+                        {iconPath && (
+                          <button
+                            type="button"
+                            onClick={() => setIconPath(null)}
+                            className="flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3 w-3" /> Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right column: Background Image (16:9) + Clear Logo */}
+                  <div className="space-y-5">
+                    <div className="space-y-2.5">
+                      <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                        Background Image (16:9)
                       </span>
                       <div className="aspect-video overflow-hidden rounded-xl border border-white/10 bg-[#0E1015]">
                         {heroPath ? (
@@ -1202,11 +1097,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           />
                         ) : (
                           <div className="flex h-full items-center justify-center text-xs text-slate-600">
-                            No hero backdrop set
+                            No background image set
                           </div>
                         )}
                       </div>
                       <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setMediaSearchKind('hero')}
+                          className="flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                        >
+                          <Search className="h-3 w-3" /> Search
+                        </button>
                         <button
                           type="button"
                           onClick={() => setUrlPromptKind('hero')}
@@ -1221,12 +1123,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
+                        {heroPath && (
+                          <button
+                            type="button"
+                            onClick={() => setHeroPath(null)}
+                            className="flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3 w-3" /> Clear
+                          </button>
+                        )}
                       </div>
                     </div>
 
                     <div className="space-y-2.5">
                       <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                        Clear Logo (PNG/WebP)
+                        Clear Logo
                       </span>
                       <div className="flex h-20 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#0E1015] px-4">
                         {logoPath ? (
@@ -1242,6 +1153,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
+                          onClick={() => setMediaSearchKind('logo')}
+                          className="flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                        >
+                          <Search className="h-3 w-3" /> Search
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setUrlPromptKind('logo')}
                           className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
@@ -1254,6 +1172,15 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
+                        {logoPath && (
+                          <button
+                            type="button"
+                            onClick={() => setLogoPath(null)}
+                            className="flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3 w-3" /> Clear
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1348,5 +1275,39 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         </div>
       </div>
     </div>
+
+    {showMetaSearch && singleGame && (
+      <MetadataSearchModal
+        gameId={singleGame.id}
+        initialTitle={title.trim() || singleGame.title}
+        initialSource={initialMetaSource}
+        onApplied={(updated: Game) => {
+          setTitle(updated.title);
+          setSortTitle(updated.sort_title);
+          setReleaseDate(updated.release_date ?? '');
+          setDeveloper(updated.developer ?? '');
+          setPublisher(updated.publisher ?? '');
+          setDescription(updated.description ?? '');
+          setControllerSupport(updated.controller_support);
+          setPosterPath(updated.poster_path);
+          setIconPath(updated.icon_path ?? null);
+          setHeroPath(updated.hero_path);
+          setLogoPath(updated.logo_path);
+        }}
+        onClose={() => setShowMetaSearch(false)}
+      />
+    )}
+
+    {mediaSearchKind && singleGame && (
+      <MediaSearchModal
+        gameId={singleGame.id}
+        gameTitle={title.trim() || singleGame.title}
+        steamAppId={steamAppId}
+        kind={mediaSearchKind}
+        onSelected={(paths) => applyArtworkPath(mediaSearchKind, paths.full_path)}
+        onClose={() => setMediaSearchKind(null)}
+      />
+    )}
+    </>
   );
 }

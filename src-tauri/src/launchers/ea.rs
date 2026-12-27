@@ -47,13 +47,108 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
         install_dir,
         executable_path: None,
         launch_uri: Some(format!("origin2://game/launch?offerIds={content_id}")),
-        install_uri: None,
+        install_uri: Some(format!("origin2://game/launch?offerIds={content_id}")),
         launch_args: None,
         is_installed: true,
         install_size_bytes: None,
         release_date: None,
         controller_support: None,
     })
+}
+
+/// Triggers uninstallation of an EA App / Origin game by scanning Windows
+/// Uninstall registry keys for a matching `InstallLocation`, key name,
+/// `DisplayName`, or `UninstallString`, falling back to `ms-settings:appsfeatures`.
+pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let dir_norm = install_dir
+            .map(|s| s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let gid_norm = game_id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let mut fallback_cmd: Option<String> = None;
+        for base in [
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            let Ok(root) = hklm.open_subkey(base) else {
+                continue;
+            };
+            for subkey_name in root.enum_keys().flatten() {
+                let Ok(sub) = root.open_subkey(&subkey_name) else {
+                    continue;
+                };
+                let uninstall_str = sub
+                    .get_value::<String, _>("UninstallString")
+                    .unwrap_or_default();
+                let cmd = uninstall_str.trim();
+                if cmd.is_empty() {
+                    continue;
+                }
+
+                let install_loc = sub
+                    .get_value::<String, _>("InstallLocation")
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_end_matches(['\\', '/'])
+                    .to_ascii_lowercase();
+                let display_name = sub
+                    .get_value::<String, _>("DisplayName")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let key_lower = subkey_name.to_ascii_lowercase();
+                let cmd_lower = cmd.to_ascii_lowercase();
+
+                let dir_match = dir_norm
+                    .as_deref()
+                    .is_some_and(|d| !install_loc.is_empty() && install_loc == d);
+                if dir_match {
+                    if let Some((exe, args)) = crate::launchers::parse_command_string(cmd) {
+                        Command::new(&exe)
+                            .args(&args)
+                            .spawn()
+                            .map_err(|e| format!("Failed to run EA uninstaller '{exe}': {e}"))?;
+                        return Ok(());
+                    }
+                }
+
+                if fallback_cmd.is_none() {
+                    let gid_match = gid_norm
+                        .as_deref()
+                        .filter(|g| g.len() >= 4)
+                        .is_some_and(|g| {
+                            key_lower.contains(g) || display_name.contains(g) || cmd_lower.contains(g)
+                        });
+                    if gid_match {
+                        fallback_cmd = Some(cmd.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(cmd) = fallback_cmd {
+            if let Some((exe, args)) = crate::launchers::parse_command_string(&cmd) {
+                Command::new(&exe)
+                    .args(&args)
+                    .spawn()
+                    .map_err(|e| format!("Failed to run EA uninstaller '{exe}': {e}"))?;
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = (game_id, install_dir);
+
+    crate::launchers::open_uri("ms-settings:appsfeatures")
 }
 
 /// Scans installed EA Desktop games and optionally fetches owned entitlements.

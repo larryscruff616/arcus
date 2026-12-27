@@ -17,8 +17,15 @@ import { compareNamesAZ, extractYear } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
 
 export function SeriesListView() {
-  const { series, filters, updateFilters, getSeriesMembers, navigateSeriesHub, setActiveModal } =
-    useArcusCore();
+  const {
+    series,
+    filters,
+    updateFilters,
+    isGameInstalled,
+    getSeriesMembers,
+    navigateSeriesHub,
+    setActiveModal,
+  } = useArcusCore();
   const { openSeriesContextMenu } = useArcusContextMenu();
 
   const visibleSeriesEntries = useMemo(() => {
@@ -93,6 +100,7 @@ export function SeriesListView() {
               posters={visibleMembers.map((m) => m.poster_path).filter(Boolean) as string[]}
               badgeText={String(visibleMembers.length)}
               subtitle={`${visibleMembers.length} game${visibleMembers.length === 1 ? '' : 's'}`}
+              installed={visibleMembers.some((m) => isGameInstalled(m))}
               isHidden={allHidden}
               onClick={() => navigateSeriesHub(s.id)}
               onContextMenu={(e) => {
@@ -263,7 +271,6 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
     );
   }
 
-  const installedCount = allMembers.filter((g) => isGameInstalled(g)).length;
   const completedCount = allMembers.filter((g) => g.completion_status === 'completed').length;
   const progressPct = allMembers.length > 0 ? Math.round((completedCount / allMembers.length) * 100) : 0;
 
@@ -414,10 +421,6 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
               </span>
               <span className="text-slate-600">•</span>
               <span>
-                <strong className="text-white">{installedCount}</strong> Installed
-              </span>
-              <span className="text-slate-600">•</span>
-              <span>
                 <strong className="text-white">
                   {completedCount} / {allMembers.length}
                 </strong>{' '}
@@ -470,6 +473,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                   posters={visibleSubGames.map((g) => g.poster_path).filter(Boolean) as string[]}
                   badgeText={String(visibleSubGames.length)}
                   subtitle={`${visibleSubGames.length} game${visibleSubGames.length === 1 ? '' : 's'} • Sub-collection`}
+                  installed={visibleSubGames.some((g) => isGameInstalled(g))}
                   isHidden={allHidden}
                   onClick={() => navigateSeriesHub(sub.id)}
                   onContextMenu={(e) => {

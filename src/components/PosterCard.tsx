@@ -1,14 +1,49 @@
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
 import type { Game, Series } from '../types/arcus';
 import { useArcusBannerSettings } from '../store/ArcusStore';
-import { resolveGameBannerUrl, toAssetUrl } from '../lib/artwork';
+import { resolveGameBannerUrl, toAssetUrl, toThumbAssetUrl } from '../lib/artwork';
+
+interface ThumbImgProps {
+  path: string | null | undefined;
+  alt: string;
+  className?: string;
+}
+
+function ThumbImg({ path, alt, className }: ThumbImgProps) {
+  const thumbUrl = toThumbAssetUrl(path);
+  const fullUrl = toAssetUrl(path);
+  const [failedThumb, setFailedThumb] = useState(false);
+
+  useEffect(() => {
+    setFailedThumb(false);
+  }, [path]);
+
+  const src = failedThumb ? fullUrl : thumbUrl ?? fullUrl;
+  if (!src) return null;
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="eager"
+      decoding="async"
+      className={className}
+      onError={() => {
+        if (!failedThumb && thumbUrl && fullUrl && thumbUrl !== fullUrl) {
+          setFailedThumb(true);
+        }
+      }}
+    />
+  );
+}
 
 interface SeriesCardProps {
   seriesItem: Series;
   posters: string[];
   badgeText: string;
   subtitle?: string;
+  installed?: boolean;
   selected?: boolean;
   isHidden?: boolean;
   onClick: (e: React.MouseEvent) => void;
@@ -23,6 +58,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   posters,
   badgeText,
   subtitle,
+  installed = true,
   selected = false,
   isHidden = false,
   onClick,
@@ -31,11 +67,9 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   onDragOver,
   onDrop,
 }: SeriesCardProps) {
-  const collagePosters = posters
-    .map((p) => toAssetUrl(p))
-    .filter((u): u is string => Boolean(u))
-    .slice(0, 4);
-  const customPoster = toAssetUrl(seriesItem.poster_path);
+  const collagePaths = posters.filter((p) => Boolean(p)).slice(0, 4);
+  const customPosterPath = seriesItem.poster_path;
+  const dimClass = installed ? '' : 'brightness-[0.55] saturate-50';
 
   return (
     <div
@@ -51,43 +85,39 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
             selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
           }`}
         >
-          {customPoster ? (
-            <img
-              src={customPoster}
+          {customPosterPath ? (
+            <ThumbImg
+              path={customPosterPath}
               alt={seriesItem.name}
-              loading="lazy"
-              decoding="async"
-              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+              className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
             />
-          ) : collagePosters.length >= 2 ? (
+          ) : collagePaths.length >= 2 ? (
             <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-[2px] bg-[#0E1015]">
               {[0, 1, 2, 3].map((idx) => {
-                const src = collagePosters[idx % collagePosters.length];
+                const path = collagePaths[idx % collagePaths.length];
                 return (
                   <div key={idx} className="overflow-hidden bg-[#1A202E]">
-                    {src && (
-                      <img
-                        src={src}
+                    {path && (
+                      <ThumbImg
+                        path={path}
                         alt=""
-                        loading="lazy"
-                        decoding="async"
-                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04]"
+                        className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04] ${dimClass}`}
                       />
                     )}
                   </div>
                 );
               })}
             </div>
-          ) : collagePosters[0] ? (
-            <img
-              src={collagePosters[0]}
+          ) : collagePaths[0] ? (
+            <ThumbImg
+              path={collagePaths[0]}
               alt={seriesItem.name}
-              loading="lazy"
-              decoding="async"
-              className="h-full w-full object-cover"
+              className={`h-full w-full object-cover ${dimClass}`}
             />
           ) : (
-            <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1A202E] to-[#0E1015] p-4 text-center text-sm font-semibold text-slate-300">
+            <div
+              className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1A202E] to-[#0E1015] p-4 text-center text-sm font-semibold text-slate-300 ${dimClass}`}
+            >
               {seriesItem.name}
             </div>
           )}
@@ -112,6 +142,16 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
             {badgeText}
           </span>
 
+          {/* Uninstalled subtle cloud icon */}
+          {!installed && !onUnmerge && (
+            <span
+              className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur"
+              title="Uninstalled"
+            >
+              <CloudDownload className="h-3.5 w-3.5" />
+            </span>
+          )}
+
           {/* Optional unmerge pill for sub-collections */}
           {onUnmerge && (
             <button
@@ -131,7 +171,11 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
       </div>
 
       <div className="mt-2 px-0.5">
-        <p className="truncate text-[13px] font-medium text-slate-100 group-hover:text-white">
+        <p
+          className={`truncate text-[13px] font-medium ${
+            installed ? 'text-slate-100 group-hover:text-white' : 'text-slate-400'
+          }`}
+        >
           {seriesItem.name}
         </p>
         {subtitle && <p className="truncate text-[11px] text-slate-500">{subtitle}</p>}
@@ -181,7 +225,7 @@ export const GamePosterCard = memo(function GamePosterCard({
         customPlatformBanners
       )
     : undefined;
-  const posterUrl = toAssetUrl(game.poster_path);
+  const dimClass = installed ? '' : 'brightness-[0.55] saturate-50';
 
   return (
     <div
@@ -195,97 +239,93 @@ export const GamePosterCard = memo(function GamePosterCard({
     >
       <div className="pt-2">
         <div
-          className={`arcus-card relative aspect-[2/3] w-full overflow-hidden ${
+          className={`arcus-card relative flex w-full flex-col overflow-hidden ${
             selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
           }`}
         >
-          {posterUrl ? (
-            <img
-              src={posterUrl}
-              alt={game.title}
-              loading="lazy"
-              decoding="async"
-              className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${
-                installed ? '' : 'opacity-65 saturate-50'
-              }`}
-            />
-          ) : (
-            <div
-              className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${
-                installed ? '' : 'opacity-65 saturate-50'
-              }`}
-            >
-              {game.title}
+          {/* Real Banner Depot WebP Platform Banner stacked above cover art (6:1 ratio) */}
+          {bannerUrl && (
+            <div className="w-full shrink-0 bg-[#0E1015]">
+              <img
+                src={bannerUrl}
+                alt={`${platformLabel} banner`}
+                loading="eager"
+                decoding="async"
+                className={`block aspect-[6/1] w-full object-cover ${dimClass}`}
+              />
             </div>
           )}
 
-          {/* Real Banner Depot WebP Platform Banner Overlay (exact 6:1 proportional scaling) */}
-          {bannerUrl && (
-            <img
-              src={bannerUrl}
-              alt={`${platformLabel} banner`}
-              loading="lazy"
-              decoding="async"
-              className={`pointer-events-none absolute top-0 right-0 left-0 z-10 h-auto w-full aspect-[6/1] object-contain shadow ${
-                installed ? '' : 'opacity-65 saturate-50'
-              }`}
-            />
-          )}
+          <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#1A202E]">
+            {game.poster_path ? (
+              <ThumbImg
+                path={game.poster_path}
+                alt={game.title}
+                className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
+              />
+            ) : (
+              <div
+                className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${dimClass}`}
+              >
+                {game.title}
+              </div>
+            )}
 
-          {/* Multi-select checkmark badge */}
-          {selected && (
-            <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
-              <Check className="h-3.5 w-3.5 stroke-[3]" />
-            </span>
-          )}
+            {/* Multi-select checkmark badge */}
+            {selected && (
+              <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
+                <Check className="h-3.5 w-3.5 stroke-[3]" />
+              </span>
+            )}
 
-          {/* Hidden indicator */}
-          {game.is_hidden && !selected && (
-            <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
-              <EyeOff className="h-3 w-3" />
-              Hidden
-            </span>
-          )}
+            {/* Hidden indicator */}
+            {game.is_hidden && !selected && (
+              <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
+                <EyeOff className="h-3 w-3" />
+                Hidden
+              </span>
+            )}
 
-          {/* Uninstalled subtle cloud icon */}
-          {!installed && (
-            <span
-              className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur transition-opacity duration-150 group-hover:opacity-0"
-              title="Uninstalled"
-            >
-              <CloudDownload className="h-3.5 w-3.5" />
-            </span>
-          )}
+            {/* Uninstalled subtle cloud icon */}
+            {!installed && (
+              <span
+                className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur transition-opacity duration-150 group-hover:opacity-0"
+                title="Uninstalled"
+              >
+                <CloudDownload className="h-3.5 w-3.5" />
+              </span>
+            )}
 
-          {/* Hover Play/Install button + bottom-right Edit pencil */}
-          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#080B10]/35 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onPlay();
-              }}
-              className="flex h-12 w-12 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_24px_rgba(6,200,200,0.65)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
-              title={installed ? `Play ${game.title}` : `Install ${game.title}`}
-            >
-              {installed ? (
-                <Play className="ml-0.5 h-5 w-5 fill-current" />
-              ) : (
-                <CloudDownload className="h-5 w-5" />
-              )}
-            </button>
+            {/* Hover Play/Install button + bottom-right Edit pencil */}
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#080B10]/35 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlay();
+                }}
+                className="flex h-12 w-12 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_24px_rgba(6,200,200,0.65)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
+                title={installed ? `Play ${game.title}` : `Install ${game.title}`}
+              >
+                {installed ? (
+                  <Play className="ml-0.5 h-5 w-5 fill-current" />
+                ) : (
+                  <CloudDownload className="h-5 w-5" />
+                )}
+              </button>
 
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onEdit();
-              }}
-              className="absolute right-2.5 bottom-2.5 flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-[#0E1015]/88 text-slate-200 transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
-              title={`Edit ${game.title}`}
-            >
-              <Pencil className="h-3.5 w-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEdit();
+                }}
+                className="absolute right-2.5 bottom-2.5 flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-[#0E1015]/88 text-slate-200 transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+                title={`Edit ${game.title}`}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       </div>

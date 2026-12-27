@@ -24,6 +24,56 @@ struct EpicManifest {
     is_executable: Option<bool>,
 }
 
+/// Cleans trademark/copyright symbols and collapses repeated whitespace in Epic titles.
+pub fn clean_epic_title(raw: &str) -> String {
+    let stripped = raw.replace(['™', '®', '©'], " ");
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Returns `true` if an Epic library record represents a launchable base game
+/// rather than UE engine content, private sandboxes, plugins, digital extras, or DLC.
+pub fn is_epic_library_game(
+    namespace: &str,
+    app_name: &str,
+    sandbox_type: Option<&str>,
+    category_paths: &[&str],
+    has_main_game_item: bool,
+) -> bool {
+    if app_name.trim().is_empty() || namespace.trim().eq_ignore_ascii_case("ue") {
+        return false;
+    }
+    if sandbox_type.is_some_and(|s| s.trim().eq_ignore_ascii_case("PRIVATE")) {
+        return false;
+    }
+
+    if !category_paths.is_empty() {
+        let has_applications = category_paths
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case("applications"));
+        if !has_applications {
+            return false;
+        }
+        let is_excluded = category_paths.iter().any(|p| {
+            let trimmed = p.trim();
+            trimmed.eq_ignore_ascii_case("digitalextras")
+                || trimmed.eq_ignore_ascii_case("plugins")
+                || trimmed.eq_ignore_ascii_case("plugins/engine")
+        });
+        if is_excluded {
+            return false;
+        }
+        if has_main_game_item
+            && !category_paths
+                .iter()
+                .any(|p| p.trim().eq_ignore_ascii_case("addons/launchable"))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Parses an Epic Games Launcher `.item` JSON manifest into a `DiscoveredGame`.
 pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
     let manifest: EpicManifest = serde_json::from_str(json_str).ok()?;
@@ -41,7 +91,7 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
         }
     }
 
-    let title = manifest.display_name?.trim().to_string();
+    let title = clean_epic_title(&manifest.display_name?);
     let app_name = manifest.app_name?.trim().to_string();
     if title.is_empty() || app_name.is_empty() {
         return None;
@@ -66,6 +116,7 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
     } else {
         format!("com.epicgames.launcher://apps/{}?action=launch", app_name)
     };
+    let install_uri = format!("com.epicgames.launcher://apps/{app_name}?action=install");
 
     let install_dir = manifest
         .install_location
@@ -90,7 +141,7 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
         install_dir,
         executable_path,
         launch_uri: Some(launch_uri),
-        install_uri: None,
+        install_uri: Some(install_uri),
         launch_args: None,
         is_installed: true,
         install_size_bytes: manifest.install_size.filter(|&n| n > 0),
@@ -249,12 +300,31 @@ struct EpicLibraryItem {
     app_name: Option<String>,
     namespace: Option<String>,
     catalog_item_id: Option<String>,
+    #[serde(default)]
+    sandbox_type: Option<String>,
+    #[serde(default)]
+    categories: Option<Vec<EpicCategory>>,
+    #[serde(default)]
+    main_game_item: Option<serde_json::Value>,
     metadata: Option<EpicLibraryMetadata>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EpicLibraryMetadata {
     title: Option<String>,
+    #[serde(default)]
+    sandbox_type: Option<String>,
+    #[serde(default)]
+    categories: Option<Vec<EpicCategory>>,
+    #[serde(default)]
+    main_game_item: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct EpicCategory {
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -310,14 +380,48 @@ async fn fetch_owned_games(
                     let Some(app_name) = item.app_name.filter(|s| !s.trim().is_empty()) else {
                         continue;
                     };
+                    let ns = item.namespace.unwrap_or_default();
+                    let cat = item.catalog_item_id.unwrap_or_default();
+                    let sandbox_type = item
+                        .sandbox_type
+                        .as_deref()
+                        .or_else(|| item.metadata.as_ref().and_then(|m| m.sandbox_type.as_deref()));
+                    let categories_slice = item
+                        .categories
+                        .as_deref()
+                        .filter(|c| !c.is_empty())
+                        .or_else(|| {
+                            item.metadata
+                                .as_ref()
+                                .and_then(|m| m.categories.as_deref())
+                        })
+                        .unwrap_or(&[]);
+                    let category_paths: Vec<&str> = categories_slice
+                        .iter()
+                        .filter_map(|c| c.path.as_deref())
+                        .collect();
+                    let has_main_game_item = item.main_game_item.is_some()
+                        || item
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|m| m.main_game_item.is_some());
+
+                    if !is_epic_library_game(
+                        &ns,
+                        &app_name,
+                        sandbox_type,
+                        &category_paths,
+                        has_main_game_item,
+                    ) {
+                        continue;
+                    }
+
                     let title = item
                         .metadata
                         .and_then(|m| m.title)
-                        .map(|s| s.trim().to_string())
+                        .map(|s| clean_epic_title(&s))
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| app_name.clone());
-                    let ns = item.namespace.unwrap_or_default();
-                    let cat = item.catalog_item_id.unwrap_or_default();
+                        .unwrap_or_else(|| clean_epic_title(&app_name));
                     let launch_uri = if !ns.is_empty() && !cat.is_empty() {
                         format!(
                             "com.epicgames.launcher://apps/{ns}%3A{cat}%3A{app_name}?action=launch"
@@ -325,6 +429,8 @@ async fn fetch_owned_games(
                     } else {
                         format!("com.epicgames.launcher://apps/{app_name}?action=launch")
                     };
+                    let install_uri =
+                        format!("com.epicgames.launcher://apps/{app_name}?action=install");
                     out.push(DiscoveredGame {
                         title,
                         launcher_type: "epic".to_string(),
@@ -336,7 +442,7 @@ async fn fetch_owned_games(
                         install_dir: None,
                         executable_path: None,
                         launch_uri: Some(launch_uri),
-                        install_uri: None,
+                        install_uri: Some(install_uri),
                         launch_args: None,
                         is_installed: false,
                         install_size_bytes: None,
@@ -393,9 +499,10 @@ async fn fetch_owned_games(
         } else {
             format!("com.epicgames.launcher://apps/{app_name}?action=launch")
         };
+        let install_uri = format!("com.epicgames.launcher://apps/{app_name}?action=install");
 
         out.push(DiscoveredGame {
-            title: app_name.clone(),
+            title: clean_epic_title(&app_name),
             launcher_type: "epic".to_string(),
             external_app_id: Some(app_name),
             edition_label: None,
@@ -405,7 +512,7 @@ async fn fetch_owned_games(
             install_dir: None,
             executable_path: None,
             launch_uri: Some(launch_uri),
-            install_uri: None,
+            install_uri: Some(install_uri),
             launch_args: None,
             is_installed: false,
             install_size_bytes: None,
@@ -424,7 +531,7 @@ mod tests {
     #[test]
     fn parses_epic_item_manifest() {
         let json = r#"{
-            "DisplayName": "Control",
+            "DisplayName": "Control™  Ultimate",
             "AppName": "Calluna",
             "CatalogNamespace": "calluna",
             "CatalogItemId": "12345abc",
@@ -436,11 +543,54 @@ mod tests {
             "bIsExecutable": true
         }"#;
         let game = parse_epic_manifest(json).unwrap();
-        assert_eq!(game.title, "Control");
+        assert_eq!(game.title, "Control Ultimate");
         assert_eq!(
             game.launch_uri.as_deref(),
             Some("com.epicgames.launcher://apps/calluna%3A12345abc%3ACalluna?action=launch")
         );
+        assert_eq!(
+            game.install_uri.as_deref(),
+            Some("com.epicgames.launcher://apps/Calluna?action=install")
+        );
         assert!(game.is_installed);
+    }
+
+    #[test]
+    fn cleans_epic_titles() {
+        assert_eq!(clean_epic_title("Alan Wake®  2™"), "Alan Wake 2");
+        assert_eq!(clean_epic_title("  Control©   Edition "), "Control Edition");
+    }
+
+    #[test]
+    fn filters_epic_library_items() {
+        // Real base game with applications category
+        assert!(is_epic_library_game(
+            "calluna",
+            "Calluna",
+            Some("PUBLIC"),
+            &["games", "applications"],
+            false
+        ));
+        // Empty app_name or UE namespace or PRIVATE sandbox
+        assert!(!is_epic_library_game("calluna", "  ", None, &["applications"], false));
+        assert!(!is_epic_library_game("ue", "UE_5.3", None, &["applications"], false));
+        assert!(!is_epic_library_game("ns", "DevBuild", Some("PRIVATE"), &["applications"], false));
+        // Missing applications category
+        assert!(!is_epic_library_game("ns", "App", None, &["games"], false));
+        // Digital extras / plugins rejected even if applications is present
+        assert!(!is_epic_library_game("ns", "OST", None, &["applications", "digitalextras"], false));
+        assert!(!is_epic_library_game("ns", "Plugin", None, &["applications", "plugins"], false));
+        assert!(!is_epic_library_game("ns", "EnginePlugin", None, &["applications", "plugins/engine"], false));
+        // Non-launchable DLC rejected, launchable addon kept
+        assert!(!is_epic_library_game("ns", "DLC1", None, &["applications"], true));
+        assert!(is_epic_library_game(
+            "ns",
+            "StandaloneAddon",
+            None,
+            &["applications", "addons/launchable"],
+            true
+        ));
+        // No categories provided -> allow if namespace/sandbox ok
+        assert!(is_epic_library_game("calluna", "Calluna", None, &[], false));
     }
 }

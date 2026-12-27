@@ -7,10 +7,13 @@ import {
   FolderKanban,
   FolderOpen,
   Layers,
+  PackageX,
   Pencil,
   Play,
+  Search,
   Trash2,
 } from 'lucide-react';
+import type { MetadataSourceId } from '../types/arcus';
 import {
   type ContextMenuState,
   useArcusCore,
@@ -18,6 +21,14 @@ import {
 } from '../store/ArcusStore';
 import { compareNamesAZ, sortSeriesFlatAZ } from '../lib/format';
 import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
+
+const METADATA_SOURCES: { id: MetadataSourceId; label: string }[] = [
+  { id: 'igdb', label: 'IGDB' },
+  { id: 'gog', label: 'GOG' },
+  { id: 'steam', label: 'Steam' },
+  { id: 'launchbox', label: 'LaunchBox' },
+  { id: 'steamgriddb', label: 'SteamGridDB' },
+];
 
 export function ContextMenu() {
   const { contextMenu, closeContextMenu } = useArcusContextMenu();
@@ -55,6 +66,7 @@ function ContextMenuPanel({
     isGameInstalled,
     launchGame,
     installGame,
+    uninstallGame,
     openInstallFolder,
     setActiveModal,
     moveGamesToSeries,
@@ -68,7 +80,7 @@ function ContextMenuPanel({
     requestRemoveGames,
   } = useArcusCore();
 
-  const [submenu, setSubmenu] = useState<'none' | 'series' | 'category'>('none');
+  const [submenu, setSubmenu] = useState<'none' | 'series' | 'category' | 'metadata'>('none');
   const [confirmDeleteCategory, setConfirmDeleteCategory] = useState(false);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({
     left: contextMenu.x,
@@ -82,6 +94,7 @@ function ContextMenuPanel({
   const menuRef = useRef<HTMLDivElement>(null);
   const seriesRowRef = useRef<HTMLDivElement>(null);
   const categoryRowRef = useRef<HTMLDivElement>(null);
+  const metadataRowRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -114,6 +127,8 @@ function ContextMenuPanel({
         ? seriesRowRef.current
         : submenu === 'category'
         ? categoryRowRef.current
+        : submenu === 'metadata'
+        ? metadataRowRef.current
         : null;
     if (!anchor) return;
 
@@ -285,6 +300,11 @@ function ContextMenuPanel({
   const isBulk = selectedGameIds.length > 1 && selectedGameIds.includes(game.id);
   const targetIds = isBulk ? selectedGameIds : [game.id];
   const installed = isGameInstalled(game);
+  const isStoreInstalled = (s: NonNullable<typeof game.sources>[number]) =>
+    s.is_installed && s.launcher_type !== 'emulator' && s.launcher_type !== 'custom';
+  const uninstallableSource =
+    (game.sources ?? []).find((s) => s.is_default && isStoreInstalled(s)) ??
+    (game.sources ?? []).find(isStoreInstalled);
   const showStandalone = isBulk || Boolean(game.series_id);
 
   return (
@@ -328,6 +348,59 @@ function ContextMenuPanel({
         <Pencil className="h-3.5 w-3.5 text-slate-400" />
         {isBulk ? `Edit ${targetIds.length} Games` : 'Edit Game'}
       </button>
+
+      {/* Search Metadata submenu (single game only) */}
+      {!isBulk && (
+        <div
+          ref={metadataRowRef}
+          className="relative"
+          onMouseEnter={() => setSubmenu('metadata')}
+          onMouseLeave={() => setSubmenu((cur) => (cur === 'metadata' ? 'none' : cur))}
+        >
+          <button
+            type="button"
+            onClick={() => setSubmenu((cur) => (cur === 'metadata' ? 'none' : 'metadata'))}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+              submenu === 'metadata'
+                ? 'bg-white/8 text-white'
+                : 'text-slate-200 hover:bg-white/6'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Search className="h-3.5 w-3.5 text-slate-400" />
+              Search Metadata
+            </span>
+            <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+          </button>
+
+          {submenu === 'metadata' && (
+            <div className={submenuWrapperClass}>
+              <div
+                ref={submenuRef}
+                className="w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+              >
+                {METADATA_SOURCES.map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveModal({
+                        type: 'search_metadata',
+                        gameId: game.id,
+                        initialSource: src.id,
+                      });
+                      closeContextMenu();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
+                  >
+                    {src.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Add to Collection submenu */}
       <div
@@ -446,6 +519,20 @@ function ContextMenuPanel({
         >
           <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
           Open Install Folder
+        </button>
+      )}
+
+      {!isBulk && installed && uninstallableSource && (
+        <button
+          type="button"
+          onClick={() => {
+            void uninstallGame(game.id, uninstallableSource.id);
+            closeContextMenu();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+        >
+          <PackageX className="h-3.5 w-3.5 text-slate-400" />
+          Uninstall
         </button>
       )}
 

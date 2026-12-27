@@ -51,6 +51,32 @@ export function toAssetUrl(path: string | null | undefined): string | undefined 
 }
 
 /**
+ * Derive the cached thumbnail path from a full artwork cache path
+ * (`.../artwork/full/...` or `...\artwork\full\...`).
+ * Returns `undefined` if `path` is empty or does not match that pattern.
+ */
+export function deriveThumbPath(path: string | null | undefined): string | undefined {
+  if (!path) return undefined;
+  const trimmed = path.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('/artwork/full/')) {
+    return trimmed.replace('/artwork/full/', '/artwork/thumb/');
+  }
+  if (trimmed.includes('\\artwork\\full\\')) {
+    return trimmed.replace('\\artwork\\full\\', '\\artwork\\thumb\\');
+  }
+  return undefined;
+}
+
+/**
+ * Convert a local artwork path to a Tauri asset URL, preferring the cached
+ * thumbnail path when `path` points under `artwork/full/`.
+ */
+export function toThumbAssetUrl(path: string | null | undefined): string | undefined {
+  return toAssetUrl(deriveThumbPath(path) ?? path);
+}
+
+/**
  * Case-insensitive lookup for a platform's Banner Depot entry by id, name, or alias.
  */
 export function findBannerEntry(

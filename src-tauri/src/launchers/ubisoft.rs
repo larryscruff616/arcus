@@ -74,7 +74,7 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             install_dir: Some(dir_clean),
             executable_path: None,
             launch_uri: Some(format!("uplay://launch/{install_id}/0")),
-            install_uri: None,
+            install_uri: Some(format!("uplay://install/{install_id}")),
             launch_args: None,
             is_installed: true,
             install_size_bytes: None,

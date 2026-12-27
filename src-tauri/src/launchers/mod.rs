@@ -66,6 +66,129 @@ pub fn launch_source(
     }
 }
 
+/// Resolves the storefront install URI for a game source, if supported.
+pub fn resolve_install_uri(source: &GameSource) -> Option<String> {
+    let launcher = source.launcher_type.trim().to_ascii_lowercase();
+    if launcher == "emulator" || launcher == "custom" {
+        return None;
+    }
+
+    let ext_id = source
+        .external_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if launcher != "gog" {
+        if let Some(uri) = source
+            .install_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(uri.to_string());
+        }
+    }
+
+    match launcher.as_str() {
+        "gog" => ext_id.map(|id| format!("goggalaxy://openGameView/{id}")),
+        "steam" => ext_id.map(|id| format!("steam://install/{id}")),
+        "epic" => ext_id.map(|id| format!("com.epicgames.launcher://apps/{id}?action=install")),
+        "ubisoft" => ext_id.map(|id| format!("uplay://install/{id}")),
+        "xbox" => ext_id
+            .map(|id| {
+                if id.contains('_') {
+                    format!("ms-windows-store://pdp/?PFN={id}")
+                } else {
+                    format!("ms-windows-store://pdp/?productid={id}")
+                }
+            })
+            .or_else(|| Some("ms-windows-store://home".to_string())),
+        "ea" => ext_id
+            .map(|id| format!("origin2://game/launch?offerIds={id}"))
+            .or_else(|| Some("origin2://library/open".to_string())),
+        _ => None,
+    }
+}
+
+/// Resolves the storefront uninstall URI for a game source, if supported.
+pub fn resolve_uninstall_uri(source: &GameSource) -> Option<String> {
+    let launcher = source.launcher_type.trim().to_ascii_lowercase();
+    let ext_id = source
+        .external_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match launcher.as_str() {
+        "steam" => ext_id.map(|id| format!("steam://uninstall/{id}")),
+        "gog" => ext_id.map(|id| format!("goggalaxy://openGameView/{id}")),
+        "epic" => Some("com.epicgames.launcher://store/library".to_string()),
+        "ubisoft" => ext_id.map(|id| format!("uplay://uninstall/{id}")),
+        "xbox" => Some("ms-settings:appsfeatures".to_string()),
+        "ea" => Some("ms-settings:appsfeatures".to_string()),
+        "emulator" | "custom" | _ => None,
+    }
+}
+
+/// Triggers installation of a storefront game source.
+pub fn install_source(source: &GameSource) -> Result<(), String> {
+    let launcher = source.launcher_type.trim().to_ascii_lowercase();
+    let ext_id = source
+        .external_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match launcher.as_str() {
+        "gog" => {
+            if let Some(id) = ext_id {
+                gog::install_game(id)
+            } else if let Some(uri) = source
+                .install_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                open_uri(uri)
+            } else {
+                Err("No GOG game ID or install URI configured for this source.".to_string())
+            }
+        }
+        "steam" | "epic" | "ubisoft" | "xbox" | "ea" => match resolve_install_uri(source) {
+            Some(uri) => open_uri(&uri),
+            None => Err(format!(
+                "No install URI available for {launcher} source '{}'.",
+                source.id
+            )),
+        },
+        _ => Err("Install is only supported for storefront games.".to_string()),
+    }
+}
+
+/// Triggers uninstallation of a storefront game source.
+pub fn uninstall_source(source: &GameSource) -> Result<(), String> {
+    let launcher = source.launcher_type.trim().to_ascii_lowercase();
+    let ext_id = source
+        .external_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match launcher.as_str() {
+        "gog" => gog::uninstall_game(ext_id, source.install_dir.as_deref()),
+        "ea" => ea::uninstall_game(ext_id, source.install_dir.as_deref()),
+        "steam" | "epic" | "ubisoft" | "xbox" => match resolve_uninstall_uri(source) {
+            Some(uri) => open_uri(&uri),
+            None => Err(format!(
+                "No uninstall URI available for {launcher} source '{}'.",
+                source.id
+            )),
+        },
+        _ => Err("Uninstall is only supported for storefront games.".to_string()),
+    }
+}
+
 /// Checks GitHub Releases API for a newer version of an emulator.
 pub async fn check_emulator_update(
     update_repo: &str,
@@ -139,9 +262,100 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
     out
 }
 
+/// Parses a Windows `UninstallString` into `(executable, args)` without invoking `cmd.exe /C`,
+/// preserving backslashes as literal path separators and handling both quoted and unquoted
+/// `.exe` paths containing spaces.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn parse_command_string(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (exe, rest) = if let Some(after_open) = trimmed.strip_prefix('"') {
+        let close_idx = after_open.find('"')?;
+        let exe_part = after_open[..close_idx].trim();
+        let rest_part = after_open[close_idx + 1..].trim();
+        (exe_part, rest_part)
+    } else {
+        // Support unquoted paths with spaces ending in `.exe` followed by whitespace or EOL.
+        let lower = trimmed.to_ascii_lowercase();
+        let mut exe_end = None;
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(".exe") {
+            let end = search_from + rel + 4;
+            if end == trimmed.len() || trimmed[end..].starts_with(char::is_whitespace) {
+                exe_end = Some(end);
+                break;
+            }
+            search_from = end;
+        }
+        if let Some(end) = exe_end {
+            (trimmed[..end].trim(), trimmed[end..].trim())
+        } else if let Some(ws_idx) = trimmed.find(char::is_whitespace) {
+            (trimmed[..ws_idx].trim(), trimmed[ws_idx..].trim())
+        } else {
+            (trimmed, "")
+        }
+    };
+
+    if exe.is_empty() {
+        return None;
+    }
+
+    // Tokenize remaining arguments preserving literal Windows backslashes inside quotes.
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    for ch in rest.chars() {
+        match ch {
+            '"' => {
+                in_double = !in_double;
+            }
+            c if c.is_whitespace() && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+
+    Some((exe.to_string(), args))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::split_args;
+    use super::{parse_command_string, resolve_install_uri, resolve_uninstall_uri, split_args};
+    use crate::models::GameSource;
+
+    fn make_source(
+        launcher_type: &str,
+        external_app_id: Option<&str>,
+        install_uri: Option<&str>,
+    ) -> GameSource {
+        GameSource {
+            id: "src-1".to_string(),
+            game_id: "game-1".to_string(),
+            launcher_type: launcher_type.to_string(),
+            external_app_id: external_app_id.map(str::to_string),
+            edition_label: None,
+            platform_label: "PC".to_string(),
+            emulator_id: None,
+            rom_path: None,
+            install_dir: None,
+            executable_path: None,
+            launch_uri: None,
+            install_uri: install_uri.map(str::to_string),
+            launch_args: None,
+            is_installed: false,
+            is_default: true,
+            install_size_bytes: None,
+        }
+    }
 
     #[test]
     fn split_args_handles_quotes_and_spaces() {
@@ -155,5 +369,115 @@ mod tests {
                 r"C:\Games\PS2\Final Fantasy X.iso"
             ]
         );
+    }
+
+    #[test]
+    fn parse_command_string_handles_quoted_and_unquoted_windows_uninstallers() {
+        assert_eq!(
+            parse_command_string(r#""C:\Program Files (x86)\GOG Galaxy\Games\Control\unins000.exe" /SILENT "C:\Path With Spaces\""#),
+            Some((
+                r"C:\Program Files (x86)\GOG Galaxy\Games\Control\unins000.exe".to_string(),
+                vec!["/SILENT".to_string(), r"C:\Path With Spaces\".to_string()]
+            ))
+        );
+        assert_eq!(
+            parse_command_string(r"C:\Program Files (x86)\EA Games\Foo Bar\Cleanup.exe uninstall_pogo -silent"),
+            Some((
+                r"C:\Program Files (x86)\EA Games\Foo Bar\Cleanup.exe".to_string(),
+                vec!["uninstall_pogo".to_string(), "-silent".to_string()]
+            ))
+        );
+        assert_eq!(
+            parse_command_string(r"MsiExec.exe /X{1234-5678}"),
+            Some(("MsiExec.exe".to_string(), vec!["/X{1234-5678}".to_string()]))
+        );
+        assert_eq!(parse_command_string("   "), None);
+    }
+
+    #[test]
+    fn resolves_install_uris_for_all_sources() {
+        assert_eq!(
+            resolve_install_uri(&make_source("gog", Some("1207664663"), None)).as_deref(),
+            Some("goggalaxy://openGameView/1207664663")
+        );
+        // For gog, resolve_install_uri returns goggalaxy://openGameView/{id} even if install_uri differs.
+        assert_eq!(
+            resolve_install_uri(&make_source("gog", Some("12345"), Some("https://example.com"))).as_deref(),
+            Some("goggalaxy://openGameView/12345")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("steam", Some("1145360"), None)).as_deref(),
+            Some("steam://install/1145360")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("epic", Some("Calluna"), None)).as_deref(),
+            Some("com.epicgames.launcher://apps/Calluna?action=install")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("ubisoft", Some("5092"), None)).as_deref(),
+            Some("uplay://install/5092")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("xbox", Some("Microsoft.Cardinal_8wekyb3d8bbwe"), None)).as_deref(),
+            Some("ms-windows-store://pdp/?PFN=Microsoft.Cardinal_8wekyb3d8bbwe")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("xbox", Some("9N94NCGM1Q2N"), None)).as_deref(),
+            Some("ms-windows-store://pdp/?productid=9N94NCGM1Q2N")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("xbox", None, None)).as_deref(),
+            Some("ms-windows-store://home")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("ea", Some("Origin.OFR.50.0004260"), None)).as_deref(),
+            Some("origin2://game/launch?offerIds=Origin.OFR.50.0004260")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("ea", None, None)).as_deref(),
+            Some("origin2://library/open")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("steam", Some("1"), Some("steam://install/custom"))).as_deref(),
+            Some("steam://install/custom")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("emulator", Some("rom"), Some("ignored://uri"))),
+            None
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("custom", Some("exe"), Some("ignored://uri"))),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_uninstall_uris_for_all_sources() {
+        assert_eq!(
+            resolve_uninstall_uri(&make_source("steam", Some("1145360"), None)).as_deref(),
+            Some("steam://uninstall/1145360")
+        );
+        assert_eq!(
+            resolve_uninstall_uri(&make_source("gog", Some("1207664663"), None)).as_deref(),
+            Some("goggalaxy://openGameView/1207664663")
+        );
+        assert_eq!(
+            resolve_uninstall_uri(&make_source("epic", Some("Calluna"), None)).as_deref(),
+            Some("com.epicgames.launcher://store/library")
+        );
+        assert_eq!(
+            resolve_uninstall_uri(&make_source("ubisoft", Some("5092"), None)).as_deref(),
+            Some("uplay://uninstall/5092")
+        );
+        assert_eq!(
+            resolve_uninstall_uri(&make_source("xbox", Some("Pkg_abc"), None)).as_deref(),
+            Some("ms-settings:appsfeatures")
+        );
+        assert_eq!(
+            resolve_uninstall_uri(&make_source("ea", Some("Origin.OFR.1"), None)).as_deref(),
+            Some("ms-settings:appsfeatures")
+        );
+        assert_eq!(resolve_uninstall_uri(&make_source("emulator", Some("rom"), None)), None);
+        assert_eq!(resolve_uninstall_uri(&make_source("custom", Some("exe"), None)), None);
     }
 }

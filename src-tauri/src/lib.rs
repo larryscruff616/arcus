@@ -441,6 +441,11 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
+            let repair_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                commands::run_pending_gog_poster_repair(repair_handle).await;
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -482,6 +487,7 @@ pub fn run() {
             commands::update_game_source,
             commands::launch_game,
             commands::install_game,
+            commands::uninstall_game,
             commands::open_install_folder,
             commands::create_series,
             commands::update_series,
@@ -520,6 +526,8 @@ pub fn run() {
             commands::check_banner_updates,
             commands::upload_custom_banner,
             commands::refetch_game_metadata,
+            commands::search_metadata_by_source,
+            commands::apply_metadata_search_result,
             commands::save_credential,
             commands::delete_credential,
             commands::has_credential,
