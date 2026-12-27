@@ -330,35 +330,37 @@ export const GamePosterCard = memo(function GamePosterCard({
               </span>
             )}
 
-            {/* Hover Play/Install button + bottom-right Edit pencil */}
-            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#080B10]/35 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onPlay();
-                }}
-                className="flex h-12 w-12 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_24px_rgba(6,200,200,0.65)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
-                title={installed ? `Play ${game.title}` : `Install ${game.title}`}
-              >
-                {installed ? (
-                  <Play className="ml-0.5 h-5 w-5 fill-current" />
-                ) : (
-                  <CloudDownload className="h-5 w-5" />
-                )}
-              </button>
+            {/* Hover Play/Install + Edit bottom-center action strip */}
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/80 via-black/35 to-transparent pb-3 pt-10 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+              <div className="pointer-events-auto flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPlay();
+                  }}
+                  className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#06C8C8] text-[#081214] shadow-[0_4px_16px_rgba(6,200,200,0.5)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
+                  title={installed ? `Play ${game.title}` : `Install ${game.title}`}
+                >
+                  {installed ? (
+                    <Play className="ml-0.5 h-4 w-4 fill-current" />
+                  ) : (
+                    <CloudDownload className="h-4 w-4" />
+                  )}
+                </button>
 
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onEdit();
-                }}
-                className="absolute right-2.5 bottom-2.5 flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-[#0E1015]/88 text-slate-200 transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
-                title={`Edit ${game.title}`}
-              >
-                <Pencil className="h-3.5 w-3.5" />
-              </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onEdit();
+                  }}
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/20 bg-[#131722]/92 text-slate-100 shadow-lg backdrop-blur transition-all duration-150 hover:scale-105 hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+                  title={`Edit ${game.title}`}
+                >
+                  <Pencil className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -108,6 +108,13 @@ export function toSmartTitleCase(raw: string): string {
   return parts.join('');
 }
 
+export function ensureCollectionSuffix(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  if (/\bcollection$/i.test(trimmed)) return trimmed;
+  return `${trimmed} Collection`;
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return 'Unknown size';
   const gb = bytes / (1024 * 1024 * 1024);

@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { ArcusProvider, useArcus } from './store/ArcusStore';
 import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
@@ -25,6 +26,7 @@ function ArcusShell() {
     activeView,
     selectedGameId,
     selectedSeriesId,
+    seriesHubCategoryId,
     activeModal,
     setActiveModal,
     isEditingSidebar,
@@ -32,6 +34,16 @@ function ArcusShell() {
     sidebarCollapsed,
     createSeries,
   } = useArcus();
+
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
+  }, []);
 
   return (
     <div className="flex h-full w-full flex-col bg-[#0E1015] text-slate-100 select-none">
@@ -45,7 +57,7 @@ function ArcusShell() {
           {activeView === 'home' && <HomeView />}
           {activeView === 'series' && <SeriesListView />}
           {activeView === 'series_hub' && selectedSeriesId && (
-            <SeriesHubView seriesId={selectedSeriesId} />
+            <SeriesHubView seriesId={selectedSeriesId} categoryId={seriesHubCategoryId} />
           )}
           {activeView === 'game_detail' && selectedGameId && (
             <GameDetailView gameId={selectedGameId} />

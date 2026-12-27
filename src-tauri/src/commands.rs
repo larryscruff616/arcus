@@ -496,6 +496,14 @@ pub fn delete_series(series_id: String) -> Result<(), String> {
     db::delete_series(&conn, &series_id)
 }
 
+#[tauri::command]
+pub fn delete_unused_series(app: AppHandle) -> Result<usize, String> {
+    let conn = open_default_db()?;
+    let deleted = db::delete_unused_series(&conn)?;
+    emit_library_updated(&app);
+    Ok(deleted)
+}
+
 // ---------------------------------------------------------------------------
 // Categories CRUD
 // ---------------------------------------------------------------------------
@@ -2072,68 +2080,111 @@ pub async fn search_metadata_by_source(
 }
 
 #[tauri::command]
+pub async fn enrich_metadata_search_result(
+    result: MetadataSearchResult,
+) -> Result<MetadataSearchResult, String> {
+    let mut enriched = metadata::enrich_search_result_details(&result).await;
+    if let Some(ref rd) = enriched.release_date {
+        if let Some(normalized) = metadata::normalize_release_date_iso(rd) {
+            enriched.release_date = Some(normalized);
+        }
+    }
+    Ok(enriched)
+}
+
+#[tauri::command]
 pub async fn apply_metadata_search_result(
     app: AppHandle,
     game_id: String,
     result: MetadataSearchResult,
     apply_fields: bool,
     apply_media: bool,
+    selected_fields: Option<Vec<String>>,
 ) -> Result<Game, String> {
+    let wants = |key: &str, fallback: bool| -> bool {
+        match selected_fields.as_deref() {
+            Some(list) => list.iter().any(|k| k == key),
+            None => fallback,
+        }
+    };
+
     let enriched = metadata::enrich_search_result_details(&result).await;
 
-    let (poster_path, hero_path, logo_path, icon_path) = if apply_media {
-        let poster_fut = async {
-            if let Some(ref url) = enriched.cover_url {
-                match artwork::import_artwork_from_url(url, "poster", &game_id).await {
-                    Ok(p) => Some(p.full_path),
-                    Err(_) if url.ends_with("library_600x900_2x.jpg") => {
-                        let fallback_url =
-                            url.replace("library_600x900_2x.jpg", "library_600x900.jpg");
-                        artwork::import_artwork_from_url(&fallback_url, "poster", &game_id)
+    let want_poster = wants("poster", apply_media);
+    let want_hero = wants("hero", apply_media);
+    let want_logo = wants("logo", apply_media);
+    let want_icon = wants("icon", apply_media);
+
+    let (poster_path, hero_path, logo_path, icon_path) =
+        if want_poster || want_hero || want_logo || want_icon {
+            let poster_fut = async {
+                if want_poster {
+                    if let Some(ref url) = enriched.cover_url {
+                        match artwork::import_artwork_from_url(url, "poster", &game_id).await {
+                            Ok(p) => Some(p.full_path),
+                            Err(_) if url.ends_with("library_600x900_2x.jpg") => {
+                                let fallback_url =
+                                    url.replace("library_600x900_2x.jpg", "library_600x900.jpg");
+                                artwork::import_artwork_from_url(&fallback_url, "poster", &game_id)
+                                    .await
+                                    .ok()
+                                    .map(|p| p.full_path)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let hero_fut = async {
+                if want_hero {
+                    if let Some(ref url) = enriched.hero_url {
+                        artwork::import_artwork_from_url(url, "hero", &game_id)
                             .await
                             .ok()
                             .map(|p| p.full_path)
+                    } else {
+                        None
                     }
-                    Err(_) => None,
+                } else {
+                    None
                 }
-            } else {
-                None
-            }
+            };
+            let logo_fut = async {
+                if want_logo {
+                    if let Some(ref url) = enriched.logo_url {
+                        artwork::import_artwork_from_url(url, "logo", &game_id)
+                            .await
+                            .ok()
+                            .map(|p| p.full_path)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let icon_fut = async {
+                if want_icon {
+                    if let Some(ref url) = enriched.icon_url {
+                        artwork::import_artwork_from_url(url, "icon", &game_id)
+                            .await
+                            .ok()
+                            .map(|p| p.full_path)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut)
+        } else {
+            (None, None, None, None)
         };
-        let hero_fut = async {
-            if let Some(ref url) = enriched.hero_url {
-                artwork::import_artwork_from_url(url, "hero", &game_id)
-                    .await
-                    .ok()
-                    .map(|p| p.full_path)
-            } else {
-                None
-            }
-        };
-        let logo_fut = async {
-            if let Some(ref url) = enriched.logo_url {
-                artwork::import_artwork_from_url(url, "logo", &game_id)
-                    .await
-                    .ok()
-                    .map(|p| p.full_path)
-            } else {
-                None
-            }
-        };
-        let icon_fut = async {
-            if let Some(ref url) = enriched.icon_url {
-                artwork::import_artwork_from_url(url, "icon", &game_id)
-                    .await
-                    .ok()
-                    .map(|p| p.full_path)
-            } else {
-                None
-            }
-        };
-        tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut)
-    } else {
-        (None, None, None, None)
-    };
 
     let conn = open_default_db()?;
     let mut game = db::get_game(&conn, &game_id)?.ok_or_else(|| "Game not found".to_string())?;
@@ -2153,12 +2204,14 @@ pub async fn apply_metadata_search_result(
         .map(|srcs| srcs.iter().any(|s| s.launcher_type == "emulator"))
         .unwrap_or(false);
 
-    if apply_fields {
+    if wants("title", apply_fields) {
         let title_trimmed = enriched.title.trim();
         if !title_trimmed.is_empty() {
             game.title = title_trimmed.to_string();
             game.sort_title = db::make_sort_title(title_trimmed);
         }
+    }
+    if wants("release_date", apply_fields) {
         if let Some(ref rd) = enriched.release_date {
             if let Some(normalized) = metadata::normalize_release_date_iso(rd).or_else(|| {
                 let t = rd.trim();
@@ -2171,24 +2224,6 @@ pub async fn apply_metadata_search_result(
                 game.release_date = Some(normalized);
             }
         }
-        if let Some(ref dev) = enriched.developer {
-            if !dev.trim().is_empty() {
-                game.developer = Some(dev.trim().to_string());
-            }
-        }
-        if let Some(ref pub_name) = enriched.publisher {
-            if !pub_name.trim().is_empty() {
-                game.publisher = Some(pub_name.trim().to_string());
-            }
-        }
-        if let Some(ref desc) = enriched.description {
-            if !desc.trim().is_empty() {
-                game.description = Some(desc.trim().to_string());
-            }
-        }
-        if let Some(ref cs) = enriched.controller_support {
-            game.controller_support = normalize_controller_support(Some(cs));
-        }
         if !game.is_generation_manual_override {
             game.generation_id = compute_game_generation(
                 is_rom,
@@ -2198,27 +2233,77 @@ pub async fn apply_metadata_search_result(
             );
         }
     }
+    if wants("developer", apply_fields) {
+        if let Some(ref dev) = enriched.developer {
+            if !dev.trim().is_empty() {
+                game.developer = Some(dev.trim().to_string());
+            }
+        }
+    }
+    if wants("publisher", apply_fields) {
+        if let Some(ref pub_name) = enriched.publisher {
+            if !pub_name.trim().is_empty() {
+                game.publisher = Some(pub_name.trim().to_string());
+            }
+        }
+    }
+    if wants("description", apply_fields) {
+        if let Some(ref desc) = enriched.description {
+            if !desc.trim().is_empty() {
+                game.description = Some(desc.trim().to_string());
+            }
+        }
+    }
+    if wants("controller_support", apply_fields) {
+        if let Some(ref cs) = enriched.controller_support {
+            game.controller_support = normalize_controller_support(Some(cs));
+        }
+    }
 
-    if apply_media {
+    if want_poster {
         if let Some(p) = poster_path {
             game.poster_path = Some(p);
         }
+    }
+    if want_hero {
         if let Some(h) = hero_path {
             game.hero_path = Some(h);
         }
+    }
+    if want_logo {
         if let Some(l) = logo_path {
             game.logo_path = Some(l);
         }
+    }
+    if want_icon {
         if let Some(i) = icon_path {
             game.icon_path = Some(i);
         }
     }
 
-    if apply_fields {
+    if selected_fields.is_some() {
+        if wants("franchise", false) {
+            game.franchise = enriched
+                .franchise_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            db::update_game(&conn, &game)?;
+            if !game.is_series_manual_override {
+                if let Some(ref f) = game.franchise {
+                    let _ = db::assign_game_to_franchise_collection(&conn, &game.id, f);
+                }
+            }
+        } else {
+            db::update_game(&conn, &game)?;
+        }
+    } else if apply_fields {
         apply_franchise_and_collection(&conn, &mut game, enriched.franchise_name.as_deref())?;
     } else {
         db::update_game(&conn, &game)?;
     }
+
     let reloaded = db::get_game(&conn, &game_id)?.ok_or_else(|| "Game not found".to_string())?;
     emit_library_updated(&app);
     Ok(reloaded)

@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Image as ImageIcon, Loader2, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Image as ImageIcon,
+  Loader2,
+  Lock,
+  Search,
+  X,
+} from 'lucide-react';
 import type {
   ArtworkCandidate,
   ArtworkKind,
@@ -9,7 +18,13 @@ import type {
   MetadataSourceId,
 } from '../types/arcus';
 import { arcusApi } from '../lib/api';
-import { stripTrademarkSymbols } from '../lib/format';
+import { toAssetUrl } from '../lib/artwork';
+import {
+  CONTROLLER_LABELS,
+  formatIsoToDDMMYYYY,
+  normalizeControllerSupport,
+  stripTrademarkSymbols,
+} from '../lib/format';
 import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
 
 export const METADATA_SOURCE_OPTIONS: { id: MetadataSourceId; label: string }[] = [
@@ -27,6 +42,146 @@ const ARTWORK_KIND_LABELS: Record<ArtworkKind, string> = {
   logo: 'Logo',
 };
 
+type CompareFieldKey =
+  | 'title'
+  | 'release_date'
+  | 'developer'
+  | 'publisher'
+  | 'franchise'
+  | 'controller_support'
+  | 'description'
+  | 'poster'
+  | 'hero'
+  | 'logo'
+  | 'icon';
+
+const ALL_COMPARE_FIELDS: CompareFieldKey[] = [
+  'title',
+  'release_date',
+  'developer',
+  'publisher',
+  'franchise',
+  'controller_support',
+  'description',
+  'poster',
+  'hero',
+  'logo',
+  'icon',
+];
+
+function formatSourceLabel(sourceId: string): string {
+  return (
+    METADATA_SOURCE_OPTIONS.find((o) => o.id === sourceId)?.label ??
+    sourceId.toUpperCase()
+  );
+}
+
+function formatCompareDate(raw: string | null | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '';
+  return formatIsoToDDMMYYYY(trimmed) || trimmed;
+}
+
+function formatCompareController(raw: string | null | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '';
+  return CONTROLLER_LABELS[normalizeControllerSupport(trimmed)];
+}
+
+function getFieldPair(
+  field: CompareFieldKey,
+  game: Game | undefined,
+  candidate: MetadataSearchResult
+): { oldRaw: string; newRaw: string } {
+  switch (field) {
+    case 'title':
+      return {
+        oldRaw: game?.title?.trim() ?? '',
+        newRaw: candidate.title?.trim() ?? '',
+      };
+    case 'release_date':
+      return {
+        oldRaw: formatCompareDate(game?.release_date),
+        newRaw: formatCompareDate(
+          candidate.release_date ?? (candidate.release_year ? String(candidate.release_year) : '')
+        ),
+      };
+    case 'developer':
+      return {
+        oldRaw: game?.developer?.trim() ?? '',
+        newRaw: candidate.developer?.trim() ?? '',
+      };
+    case 'publisher':
+      return {
+        oldRaw: game?.publisher?.trim() ?? '',
+        newRaw: candidate.publisher?.trim() ?? '',
+      };
+    case 'franchise':
+      return {
+        oldRaw: game?.franchise?.trim() ?? '',
+        newRaw: candidate.franchise_name?.trim() ?? '',
+      };
+    case 'controller_support':
+      return {
+        oldRaw: game?.controller_support ? formatCompareController(game.controller_support) : '',
+        newRaw: candidate.controller_support
+          ? formatCompareController(candidate.controller_support)
+          : '',
+      };
+    case 'description':
+      return {
+        oldRaw: game?.description?.trim() ?? '',
+        newRaw: candidate.description?.trim() ?? '',
+      };
+    case 'poster':
+      return {
+        oldRaw: toAssetUrl(game?.poster_path) ?? '',
+        newRaw: candidate.cover_url?.trim() ?? '',
+      };
+    case 'hero':
+      return {
+        oldRaw: toAssetUrl(game?.hero_path) ?? '',
+        newRaw: candidate.hero_url?.trim() ?? '',
+      };
+    case 'logo':
+      return {
+        oldRaw: toAssetUrl(game?.logo_path) ?? '',
+        newRaw: candidate.logo_url?.trim() ?? '',
+      };
+    case 'icon':
+      return {
+        oldRaw: toAssetUrl(game?.icon_path) ?? '',
+        newRaw: candidate.icon_url?.trim() ?? '',
+      };
+  }
+}
+
+function computeDefaultChoices(
+  game: Game | undefined,
+  candidate: MetadataSearchResult
+): Record<CompareFieldKey, 'old' | 'new'> {
+  const result = {} as Record<CompareFieldKey, 'old' | 'new'>;
+  for (const field of ALL_COMPARE_FIELDS) {
+    const { oldRaw, newRaw } = getFieldPair(field, game, candidate);
+    if (!newRaw) {
+      result[field] = 'old';
+    } else if (field === 'franchise' && game?.is_franchise_locked && oldRaw) {
+      result[field] = 'old';
+    } else if (
+      field !== 'poster' &&
+      field !== 'hero' &&
+      field !== 'logo' &&
+      field !== 'icon' &&
+      newRaw.trim() === oldRaw.trim()
+    ) {
+      result[field] = 'old';
+    } else {
+      result[field] = 'new';
+    }
+  }
+  return result;
+}
+
 function errMessage(err: unknown): string {
   if (typeof err === 'string') return err;
   if (err && typeof err === 'object' && 'message' in err) {
@@ -43,6 +198,48 @@ export interface MetadataSearchModalProps {
   onClose: () => void;
 }
 
+const TEXT_FIELDS: { key: CompareFieldKey; label: string; multiline?: boolean }[] = [
+  { key: 'title', label: 'Title' },
+  { key: 'release_date', label: 'Release Date' },
+  { key: 'developer', label: 'Developer' },
+  { key: 'publisher', label: 'Publisher' },
+  { key: 'franchise', label: 'Franchise' },
+  { key: 'controller_support', label: 'Controller Support' },
+  { key: 'description', label: 'Synopsis', multiline: true },
+];
+
+const IMAGE_FIELDS: {
+  key: 'poster' | 'hero' | 'logo' | 'icon';
+  label: string;
+  frameClass: string;
+  fitClass: string;
+}[] = [
+  {
+    key: 'poster',
+    label: 'Cover Art',
+    frameClass: 'aspect-[2/3] w-24',
+    fitClass: 'object-cover',
+  },
+  {
+    key: 'hero',
+    label: 'Background Image',
+    frameClass: 'aspect-video w-full max-w-[260px]',
+    fitClass: 'object-cover',
+  },
+  {
+    key: 'logo',
+    label: 'Clear Logo',
+    frameClass: 'aspect-[3/1] w-full max-w-[240px] p-2',
+    fitClass: 'object-contain',
+  },
+  {
+    key: 'icon',
+    label: 'Icon',
+    frameClass: 'aspect-square w-16 p-1.5',
+    fitClass: 'object-contain',
+  },
+];
+
 export function MetadataSearchModal({
   gameId,
   initialTitle,
@@ -50,18 +247,26 @@ export function MetadataSearchModal({
   onApplied,
   onClose,
 }: MetadataSearchModalProps) {
-  const { refreshLibrary } = useArcusCore();
+  const { games, refreshLibrary } = useArcusCore();
   const { pushToast } = useArcusToasts();
 
+  const game = useMemo(() => games.find((g) => g.id === gameId), [games, gameId]);
+
+  const [step, setStep] = useState<'search' | 'compare'>('search');
   const [query, setQuery] = useState(() => stripTrademarkSymbols(initialTitle));
   const [source, setSource] = useState<MetadataSourceId>(initialSource);
   const [results, setResults] = useState<MetadataSearchResult[]>([]);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
+  const [enriching, setEnriching] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [applyFields, setApplyFields] = useState(true);
-  const [applyMedia, setApplyMedia] = useState(true);
+  const [enrichedCandidate, setEnrichedCandidate] = useState<MetadataSearchResult | null>(null);
+  const [choices, setChoices] = useState<Record<CompareFieldKey, 'old' | 'new'>>(() => {
+    const init = {} as Record<CompareFieldKey, 'old' | 'new'>;
+    for (const f of ALL_COMPARE_FIELDS) init[f] = 'old';
+    return init;
+  });
 
   const reqIdRef = useRef(0);
   const queryRef = useRef(query);
@@ -102,46 +307,102 @@ export function MetadataSearchModal({
     void runSearch(queryRef.current, source);
   }, [source, runSearch]);
 
+  const handleProceedToCompare = useCallback(
+    async (item: MetadataSearchResult | undefined) => {
+      if (!item || enriching) return;
+      setEnriching(true);
+      try {
+        const enriched = await arcusApi.enrichMetadataSearchResult(item);
+        setEnrichedCandidate(enriched);
+        setChoices(computeDefaultChoices(game, enriched));
+        setStep('compare');
+      } catch (err) {
+        pushToast(`Failed to load details: ${errMessage(err)}`, 'error');
+      } finally {
+        setEnriching(false);
+      }
+    },
+    [enriching, game, pushToast]
+  );
+
+  const handleApplySelected = useCallback(async () => {
+    if (!enrichedCandidate || applying) return;
+    const selectedFields = ALL_COMPARE_FIELDS.filter((key) => {
+      if (choices[key] !== 'new') return false;
+      return Boolean(getFieldPair(key, game, enrichedCandidate).newRaw);
+    });
+
+    if (selectedFields.length === 0) {
+      pushToast('Kept existing metadata', 'info');
+      onClose();
+      return;
+    }
+
+    setApplying(true);
+    try {
+      const updatedGame = await arcusApi.applyMetadataSearchResult(
+        gameId,
+        enrichedCandidate,
+        false,
+        false,
+        selectedFields
+      );
+      await refreshLibrary();
+      onApplied?.(updatedGame);
+      pushToast(
+        `Applied ${selectedFields.length} field${selectedFields.length === 1 ? '' : 's'} from ${formatSourceLabel(enrichedCandidate.source)}`,
+        'success'
+      );
+      onClose();
+    } catch (err) {
+      pushToast(`Failed to apply metadata: ${errMessage(err)}`, 'error');
+    } finally {
+      setApplying(false);
+    }
+  }, [applying, choices, enrichedCandidate, game, gameId, onApplied, onClose, pushToast, refreshLibrary]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.key === 'Enter' && step === 'compare' && !e.shiftKey) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'BUTTON' || active.tagName === 'TEXTAREA')) {
+          return;
+        }
+        e.preventDefault();
+        void handleApplySelected();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose]);
+  }, [handleApplySelected, onClose, step]);
 
-  const handleApply = useCallback(
-    async (item: MetadataSearchResult | undefined) => {
-      if (!item || applying) return;
-      if (!applyFields && !applyMedia) {
-        pushToast('Select at least one option (Metadata fields or Artwork / Media)', 'warning');
-        return;
-      }
-      setApplying(true);
-      try {
-        const updatedGame = await arcusApi.applyMetadataSearchResult(
-          gameId,
-          item,
-          applyFields,
-          applyMedia
-        );
-        await refreshLibrary();
-        onApplied?.(updatedGame);
-        pushToast(`Applied metadata from ${item.source.toUpperCase()} for "${item.title}"`, 'success');
-        onClose();
-      } catch (err) {
-        pushToast(`Failed to apply metadata: ${errMessage(err)}`, 'error');
-      } finally {
-        setApplying(false);
-      }
-    },
-    [applying, applyFields, applyMedia, gameId, onApplied, onClose, pushToast, refreshLibrary]
-  );
+  const handleSelectAllOld = () => {
+    const next = {} as Record<CompareFieldKey, 'old' | 'new'>;
+    for (const f of ALL_COMPARE_FIELDS) next[f] = 'old';
+    setChoices(next);
+  };
+
+  const handleSelectAllNew = () => {
+    if (!enrichedCandidate) return;
+    const next = {} as Record<CompareFieldKey, 'old' | 'new'>;
+    for (const f of ALL_COMPARE_FIELDS) {
+      const { newRaw } = getFieldPair(f, game, enrichedCandidate);
+      next[f] = newRaw ? 'new' : 'old';
+    }
+    setChoices(next);
+  };
 
   const selectedItem = selectedIdx !== null ? results[selectedIdx] : undefined;
+  const selectedNewCount = enrichedCandidate
+    ? ALL_COMPARE_FIELDS.filter(
+        (key) => choices[key] === 'new' && Boolean(getFieldPair(key, game, enrichedCandidate).newRaw)
+      ).length
+    : 0;
 
   return (
     <div
@@ -149,14 +410,23 @@ export function MetadataSearchModal({
       onClick={onClose}
     >
       <div
-        className="arcus-animate-in flex w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#0E1015] shadow-2xl"
+        className={`arcus-animate-in flex w-full flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#0E1015] shadow-2xl ${
+          step === 'compare' ? 'max-h-[88vh] max-w-4xl' : 'max-w-3xl'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-white/8 bg-[#131722] px-5 py-3.5">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/8 bg-[#131722] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <Search className="h-4 w-4 text-[#06C8C8]" />
-            <h2 className="text-sm font-semibold text-slate-100">Search Metadata</h2>
+            <h2 className="text-sm font-semibold text-slate-100">
+              {step === 'search' ? 'Search Metadata' : 'Compare & Apply Metadata'}
+            </h2>
+            {step === 'compare' && enrichedCandidate && (
+              <span className="rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+                {formatSourceLabel(enrichedCandidate.source)}
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -168,184 +438,396 @@ export function MetadataSearchModal({
           </button>
         </div>
 
-        {/* Search bar */}
-        <form
-          className="flex items-center gap-2 border-b border-white/8 bg-[#131722]/60 px-5 py-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void runSearch(query, source);
-          }}
-        >
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Game title..."
-            className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
-            autoFocus
-          />
-          <select
-            value={source}
-            onChange={(e) => setSource(e.target.value as MetadataSourceId)}
-            className="rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
-          >
-            {METADATA_SOURCE_OPTIONS.map((opt) => (
-              <option key={opt.id} value={opt.id} className="bg-[#161B26]">
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="submit"
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3.5 py-1.5 text-xs font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
-          >
-            {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
-            Search
-          </button>
-        </form>
+        {step === 'search' ? (
+          <>
+            {/* Search bar */}
+            <form
+              className="flex shrink-0 items-center gap-2 border-b border-white/8 bg-[#131722]/60 px-5 py-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runSearch(query, source);
+              }}
+            >
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Game title..."
+                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+                autoFocus
+              />
+              <select
+                value={source}
+                onChange={(e) => setSource(e.target.value as MetadataSourceId)}
+                className="rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
+              >
+                {METADATA_SOURCE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id} className="bg-[#161B26]">
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3.5 py-1.5 text-xs font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+              >
+                {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                Search
+              </button>
+            </form>
 
-        {/* Results */}
-        <div className="max-h-[52vh] min-h-[220px] overflow-y-auto p-4">
-          {loading ? (
-            <div className="flex h-44 flex-col items-center justify-center gap-2 text-xs text-slate-400">
-              <Loader2 className="h-6 w-6 animate-spin text-[#06C8C8]" />
-              Searching {METADATA_SOURCE_OPTIONS.find((o) => o.id === source)?.label ?? source}...
-            </div>
-          ) : error ? (
-            <div className="flex h-44 flex-col items-center justify-center gap-2 px-4 text-center">
-              <p className="text-xs font-medium text-rose-400">Search failed</p>
-              <p className="text-[11px] text-slate-400">{error}</p>
-            </div>
-          ) : results.length === 0 ? (
-            <div className="flex h-44 flex-col items-center justify-center gap-1 text-xs text-slate-400">
-              No results found. Try a different title or source.
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {results.map((item, idx) => {
-                const isSelected = selectedIdx === idx;
-                const thumbSrc = item.cover_thumb_url || item.cover_url;
-                const metaLine = [item.developer, item.publisher].filter(Boolean).join(' · ');
-                const mediaPills = [
-                  item.cover_url ? 'Cover' : null,
-                  item.hero_url ? 'Hero' : null,
-                  item.logo_url ? 'Logo' : null,
-                  item.icon_url ? 'Icon' : null,
-                ].filter((p): p is string => Boolean(p));
+            {/* Results */}
+            <div className="max-h-[52vh] min-h-[220px] overflow-y-auto p-4">
+              {loading ? (
+                <div className="flex h-44 flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="h-6 w-6 animate-spin text-[#06C8C8]" />
+                  Searching {formatSourceLabel(source)}...
+                </div>
+              ) : error ? (
+                <div className="flex h-44 flex-col items-center justify-center gap-2 px-4 text-center">
+                  <p className="text-xs font-medium text-rose-400">Search failed</p>
+                  <p className="text-[11px] text-slate-400">{error}</p>
+                </div>
+              ) : results.length === 0 ? (
+                <div className="flex h-44 flex-col items-center justify-center gap-1 text-xs text-slate-400">
+                  No results found. Try a different title or source.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {results.map((item, idx) => {
+                    const isSelected = selectedIdx === idx;
+                    const thumbSrc = item.cover_thumb_url || item.cover_url;
+                    const metaLine = [item.developer, item.publisher].filter(Boolean).join(' · ');
+                    const mediaPills = [
+                      item.cover_url ? 'Cover' : null,
+                      item.hero_url ? 'Hero' : null,
+                      item.logo_url ? 'Logo' : null,
+                      item.icon_url ? 'Icon' : null,
+                    ].filter((p): p is string => Boolean(p));
 
-                return (
-                  <button
-                    key={`${item.source}-${item.external_id}-${idx}`}
-                    type="button"
-                    onClick={() => setSelectedIdx(idx)}
-                    onDoubleClick={() => void handleApply(item)}
-                    className={`flex w-full gap-3 rounded-xl border p-2.5 text-left transition-colors ${
-                      isSelected
-                        ? 'border-[#06C8C8] bg-[#06C8C8]/10'
-                        : 'border-white/8 bg-[#161B26] hover:border-white/18 hover:bg-[#1A202E]'
-                    }`}
-                  >
-                    <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg bg-[#0E1015]">
-                      {thumbSrc ? (
-                        <img
-                          src={thumbSrc}
-                          alt={item.title}
-                          loading="eager"
-                          decoding="async"
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center text-slate-600">
-                          <ImageIcon className="h-5 w-5" />
+                    return (
+                      <button
+                        key={`${item.source}-${item.external_id}-${idx}`}
+                        type="button"
+                        onClick={() => setSelectedIdx(idx)}
+                        onDoubleClick={() => void handleProceedToCompare(item)}
+                        className={`flex w-full gap-3 rounded-xl border p-2.5 text-left transition-colors ${
+                          isSelected
+                            ? 'border-[#06C8C8] bg-[#06C8C8]/10'
+                            : 'border-white/8 bg-[#161B26] hover:border-white/18 hover:bg-[#1A202E]'
+                        }`}
+                      >
+                        <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg bg-[#0E1015]">
+                          {thumbSrc ? (
+                            <img
+                              src={thumbSrc}
+                              alt={item.title}
+                              loading="eager"
+                              decoding="async"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-slate-600">
+                              <ImageIcon className="h-5 w-5" />
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-semibold text-slate-100">
-                          {item.title}
-                        </span>
-                        {item.release_year && (
-                          <span className="rounded-full border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
-                            {item.release_year}
-                          </span>
-                        )}
-                      </div>
-
-                      {metaLine && (
-                        <p className="mt-0.5 truncate text-[11px] text-slate-400">{metaLine}</p>
-                      )}
-
-                      {item.description && (
-                        <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
-                          {item.description}
-                        </p>
-                      )}
-
-                      {mediaPills.length > 0 && (
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {mediaPills.map((pill) => (
-                            <span
-                              key={pill}
-                              className="rounded border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]"
-                            >
-                              {pill}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-sm font-semibold text-slate-100">
+                              {item.title}
                             </span>
-                          ))}
+                            {item.release_year && (
+                              <span className="rounded-full border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                                {item.release_year}
+                              </span>
+                            )}
+                          </div>
+
+                          {metaLine && (
+                            <p className="mt-0.5 truncate text-[11px] text-slate-400">{metaLine}</p>
+                          )}
+
+                          {item.description && (
+                            <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
+                              {item.description}
+                            </p>
+                          )}
+
+                          {mediaPills.length > 0 && (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {mediaPills.map((pill) => (
+                                <span
+                                  key={pill}
+                                  className="rounded border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]"
+                                >
+                                  {pill}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          )}
-        </div>
 
-        {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/8 bg-[#131722] px-5 py-3">
-          <div className="flex items-center gap-4 text-xs text-slate-300">
-            <label className="flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={applyFields}
-                onChange={(e) => setApplyFields(e.target.checked)}
-                className="accent-[#06C8C8]"
-              />
-              Metadata fields
-            </label>
-            <label className="flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={applyMedia}
-                onChange={(e) => setApplyMedia(e.target.checked)}
-                className="accent-[#06C8C8]"
-              />
-              Artwork / Media
-            </label>
-          </div>
+            {/* Step 1 Footer */}
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/8 bg-[#131722] px-5 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border border-white/10 bg-[#161B26] px-3.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!selectedItem || enriching}
+                onClick={() => void handleProceedToCompare(selectedItem)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+              >
+                {enriching ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <>
+                    Next
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </>
+                )}
+              </button>
+            </div>
+          </>
+        ) : (
+          enrichedCandidate && (
+            <>
+              {/* Step 2 Sticky 2-Column Header + Scrollable Comparison Rows */}
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <div className="sticky top-0 z-10 grid grid-cols-[140px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-3 border-b border-white/10 bg-[#131722] px-5 py-2.5">
+                  <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    Field
+                  </span>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#161B26] px-3.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={!selectedItem || applying || (!applyFields && !applyMedia)}
-              onClick={() => void handleApply(selectedItem)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
-            >
-              {applying && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              Select
-            </button>
-          </div>
-        </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-200">Current (Old)</span>
+                    <button
+                      type="button"
+                      onClick={handleSelectAllOld}
+                      className="rounded-md border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+                    >
+                      Select All
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#2DD4BF]">
+                      New ({formatSourceLabel(enrichedCandidate.source)})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSelectAllNew}
+                      className="rounded-md border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/22"
+                    >
+                      Select All
+                    </button>
+                  </div>
+                </div>
+
+                <div className="divide-y divide-white/6 px-5">
+                  {TEXT_FIELDS.map(({ key, label, multiline }) => {
+                    const { oldRaw, newRaw } = getFieldPair(key, game, enrichedCandidate);
+                    const choice = choices[key];
+                    const hasNew = Boolean(newRaw);
+                    const isLockedFranchise = key === 'franchise' && Boolean(game?.is_franchise_locked);
+
+                    return (
+                      <div
+                        key={key}
+                        className="grid grid-cols-[140px_minmax(0,1fr)_minmax(0,1fr)] items-start gap-3 py-3"
+                      >
+                        <div className="flex flex-col gap-1 pt-2">
+                          <span className="text-xs font-medium text-slate-300">{label}</span>
+                          {isLockedFranchise && (
+                            <span className="inline-flex w-fit items-center gap-1 rounded border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                              <Lock className="h-2.5 w-2.5" />
+                              Locked
+                            </span>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
+                          className={`group relative rounded-xl border p-2.5 text-left transition-colors ${
+                            choice === 'old'
+                              ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
+                              : 'border-white/8 bg-[#161B26]/60 text-slate-400 hover:border-white/18'
+                          }`}
+                        >
+                          {choice === 'old' && (
+                            <Check className="absolute top-2 right-2 h-3.5 w-3.5 text-[#06C8C8]" />
+                          )}
+                          <div
+                            className={`pr-5 text-xs ${
+                              multiline
+                                ? 'max-h-28 overflow-y-auto whitespace-pre-wrap leading-relaxed'
+                                : 'break-words'
+                            }`}
+                          >
+                            {oldRaw || <span className="text-slate-500 italic">None</span>}
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!hasNew}
+                          onClick={() => {
+                            if (!hasNew) return;
+                            setChoices((prev) => ({ ...prev, [key]: 'new' }));
+                          }}
+                          className={`group relative rounded-xl border p-2.5 text-left transition-colors ${
+                            !hasNew
+                              ? 'cursor-not-allowed border-white/6 bg-[#131722]/40 text-slate-600'
+                              : choice === 'new'
+                              ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
+                              : 'border-white/8 bg-[#161B26]/60 text-slate-400 hover:border-white/18'
+                          }`}
+                        >
+                          {choice === 'new' && hasNew && (
+                            <Check className="absolute top-2 right-2 h-3.5 w-3.5 text-[#06C8C8]" />
+                          )}
+                          <div
+                            className={`pr-5 text-xs ${
+                              multiline
+                                ? 'max-h-28 overflow-y-auto whitespace-pre-wrap leading-relaxed'
+                                : 'break-words'
+                            }`}
+                          >
+                            {newRaw || <span className="text-slate-500 italic">None</span>}
+                          </div>
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {IMAGE_FIELDS.map(({ key, label, frameClass, fitClass }) => {
+                    const { oldRaw, newRaw } = getFieldPair(key, game, enrichedCandidate);
+                    const choice = choices[key];
+                    const hasNew = Boolean(newRaw);
+
+                    return (
+                      <div
+                        key={key}
+                        className="grid grid-cols-[140px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-3 py-3"
+                      >
+                        <span className="text-xs font-medium text-slate-300">{label}</span>
+
+                        <button
+                          type="button"
+                          onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
+                          className={`relative flex items-center justify-center rounded-xl border p-3 transition-colors ${
+                            choice === 'old'
+                              ? 'border-[#06C8C8] bg-[#06C8C8]/10'
+                              : 'border-white/8 bg-[#161B26]/60 hover:border-white/18'
+                          }`}
+                        >
+                          {choice === 'old' && (
+                            <Check className="absolute top-2 right-2 h-3.5 w-3.5 text-[#06C8C8]" />
+                          )}
+                          {oldRaw ? (
+                            <div
+                              className={`flex items-center justify-center overflow-hidden rounded-lg bg-[#0E1015] ${frameClass}`}
+                            >
+                              <img
+                                src={oldRaw}
+                                alt={`Current ${label}`}
+                                className={`h-full w-full ${fitClass}`}
+                              />
+                            </div>
+                          ) : (
+                            <div className="flex h-16 items-center justify-center text-xs text-slate-500 italic">
+                              None
+                            </div>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!hasNew}
+                          onClick={() => {
+                            if (!hasNew) return;
+                            setChoices((prev) => ({ ...prev, [key]: 'new' }));
+                          }}
+                          className={`relative flex items-center justify-center rounded-xl border p-3 transition-colors ${
+                            !hasNew
+                              ? 'cursor-not-allowed border-white/6 bg-[#131722]/40'
+                              : choice === 'new'
+                              ? 'border-[#06C8C8] bg-[#06C8C8]/10'
+                              : 'border-white/8 bg-[#161B26]/60 hover:border-white/18'
+                          }`}
+                        >
+                          {choice === 'new' && hasNew && (
+                            <Check className="absolute top-2 right-2 h-3.5 w-3.5 text-[#06C8C8]" />
+                          )}
+                          {newRaw ? (
+                            <div
+                              className={`flex items-center justify-center overflow-hidden rounded-lg bg-[#0E1015] ${frameClass}`}
+                            >
+                              <img
+                                src={newRaw}
+                                alt={`New ${label}`}
+                                className={`h-full w-full ${fitClass}`}
+                              />
+                            </div>
+                          ) : (
+                            <div className="flex h-16 items-center justify-center text-xs text-slate-500 italic">
+                              None
+                            </div>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2 Footer */}
+              <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/8 bg-[#131722] px-5 py-3">
+                <button
+                  type="button"
+                  onClick={() => setStep('search')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-3.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Back
+                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="rounded-lg border border-white/10 bg-[#161B26] px-3.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={applying}
+                    onClick={() => void handleApplySelected()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+                  >
+                    {applying && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Apply Selected{selectedNewCount > 0 ? ` (${selectedNewCount})` : ''}
+                  </button>
+                </div>
+              </div>
+            </>
+          )
+        )}
       </div>
     </div>
   );

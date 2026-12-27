@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Filter, Grid2x2, Link2, Link2Off, Tag, Trash2, Upload, X } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
@@ -48,6 +48,27 @@ export function EditSeriesModal({
   const [urlInput, setUrlInput] = useState('');
   const [urlTarget, setUrlTarget] = useState<'poster' | 'hero' | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const saveRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && !busy && !urlTarget && name.trim()) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'BUTTON')) {
+          return;
+        }
+        e.preventDefault();
+        saveRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, name, urlTarget, onClose]);
 
   if (!target) return null;
 
@@ -125,6 +146,9 @@ export function EditSeriesModal({
       is_manual_override: true,
     });
     onClose();
+  };
+  saveRef.current = () => {
+    void handleSave();
   };
 
   return (
@@ -434,14 +458,26 @@ export function CategoryEditorModal({
   );
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const saveRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && !saving && name.trim()) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'BUTTON')) {
+          return;
+        }
+        e.preventDefault();
+        saveRef.current();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [name, onClose, saving]);
 
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
@@ -540,6 +576,9 @@ export function CategoryEditorModal({
       setSaving(false);
     }
   };
+  saveRef.current = () => {
+    void handleSave();
+  };
 
   return (
     <div
@@ -576,12 +615,6 @@ export function CategoryEditorModal({
               value={name}
               onChange={(e) => setName(e.target.value)}
               onBlur={() => setName((prev) => toSmartTitleCase(prev))}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && name.trim()) {
-                  e.preventDefault();
-                  void handleSave();
-                }
-              }}
               placeholder={mode === 'smart' ? 'e.g. Controller Retro Classics' : 'e.g. Weekend Replay'}
               className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]"
             />
@@ -913,6 +946,28 @@ export function SimpleNameModal({
     onClose();
   };
 
+  const submitRef = useRef<() => void>(() => {});
+  submitRef.current = submit;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && value.trim()) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'BUTTON')) {
+          return;
+        }
+        e.preventDefault();
+        submitRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, value]);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
@@ -932,9 +987,6 @@ export function SimpleNameModal({
           autoFocus
           value={value}
           onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') submit();
-          }}
           placeholder={placeholder}
           className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]"
         />

@@ -39,6 +39,7 @@ import {
   DEFAULT_METADATA_SOURCES,
   DEFAULT_SIDEBAR_LAYOUT,
   DEFAULT_SOURCE_METADATA_ROUTES,
+  ensureCollectionSuffix,
   evaluateSmartCategory,
   LAUNCHER_LABELS,
   METADATA_ROUTING_KEYS,
@@ -91,6 +92,7 @@ interface NavEntry {
   view: ActiveView;
   selectedGameId: string | null;
   selectedSeriesId: string | null;
+  seriesHubCategoryId?: string | null;
   activeSettingsTab: SettingsTab;
   libraryScrollTop: number;
 }
@@ -334,6 +336,7 @@ interface ArcusCoreContextValue {
   activeView: ActiveView;
   selectedGameId: string | null;
   selectedSeriesId: string | null;
+  seriesHubCategoryId: string | null;
   activeSettingsTab: SettingsTab;
   setActiveSettingsTab: (tab: SettingsTab) => void;
   canGoBack: boolean;
@@ -347,7 +350,8 @@ interface ArcusCoreContextValue {
   navigateLibrary: (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => void;
   navigateHome: () => void;
   navigateSeriesList: () => void;
-  navigateSeriesHub: (seriesId: string) => void;
+  navigateSeriesHub: (seriesId: string, categoryId?: string | null) => void;
+  clearSeriesHubCategory: () => void;
   navigateGameDetail: (gameId: string) => void;
   navigateSettings: (tab?: SettingsTab) => void;
 
@@ -423,6 +427,7 @@ interface ArcusCoreContextValue {
   createSeries: (name: string, parentSeriesId?: string | null) => Promise<Series | null>;
   updateSeries: (seriesItem: Series) => Promise<void>;
   deleteSeries: (seriesId: string) => Promise<void>;
+  deleteUnusedSeries: () => Promise<number>;
   unmergeSubSeries: (seriesId: string) => Promise<void>;
   moveGamesToSeries: (gameIds: string[], seriesId: string | null) => Promise<void>;
   reorderGameInSeries: (seriesId: string, draggedId: string, targetId: string) => Promise<void>;
@@ -498,6 +503,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const activeView = currentNav.view;
   const selectedGameId = currentNav.selectedGameId;
   const selectedSeriesId = currentNav.selectedSeriesId;
+  const seriesHubCategoryId = currentNav.seriesHubCategoryId ?? null;
   const activeSettingsTab = currentNav.activeSettingsTab;
 
   // Real SQLite-backed state (seeded synchronously from startup cache when available)
@@ -867,6 +873,16 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const navigateLibrary = useCallback(
     (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => {
+      const prevFilters = filtersRef.current;
+      const nextCategoryId = opts?.resetCategory ? null : prevFilters.category_id;
+      const nextFavoritesOnly =
+        opts?.favoritesOnly !== undefined ? opts.favoritesOnly : prevFilters.favorites_only;
+      const filterViewChanged = Boolean(
+        opts &&
+          (nextCategoryId !== prevFilters.category_id ||
+            nextFavoritesOnly !== prevFilters.favorites_only ||
+            (opts.resetSource && prevFilters.sources.length > 0))
+      );
       if (opts) {
         setFilters((prev) => ({
           ...prev,
@@ -876,12 +892,17 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         }));
       }
       if (activeView !== 'library') {
-        const lastLib = [...history]
-          .slice(0, historyIndex)
-          .reverse()
-          .find((h) => h.view === 'library');
-        if (lastLib) {
-          setPendingLibraryScrollRestore(lastLib.libraryScrollTop);
+        if (filterViewChanged) {
+          setPendingLibraryScrollRestore(null);
+          libraryScrollTopRef.current = 0;
+        } else {
+          const lastLib = [...history]
+            .slice(0, historyIndex)
+            .reverse()
+            .find((h) => h.view === 'library');
+          if (lastLib) {
+            setPendingLibraryScrollRestore(lastLib.libraryScrollTop);
+          }
         }
         pushNav({
           view: 'library',
@@ -889,6 +910,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           selectedSeriesId: null,
           activeSettingsTab,
         });
+      } else if (filterViewChanged) {
+        setPendingLibraryScrollRestore(null);
+        libraryScrollTopRef.current = 0;
       }
     },
     [activeView, activeSettingsTab, history, historyIndex, pushNav]
@@ -903,16 +927,25 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   }, [activeSettingsTab, pushNav]);
 
   const navigateSeriesHub = useCallback(
-    (seriesId: string) => {
+    (seriesId: string, categoryId?: string | null) => {
       pushNav({
         view: 'series_hub',
         selectedGameId: null,
         selectedSeriesId: seriesId,
+        seriesHubCategoryId: categoryId ?? null,
         activeSettingsTab,
       });
     },
     [activeSettingsTab, pushNav]
   );
+
+  const clearSeriesHubCategory = useCallback(() => {
+    setHistory((prev) =>
+      prev.map((entry, idx) =>
+        idx === historyIndex ? { ...entry, seriesHubCategoryId: null } : entry
+      )
+    );
+  }, [historyIndex]);
 
   const navigateGameDetail = useCallback(
     (gameId: string) => {
@@ -1354,7 +1387,10 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const createSeries = useCallback(
     async (name: string, parentSeriesId: string | null = null): Promise<Series | null> => {
       try {
-        const formattedName = toSmartTitleCase(name);
+        const trimmed = name.trim();
+        const formattedName = parentSeriesId
+          ? toSmartTitleCase(trimmed)
+          : ensureCollectionSuffix(toSmartTitleCase(trimmed));
         const created = await arcusApi.createSeries(formattedName, parentSeriesId);
         setSeries((prev) =>
           [...prev, created].sort((a, b) => compareNamesAZ(a.name, b.name))
@@ -1407,6 +1443,23 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     },
     [refreshLibrary, pushToast]
   );
+
+  const deleteUnusedSeries = useCallback(async (): Promise<number> => {
+    try {
+      const removed = await arcusApi.deleteUnusedSeries();
+      await refreshLibrary();
+      pushToast(
+        removed > 0
+          ? `Removed ${removed} unused collection${removed === 1 ? '' : 's'}`
+          : 'No unused collections to remove',
+        removed > 0 ? 'success' : 'info'
+      );
+      return removed;
+    } catch (err) {
+      pushToast(`Failed to remove unused collections: ${errMessage(err)}`, 'error');
+      return 0;
+    }
+  }, [refreshLibrary, pushToast]);
 
   const unmergeSubSeries = useCallback(
     async (seriesId: string) => {
@@ -1831,6 +1884,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       activeView,
       selectedGameId,
       selectedSeriesId,
+      seriesHubCategoryId,
       activeSettingsTab,
       setActiveSettingsTab,
       canGoBack,
@@ -1844,6 +1898,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       navigateHome,
       navigateSeriesList,
       navigateSeriesHub,
+      clearSeriesHubCategory,
       navigateGameDetail,
       navigateSettings,
       games,
@@ -1900,6 +1955,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       createSeries,
       updateSeries,
       deleteSeries,
+      deleteUnusedSeries,
       unmergeSubSeries,
       moveGamesToSeries,
       reorderGameInSeries,
@@ -1925,6 +1981,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       activeView,
       selectedGameId,
       selectedSeriesId,
+      seriesHubCategoryId,
       activeSettingsTab,
       setActiveSettingsTab,
       canGoBack,
@@ -1937,6 +1994,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       navigateHome,
       navigateSeriesList,
       navigateSeriesHub,
+      clearSeriesHubCategory,
       navigateGameDetail,
       navigateSettings,
       games,
@@ -1991,6 +2049,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       createSeries,
       updateSeries,
       deleteSeries,
+      deleteUnusedSeries,
       unmergeSubSeries,
       moveGamesToSeries,
       reorderGameInSeries,

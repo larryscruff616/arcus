@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   observeElementRect as defaultObserveElementRect,
   useVirtualizer,
@@ -80,6 +80,9 @@ function ts(iso: string | null | undefined): number {
   return Number.isNaN(n) ? 0 : n;
 }
 
+let lastMeasuredLibraryWidth = 1100;
+let lastLibraryScopeKey: string | null = null;
+
 export function LibraryView() {
   const {
     games,
@@ -122,7 +125,9 @@ export function LibraryView() {
   const [activeLetter, setActiveLetter] = useState<string>('A');
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
-  const [containerWidth, setContainerWidth] = useState(1100);
+  const isRestoringScrollRef = useRef(false);
+  const [containerWidth, setContainerWidth] = useState(lastMeasuredLibraryWidth);
+  const scopeKey = `${filters.category_id ?? ''}|${filters.sources.join(',')}|${filters.favorites_only ? '1' : '0'}`;
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
@@ -134,31 +139,43 @@ export function LibraryView() {
     return () => window.removeEventListener('mousedown', onOutside);
   }, []);
 
+  useLayoutEffect(() => {
+    const el = scrollParentRef.current;
+    if (!el) return;
+    const w = el.clientWidth;
+    if (w >= 100) {
+      lastMeasuredLibraryWidth = w;
+      setContainerWidth(Math.max(320, w));
+    }
+  }, []);
+
   useEffect(() => {
     const el = scrollParentRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       if (!rect || rect.width < 100 || rect.height < 100 || document.hidden) return;
+      lastMeasuredLibraryWidth = rect.width;
       setContainerWidth(Math.max(320, rect.width));
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  // Restore exact Library scrollTop when returning via mouse Back, breadcrumb, or sidebar
   useEffect(() => {
-    if (pendingLibraryScrollRestore === null) return;
-    const targetScroll = pendingLibraryScrollRestore;
-    const raf = requestAnimationFrame(() => {
-      if (scrollParentRef.current) {
-        scrollParentRef.current.scrollTop = targetScroll;
-        libraryScrollTopRef.current = targetScroll;
+    const el = scrollParentRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.shiftKey) {
+        e.preventDefault();
+        const raw = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+        const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
+        el.scrollTop += raw * scale;
       }
-      clearPendingLibraryScrollRestore();
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [pendingLibraryScrollRestore, clearPendingLibraryScrollRestore, libraryScrollTopRef]);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
@@ -259,10 +276,9 @@ export function LibraryView() {
         const visiblePool = filters.show_hidden
           ? allMembers
           : allMembers.filter((g) => !g.is_hidden);
-        if (visiblePool.length <= 1) continue;
-        const matching = allMembers.filter(gameMatchesFilters);
+        const matching = visiblePool.filter(gameMatchesFilters);
+        if (matching.length <= 1) continue;
         for (const m of allMembers) handledGameIds.add(m.id);
-        if (matching.length === 0) continue;
 
         const releaseDates = matching.map((g) => ts(g.release_date)).filter(Boolean);
         const newestRelease = releaseDates.length ? Math.max(...releaseDates) : 0;
@@ -277,10 +293,10 @@ export function LibraryView() {
           addedTs: added,
           series: s,
           matchingGames: matching,
-          visibleMembers: visiblePool,
-          totalGames: visiblePool.length,
-          hasInstalled: visiblePool.some((g) => isGameInstalled(g)),
-          posters: visiblePool.map((g) => g.poster_path).filter(Boolean) as string[],
+          visibleMembers: matching,
+          totalGames: matching.length,
+          hasInstalled: matching.some((g) => isGameInstalled(g)),
+          posters: matching.map((g) => g.poster_path).filter(Boolean) as string[],
         });
       }
 
@@ -442,6 +458,53 @@ export function LibraryView() {
   useEffect(() => {
     virtualizer.measure();
   }, [rowHeight, cols, virtualizer]);
+
+  // Reset scroll to top when switching Category / Favorites / Store; otherwise restore exact scrollTop on Back
+  useLayoutEffect(() => {
+    const el = scrollParentRef.current;
+    const scopeChanged = lastLibraryScopeKey !== null && lastLibraryScopeKey !== scopeKey;
+    lastLibraryScopeKey = scopeKey;
+
+    if (scopeChanged) {
+      isRestoringScrollRef.current = false;
+      if (el) el.scrollTop = 0;
+      libraryScrollTopRef.current = 0;
+      virtualizer.scrollToOffset(0);
+      setActiveLetter('A');
+      if (pendingLibraryScrollRestore !== null) {
+        clearPendingLibraryScrollRestore();
+      }
+      return;
+    }
+
+    if (pendingLibraryScrollRestore === null || !el) return;
+    const targetScroll = pendingLibraryScrollRestore;
+    isRestoringScrollRef.current = true;
+    virtualizer.measure();
+    virtualizer.scrollToOffset(targetScroll);
+    el.scrollTop = targetScroll;
+
+    const raf = requestAnimationFrame(() => {
+      const currentEl = scrollParentRef.current;
+      if (currentEl) {
+        currentEl.scrollTop = targetScroll;
+        libraryScrollTopRef.current = currentEl.scrollTop;
+      }
+      isRestoringScrollRef.current = false;
+      clearPendingLibraryScrollRestore();
+    });
+
+    return () => {
+      cancelAnimationFrame(raf);
+      isRestoringScrollRef.current = false;
+    };
+  }, [
+    scopeKey,
+    pendingLibraryScrollRestore,
+    clearPendingLibraryScrollRestore,
+    libraryScrollTopRef,
+    virtualizer,
+  ]);
 
   const handleJumpLetter = (letter: string) => {
     setActiveLetter(letter);
@@ -947,6 +1010,7 @@ export function LibraryView() {
         <div
           ref={scrollParentRef}
           onScroll={(e) => {
+            if (isRestoringScrollRef.current || pendingLibraryScrollRestore !== null) return;
             libraryScrollTopRef.current = e.currentTarget.scrollTop;
           }}
           onClick={() => {
@@ -1050,7 +1114,7 @@ export function LibraryView() {
                               } else if (selectedKeys.length > 0) {
                                 clearSelection();
                               } else {
-                                navigateSeriesHub(item.series.id);
+                                navigateSeriesHub(item.series.id, filters.category_id);
                               }
                             }}
                             onContextMenu={(e) => {

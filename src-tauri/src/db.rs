@@ -246,6 +246,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_5_updates(conn)?;
     migrate_v0_6_updates(conn)?;
     migrate_v0_7_updates(conn)?;
+    migrate_v0_8_updates(conn)?;
     Ok(())
 }
 
@@ -758,6 +759,136 @@ fn migrate_v0_7_updates(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn strip_leading_article(trimmed: &str) -> Option<&str> {
+    let lower = trimmed.to_ascii_lowercase();
+    for article in ["the ", "a ", "an "] {
+        if lower.starts_with(article) && trimmed.len() > article.len() {
+            return Some(&trimmed[article.len()..]);
+        }
+    }
+    None
+}
+
+/// One-time v0.8.0 migration:
+/// 1. Restores `sort_title` on `games` and `series` rows where leading `"The "` / `"A "` / `"An "`
+///    had previously been stripped (leaving truly custom manual `sort_title` values untouched).
+/// 2. Appends `" Collection"` to existing top-level `series` (`parent_series_id IS NULL`) whose
+///    name does not already end with the word `"collection"` (case-insensitive), skipping any
+///    rename that would conflict with another top-level series name.
+fn migrate_v0_8_updates(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_8_updates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    // 1. Restore sort_title for games where leading article was stripped
+    let game_rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, title, sort_title FROM games")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    for (id, title, sort_title) in game_rows {
+        let trimmed = title.trim();
+        if let Some(stripped) = strip_leading_article(trimmed) {
+            if sort_title == stripped {
+                conn.execute(
+                    "UPDATE games SET sort_title = ?2 WHERE id = ?1",
+                    params![id, trimmed],
+                )
+                .map_err(|e| format!("Failed to restore game sort_title for {id}: {e}"))?;
+            }
+        }
+    }
+
+    // 2. Restore sort_title for series where leading article was stripped
+    let series_rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, name, sort_title FROM series")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    for (id, name, sort_title) in series_rows {
+        let trimmed = name.trim();
+        if let Some(stripped) = strip_leading_article(trimmed) {
+            if sort_title == stripped {
+                conn.execute(
+                    "UPDATE series SET sort_title = ?2 WHERE id = ?1",
+                    params![id, trimmed],
+                )
+                .map_err(|e| format!("Failed to restore series sort_title for {id}: {e}"))?;
+            }
+        }
+    }
+
+    // 3. Append " Collection" to existing top-level series without duplicating or colliding
+    let top_series: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, name FROM series WHERE parent_series_id IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let mut existing_top_keys: std::collections::HashSet<String> = top_series
+        .iter()
+        .map(|(_, n)| n.trim().to_ascii_lowercase())
+        .collect();
+
+    for (id, name) in top_series {
+        let trimmed = name.trim();
+        let new_name = ensure_collection_suffix(trimmed);
+        if new_name.is_empty() || new_name == trimmed {
+            continue;
+        }
+        let new_key = new_name.trim().to_ascii_lowercase();
+        if existing_top_keys.contains(&new_key) {
+            continue;
+        }
+        let new_sort = make_sort_title(&new_name);
+        conn.execute(
+            "UPDATE series SET name = ?1, sort_title = ?2 WHERE id = ?3",
+            params![new_name, new_sort, id],
+        )
+        .map_err(|e| format!("Failed to append Collection suffix for {id}: {e}"))?;
+        existing_top_keys.insert(new_key);
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_8_updates', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 /// Returns distinct game IDs linked to a source of `launcher_type` whose `poster_path` is missing or empty.
 pub fn list_store_game_ids_missing_poster(
     conn: &Connection,
@@ -883,14 +1014,27 @@ fn now_iso() -> String {
 }
 
 pub fn make_sort_title(title: &str) -> String {
-    let trimmed = title.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    for article in ["the ", "a ", "an "] {
-        if lower.starts_with(article) && trimmed.len() > article.len() {
-            return trimmed[article.len()..].to_string();
-        }
+    title.trim().to_string()
+}
+
+pub fn ensure_collection_suffix(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    trimmed.to_string()
+    let lower = trimmed.to_ascii_lowercase();
+    let already_suffixed = lower
+        .strip_suffix("collection")
+        .map(|prefix| match prefix.chars().next_back() {
+            None => true,
+            Some(ch) => !ch.is_alphanumeric() && ch != '_',
+        })
+        .unwrap_or(false);
+    if already_suffixed {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} Collection")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,7 +1176,12 @@ pub fn create_series(
     is_manual_override: bool,
 ) -> Result<Series, String> {
     let id = Uuid::new_v4().to_string();
-    let sort_title = make_sort_title(name);
+    let final_name = if parent_series_id.is_none() {
+        ensure_collection_suffix(name)
+    } else {
+        name.to_string()
+    };
+    let sort_title = make_sort_title(&final_name);
     let display_mode = display_mode.unwrap_or("cards");
     let sort_mode = sort_mode.unwrap_or("release_date");
     let sort_position: i32 = conn
@@ -1047,7 +1196,7 @@ pub fn create_series(
         params![
             id,
             parent_series_id,
-            name,
+            final_name,
             sort_title,
             display_mode,
             sort_mode,
@@ -1060,7 +1209,7 @@ pub fn create_series(
     Ok(Series {
         id,
         parent_series_id: parent_series_id.map(|s| s.to_string()),
-        name: name.to_string(),
+        name: final_name,
         sort_title,
         overview: None,
         display_mode: display_mode.to_string(),
@@ -1137,6 +1286,107 @@ pub fn delete_series(conn: &Connection, series_id: &str) -> Result<(), String> {
     conn.execute("DELETE FROM series WHERE id = ?1", params![series_id])
         .map_err(|e| format!("Failed to delete series: {}", e))?;
     Ok(())
+}
+
+/// Deletes unused top-level collections whose total game count across the collection
+/// and all direct child sub-collections is `<= 1`, plus any child sub-collections of
+/// those deleted collections and any empty (`0` games) sub-collections under retained parents.
+/// Never touches `games.franchise` and never deletes any games.
+pub fn delete_unused_series(conn: &Connection) -> Result<usize, String> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin delete_unused_series transaction: {e}"))?;
+
+    let result = (|| -> Result<usize, String> {
+        let unused_top_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.id
+                     FROM series s
+                     WHERE s.parent_series_id IS NULL
+                       AND (
+                         SELECT COUNT(*)
+                         FROM games g
+                         WHERE g.series_id = s.id
+                            OR g.series_id IN (SELECT c.id FROM series c WHERE c.parent_series_id = s.id)
+                       ) <= 1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut deleted_count: usize = 0;
+
+        for top_id in &unused_top_ids {
+            let child_ids: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM series WHERE parent_series_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![top_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+
+            for child_id in child_ids {
+                conn.execute(
+                    "UPDATE games SET series_id = NULL WHERE series_id = ?1",
+                    params![child_id],
+                )
+                .map_err(|e| e.to_string())?;
+                deleted_count += conn
+                    .execute("DELETE FROM series WHERE id = ?1", params![child_id])
+                    .map_err(|e| e.to_string())?;
+            }
+
+            conn.execute(
+                "UPDATE games SET series_id = NULL WHERE series_id = ?1",
+                params![top_id],
+            )
+            .map_err(|e| e.to_string())?;
+            deleted_count += conn
+                .execute("DELETE FROM series WHERE id = ?1", params![top_id])
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Delete empty (0 games) sub-collections under retained parents (or orphaned)
+        let empty_sub_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.id
+                     FROM series c
+                     WHERE c.parent_series_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM games g WHERE g.series_id = c.id)",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        for sub_id in empty_sub_ids {
+            deleted_count += conn
+                .execute("DELETE FROM series WHERE id = ?1", params![sub_id])
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(deleted_count)
+    })();
+
+    match result {
+        Ok(count) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit delete_unused_series transaction: {e}"))?;
+            Ok(count)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 pub fn get_series_member_posters(
@@ -3041,13 +3291,14 @@ pub fn assign_game_to_franchise_collection(
         .map_err(|e| format!("Failed to begin franchise collection transaction: {}", e))?;
 
     let result = (|| -> Result<Option<String>, String> {
+        let suffixed = ensure_collection_suffix(trimmed);
         let existing: Option<String> = conn
             .query_row(
                 "SELECT id FROM series
-                 WHERE lower(trim(name)) = lower(trim(?1))
+                 WHERE (lower(trim(name)) = lower(trim(?1)) OR lower(trim(name)) = lower(trim(?2)))
                    AND parent_series_id IS NULL
                  LIMIT 1",
-                params![trimmed],
+                params![trimmed, suffixed],
                 |r| r.get(0),
             )
             .optional()
@@ -3064,7 +3315,7 @@ pub fn assign_game_to_franchise_collection(
 
         let series_id = match existing {
             Some(id) => id,
-            None if match_count >= 2 => create_series(conn, trimmed, None, None, None, false)?.id,
+            None if match_count >= 2 => create_series(conn, &suffixed, None, None, None, false)?.id,
             None => return Ok(None),
         };
 
@@ -3772,7 +4023,10 @@ mod tests {
         create_series(&conn, "BioShock", None, None, None, false).unwrap();
 
         let names: Vec<String> = list_series(&conn).unwrap().into_iter().map(|s| s.name).collect();
-        assert_eq!(names, vec!["alan Wake", "BioShock", "Zelda"]);
+        assert_eq!(
+            names,
+            vec!["alan Wake Collection", "BioShock Collection", "Zelda Collection"]
+        );
     }
 
     #[test]
@@ -4182,5 +4436,216 @@ mod tests {
         assert_eq!(cats_after.len(), 15);
         let remakes_after = cats_after.iter().find(|c| c.name == "Remakes").unwrap();
         assert_eq!(remakes_after.id, existing_remakes.id);
+    }
+
+    #[test]
+    fn v080_make_sort_title_keeps_leading_articles() {
+        assert_eq!(make_sort_title("The Witcher 3"), "The Witcher 3");
+        assert_eq!(make_sort_title("  A Hat in Time  "), "A Hat in Time");
+        assert_eq!(make_sort_title("An Elder Scrolls Legend"), "An Elder Scrolls Legend");
+        assert_eq!(make_sort_title("Halo"), "Halo");
+    }
+
+    #[test]
+    fn v080_ensure_collection_suffix_cases() {
+        assert_eq!(ensure_collection_suffix(""), "");
+        assert_eq!(ensure_collection_suffix("   "), "");
+        assert_eq!(ensure_collection_suffix("Anno"), "Anno Collection");
+        assert_eq!(ensure_collection_suffix("Anno Collection"), "Anno Collection");
+        assert_eq!(
+            ensure_collection_suffix("BioShock: The Collection"),
+            "BioShock: The Collection"
+        );
+        assert_eq!(ensure_collection_suffix("Collection"), "Collection");
+        assert_eq!(ensure_collection_suffix("collection"), "collection");
+        assert_eq!(ensure_collection_suffix("Recollection"), "Recollection Collection");
+        assert_eq!(ensure_collection_suffix("My_Collection"), "My_Collection Collection");
+        assert_eq!(ensure_collection_suffix("Sci-Fi-Collection"), "Sci-Fi-Collection");
+
+        let conn = open_in_memory().unwrap();
+        let top = create_series(&conn, "Anno", None, None, None, false).unwrap();
+        assert_eq!(top.name, "Anno Collection");
+        assert_eq!(top.sort_title, "Anno Collection");
+
+        let sub = create_series(&conn, "Modern Era", Some(&top.id), None, None, false).unwrap();
+        assert_eq!(sub.name, "Modern Era");
+        assert_eq!(sub.sort_title, "Modern Era");
+
+        // assign_game_to_franchise_collection matches existing "Anno Collection" for franchise "Anno"
+        let mut g1 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Anno 1800".into(),
+                executable_path: "/games/anno1800.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+        g1.franchise = Some("Anno".into());
+        update_game(&conn, &g1).unwrap();
+        let matched = assign_game_to_franchise_collection(&conn, &g1.id, "Anno").unwrap();
+        assert_eq!(matched.as_deref(), Some(top.id.as_str()));
+        assert_eq!(
+            get_game(&conn, &g1.id).unwrap().unwrap().franchise.as_deref(),
+            Some("Anno")
+        );
+    }
+
+    #[test]
+    fn v080_delete_unused_series_cleans_up_correctly() {
+        let conn = open_in_memory().unwrap();
+
+        // Top-level with 0 games -> deleted
+        let empty_top = create_series(&conn, "Empty", None, None, None, false).unwrap();
+        // Top-level with 1 game -> deleted (game's series_id cleared, franchise kept)
+        let single_top = create_series(&conn, "Single", None, None, None, false).unwrap();
+        let mut g_single = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Only One".into(),
+                executable_path: "/games/only.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(single_top.id.clone()),
+            },
+        )
+        .unwrap();
+        g_single.franchise = Some("Single".into());
+        update_game(&conn, &g_single).unwrap();
+
+        // Top-level with 1 game in child sub-collection -> both parent and child deleted
+        let single_with_sub = create_series(&conn, "SingleSub", None, None, None, false).unwrap();
+        let single_child =
+            create_series(&conn, "Child", Some(&single_with_sub.id), None, None, false).unwrap();
+        let g_sub = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Sub Game".into(),
+                executable_path: "/games/sub.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(single_child.id.clone()),
+            },
+        )
+        .unwrap();
+
+        // Retained top-level with 2 games across parent + non-empty child, plus 1 empty child
+        let kept_top = create_series(&conn, "Kept", None, None, None, false).unwrap();
+        let kept_child =
+            create_series(&conn, "Kept Sub", Some(&kept_top.id), None, None, false).unwrap();
+        let empty_child =
+            create_series(&conn, "Empty Sub", Some(&kept_top.id), None, None, false).unwrap();
+        let _gk1 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Kept 1".into(),
+                executable_path: "/games/k1.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(kept_top.id.clone()),
+            },
+        )
+        .unwrap();
+        let _gk2 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Kept 2".into(),
+                executable_path: "/games/k2.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(kept_child.id.clone()),
+            },
+        )
+        .unwrap();
+
+        // Deleted: empty_top, single_top, single_with_sub, single_child, empty_child = 5
+        let deleted = delete_unused_series(&conn).unwrap();
+        assert_eq!(deleted, 5);
+
+        let remaining_ids: Vec<String> = list_series(&conn).unwrap().into_iter().map(|s| s.id).collect();
+        assert!(!remaining_ids.contains(&empty_top.id));
+        assert!(!remaining_ids.contains(&single_top.id));
+        assert!(!remaining_ids.contains(&single_with_sub.id));
+        assert!(!remaining_ids.contains(&single_child.id));
+        assert!(!remaining_ids.contains(&empty_child.id));
+        assert!(remaining_ids.contains(&kept_top.id));
+        assert!(remaining_ids.contains(&kept_child.id));
+
+        let g_single_after = get_game(&conn, &g_single.id).unwrap().unwrap();
+        assert!(g_single_after.series_id.is_none());
+        assert_eq!(g_single_after.franchise.as_deref(), Some("Single"));
+
+        let g_sub_after = get_game(&conn, &g_sub.id).unwrap().unwrap();
+        assert!(g_sub_after.series_id.is_none());
+    }
+
+    #[test]
+    fn v080_migrate_updates_idempotent() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_8_updates'",
+            [],
+        )
+        .unwrap();
+
+        // Games: one with stripped leading article, one with custom manual sort_title
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, added_at) VALUES
+                ('g-art', 'The Witcher 3', 'Witcher 3', '2026-01-01T00:00:00Z'),
+                ('g-custom', 'The Elder Scrolls V', 'TES5 Custom', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        // Series:
+        // - s-art: stripped article + needs Collection suffix
+        // - s-already: already ends with Collection
+        // - s-dup & s-dup-existing: conflict check skips renaming s-dup
+        // - s-sub: sub-collection must NOT get Collection suffix (but gets sort_title restored)
+        conn.execute(
+            "INSERT INTO series (id, parent_series_id, name, sort_title, is_manual_override) VALUES
+                ('s-art', NULL, 'The Witcher', 'Witcher', 0),
+                ('s-already', NULL, 'BioShock: The Collection', 'BioShock: The Collection', 0),
+                ('s-dup', NULL, 'Anno', 'Anno', 0),
+                ('s-dup-existing', NULL, 'Anno Collection', 'Anno Collection', 0),
+                ('s-sub', 's-art', 'A Sub Shelf', 'Sub Shelf', 0)",
+            [],
+        )
+        .unwrap();
+
+        migrate_v0_8_updates(&conn).unwrap();
+        // Idempotent second call
+        migrate_v0_8_updates(&conn).unwrap();
+
+        assert_eq!(
+            get_game(&conn, "g-art").unwrap().unwrap().sort_title,
+            "The Witcher 3"
+        );
+        assert_eq!(
+            get_game(&conn, "g-custom").unwrap().unwrap().sort_title,
+            "TES5 Custom"
+        );
+
+        let all = list_series(&conn).unwrap();
+        let s_art = all.iter().find(|s| s.id == "s-art").unwrap();
+        assert_eq!(s_art.name, "The Witcher Collection");
+        assert_eq!(s_art.sort_title, "The Witcher Collection");
+
+        let s_already = all.iter().find(|s| s.id == "s-already").unwrap();
+        assert_eq!(s_already.name, "BioShock: The Collection");
+
+        let s_dup = all.iter().find(|s| s.id == "s-dup").unwrap();
+        assert_eq!(s_dup.name, "Anno");
+
+        let s_sub = all.iter().find(|s| s.id == "s-sub").unwrap();
+        assert_eq!(s_sub.name, "A Sub Shelf");
+        assert_eq!(s_sub.sort_title, "A Sub Shelf");
     }
 }

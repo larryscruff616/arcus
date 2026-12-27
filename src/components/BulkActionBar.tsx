@@ -93,7 +93,11 @@ export function BulkActionBar() {
       <button
         type="button"
         onClick={() => {
-          setActiveModal({ type: 'bulk_edit_games', gameIds: selectedGameIds });
+          if (selectedGameIds.length === 1) {
+            setActiveModal({ type: 'edit_game', gameId: selectedGameIds[0] });
+          } else {
+            setActiveModal({ type: 'bulk_edit_games', gameIds: selectedGameIds });
+          }
           setOpenMenu('none');
         }}
         className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"

@@ -184,6 +184,7 @@ export function SettingsView() {
     getSeriesMembers,
     hideSeries,
     deleteSeries,
+    deleteUnusedSeries,
     deleteCategory,
     setActiveModal,
     bannerManifest,
@@ -222,6 +223,8 @@ export function SettingsView() {
   const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<string | null>(null);
   const [seriesSearch, setSeriesSearch] = useState('');
   const [confirmDeleteSeriesId, setConfirmDeleteSeriesId] = useState<string | null>(null);
+  const [confirmDeleteUnused, setConfirmDeleteUnused] = useState(false);
+  const [deletingUnused, setDeletingUnused] = useState(false);
 
   // Metadata API key state
   const [igdbClientId, setIgdbClientId] = useState('');
@@ -335,6 +338,33 @@ export function SettingsView() {
         isSub: item.parent_series_id !== null && visibleIds.has(item.parent_series_id),
       }));
   }, [series, seriesSearch]);
+
+  const unusedSeriesCount = useMemo(() => {
+    const childrenByParent = new Map<string, typeof series>();
+    for (const s of series) {
+      if (s.parent_series_id !== null) {
+        const list = childrenByParent.get(s.parent_series_id) ?? [];
+        list.push(s);
+        childrenByParent.set(s.parent_series_id, list);
+      }
+    }
+    let count = 0;
+    for (const s of series) {
+      if (s.parent_series_id !== null) continue;
+      const children = childrenByParent.get(s.id) ?? [];
+      const total = getSeriesMembers(s.id, true).length;
+      if (total <= 1) {
+        count += 1 + children.length;
+      } else {
+        for (const sub of children) {
+          if (getSeriesMembers(sub.id, false).length === 0) {
+            count += 1;
+          }
+        }
+      }
+    }
+    return count;
+  }, [series, getSeriesMembers]);
 
   const enabledBannerIds = useMemo(
     () => settings.enabled_banner_platforms ?? [],
@@ -2447,15 +2477,61 @@ export function SettingsView() {
                       Edit, hide, or remove collections and sub-collections. Deleting a collection keeps all games in your library.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    New Collection
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={unusedSeriesCount === 0 || deletingUnused}
+                      onClick={() => setConfirmDeleteUnused((prev) => !prev)}
+                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete Unused ({unusedSeriesCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })}
+                      className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      New Collection
+                    </button>
+                  </div>
                 </div>
+
+                {confirmDeleteUnused && unusedSeriesCount > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5">
+                    <p className="text-xs text-rose-100">
+                      Delete {unusedSeriesCount} unused collection(s) (0–1 games)? All games and their Franchise fields stay in your library.
+                    </p>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={deletingUnused}
+                        onClick={async () => {
+                          setDeletingUnused(true);
+                          try {
+                            await deleteUnusedSeries();
+                            setConfirmDeleteUnused(false);
+                          } finally {
+                            setDeletingUnused(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {deletingUnused && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingUnused}
+                        onClick={() => setConfirmDeleteUnused(false)}
+                        className="rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-300 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5">
                   <Search className="h-3.5 w-3.5 text-slate-400" />

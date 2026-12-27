@@ -120,6 +120,8 @@ export const arcusApi = {
     callIpc<void>('update_series', { series }),
   deleteSeries: (seriesId: string) =>
     callIpc<void>('delete_series', { seriesId }),
+  deleteUnusedSeries: () =>
+    callIpc<number>('delete_unused_series'),
   unmergeSubSeries: (seriesId: string) =>
     callIpc<void>('unmerge_sub_series', { seriesId }),
   moveGameToSeries: (gameId: string, seriesId: string | null, lockManualOverride = true) =>
@@ -205,8 +207,22 @@ export const arcusApi = {
     callIpc<FetchedMetadata>('refetch_game_metadata', { gameId }),
   searchMetadataBySource: (query: string, source: string) =>
     callIpc<MetadataSearchResult[]>('search_metadata_by_source', { query, source }),
-  applyMetadataSearchResult: (gameId: string, result: MetadataSearchResult, applyFields = true, applyMedia = true) =>
-    callIpc<Game>('apply_metadata_search_result', { gameId, result, applyFields, applyMedia }),
+  enrichMetadataSearchResult: (result: MetadataSearchResult) =>
+    callIpc<MetadataSearchResult>('enrich_metadata_search_result', { result }),
+  applyMetadataSearchResult: (
+    gameId: string,
+    result: MetadataSearchResult,
+    applyFields = true,
+    applyMedia = true,
+    selectedFields?: string[]
+  ) =>
+    callIpc<Game>('apply_metadata_search_result', {
+      gameId,
+      result,
+      applyFields,
+      applyMedia,
+      selectedFields,
+    }),
   bulkUpdateMetadata: (
     targetKind: 'store' | 'platform',
     targetValue: string,

@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronDown,
   FolderOpen,
@@ -37,6 +46,131 @@ import { MediaSearchModal, MetadataSearchModal } from './MetadataSearchModal';
 type ModalTab = 'general' | 'collection' | 'artwork' | 'sources';
 type TriLock = 'mixed' | 'locked' | 'unlocked';
 
+interface PortalDropdownProps {
+  anchorRef: RefObject<HTMLElement | null>;
+  open: boolean;
+  onClose: () => void;
+  children: ReactNode;
+  maxHeight?: number;
+}
+
+function PortalDropdown({
+  anchorRef,
+  open,
+  onClose,
+  children,
+  maxHeight = 360,
+}: PortalDropdownProps) {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const [coords, setCoords] = useState<{ left: number; top: number; width: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+
+    const updatePosition = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const pad = 8;
+      const gap = 6;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+
+      const width = Math.min(Math.max(rect.width, 220), vw - pad * 2);
+      let left = rect.left;
+      if (left + width > vw - pad) left = vw - pad - width;
+      if (left < pad) left = pad;
+
+      const measuredHeight = popoverRef.current?.offsetHeight || 0;
+      const estimatedHeight = measuredHeight > 0 ? Math.min(measuredHeight, maxHeight) : maxHeight;
+      const spaceBelow = vh - rect.bottom - gap - pad;
+      const spaceAbove = rect.top - gap - pad;
+
+      let top: number;
+      if (spaceBelow < estimatedHeight && spaceAbove > spaceBelow) {
+        top = rect.top - gap - estimatedHeight;
+      } else {
+        top = rect.bottom + gap;
+      }
+      if (top + estimatedHeight > vh - pad) {
+        top = Math.max(pad, vh - pad - estimatedHeight);
+      }
+      if (top < pad) {
+        top = pad;
+      }
+
+      setCoords({ left, top, width });
+    };
+
+    updatePosition();
+    const raf = requestAnimationFrame(updatePosition);
+    window.addEventListener('resize', updatePosition);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updatePosition);
+    };
+  }, [open, anchorRef, maxHeight]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (anchorRef.current?.contains(target)) return;
+      if (popoverRef.current?.contains(target)) return;
+      onCloseRef.current();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (popoverRef.current && target instanceof Node && popoverRef.current.contains(target)) {
+        return;
+      }
+      onCloseRef.current();
+    };
+
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('scroll', onScroll, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('scroll', onScroll, true);
+    };
+  }, [open, anchorRef]);
+
+  if (!open) return null;
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      data-portal-dropdown="true"
+      className="fixed z-[70]"
+      style={
+        coords
+          ? { left: coords.left, top: coords.top, width: coords.width, maxHeight }
+          : { left: -9999, top: -9999, visibility: 'hidden', maxHeight }
+      }
+    >
+      {children}
+    </div>,
+    document.body
+  );
+}
+
 interface EditGameModalProps {
   gameId?: string;
   gameIds?: string[];
@@ -61,17 +195,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   } = useArcus();
 
   const isBulk = Boolean(gameIds && gameIds.length > 1);
+  const resolvedSingleId = gameId ?? (gameIds?.length === 1 ? gameIds[0] : undefined);
   const targetGames = useMemo(() => {
     if (isBulk && gameIds) {
       const set = new Set(gameIds);
       return games.filter((g) => set.has(g.id));
     }
-    if (gameId) {
-      const single = games.find((g) => g.id === gameId);
+    if (resolvedSingleId) {
+      const single = games.find((g) => g.id === resolvedSingleId);
       return single ? [single] : [];
     }
     return [];
-  }, [isBulk, gameIds, gameId, games]);
+  }, [isBulk, gameIds, resolvedSingleId, games]);
 
   const singleGame = !isBulk ? targetGames[0] : undefined;
 
@@ -211,24 +346,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   // Obsidian picker dropdown popover state (Franchise, Main Collection, Sub-Collection, Categories)
   const [franchiseDropdownOpen, setFranchiseDropdownOpen] = useState(false);
-  const [franchiseFlipUp, setFranchiseFlipUp] = useState(false);
-  const franchiseDropdownRef = useRef<HTMLDivElement | null>(null);
   const franchiseTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const [mainDropdownOpen, setMainDropdownOpen] = useState(false);
-  const [mainFlipUp, setMainFlipUp] = useState(false);
-  const mainDropdownRef = useRef<HTMLDivElement | null>(null);
   const mainTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const [subDropdownOpen, setSubDropdownOpen] = useState(false);
-  const [subFlipUp, setSubFlipUp] = useState(false);
-  const subDropdownRef = useRef<HTMLDivElement | null>(null);
   const subTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const [catDropdownOpen, setCatDropdownOpen] = useState(false);
-  const [catFlipUp, setCatFlipUp] = useState(false);
-  const catDropdownRef = useRef<HTMLDivElement | null>(null);
   const catTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const handleSaveRef = useRef<() => Promise<void>>(async () => {});
 
   // Metadata & media search modals and inline URL prompt
   const [showMetaSearch, setShowMetaSearch] = useState(false);
@@ -387,29 +516,32 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   ]);
 
   useEffect(() => {
-    if (!franchiseDropdownOpen && !mainDropdownOpen && !subDropdownOpen && !catDropdownOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (
-        franchiseDropdownOpen &&
-        franchiseDropdownRef.current &&
-        !franchiseDropdownRef.current.contains(target)
-      ) {
-        setFranchiseDropdownOpen(false);
+    const anyDropdownOpen =
+      franchiseDropdownOpen || mainDropdownOpen || subDropdownOpen || catDropdownOpen;
+    if (saving || showMetaSearch || mediaSearchKind || urlPromptKind || anyDropdownOpen) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter' || e.shiftKey || e.defaultPrevented) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLTextAreaElement || active instanceof HTMLButtonElement) {
+        return;
       }
-      if (mainDropdownOpen && mainDropdownRef.current && !mainDropdownRef.current.contains(target)) {
-        setMainDropdownOpen(false);
-      }
-      if (subDropdownOpen && subDropdownRef.current && !subDropdownRef.current.contains(target)) {
-        setSubDropdownOpen(false);
-      }
-      if (catDropdownOpen && catDropdownRef.current && !catDropdownRef.current.contains(target)) {
-        setCatDropdownOpen(false);
-      }
+      e.preventDefault();
+      void handleSaveRef.current();
     };
-    document.addEventListener('mousedown', onMouseDown);
-    return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [franchiseDropdownOpen, mainDropdownOpen, subDropdownOpen, catDropdownOpen]);
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    saving,
+    showMetaSearch,
+    mediaSearchKind,
+    urlPromptKind,
+    franchiseDropdownOpen,
+    mainDropdownOpen,
+    subDropdownOpen,
+    catDropdownOpen,
+  ]);
 
   if (targetGames.length === 0) return null;
 
@@ -429,15 +561,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     );
   };
 
-  const shouldFlipUp = (btn: HTMLButtonElement | null) => {
-    if (!btn) return false;
-    const rect = btn.getBoundingClientRect();
-    return window.innerHeight - rect.bottom < 280 && rect.top > 240;
-  };
-
   const handleToggleFranchiseDropdown = () => {
     if (!franchiseDropdownOpen) {
-      setFranchiseFlipUp(shouldFlipUp(franchiseTriggerRef.current));
       setMainDropdownOpen(false);
       setSubDropdownOpen(false);
       setCatDropdownOpen(false);
@@ -447,7 +572,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   const handleToggleMainDropdown = () => {
     if (!mainDropdownOpen) {
-      setMainFlipUp(shouldFlipUp(mainTriggerRef.current));
       setFranchiseDropdownOpen(false);
       setSubDropdownOpen(false);
       setCatDropdownOpen(false);
@@ -458,7 +582,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const handleToggleSubDropdown = () => {
     if (!canPickSub) return;
     if (!subDropdownOpen) {
-      setSubFlipUp(shouldFlipUp(subTriggerRef.current));
       setFranchiseDropdownOpen(false);
       setMainDropdownOpen(false);
       setCatDropdownOpen(false);
@@ -468,7 +591,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   const handleToggleCatDropdown = () => {
     if (!catDropdownOpen) {
-      setCatFlipUp(shouldFlipUp(catTriggerRef.current));
       setFranchiseDropdownOpen(false);
       setMainDropdownOpen(false);
       setSubDropdownOpen(false);
@@ -653,6 +775,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       setSaving(false);
     }
   };
+  handleSaveRef.current = handleSave;
 
   const applyArtworkPath = (kind: ArtworkKind, fullPath: string) => {
     if (kind === 'poster') setPosterPath(fullPath);
@@ -715,7 +838,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       onClick={onClose}
     >
       <div
-        className="arcus-animate-in flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex h-[min(720px,88vh)] w-[min(920px,92vw)] flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -925,7 +1048,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       Lock
                     </label>
                   </div>
-                  <div className="relative" ref={franchiseDropdownRef}>
+                  <div className="relative">
                     <button
                       ref={franchiseTriggerRef}
                       type="button"
@@ -948,38 +1071,37 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       />
                     </button>
 
-                    {franchiseDropdownOpen && (
-                      <div
-                        className={`absolute right-0 left-0 z-30 ${
-                          franchiseFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-                        }`}
-                      >
-                        <CollectionPicker
-                          items={franchiseItems}
-                          placeholder="Search or create franchise..."
-                          selectedId={
-                            franchise && franchise !== '__unchanged__' ? franchise : null
-                          }
-                          showUnchanged={isBulk}
-                          unchangedLabel="Keep Unchanged (Mixed)"
-                          unchangedActive={franchise === '__unchanged__'}
-                          onSelectUnchanged={() => {
-                            setFranchise('__unchanged__');
-                            setTouchedFranchise(false);
-                            setFranchiseDropdownOpen(false);
-                          }}
-                          showStandalone
-                          standaloneLabel="None"
-                          standaloneActive={franchise === ''}
-                          onSelectStandalone={() => handleSelectFranchise('')}
-                          onSelect={(id) => handleSelectFranchise(id)}
-                          onCreate={handleCreateFranchise}
-                          emptyLabel="No franchises yet"
-                          autoFocusSearch
-                          className="w-full"
-                        />
-                      </div>
-                    )}
+                    <PortalDropdown
+                      anchorRef={franchiseTriggerRef}
+                      open={franchiseDropdownOpen}
+                      onClose={() => setFranchiseDropdownOpen(false)}
+                    >
+                      <CollectionPicker
+                        items={franchiseItems}
+                        placeholder="Search or create franchise..."
+                        selectedId={
+                          franchise && franchise !== '__unchanged__' ? franchise : null
+                        }
+                        showUnchanged={isBulk}
+                        unchangedLabel="Keep Unchanged (Mixed)"
+                        unchangedActive={franchise === '__unchanged__'}
+                        onSelectUnchanged={() => {
+                          setFranchise('__unchanged__');
+                          setTouchedFranchise(false);
+                          setFranchiseDropdownOpen(false);
+                        }}
+                        showStandalone
+                        standaloneLabel="None"
+                        standaloneActive={franchise === ''}
+                        onSelectStandalone={() => handleSelectFranchise('')}
+                        onSelect={(id) => handleSelectFranchise(id)}
+                        onCreate={handleCreateFranchise}
+                        emptyLabel="No franchises yet"
+                        autoFocusSearch
+                        className="w-full"
+                        listClassName="max-h-[min(320px,40vh)]"
+                      />
+                    </PortalDropdown>
                   </div>
                 </div>
 
@@ -1187,7 +1309,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
                         Main Collection
                       </span>
-                      <div className="relative" ref={mainDropdownRef}>
+                      <div className="relative">
                         <button
                           ref={mainTriggerRef}
                           type="button"
@@ -1210,55 +1332,54 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           />
                         </button>
 
-                        {mainDropdownOpen && (
-                          <div
-                            className={`absolute right-0 left-0 z-30 ${
-                              mainFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-                            }`}
-                          >
-                            <CollectionPicker
-                              items={mainSeriesItems}
-                              placeholder="Search or create collection..."
-                              selectedId={
-                                mainSeriesId && mainSeriesId !== '__unchanged__'
-                                  ? mainSeriesId
-                                  : null
-                              }
-                              showUnchanged={isBulk}
-                              unchangedLabel="Keep Unchanged (Mixed)"
-                              unchangedActive={mainSeriesId === '__unchanged__'}
-                              onSelectUnchanged={() => {
-                                setMainSeriesId('__unchanged__');
-                                setSubSeriesId('');
-                                setTouchedSeries(false);
-                                setMainDropdownOpen(false);
-                              }}
-                              showStandalone
-                              standaloneLabel="None / Standalone"
-                              standaloneActive={mainSeriesId === ''}
-                              onSelectStandalone={() => {
-                                setMainSeriesId('');
-                                setSubSeriesId('');
-                                setTouchedSeries(true);
-                                setCollectionLock('locked');
-                                setTouchedSeriesLock(true);
-                                setMainDropdownOpen(false);
-                              }}
-                              onSelect={(id) => {
-                                setMainSeriesId(id);
-                                setSubSeriesId('');
-                                setTouchedSeries(true);
-                                setCollectionLock('locked');
-                                setTouchedSeriesLock(true);
-                                setMainDropdownOpen(false);
-                              }}
-                              onCreate={handleCreateMainSeries}
-                              emptyLabel="No collections yet"
-                              autoFocusSearch
-                              className="w-full"
-                            />
-                          </div>
-                        )}
+                        <PortalDropdown
+                          anchorRef={mainTriggerRef}
+                          open={mainDropdownOpen}
+                          onClose={() => setMainDropdownOpen(false)}
+                        >
+                          <CollectionPicker
+                            items={mainSeriesItems}
+                            placeholder="Search or create collection..."
+                            selectedId={
+                              mainSeriesId && mainSeriesId !== '__unchanged__'
+                                ? mainSeriesId
+                                : null
+                            }
+                            showUnchanged={isBulk}
+                            unchangedLabel="Keep Unchanged (Mixed)"
+                            unchangedActive={mainSeriesId === '__unchanged__'}
+                            onSelectUnchanged={() => {
+                              setMainSeriesId('__unchanged__');
+                              setSubSeriesId('');
+                              setTouchedSeries(false);
+                              setMainDropdownOpen(false);
+                            }}
+                            showStandalone
+                            standaloneLabel="None / Standalone"
+                            standaloneActive={mainSeriesId === ''}
+                            onSelectStandalone={() => {
+                              setMainSeriesId('');
+                              setSubSeriesId('');
+                              setTouchedSeries(true);
+                              setCollectionLock('locked');
+                              setTouchedSeriesLock(true);
+                              setMainDropdownOpen(false);
+                            }}
+                            onSelect={(id) => {
+                              setMainSeriesId(id);
+                              setSubSeriesId('');
+                              setTouchedSeries(true);
+                              setCollectionLock('locked');
+                              setTouchedSeriesLock(true);
+                              setMainDropdownOpen(false);
+                            }}
+                            onCreate={handleCreateMainSeries}
+                            emptyLabel="No collections yet"
+                            autoFocusSearch
+                            className="w-full"
+                            listClassName="max-h-[min(320px,40vh)]"
+                          />
+                        </PortalDropdown>
                       </div>
                     </div>
 
@@ -1267,7 +1388,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
                         Sub-Collection (Optional)
                       </span>
-                      <div className="relative" ref={subDropdownRef}>
+                      <div className="relative">
                         <button
                           ref={subTriggerRef}
                           type="button"
@@ -1289,40 +1410,39 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           />
                         </button>
 
-                        {subDropdownOpen && canPickSub && (
-                          <div
-                            className={`absolute right-0 left-0 z-30 ${
-                              subFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-                            }`}
-                          >
-                            <CollectionPicker
-                              items={subSeriesItems}
-                              placeholder="Search or create sub-collection..."
-                              selectedId={subSeriesId || null}
-                              showStandalone
-                              standaloneLabel="None (place in Main Collection)"
-                              standaloneActive={!subSeriesId}
-                              onSelectStandalone={() => {
-                                setSubSeriesId('');
-                                setTouchedSeries(true);
-                                setCollectionLock('locked');
-                                setTouchedSeriesLock(true);
-                                setSubDropdownOpen(false);
-                              }}
-                              onSelect={(id) => {
-                                setSubSeriesId(id);
-                                setTouchedSeries(true);
-                                setCollectionLock('locked');
-                                setTouchedSeriesLock(true);
-                                setSubDropdownOpen(false);
-                              }}
-                              onCreate={handleCreateSubSeries}
-                              emptyLabel="No sub-collections yet"
-                              autoFocusSearch
-                              className="w-full"
-                            />
-                          </div>
-                        )}
+                        <PortalDropdown
+                          anchorRef={subTriggerRef}
+                          open={subDropdownOpen && canPickSub}
+                          onClose={() => setSubDropdownOpen(false)}
+                        >
+                          <CollectionPicker
+                            items={subSeriesItems}
+                            placeholder="Search or create sub-collection..."
+                            selectedId={subSeriesId || null}
+                            showStandalone
+                            standaloneLabel="None (place in Main Collection)"
+                            standaloneActive={!subSeriesId}
+                            onSelectStandalone={() => {
+                              setSubSeriesId('');
+                              setTouchedSeries(true);
+                              setCollectionLock('locked');
+                              setTouchedSeriesLock(true);
+                              setSubDropdownOpen(false);
+                            }}
+                            onSelect={(id) => {
+                              setSubSeriesId(id);
+                              setTouchedSeries(true);
+                              setCollectionLock('locked');
+                              setTouchedSeriesLock(true);
+                              setSubDropdownOpen(false);
+                            }}
+                            onCreate={handleCreateSubSeries}
+                            emptyLabel="No sub-collections yet"
+                            autoFocusSearch
+                            className="w-full"
+                            listClassName="max-h-[min(320px,40vh)]"
+                          />
+                        </PortalDropdown>
                       </div>
                     </div>
                   </div>
@@ -1359,7 +1479,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     </div>
                   )}
 
-                  <div className="relative" ref={catDropdownRef}>
+                  <div className="relative">
                     <button
                       ref={catTriggerRef}
                       type="button"
@@ -1378,25 +1498,24 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       />
                     </button>
 
-                    {catDropdownOpen && (
-                      <div
-                        className={`absolute right-0 left-0 z-30 ${
-                          catFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-                        }`}
-                      >
-                        <CollectionPicker
-                          items={categoryItems}
-                          placeholder="Search or create category..."
-                          selectedIds={selectedCategories}
-                          multiSelect
-                          onSelect={handleToggleCategory}
-                          onCreate={handleQuickCreateCategory}
-                          emptyLabel="No categories yet"
-                          autoFocusSearch
-                          className="w-full"
-                        />
-                      </div>
-                    )}
+                    <PortalDropdown
+                      anchorRef={catTriggerRef}
+                      open={catDropdownOpen}
+                      onClose={() => setCatDropdownOpen(false)}
+                    >
+                      <CollectionPicker
+                        items={categoryItems}
+                        placeholder="Search or create category..."
+                        selectedIds={selectedCategories}
+                        multiSelect
+                        onSelect={handleToggleCategory}
+                        onCreate={handleQuickCreateCategory}
+                        emptyLabel="No categories yet"
+                        autoFocusSearch
+                        className="w-full"
+                        listClassName="max-h-[min(320px,40vh)]"
+                      />
+                    </PortalDropdown>
                   </div>
                 </div>
               </div>

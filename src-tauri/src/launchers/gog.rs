@@ -39,13 +39,78 @@ pub fn install_game(game_id: &str) -> Result<(), String> {
         }
 
         if let Some(exe) = galaxy_exe {
-            if Command::new(&exe)
-                .args([format!("/gameId={gid}"), "/command=installGame".to_string()])
-                .spawn()
-                .is_ok()
-            {
-                return Ok(());
+            fn is_galaxy_running() -> bool {
+                use std::os::windows::process::CommandExt;
+                use std::process::Command;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                Command::new("tasklist")
+                    .args(["/FI", "IMAGENAME eq GalaxyClient.exe", "/NH"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|out| {
+                        String::from_utf8_lossy(&out.stdout)
+                            .to_ascii_lowercase()
+                            .contains("galaxyclient.exe")
+                    })
+                    .unwrap_or(false)
             }
+
+            let gid = gid.to_string();
+            let galaxy_uri = galaxy_uri.clone();
+            std::thread::spawn(move || {
+                use std::path::PathBuf;
+                use std::time::{Duration, Instant};
+
+                let lock_file: Option<PathBuf> = std::env::var_os("ProgramData").map(|pd| {
+                    PathBuf::from(pd)
+                        .join("GOG.com")
+                        .join("Galaxy")
+                        .join("lock-files")
+                        .join("GOG Galaxy Notifications Renderer.exe.lock")
+                });
+
+                if !is_galaxy_running() {
+                    let baseline_mtime = lock_file
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                    let _ = Command::new(&exe).spawn();
+
+                    let has_lock_dir = lock_file
+                        .as_ref()
+                        .and_then(|p| p.parent())
+                        .map(|d| d.exists())
+                        .unwrap_or(false);
+
+                    if has_lock_dir {
+                        if let Some(ref lf) = lock_file {
+                            let deadline = Instant::now() + Duration::from_secs(15);
+                            while Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(400));
+                                let current_mtime =
+                                    std::fs::metadata(lf).and_then(|m| m.modified()).ok();
+                                let ready = match (baseline_mtime, current_mtime) {
+                                    (Some(base), Some(cur)) => cur > base,
+                                    (None, Some(_)) => true,
+                                    _ => false,
+                                };
+                                if ready {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(3500));
+                    }
+                }
+
+                let _ = Command::new(&exe)
+                    .args([format!("/gameId={gid}"), "/command=installGame".to_string()])
+                    .spawn();
+
+                std::thread::sleep(Duration::from_millis(2500));
+                let _ = crate::launchers::open_uri(&galaxy_uri);
+            });
+            return Ok(());
         }
     }
 

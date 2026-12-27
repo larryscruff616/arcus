@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronRight,
   CloudDownload,
@@ -97,6 +98,37 @@ function ContextMenuPanel({
   const categoryRowRef = useRef<HTMLDivElement>(null);
   const metadataRowRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const cancelCloseSubmenu = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleCloseSubmenu = useCallback(
+    (expected: 'series' | 'category' | 'metadata') => {
+      cancelCloseSubmenu();
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        if (submenuRef.current?.contains(document.activeElement)) return;
+        setSubmenu((cur) => (cur === expected ? 'none' : cur));
+      }, 140);
+    },
+    [cancelCloseSubmenu]
+  );
+
+  const closeSubmenuNow = useCallback(() => {
+    cancelCloseSubmenu();
+    setSubmenu('none');
+  }, [cancelCloseSubmenu]);
+
+  useEffect(() => {
+    return () => {
+      cancelCloseSubmenu();
+    };
+  }, [cancelCloseSubmenu]);
 
   useLayoutEffect(() => {
     if (!menuRef.current) return;
@@ -206,6 +238,7 @@ function ContextMenuPanel({
   const submenuWrapperStyle: React.CSSProperties = {
     left: submenuPos?.left ?? -9999,
     top: submenuPos?.top ?? -9999,
+    opacity: submenuPos ? 1 : 0,
   };
 
   if (contextMenu.kind === 'series') {
@@ -326,76 +359,219 @@ function ContextMenuPanel({
   const showStandalone = isBulk || Boolean(game.series_id);
 
   return (
-    <div
-      ref={menuRef}
-      data-context-menu="true"
-      className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
-      style={{ left: menuPos.left, top: menuPos.top }}
-      onClick={(e) => e.stopPropagation()}
-      onContextMenu={(e) => e.preventDefault()}
-    >
-      <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
-        {isBulk ? `${targetIds.length} Games Selected` : game.title}
-      </div>
+    <>
+      <div
+        ref={menuRef}
+        data-context-menu="true"
+        className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+        style={{ left: menuPos.left, top: menuPos.top }}
+        onClick={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
+          {isBulk ? `${targetIds.length} Games Selected` : game.title}
+        </div>
 
-      {!isBulk && (
+        {!isBulk && (
+          <button
+            type="button"
+            onMouseEnter={closeSubmenuNow}
+            onClick={() => {
+              void (installed ? launchGame(game.id) : installGame(game.id));
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/12"
+          >
+            {installed ? <Play className="h-3.5 w-3.5" /> : <CloudDownload className="h-3.5 w-3.5" />}
+            {installed ? 'Play' : 'Install'}
+          </button>
+        )}
+
         <button
           type="button"
-          onMouseEnter={() => setSubmenu('none')}
+          onMouseEnter={closeSubmenuNow}
           onClick={() => {
-            void (installed ? launchGame(game.id) : installGame(game.id));
+            if (isBulk) {
+              setActiveModal({ type: 'bulk_edit_games', gameIds: targetIds });
+            } else {
+              setActiveModal({ type: 'edit_game', gameId: game.id });
+            }
             closeContextMenu();
           }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/12"
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
         >
-          {installed ? <Play className="h-3.5 w-3.5" /> : <CloudDownload className="h-3.5 w-3.5" />}
-          {installed ? 'Play' : 'Install'}
+          <Pencil className="h-3.5 w-3.5 text-slate-400" />
+          {isBulk ? `Edit ${targetIds.length} Games` : 'Edit Game'}
         </button>
-      )}
 
-      <button
-        type="button"
-        onMouseEnter={() => setSubmenu('none')}
-        onClick={() => {
-          if (isBulk) {
-            setActiveModal({ type: 'bulk_edit_games', gameIds: targetIds });
-          } else {
-            setActiveModal({ type: 'edit_game', gameId: game.id });
-          }
-          closeContextMenu();
-        }}
-        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
-      >
-        <Pencil className="h-3.5 w-3.5 text-slate-400" />
-        {isBulk ? `Edit ${targetIds.length} Games` : 'Edit Game'}
-      </button>
+        {/* Search Metadata submenu trigger (single game only) */}
+        {!isBulk && (
+          <div
+            ref={metadataRowRef}
+            className="relative"
+            onMouseEnter={() => {
+              cancelCloseSubmenu();
+              setSubmenu('metadata');
+            }}
+            onMouseLeave={() => scheduleCloseSubmenu('metadata')}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                cancelCloseSubmenu();
+                setSubmenu((cur) => (cur === 'metadata' ? 'none' : 'metadata'));
+              }}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                submenu === 'metadata'
+                  ? 'bg-white/8 text-white'
+                  : 'text-slate-200 hover:bg-white/6'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Search className="h-3.5 w-3.5 text-slate-400" />
+                Search Metadata
+              </span>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+            </button>
+          </div>
+        )}
 
-      {/* Search Metadata submenu (single game only) */}
-      {!isBulk && (
+        {/* Add to Collection submenu trigger */}
         <div
-          ref={metadataRowRef}
+          ref={seriesRowRef}
           className="relative"
-          onMouseEnter={() => setSubmenu('metadata')}
-          onMouseLeave={() => setSubmenu((cur) => (cur === 'metadata' ? 'none' : cur))}
+          onMouseEnter={() => {
+            cancelCloseSubmenu();
+            setSubmenu('series');
+          }}
+          onMouseLeave={() => scheduleCloseSubmenu('series')}
         >
           <button
             type="button"
-            onClick={() => setSubmenu((cur) => (cur === 'metadata' ? 'none' : 'metadata'))}
+            onClick={() => {
+              cancelCloseSubmenu();
+              setSubmenu((cur) => (cur === 'series' ? 'none' : 'series'));
+            }}
             className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-              submenu === 'metadata'
+              submenu === 'series'
                 ? 'bg-white/8 text-white'
                 : 'text-slate-200 hover:bg-white/6'
             }`}
           >
             <span className="flex items-center gap-2.5">
-              <Search className="h-3.5 w-3.5 text-slate-400" />
-              Search Metadata
+              <Layers className="h-3.5 w-3.5 text-slate-400" />
+              Add to Collection
             </span>
             <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
           </button>
+        </div>
 
-          {submenu === 'metadata' && (
-            <div ref={submenuRef} className={submenuWrapperClass} style={submenuWrapperStyle}>
+        {/* Add to Category submenu trigger */}
+        <div
+          ref={categoryRowRef}
+          className="relative"
+          onMouseEnter={() => {
+            cancelCloseSubmenu();
+            setSubmenu('category');
+          }}
+          onMouseLeave={() => scheduleCloseSubmenu('category')}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              cancelCloseSubmenu();
+              setSubmenu((cur) => (cur === 'category' ? 'none' : 'category'));
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+              submenu === 'category'
+                ? 'bg-white/8 text-white'
+                : 'text-slate-200 hover:bg-white/6'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <FolderKanban className="h-3.5 w-3.5 text-slate-400" />
+              Add to Category
+            </span>
+            <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+          </button>
+        </div>
+
+        {!isBulk && installed && (
+          <button
+            type="button"
+            onMouseEnter={closeSubmenuNow}
+            onClick={() => {
+              void openInstallFolder(game.id);
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
+            Open Install Folder
+          </button>
+        )}
+
+        {!isBulk && installed && uninstallableSource && (
+          <button
+            type="button"
+            onMouseEnter={closeSubmenuNow}
+            onClick={() => {
+              void uninstallGame(game.id, uninstallableSource.id);
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          >
+            <PackageX className="h-3.5 w-3.5 text-slate-400" />
+            Uninstall
+          </button>
+        )}
+
+        <div className="my-1 h-px bg-white/6" />
+
+        <button
+          type="button"
+          onMouseEnter={closeSubmenuNow}
+          onClick={() => {
+            void toggleHideGame(targetIds, !game.is_hidden);
+            closeContextMenu();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+        >
+          {game.is_hidden ? (
+            <Eye className="h-3.5 w-3.5 text-slate-400" />
+          ) : (
+            <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+          )}
+          {game.is_hidden ? 'Unhide' : 'Hide'}
+        </button>
+
+        <button
+          type="button"
+          onMouseEnter={closeSubmenuNow}
+          onClick={() => {
+            requestRemoveGames(targetIds);
+            closeContextMenu();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 transition-colors hover:bg-rose-500/12"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Remove
+        </button>
+      </div>
+
+      {submenu !== 'none' &&
+        createPortal(
+          <div
+            ref={submenuRef}
+            data-context-menu="true"
+            className={submenuWrapperClass}
+            style={submenuWrapperStyle}
+            onMouseEnter={cancelCloseSubmenu}
+            onMouseLeave={() => scheduleCloseSubmenu(submenu)}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {submenu === 'metadata' && !isBulk && (
               <div className="w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
                 {METADATA_SOURCES.map((src) => (
                   <button
@@ -415,180 +591,60 @@ function ContextMenuPanel({
                   </button>
                 ))}
               </div>
-            </div>
-          )}
-        </div>
-      )}
+            )}
 
-      {/* Add to Collection submenu */}
-      <div
-        ref={seriesRowRef}
-        className="relative"
-        onMouseEnter={() => setSubmenu('series')}
-        onMouseLeave={() => {
-          if (submenuRef.current?.contains(document.activeElement)) return;
-          setSubmenu((cur) => (cur === 'series' ? 'none' : cur));
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => setSubmenu((cur) => (cur === 'series' ? 'none' : 'series'))}
-          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-            submenu === 'series'
-              ? 'bg-white/8 text-white'
-              : 'text-slate-200 hover:bg-white/6'
-          }`}
-        >
-          <span className="flex items-center gap-2.5">
-            <Layers className="h-3.5 w-3.5 text-slate-400" />
-            Add to Collection
-          </span>
-          <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
-        </button>
-
-        {submenu === 'series' && (
-          <div ref={submenuRef} className={submenuWrapperClass} style={submenuWrapperStyle}>
-            <CollectionPicker
-              items={seriesItems}
-              placeholder="Search or create collection..."
-              selectedId={!isBulk ? game.series_id : undefined}
-              showStandalone={showStandalone}
-              standaloneLabel="None / Standalone"
-              standaloneActive={!isBulk && !game.series_id}
-              onSelectStandalone={() => {
-                void moveGamesToSeries(targetIds, null);
-                closeContextMenu();
-              }}
-              onSelect={(seriesId) => {
-                void moveGamesToSeries(targetIds, seriesId);
-                closeContextMenu();
-              }}
-              onCreate={async (name) => {
-                const created = await createSeries(name, null);
-                if (created) {
-                  void moveGamesToSeries(targetIds, created.id);
+            {submenu === 'series' && (
+              <CollectionPicker
+                items={seriesItems}
+                placeholder="Search or create collection..."
+                selectedId={!isBulk ? game.series_id : undefined}
+                showStandalone={showStandalone}
+                standaloneLabel="None / Standalone"
+                standaloneActive={!isBulk && !game.series_id}
+                onSelectStandalone={() => {
+                  void moveGamesToSeries(targetIds, null);
                   closeContextMenu();
-                }
-              }}
-              emptyLabel="No collections yet"
-              className="w-60 max-h-[calc(100vh-16px)]"
-              listClassName="h-[min(248px,calc(100vh-120px))]"
-            />
-          </div>
-        )}
-      </div>
-
-      {/* Add to Category submenu */}
-      <div
-        ref={categoryRowRef}
-        className="relative"
-        onMouseEnter={() => setSubmenu('category')}
-        onMouseLeave={() => {
-          if (submenuRef.current?.contains(document.activeElement)) return;
-          setSubmenu((cur) => (cur === 'category' ? 'none' : cur));
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => setSubmenu((cur) => (cur === 'category' ? 'none' : 'category'))}
-          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-            submenu === 'category'
-              ? 'bg-white/8 text-white'
-              : 'text-slate-200 hover:bg-white/6'
-          }`}
-        >
-          <span className="flex items-center gap-2.5">
-            <FolderKanban className="h-3.5 w-3.5 text-slate-400" />
-            Add to Category
-          </span>
-          <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
-        </button>
-
-        {submenu === 'category' && (
-          <div ref={submenuRef} className={submenuWrapperClass} style={submenuWrapperStyle}>
-            <CollectionPicker
-              items={categoryItems}
-              placeholder="Search or create category..."
-              onSelect={(catId) => {
-                void addGamesToCategory(targetIds, catId);
-                closeContextMenu();
-              }}
-              onCreate={async (name) => {
-                const created = await createCategory(name);
-                if (created) {
-                  void addGamesToCategory(targetIds, created.id);
+                }}
+                onSelect={(seriesId) => {
+                  void moveGamesToSeries(targetIds, seriesId);
                   closeContextMenu();
-                }
-              }}
-              emptyLabel="No categories yet"
-              className="w-60 max-h-[calc(100vh-16px)]"
-              listClassName="h-[min(248px,calc(100vh-120px))]"
-            />
-          </div>
+                }}
+                onCreate={async (name) => {
+                  const created = await createSeries(name, null);
+                  if (created) {
+                    void moveGamesToSeries(targetIds, created.id);
+                    closeContextMenu();
+                  }
+                }}
+                emptyLabel="No collections yet"
+                className="w-60 max-h-[calc(100vh-16px)]"
+                listClassName="h-[min(248px,calc(100vh-120px))]"
+              />
+            )}
+
+            {submenu === 'category' && (
+              <CollectionPicker
+                items={categoryItems}
+                placeholder="Search or create category..."
+                onSelect={(catId) => {
+                  void addGamesToCategory(targetIds, catId);
+                  closeContextMenu();
+                }}
+                onCreate={async (name) => {
+                  const created = await createCategory(name);
+                  if (created) {
+                    void addGamesToCategory(targetIds, created.id);
+                    closeContextMenu();
+                  }
+                }}
+                emptyLabel="No categories yet"
+                className="w-60 max-h-[calc(100vh-16px)]"
+                listClassName="h-[min(248px,calc(100vh-120px))]"
+              />
+            )}
+          </div>,
+          document.body
         )}
-      </div>
-
-      {!isBulk && installed && (
-        <button
-          type="button"
-          onMouseEnter={() => setSubmenu('none')}
-          onClick={() => {
-            void openInstallFolder(game.id);
-            closeContextMenu();
-          }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
-        >
-          <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
-          Open Install Folder
-        </button>
-      )}
-
-      {!isBulk && installed && uninstallableSource && (
-        <button
-          type="button"
-          onMouseEnter={() => setSubmenu('none')}
-          onClick={() => {
-            void uninstallGame(game.id, uninstallableSource.id);
-            closeContextMenu();
-          }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
-        >
-          <PackageX className="h-3.5 w-3.5 text-slate-400" />
-          Uninstall
-        </button>
-      )}
-
-      <div className="my-1 h-px bg-white/6" />
-
-      <button
-        type="button"
-        onMouseEnter={() => setSubmenu('none')}
-        onClick={() => {
-          void toggleHideGame(targetIds, !game.is_hidden);
-          closeContextMenu();
-        }}
-        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
-      >
-        {game.is_hidden ? (
-          <Eye className="h-3.5 w-3.5 text-slate-400" />
-        ) : (
-          <EyeOff className="h-3.5 w-3.5 text-slate-400" />
-        )}
-        {game.is_hidden ? 'Unhide' : 'Hide'}
-      </button>
-
-      <button
-        type="button"
-        onMouseEnter={() => setSubmenu('none')}
-        onClick={() => {
-          requestRemoveGames(targetIds);
-          closeContextMenu();
-        }}
-        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 transition-colors hover:bg-rose-500/12"
-      >
-        <Trash2 className="h-3.5 w-3.5" />
-        Remove
-      </button>
-    </div>
+    </>
   );
 }

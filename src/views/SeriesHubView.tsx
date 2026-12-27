@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -27,6 +27,22 @@ export function SeriesListView() {
     setActiveModal,
   } = useArcusCore();
   const { openSeriesContextMenu } = useArcusContextMenu();
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.shiftKey) {
+        e.preventDefault();
+        const raw = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+        const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
+        el.scrollTop += raw * scale;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   const visibleSeriesEntries = useMemo(() => {
     return series
@@ -49,7 +65,7 @@ export function SeriesListView() {
   }, [series, filters.show_hidden, getSeriesMembers]);
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#0E1015] px-7 py-6">
+    <div ref={scrollContainerRef} className="flex-1 overflow-y-auto bg-[#0E1015] px-7 py-6">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-100">Collections</h1>
@@ -117,20 +133,30 @@ export function SeriesListView() {
   );
 }
 
-export function SeriesHubView({ seriesId }: { seriesId: string }) {
+export function SeriesHubView({
+  seriesId,
+  categoryId,
+}: {
+  seriesId: string;
+  categoryId?: string | null;
+}) {
   const {
     series,
+    categories,
     filters,
     updateFilters,
     selectedKeys,
     activeModal,
     removeConfirm,
+    getCategoryGames,
     getSeriesMembers,
     getSubSeries,
     isGameInstalled,
     requestRemoveGames,
+    goBack,
     navigateLibrary,
     navigateSeriesHub,
+    clearSeriesHubCategory,
     navigateGameDetail,
     toggleSelectKey,
     selectAllKeys,
@@ -145,10 +171,34 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
   } = useArcusCore();
   const { contextMenu, openContextMenu, openSeriesContextMenu } = useArcusContextMenu();
 
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const currentSeries = series.find((s) => s.id === seriesId);
   const parentSeries = currentSeries?.parent_series_id
     ? series.find((s) => s.id === currentSeries.parent_series_id)
     : null;
+  const activeCategory = categoryId
+    ? categories.find((c) => c.id === categoryId) ?? null
+    : null;
+
+  const allowedCategoryGameIds = useMemo<Set<string> | null>(
+    () => (categoryId ? new Set(getCategoryGames(categoryId).map((g) => g.id)) : null),
+    [categoryId, getCategoryGames]
+  );
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.shiftKey) {
+        e.preventDefault();
+        const raw = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+        const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
+        el.scrollTop += raw * scale;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [currentSeries]);
 
   const [draggedGameId, setDraggedGameId] = useState<string | null>(null);
   const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
@@ -165,32 +215,42 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
     () => (currentSeries ? getSeriesMembers(currentSeries.id, false) : []),
     [currentSeries, getSeriesMembers]
   );
-  const allMembers = useMemo(
-    () => (filters.show_hidden ? rawAllMembers : rawAllMembers.filter((g) => !g.is_hidden)),
-    [rawAllMembers, filters.show_hidden]
-  );
-  const directMembers = useMemo(
-    () => (filters.show_hidden ? rawDirectMembers : rawDirectMembers.filter((g) => !g.is_hidden)),
-    [rawDirectMembers, filters.show_hidden]
-  );
+  const allMembers = useMemo(() => {
+    const pool = allowedCategoryGameIds
+      ? rawAllMembers.filter((g) => allowedCategoryGameIds.has(g.id))
+      : rawAllMembers;
+    return filters.show_hidden ? pool : pool.filter((g) => !g.is_hidden);
+  }, [rawAllMembers, allowedCategoryGameIds, filters.show_hidden]);
+  const directMembers = useMemo(() => {
+    const pool = allowedCategoryGameIds
+      ? rawDirectMembers.filter((g) => allowedCategoryGameIds.has(g.id))
+      : rawDirectMembers;
+    return filters.show_hidden ? pool : pool.filter((g) => !g.is_hidden);
+  }, [rawDirectMembers, allowedCategoryGameIds, filters.show_hidden]);
 
   const visibleSubSeriesEntries = useMemo(() => {
     return subSeriesList
       .map((sub) => {
         const rawSubGames = getSeriesMembers(sub.id, false);
+        const scopedSubGames = allowedCategoryGameIds
+          ? rawSubGames.filter((g) => allowedCategoryGameIds.has(g.id))
+          : rawSubGames;
         const visibleSubGames = filters.show_hidden
-          ? rawSubGames
-          : rawSubGames.filter((g) => !g.is_hidden);
-        const allHidden = rawSubGames.length > 0 && rawSubGames.every((g) => g.is_hidden);
-        return { sub, rawSubGames, visibleSubGames, allHidden };
+          ? scopedSubGames
+          : scopedSubGames.filter((g) => !g.is_hidden);
+        const allHidden = scopedSubGames.length > 0 && scopedSubGames.every((g) => g.is_hidden);
+        return { sub, rawSubGames: scopedSubGames, visibleSubGames, allHidden };
       })
       .filter((entry) => {
+        if (allowedCategoryGameIds && entry.visibleSubGames.length === 0) {
+          return false;
+        }
         if (entry.rawSubGames.length > 0 && entry.visibleSubGames.length === 0 && !filters.show_hidden) {
           return false;
         }
         return true;
       });
-  }, [subSeriesList, getSeriesMembers, filters.show_hidden]);
+  }, [subSeriesList, getSeriesMembers, allowedCategoryGameIds, filters.show_hidden]);
 
   const sortGames = (list: Game[]): Game[] => {
     const copy = [...list];
@@ -303,6 +363,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
 
   return (
     <div
+      ref={scrollContainerRef}
       className="flex-1 overflow-y-auto bg-[#0E1015] select-none"
       onClick={() => {
         if (selectedKeys.length > 0) clearSelection();
@@ -310,21 +371,32 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
     >
       {/* Top Action / Breadcrumb Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.05] px-7 py-3">
-        <div className="flex items-center gap-2 text-sm">
-          <button
-            type="button"
-            onClick={() => navigateLibrary()}
-            className="flex items-center gap-1.5 text-[#2DD4BF] transition-colors hover:text-[#5EEAD4]"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Library
-          </button>
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          {activeCategory ? (
+            <button
+              type="button"
+              onClick={() => goBack()}
+              className="flex items-center gap-1.5 text-[#2DD4BF] transition-colors hover:text-[#5EEAD4]"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              {activeCategory.name}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => navigateLibrary()}
+              className="flex items-center gap-1.5 text-[#2DD4BF] transition-colors hover:text-[#5EEAD4]"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Library
+            </button>
+          )}
           <span className="text-slate-600">/</span>
           {parentSeries && (
             <>
               <button
                 type="button"
-                onClick={() => navigateSeriesHub(parentSeries.id)}
+                onClick={() => navigateSeriesHub(parentSeries.id, categoryId)}
                 className="text-slate-300 hover:text-white"
               >
                 {parentSeries.name}
@@ -333,6 +405,15 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
             </>
           )}
           <span className="font-semibold text-slate-100">{currentSeries.name}</span>
+          {activeCategory && (
+            <button
+              type="button"
+              onClick={() => clearSeriesHubCategory()}
+              className="ml-2 rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-0.5 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:border-[#06C8C8]/70 hover:bg-[#06C8C8]/20"
+            >
+              Show all games
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -495,7 +576,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                   installed={visibleSubGames.some((g) => isGameInstalled(g))}
                   isHidden={allHidden}
                   memberGames={visibleSubGames}
-                  onClick={() => navigateSeriesHub(sub.id)}
+                  onClick={() => navigateSeriesHub(sub.id, categoryId)}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();

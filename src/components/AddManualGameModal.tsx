@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { FolderOpen, Plus, X } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
@@ -27,8 +27,8 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitManualGame = useCallback(async () => {
+    if (saving) return;
     const formattedTitle = toSmartTitleCase(title);
     if (!formattedTitle) return;
     if (!executablePath.trim()) {
@@ -48,7 +48,31 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
     } catch {
       setSaving(false);
     }
+  }, [addManualGame, executablePath, launchArgs, onClose, platform, pushToast, saving, title]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitManualGame();
   };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && !saving && title.trim()) {
+        const active = document.activeElement;
+        if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'BUTTON')) {
+          return;
+        }
+        e.preventDefault();
+        void submitManualGame();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, saving, submitManualGame, title]);
 
   return (
     <div
