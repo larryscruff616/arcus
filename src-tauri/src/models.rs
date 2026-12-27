@@ -74,6 +74,14 @@ pub struct Game {
     pub generation_id: Option<String>,
     #[serde(default)]
     pub is_generation_manual_override: bool,
+    #[serde(default)]
+    pub franchise: Option<String>,
+    #[serde(default)]
+    pub is_franchise_locked: bool,
+    #[serde(default)]
+    pub extra_generation_ids: Vec<String>,
+    #[serde(default)]
+    pub edition_tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sources: Option<Vec<GameSource>>,
 }
@@ -284,6 +292,8 @@ pub fn default_generations() -> Vec<GenerationRule> {
                 "PC Engine".to_string(),
                 "TurboGrafx-16".to_string(),
                 "Neo Geo".to_string(),
+                "Neo Geo CD".to_string(),
+                "SNK Neo Geo CD".to_string(),
                 "Game Boy".to_string(),
                 "Nintendo Game Boy".to_string(),
                 "Game Gear".to_string(),
@@ -920,6 +930,14 @@ pub struct BulkUpdateGamesRequest {
     pub generation_id: Option<Option<String>>,
     #[serde(default)]
     pub lock_generation: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub franchise: Option<Option<String>>,
+    #[serde(default)]
+    pub lock_franchise: Option<bool>,
+    #[serde(default)]
+    pub extra_generation_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub edition_tag: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

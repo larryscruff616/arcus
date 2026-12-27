@@ -86,10 +86,11 @@ function ContextMenuPanel({
     left: contextMenu.x,
     top: contextMenu.y,
   });
-  const [submenuAlign, setSubmenuAlign] = useState<{ flipX: boolean; flipY: boolean }>({
-    flipX: false,
-    flipY: false,
-  });
+  const [submenuPos, setSubmenuPos] = useState<{
+    left: number;
+    top: number;
+    side: 'right' | 'left';
+  } | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const seriesRowRef = useRef<HTMLDivElement>(null);
@@ -130,25 +131,38 @@ function ContextMenuPanel({
         : submenu === 'metadata'
         ? metadataRowRef.current
         : null;
-    if (!anchor) return;
+    if (!anchor) {
+      setSubmenuPos(null);
+      return;
+    }
 
     const pad = 8;
     const rowRect = anchor.getBoundingClientRect();
     const subRect = submenuRef.current?.getBoundingClientRect();
-    const subWidth = subRect?.width ?? 232;
-    const subHeight = subRect?.height ?? 260;
+    const subWidth = subRect?.width ?? 244;
+    const subHeight = subRect?.height ?? 310;
 
-    const flipX = rowRect.right + subWidth + 4 > window.innerWidth - pad;
-    const flipY = rowRect.top + subHeight > window.innerHeight - pad;
+    const fitsRight = rowRect.right + subWidth <= window.innerWidth - pad;
+    const side: 'right' | 'left' = fitsRight ? 'right' : 'left';
+    let left = side === 'right' ? rowRect.right - 2 : rowRect.left - subWidth + 2;
+    left = Math.max(pad, Math.min(left, window.innerWidth - subWidth - pad));
 
-    setSubmenuAlign({ flipX, flipY });
+    let top = rowRect.top;
+    top = Math.max(pad, Math.min(top, window.innerHeight - subHeight - pad));
+
+    setSubmenuPos({ left, top, side });
   }, [submenu, menuPos]);
 
   useEffect(() => {
     const onMouseDown = (e: MouseEvent) => {
       // Allow right-clicks to reach target onContextMenu handlers so switching targets is seamless.
       if (e.button === 2) return;
-      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
+      if (
+        (menuRef.current && menuRef.current.contains(e.target as Node)) ||
+        (submenuRef.current && submenuRef.current.contains(e.target as Node))
+      ) {
+        return;
+      }
       closeContextMenu();
     };
     const onKey = (e: KeyboardEvent) => {
@@ -188,9 +202,11 @@ function ContextMenuPanel({
       }));
   }, [categories]);
 
-  const submenuWrapperClass = `absolute z-50 ${
-    submenuAlign.flipX ? 'right-full pr-1' : 'left-full pl-1'
-  } ${submenuAlign.flipY ? 'bottom-0' : 'top-0'}`;
+  const submenuWrapperClass = `fixed z-50 ${submenuPos?.side === 'left' ? 'pr-1' : 'pl-1'}`;
+  const submenuWrapperStyle: React.CSSProperties = {
+    left: submenuPos?.left ?? -9999,
+    top: submenuPos?.top ?? -9999,
+  };
 
   if (contextMenu.kind === 'series') {
     const targetSeries = series.find((s) => s.id === contextMenu.seriesId);
@@ -201,6 +217,7 @@ function ContextMenuPanel({
     return (
       <div
         ref={menuRef}
+        data-context-menu="true"
         className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
         style={{ left: menuPos.left, top: menuPos.top }}
         onClick={(e) => e.stopPropagation()}
@@ -248,6 +265,7 @@ function ContextMenuPanel({
     return (
       <div
         ref={menuRef}
+        data-context-menu="true"
         className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
         style={{ left: menuPos.left, top: menuPos.top }}
         onClick={(e) => e.stopPropagation()}
@@ -310,6 +328,7 @@ function ContextMenuPanel({
   return (
     <div
       ref={menuRef}
+      data-context-menu="true"
       className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
       style={{ left: menuPos.left, top: menuPos.top }}
       onClick={(e) => e.stopPropagation()}
@@ -322,6 +341,7 @@ function ContextMenuPanel({
       {!isBulk && (
         <button
           type="button"
+          onMouseEnter={() => setSubmenu('none')}
           onClick={() => {
             void (installed ? launchGame(game.id) : installGame(game.id));
             closeContextMenu();
@@ -335,6 +355,7 @@ function ContextMenuPanel({
 
       <button
         type="button"
+        onMouseEnter={() => setSubmenu('none')}
         onClick={() => {
           if (isBulk) {
             setActiveModal({ type: 'bulk_edit_games', gameIds: targetIds });
@@ -374,11 +395,8 @@ function ContextMenuPanel({
           </button>
 
           {submenu === 'metadata' && (
-            <div className={submenuWrapperClass}>
-              <div
-                ref={submenuRef}
-                className="w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
-              >
+            <div ref={submenuRef} className={submenuWrapperClass} style={submenuWrapperStyle}>
+              <div className="w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
                 {METADATA_SOURCES.map((src) => (
                   <button
                     key={src.id}
@@ -407,7 +425,10 @@ function ContextMenuPanel({
         ref={seriesRowRef}
         className="relative"
         onMouseEnter={() => setSubmenu('series')}
-        onMouseLeave={() => setSubmenu((cur) => (cur === 'series' ? 'none' : cur))}
+        onMouseLeave={() => {
+          if (submenuRef.current?.contains(document.activeElement)) return;
+          setSubmenu((cur) => (cur === 'series' ? 'none' : cur));
+        }}
       >
         <button
           type="button"
@@ -426,35 +447,33 @@ function ContextMenuPanel({
         </button>
 
         {submenu === 'series' && (
-          <div className={submenuWrapperClass}>
-            <div ref={submenuRef}>
-              <CollectionPicker
-                items={seriesItems}
-                placeholder="Search or create collection..."
-                selectedId={!isBulk ? game.series_id : undefined}
-                showStandalone={showStandalone}
-                standaloneLabel="None / Standalone"
-                standaloneActive={!isBulk && !game.series_id}
-                onSelectStandalone={() => {
-                  void moveGamesToSeries(targetIds, null);
+          <div ref={submenuRef} className={submenuWrapperClass} style={submenuWrapperStyle}>
+            <CollectionPicker
+              items={seriesItems}
+              placeholder="Search or create collection..."
+              selectedId={!isBulk ? game.series_id : undefined}
+              showStandalone={showStandalone}
+              standaloneLabel="None / Standalone"
+              standaloneActive={!isBulk && !game.series_id}
+              onSelectStandalone={() => {
+                void moveGamesToSeries(targetIds, null);
+                closeContextMenu();
+              }}
+              onSelect={(seriesId) => {
+                void moveGamesToSeries(targetIds, seriesId);
+                closeContextMenu();
+              }}
+              onCreate={async (name) => {
+                const created = await createSeries(name, null);
+                if (created) {
+                  void moveGamesToSeries(targetIds, created.id);
                   closeContextMenu();
-                }}
-                onSelect={(seriesId) => {
-                  void moveGamesToSeries(targetIds, seriesId);
-                  closeContextMenu();
-                }}
-                onCreate={async (name) => {
-                  const created = await createSeries(name, null);
-                  if (created) {
-                    void moveGamesToSeries(targetIds, created.id);
-                    closeContextMenu();
-                  }
-                }}
-                emptyLabel="No collections yet"
-                className="w-60"
-                listClassName="max-h-[55vh]"
-              />
-            </div>
+                }
+              }}
+              emptyLabel="No collections yet"
+              className="w-60 max-h-[calc(100vh-16px)]"
+              listClassName="h-[min(248px,calc(100vh-120px))]"
+            />
           </div>
         )}
       </div>
@@ -464,7 +483,10 @@ function ContextMenuPanel({
         ref={categoryRowRef}
         className="relative"
         onMouseEnter={() => setSubmenu('category')}
-        onMouseLeave={() => setSubmenu((cur) => (cur === 'category' ? 'none' : cur))}
+        onMouseLeave={() => {
+          if (submenuRef.current?.contains(document.activeElement)) return;
+          setSubmenu((cur) => (cur === 'category' ? 'none' : cur));
+        }}
       >
         <button
           type="button"
@@ -483,27 +505,25 @@ function ContextMenuPanel({
         </button>
 
         {submenu === 'category' && (
-          <div className={submenuWrapperClass}>
-            <div ref={submenuRef}>
-              <CollectionPicker
-                items={categoryItems}
-                placeholder="Search or create category..."
-                onSelect={(catId) => {
-                  void addGamesToCategory(targetIds, catId);
+          <div ref={submenuRef} className={submenuWrapperClass} style={submenuWrapperStyle}>
+            <CollectionPicker
+              items={categoryItems}
+              placeholder="Search or create category..."
+              onSelect={(catId) => {
+                void addGamesToCategory(targetIds, catId);
+                closeContextMenu();
+              }}
+              onCreate={async (name) => {
+                const created = await createCategory(name);
+                if (created) {
+                  void addGamesToCategory(targetIds, created.id);
                   closeContextMenu();
-                }}
-                onCreate={async (name) => {
-                  const created = await createCategory(name);
-                  if (created) {
-                    void addGamesToCategory(targetIds, created.id);
-                    closeContextMenu();
-                  }
-                }}
-                emptyLabel="No categories yet"
-                className="w-60"
-                listClassName="max-h-[55vh]"
-              />
-            </div>
+                }
+              }}
+              emptyLabel="No categories yet"
+              className="w-60 max-h-[calc(100vh-16px)]"
+              listClassName="h-[min(248px,calc(100vh-120px))]"
+            />
           </div>
         )}
       </div>
@@ -511,6 +531,7 @@ function ContextMenuPanel({
       {!isBulk && installed && (
         <button
           type="button"
+          onMouseEnter={() => setSubmenu('none')}
           onClick={() => {
             void openInstallFolder(game.id);
             closeContextMenu();
@@ -525,6 +546,7 @@ function ContextMenuPanel({
       {!isBulk && installed && uninstallableSource && (
         <button
           type="button"
+          onMouseEnter={() => setSubmenu('none')}
           onClick={() => {
             void uninstallGame(game.id, uninstallableSource.id);
             closeContextMenu();
@@ -540,6 +562,7 @@ function ContextMenuPanel({
 
       <button
         type="button"
+        onMouseEnter={() => setSubmenu('none')}
         onClick={() => {
           void toggleHideGame(targetIds, !game.is_hidden);
           closeContextMenu();
@@ -556,6 +579,7 @@ function ContextMenuPanel({
 
       <button
         type="button"
+        onMouseEnter={() => setSubmenu('none')}
         onClick={() => {
           requestRemoveGames(targetIds);
           closeContextMenu();

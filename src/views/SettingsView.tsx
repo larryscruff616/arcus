@@ -11,10 +11,14 @@ import {
   Database,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
   HardDrive,
   KeyRound,
+  Layers,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -41,6 +45,7 @@ import type {
   StoreLauncherType,
 } from '../types/arcus';
 import {
+  compareNamesAZ,
   DEFAULT_GENERATIONS,
   DEFAULT_SOURCE_METADATA_ROUTES,
   formatIsoToDDMMYYYY,
@@ -49,7 +54,9 @@ import {
   LAUNCHER_LABELS,
   METADATA_ROUTING_KEYS,
   parseDDMMYYYYToIso,
+  sortSeriesFlatAZ,
   STORE_LAUNCHERS,
+  toSmartTitleCase,
 } from '../lib/format';
 import { StoreIcon } from '../components/StoreIcons';
 
@@ -59,6 +66,7 @@ const NAV_TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
   { id: 'metadata', label: 'Metadata & Sources', icon: <Sparkles className="h-4 w-4" /> },
   { id: 'emulators', label: 'Emulators', icon: <Cpu className="h-4 w-4" /> },
   { id: 'generations', label: 'Generations', icon: <CalendarRange className="h-4 w-4" /> },
+  { id: 'collections', label: 'Collections & Categories', icon: <Layers className="h-4 w-4" /> },
   { id: 'backup', label: 'Backup', icon: <Database className="h-4 w-4" /> },
   { id: 'blacklist', label: 'Blacklist', icon: <Ban className="h-4 w-4" /> },
 ];
@@ -92,6 +100,7 @@ const ARTWORK_PROVIDER_OPTIONS: { value: ArtworkProviderId; label: string }[] = 
 
 const BANNER_GROUP_ORDER = [
   'PC Storefronts',
+  'Collections',
   'Nintendo',
   'PlayStation',
   'Sega',
@@ -116,6 +125,9 @@ const PC_STOREFRONT_ORDER_MAP = new Map<string, number>(
 );
 
 function getBannerGroup(plat: PlatformBannerEntry): BannerGroupName {
+  if (plat.id === 'multi-system' || (plat.category ?? '').toLowerCase() === 'collections') {
+    return 'Collections';
+  }
   if (PC_STOREFRONT_ORDER_MAP.has(plat.id)) return 'PC Storefronts';
   const cat = (plat.category ?? '').toLowerCase();
   if (cat === 'nintendo') return 'Nintendo';
@@ -164,6 +176,16 @@ export function SettingsView() {
     triggerSync,
     cancelSync,
     syncStatus,
+    bulkUpdateMetadata,
+    games,
+    series,
+    categories,
+    getCategoryGameCount,
+    getSeriesMembers,
+    hideSeries,
+    deleteSeries,
+    deleteCategory,
+    setActiveModal,
     bannerManifest,
     refreshBannerManifest,
     refreshLibrary,
@@ -183,9 +205,23 @@ export function SettingsView() {
     pushToast,
   } = useArcus();
 
+  const isAnySyncRunning =
+    syncStatus.is_syncing || Object.values(syncStatus.stores).some((s) => s.is_running);
+
   // Banner browser state
   const [bannerSearch, setBannerSearch] = useState('');
   const [checkingBanners, setCheckingBanners] = useState(false);
+
+  // Bulk metadata update state
+  const [overwriteArtwork, setOverwriteArtwork] = useState(false);
+  const [selectedBulkStore, setSelectedBulkStore] = useState<MetadataRoutingKey>('gog');
+  const [selectedBulkPlatform, setSelectedBulkPlatform] = useState('');
+
+  // Collections & Categories management state
+  const [categorySearch, setCategorySearch] = useState('');
+  const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<string | null>(null);
+  const [seriesSearch, setSeriesSearch] = useState('');
+  const [confirmDeleteSeriesId, setConfirmDeleteSeriesId] = useState<string | null>(null);
 
   // Metadata API key state
   const [igdbClientId, setIgdbClientId] = useState('');
@@ -248,6 +284,58 @@ export function SettingsView() {
     setEmuRomFolders(map);
   }, [emulators]);
 
+  const availablePlatforms = useMemo(() => {
+    const set = new Set<string>();
+    for (const game of games) {
+      for (const src of game.sources ?? []) {
+        const label = src.platform_label?.trim();
+        if (label) set.add(label);
+      }
+    }
+    return Array.from(set).sort(compareNamesAZ);
+  }, [games]);
+
+  const activeBulkPlatform = useMemo(() => {
+    if (selectedBulkPlatform && availablePlatforms.includes(selectedBulkPlatform)) {
+      return selectedBulkPlatform;
+    }
+    return availablePlatforms[0] ?? '';
+  }, [availablePlatforms, selectedBulkPlatform]);
+
+  const sortedCategories = useMemo(() => {
+    const all = [...categories].sort((a, b) => compareNamesAZ(a.name, b.name));
+    const q = categorySearch.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter((cat) => cat.name.toLowerCase().includes(q));
+  }, [categories, categorySearch]);
+
+  const filteredSeriesRows = useMemo(() => {
+    const allSorted = sortSeriesFlatAZ(series);
+    const byId = new Set(allSorted.map((s) => s.id));
+    const q = seriesSearch.trim().toLowerCase();
+    if (!q) {
+      return allSorted.map((item) => ({
+        item,
+        isSub: item.parent_series_id !== null && byId.has(item.parent_series_id),
+      }));
+    }
+    const matchedIds = new Set(
+      allSorted.filter((s) => s.name.toLowerCase().includes(q)).map((s) => s.id)
+    );
+    const visibleIds = new Set(matchedIds);
+    for (const s of allSorted) {
+      if (matchedIds.has(s.id) && s.parent_series_id && byId.has(s.parent_series_id)) {
+        visibleIds.add(s.parent_series_id);
+      }
+    }
+    return allSorted
+      .filter((s) => visibleIds.has(s.id))
+      .map((item) => ({
+        item,
+        isSub: item.parent_series_id !== null && visibleIds.has(item.parent_series_id),
+      }));
+  }, [series, seriesSearch]);
+
   const enabledBannerIds = useMemo(
     () => settings.enabled_banner_platforms ?? [],
     [settings.enabled_banner_platforms]
@@ -270,10 +358,17 @@ export function SettingsView() {
   }, [bannerManifest, bannerSearch]);
 
   const enabledGroupedBannerPlatforms = useMemo(() => {
-    if (!bannerManifest || enabledBannerSet.size === 0) return [];
-    const enabledPlats = bannerManifest.platforms.filter((p) => enabledBannerSet.has(p.id));
+    if (!bannerManifest) return [];
+    const enabledPlats = bannerManifest.platforms.filter(
+      (p) => enabledBannerSet.has(p.id) || p.id === 'multi-system'
+    );
     return groupBannerPlatforms(enabledPlats);
   }, [bannerManifest, enabledBannerSet]);
+
+  const visibleBannerPlatformCount = useMemo(
+    () => enabledGroupedBannerPlatforms.reduce((sum, g) => sum + g.platforms.length, 0),
+    [enabledGroupedBannerPlatforms]
+  );
 
   const handleToggleBannerPlatform = (platId: string) => {
     const next = enabledBannerSet.has(platId)
@@ -427,6 +522,12 @@ export function SettingsView() {
     setGenDraft((prev) => prev.map((g) => (g.id === id ? { ...g, name } : g)));
   };
 
+  const handleGenNameBlur = (id: string) => {
+    setGenDraft((prev) =>
+      prev.map((g) => (g.id === id ? { ...g, name: toSmartTitleCase(g.name) } : g))
+    );
+  };
+
   const handleGenDateChange = (id: string, raw: string) => {
     setGenDateDrafts((prev) => ({ ...prev, [id]: raw }));
     const parsed = parseDDMMYYYYToIso(raw);
@@ -538,7 +639,7 @@ export function SettingsView() {
       } else {
         nextRules.push({
           ...g,
-          name: g.name.trim() || g.id,
+          name: toSmartTitleCase(g.name) || g.id,
           start_date: iso,
         });
       }
@@ -1070,16 +1171,16 @@ export function SettingsView() {
                       )}
                     </div>
 
-                    {/* Step 2 — Customize Banners (ONLY Enabled Platforms Shown) */}
+                    {/* Step 2 — Customize Banners (Enabled Platforms + Always-Visible Multi-System) */}
                     <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-semibold tracking-wider text-slate-200 uppercase">
                           Step 2 — Customize Banners
                         </span>
-                        {enabledBannerIds.length > 0 && (
+                        {visibleBannerPlatformCount > 0 && (
                           <span className="text-[10px] text-slate-400">
-                            Showing {enabledBannerIds.length} enabled platform
-                            {enabledBannerIds.length === 1 ? '' : 's'}
+                            Showing {visibleBannerPlatformCount} platform
+                            {visibleBannerPlatformCount === 1 ? '' : 's'}
                           </span>
                         )}
                       </div>
@@ -1410,11 +1511,12 @@ export function SettingsView() {
                   </button>
                 </div>
 
-                <div className="hidden grid-cols-[minmax(140px,1.2fr)_1fr_1fr_1.15fr] gap-2.5 px-3 pt-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase md:grid">
+                <div className="hidden grid-cols-[minmax(120px,1.15fr)_1fr_1fr_1.1fr_auto] gap-2.5 px-3 pt-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase md:grid">
                   <span>Source</span>
                   <span>Primary Metadata</span>
                   <span>Fallback</span>
                   <span>Artwork</span>
+                  <span className="text-right">Action</span>
                 </div>
 
                 <div className="space-y-2">
@@ -1434,7 +1536,7 @@ export function SettingsView() {
                         key={key}
                         className="rounded-xl border border-white/[0.06] bg-[#0E1015] px-3 py-2.5"
                       >
-                        <div className="grid grid-cols-1 items-center gap-2.5 md:grid-cols-[minmax(140px,1.2fr)_1fr_1fr_1.15fr]">
+                        <div className="grid grid-cols-1 items-center gap-2.5 md:grid-cols-[minmax(120px,1.15fr)_1fr_1fr_1.1fr_auto]">
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-xs font-semibold text-slate-100">
@@ -1524,11 +1626,111 @@ export function SettingsView() {
                               ))}
                             </select>
                           </label>
+
+                          <button
+                            type="button"
+                            disabled={isAnySyncRunning}
+                            onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork)}
+                            className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <RefreshCw className="h-3 w-3 text-[#06C8C8]" />
+                            Update Metadata
+                          </button>
                         </div>
                       </div>
                     );
                   })}
                 </div>
+              </section>
+
+              {/* Bulk Metadata Update */}
+              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">Bulk Metadata Update</h2>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Refresh metadata for an entire storefront or platform using the routing rules above. Live progress and a Cancel bar appear at the top, and Franchise Lock, Collection Lock, and manual Generation overrides are respected.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="space-y-1.5 rounded-xl border border-white/[0.06] bg-[#0E1015] p-3">
+                    <span className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                      By Store
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={selectedBulkStore}
+                        onChange={(e) => setSelectedBulkStore(e.target.value as MetadataRoutingKey)}
+                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      >
+                        {METADATA_ROUTING_KEYS.map((key) => (
+                          <option key={key} value={key}>
+                            {ROUTING_SOURCE_LABELS[key]}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isAnySyncRunning}
+                        onClick={() =>
+                          void bulkUpdateMetadata('store', selectedBulkStore, overwriteArtwork)
+                        }
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Update Store
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 rounded-xl border border-white/[0.06] bg-[#0E1015] p-3">
+                    <span className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                      By Platform
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={activeBulkPlatform}
+                        disabled={availablePlatforms.length === 0}
+                        onChange={(e) => setSelectedBulkPlatform(e.target.value)}
+                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
+                      >
+                        {availablePlatforms.length === 0 ? (
+                          <option value="">No platforms in library</option>
+                        ) : (
+                          availablePlatforms.map((plat) => (
+                            <option key={plat} value={plat}>
+                              {plat}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isAnySyncRunning || !activeBulkPlatform}
+                        onClick={() =>
+                          void bulkUpdateMetadata('platform', activeBulkPlatform, overwriteArtwork)
+                        }
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Update Platform
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={overwriteArtwork}
+                    onChange={(e) => setOverwriteArtwork(e.target.checked)}
+                    className="h-4 w-4 accent-[#06C8C8]"
+                  />
+                  <span>Overwrite existing artwork</span>
+                  <span className="text-[11px] text-slate-500">
+                    (Leave unchecked to keep existing and custom artwork safe)
+                  </span>
+                </label>
               </section>
 
               {/* Section 2 — Metadata Providers & API Keys */}
@@ -1992,6 +2194,7 @@ export function SettingsView() {
                               <input
                                 value={g.name}
                                 onChange={(e) => handleGenNameChange(g.id, e.target.value)}
+                                onBlur={() => handleGenNameBlur(g.id)}
                                 placeholder="e.g. Generation 1"
                                 className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
                               />
@@ -2083,6 +2286,307 @@ export function SettingsView() {
                   );
                 })}
               </div>
+            </>
+          )}
+
+          {/* ─── COLLECTIONS & CATEGORIES ────────────────────────────── */}
+          {activeSettingsTab === 'collections' && (
+            <>
+              <div>
+                <h1 className="text-xl font-bold text-slate-100">Collections & Categories</h1>
+                <p className="mt-1 text-xs text-slate-400">
+                  Manage manual and smart filter categories, plus franchise collections and nested sub-collections across your library.
+                </p>
+              </div>
+
+              {/* Categories Card */}
+              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-sm font-semibold text-slate-100">Categories</h2>
+                      <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+                        {categorySearch.trim()
+                          ? `${sortedCategories.length} / ${categories.length}`
+                          : categories.length}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Organize games with dynamic Smart Filters or hand-picked Manual categories.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal({ type: 'create_category' })}
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New Category
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5">
+                  <Search className="h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    value={categorySearch}
+                    onChange={(e) => setCategorySearch(e.target.value)}
+                    placeholder="Search categories..."
+                    className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                  />
+                  {categorySearch && (
+                    <button
+                      type="button"
+                      onClick={() => setCategorySearch('')}
+                      className="text-slate-500 hover:text-slate-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {categories.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                    No categories yet. Click &ldquo;New Category&rdquo; to create one.
+                  </div>
+                ) : sortedCategories.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                    No categories match &ldquo;{categorySearch}&rdquo;.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {sortedCategories.map((cat) => {
+                      const count = getCategoryGameCount(cat.id);
+                      const isConfirming = confirmDeleteCategoryId === cat.id;
+                      return (
+                        <div
+                          key={cat.id}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-3.5 py-2.5"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <span className="truncate text-xs font-semibold text-slate-100">
+                              {cat.name}
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                cat.is_smart_filter
+                                  ? 'border border-[#06C8C8]/30 bg-[#06C8C8]/12 text-[#2DD4BF]'
+                                  : 'border border-white/10 bg-white/[0.05] text-slate-300'
+                              }`}
+                            >
+                              {cat.is_smart_filter ? 'Smart Filter' : 'Manual'}
+                            </span>
+                            <span className="text-[11px] text-slate-500 tabular-nums">
+                              {count} {count === 1 ? 'game' : 'games'}
+                            </span>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {isConfirming ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void deleteCategory(cat.id);
+                                    setConfirmDeleteCategoryId(null);
+                                  }}
+                                  className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCategoryId(null)}
+                                  className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveModal({ type: 'edit_category', categoryId: cat.id })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCategoryId(cat.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Delete
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Collections Card */}
+              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-sm font-semibold text-slate-100">Collections</h2>
+                      <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+                        {seriesSearch.trim()
+                          ? `${filteredSeriesRows.length} / ${series.length}`
+                          : series.length}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Edit, hide, or remove collections and sub-collections. Deleting a collection keeps all games in your library.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })}
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New Collection
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5">
+                  <Search className="h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    value={seriesSearch}
+                    onChange={(e) => setSeriesSearch(e.target.value)}
+                    placeholder="Search collections..."
+                    className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                  />
+                  {seriesSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setSeriesSearch('')}
+                      className="text-slate-500 hover:text-slate-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {series.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                    No collections yet. Click &ldquo;New Collection&rdquo; to create one.
+                  </div>
+                ) : filteredSeriesRows.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                    No collections match &ldquo;{seriesSearch}&rdquo;.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {filteredSeriesRows.map(({ item: s, isSub }) => {
+                      const members = getSeriesMembers(s.id, true);
+                      const allHidden = members.length > 0 && members.every((g) => g.is_hidden);
+                      const isConfirming = confirmDeleteSeriesId === s.id;
+                      return (
+                        <div
+                          key={s.id}
+                          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-3.5 py-2.5 ${
+                            isSub ? 'ml-6 border-l-2 border-l-[#06C8C8]/40' : ''
+                          }`}
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <span className="truncate text-xs font-semibold text-slate-100">
+                              {s.name}
+                            </span>
+                            {isSub && (
+                              <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-400">
+                                Sub-Collection
+                              </span>
+                            )}
+                            {allHidden && (
+                              <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                                Hidden
+                              </span>
+                            )}
+                            <span className="text-[11px] text-slate-500 tabular-nums">
+                              {members.length} {members.length === 1 ? 'game' : 'games'}
+                            </span>
+                          </div>
+
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            {isConfirming ? (
+                              <>
+                                <span className="mr-1 text-[10px] text-slate-400">
+                                  Games stay in library
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void deleteSeries(s.id);
+                                    setConfirmDeleteSeriesId(null);
+                                  }}
+                                  className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSeriesId(null)}
+                                  className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveModal({ type: 'edit_series', seriesId: s.id })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={members.length === 0}
+                                  onClick={() => void hideSeries(s.id, !allHidden)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                                >
+                                  {allHidden ? (
+                                    <>
+                                      <Eye className="h-3 w-3 text-[#2DD4BF]" />
+                                      Unhide
+                                    </>
+                                  ) : (
+                                    <>
+                                      <EyeOff className="h-3 w-3" />
+                                      Hide
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSeriesId(s.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Delete
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
             </>
           )}
 

@@ -21,14 +21,16 @@ import { useArcusCore, useArcusContextMenu } from '../store/ArcusStore';
 import type {
   CompletionStatus,
   ControllerFilterMode,
+  EditionTag,
   Game,
   LibrarySortField,
   Series,
   SmartCategoryRules,
 } from '../types/arcus';
 import {
-  computeGameGeneration,
   DEFAULT_GENERATIONS,
+  EDITION_TAG_LABELS,
+  getGameGenerations,
   STATUS_LABELS,
 } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
@@ -42,6 +44,7 @@ type GridItem =
       addedTs: number;
       series: Series;
       matchingGames: Game[];
+      visibleMembers: Game[];
       totalGames: number;
       hasInstalled: boolean;
       posters: string[];
@@ -113,7 +116,7 @@ export function LibraryView() {
   const { contextMenu, openContextMenu, openSeriesContextMenu } = useArcusContextMenu();
 
   const [openFilter, setOpenFilter] = useState<
-    'none' | 'platform' | 'controller' | 'status' | 'generation' | 'sort'
+    'none' | 'platform' | 'controller' | 'status' | 'generation' | 'edition' | 'sort'
   >('none');
   const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<string | null>(null);
   const [activeLetter, setActiveLetter] = useState<string>('A');
@@ -222,9 +225,13 @@ export function LibraryView() {
       return false;
     }
     if (filters.generation_ids.length > 0) {
-      const effectiveGen =
-        game.generation_id ?? computeGameGeneration(game, availableGenerations);
-      if (!effectiveGen || !filters.generation_ids.includes(effectiveGen)) {
+      const gameGens = getGameGenerations(game, availableGenerations);
+      if (!gameGens.some((id) => filters.generation_ids.includes(id))) {
+        return false;
+      }
+    }
+    if (filters.edition_tags.length > 0) {
+      if (!game.edition_tag || !filters.edition_tags.includes(game.edition_tag)) {
         return false;
       }
     }
@@ -252,6 +259,7 @@ export function LibraryView() {
         const visiblePool = filters.show_hidden
           ? allMembers
           : allMembers.filter((g) => !g.is_hidden);
+        if (visiblePool.length <= 1) continue;
         const matching = allMembers.filter(gameMatchesFilters);
         for (const m of allMembers) handledGameIds.add(m.id);
         if (matching.length === 0) continue;
@@ -269,6 +277,7 @@ export function LibraryView() {
           addedTs: added,
           series: s,
           matchingGames: matching,
+          visibleMembers: visiblePool,
           totalGames: visiblePool.length,
           hasInstalled: visiblePool.some((g) => isGameInstalled(g)),
           posters: visiblePool.map((g) => g.poster_path).filter(Boolean) as string[],
@@ -384,14 +393,31 @@ export function LibraryView() {
     requestRemoveGames,
   ]);
 
+  // Clear selection on plain left-click outside cards, context menu, and bulk action bar
+  useEffect(() => {
+    if (selectedKeys.length === 0 || activeModal.type !== 'none' || removeConfirm !== null) {
+      return;
+    }
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (
+        !(e.target instanceof Element) ||
+        !e.target.closest('[data-bulk-action-bar], [data-context-menu], [data-selectable-card]')
+      ) {
+        clearSelection();
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    return () => window.removeEventListener('mousedown', onMouseDown);
+  }, [selectedKeys.length, activeModal.type, removeConfirm, clearSelection]);
+
   const cardWidth = settings.poster_zoom;
   const gap = cardWidth < 110 ? 10 : cardWidth < 150 ? 14 : 18;
   const horizontalPad = 48;
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
-  const bannerExtraHeight = settings.show_platform_banners ? Math.ceil(exactCardWidth / 6) : 0;
-  const rowHeight = Math.round(exactCardWidth * 1.5 + bannerExtraHeight + 58);
+  const rowHeight = Math.round(exactCardWidth * 1.5 + 58);
 
   const rows = useMemo(() => {
     const out: GridItem[][] = [];
@@ -448,11 +474,19 @@ export function LibraryView() {
     updateFilters({ generation_ids: next });
   };
 
+  const toggleEditionTag = (val: EditionTag) => {
+    const next = filters.edition_tags.includes(val)
+      ? filters.edition_tags.filter((t) => t !== val)
+      : [...filters.edition_tags, val];
+    updateFilters({ edition_tags: next });
+  };
+
   const hasSaveableRuleFilter =
     filters.platforms.length > 0 ||
     filters.controller_mode !== 'both' ||
     filters.completion_statuses.length > 0 ||
-    filters.generation_ids.length > 0;
+    filters.generation_ids.length > 0 ||
+    filters.edition_tags.length > 0;
 
   const hasActiveDropdownFilter =
     hasSaveableRuleFilter ||
@@ -469,6 +503,9 @@ export function LibraryView() {
     }
     if (filters.generation_ids.length > 0) {
       initialRules.generation_ids = [...filters.generation_ids];
+    }
+    if (filters.edition_tags.length > 0) {
+      initialRules.edition_tags = [...filters.edition_tags];
     }
     setActiveModal({ type: 'create_category', initialRules });
   };
@@ -507,6 +544,11 @@ export function LibraryView() {
       : filters.generation_ids.length === 1
       ? firstGenName
       : `${firstGenName} +${filters.generation_ids.length - 1}`
+  }`;
+  const editionLabel = `Type: ${
+    filters.edition_tags.length === 0
+      ? 'All'
+      : filters.edition_tags.map((t) => EDITION_TAG_LABELS[t]).join(', ')
   }`;
 
   return (
@@ -760,6 +802,55 @@ export function LibraryView() {
             )}
           </div>
 
+          {/* Release Type filter */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenFilter((o) => (o === 'edition' ? 'none' : 'edition'))}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                filters.edition_tags.length > 0
+                  ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                  : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
+              }`}
+            >
+              <span>{editionLabel}</span>
+              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+            </button>
+            {openFilter === 'edition' && (
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-40 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateFilters({ edition_tags: [] });
+                    setOpenFilter('none');
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs ${
+                    filters.edition_tags.length === 0
+                      ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                      : 'text-slate-200 hover:bg-white/6'
+                  }`}
+                >
+                  <span>All</span>
+                  {filters.edition_tags.length === 0 && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                </button>
+                {(['remaster', 'remake'] as EditionTag[]).map((tag) => {
+                  const active = filters.edition_tags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => toggleEditionTag(tag)}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                    >
+                      <span>{EDITION_TAG_LABELS[tag]}</span>
+                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* Show Hidden toggle */}
           <button
             type="button"
@@ -947,14 +1038,17 @@ export function LibraryView() {
                             installed={item.hasInstalled}
                             selected={selected}
                             isHidden={item.matchingGames.every((g) => g.is_hidden)}
+                            memberGames={item.visibleMembers}
                             onClick={(e) => {
                               e.stopPropagation();
-                              if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
+                              if (e.ctrlKey || e.metaKey || e.shiftKey) {
                                 toggleSelectKey(item.key, {
-                                  ctrl: true,
+                                  ctrl: e.ctrlKey || e.metaKey,
                                   shift: e.shiftKey,
                                   visibleKeys,
                                 });
+                              } else if (selectedKeys.length > 0) {
+                                clearSelection();
                               } else {
                                 navigateSeriesHub(item.series.id);
                               }
@@ -976,12 +1070,14 @@ export function LibraryView() {
                           selected={selected}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
                               toggleSelectKey(item.key, {
-                                ctrl: true,
+                                ctrl: e.ctrlKey || e.metaKey,
                                 shift: e.shiftKey,
                                 visibleKeys,
                               });
+                            } else if (selectedKeys.length > 0) {
+                              clearSelection();
                             } else {
                               navigateGameDetail(item.game.id);
                             }

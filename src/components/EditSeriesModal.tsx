@@ -4,12 +4,15 @@ import { useArcus } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
 import {
   CONTROLLER_LABELS,
+  EDITION_TAG_LABELS,
   evaluateSmartCategory,
   STATUS_LABELS,
+  toSmartTitleCase,
 } from '../lib/format';
 import type {
   CompletionStatus,
   ControllerFilterMode,
+  EditionTag,
   SeriesDisplayMode,
   SeriesSortMode,
   SmartCategoryRules,
@@ -17,7 +20,7 @@ import type {
 
 /**
  * Shared editor modal for Collections, Sub-Collections, and Categories.
- * Collection artwork uses 2x2 Collage / Image URL / Local File (cached locally as WebP).
+ * Collection artwork uses 2x2 Collage / Image URL / Local File.
  */
 export function EditSeriesModal({
   seriesId,
@@ -109,10 +112,11 @@ export function EditSeriesModal({
   };
 
   const handleSave = async () => {
+    const formattedName = toSmartTitleCase(name) || target.name;
     await updateSeries({
       ...target,
-      name: name.trim() || target.name,
-      sort_title: name.trim() || target.sort_title,
+      name: formattedName,
+      sort_title: formattedName,
       overview: overview.trim() || null,
       display_mode: displayMode,
       sort_mode: sortMode,
@@ -154,6 +158,7 @@ export function EditSeriesModal({
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                onBlur={() => setName((prev) => toSmartTitleCase(prev))}
                 className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
               />
             </label>
@@ -359,6 +364,7 @@ function hasAnySmartRule(rules?: SmartCategoryRules | null): boolean {
   if (rules.controller_mode && rules.controller_mode !== 'both') return true;
   if (rules.completion_statuses && rules.completion_statuses.length > 0) return true;
   if (rules.generation_ids && rules.generation_ids.length > 0) return true;
+  if (rules.edition_tags && rules.edition_tags.length > 0) return true;
   return false;
 }
 
@@ -423,6 +429,9 @@ export function CategoryEditorModal({
   const [selectedGenerations, setSelectedGenerations] = useState<string[]>(
     startingRules.generation_ids ?? []
   );
+  const [selectedEditionTags, setSelectedEditionTags] = useState<EditionTag[]>(
+    startingRules.edition_tags ?? []
+  );
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -456,8 +465,16 @@ export function CategoryEditorModal({
     if (controllerMode !== 'both') rules.controller_mode = controllerMode;
     if (selectedStatuses.length > 0) rules.completion_statuses = selectedStatuses;
     if (selectedGenerations.length > 0) rules.generation_ids = selectedGenerations;
+    if (selectedEditionTags.length > 0) rules.edition_tags = selectedEditionTags;
     return JSON.stringify(rules);
-  }, [mode, selectedPlatforms, controllerMode, selectedStatuses, selectedGenerations]);
+  }, [
+    mode,
+    selectedPlatforms,
+    controllerMode,
+    selectedStatuses,
+    selectedGenerations,
+    selectedEditionTags,
+  ]);
 
   const matchingCount = useMemo(() => {
     if (mode !== 'smart') return 0;
@@ -491,22 +508,28 @@ export function CategoryEditorModal({
     );
   };
 
+  const toggleEditionTag = (tag: EditionTag) => {
+    setSelectedEditionTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+    );
+  };
+
   const handleSave = async () => {
-    const trimmed = name.trim();
-    if (!trimmed || saving) return;
+    const formatted = toSmartTitleCase(name);
+    if (!formatted || saving) return;
     setSaving(true);
     try {
       const isSmartFilter = mode === 'smart';
       if (isEditing && target) {
         await updateCategory({
           ...target,
-          name: trimmed,
+          name: formatted,
           is_smart_filter: isSmartFilter,
           filter_rules_json: isSmartFilter ? serializedRules : null,
           pin_to_home: pinToHome,
         });
       } else {
-        await createCategory(trimmed, {
+        await createCategory(formatted, {
           isSmartFilter,
           filterRulesJson: isSmartFilter ? serializedRules : null,
           pinToHome,
@@ -552,6 +575,7 @@ export function CategoryEditorModal({
               autoFocus={!isEditing}
               value={name}
               onChange={(e) => setName(e.target.value)}
+              onBlur={() => setName((prev) => toSmartTitleCase(prev))}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && name.trim()) {
                   e.preventDefault();
@@ -609,6 +633,17 @@ export function CategoryEditorModal({
                   </p>
                 ) : (
                   <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPlatforms([])}
+                      className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        selectedPlatforms.length === 0
+                          ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                          : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      All
+                    </button>
                     {availablePlatforms.map((platform) => {
                       const active = selectedPlatforms.includes(platform);
                       return (
@@ -668,6 +703,17 @@ export function CategoryEditorModal({
                   Status
                 </span>
                 <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStatuses([])}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      selectedStatuses.length === 0
+                        ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                        : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    All
+                  </button>
                   {(['unplayed', 'playing', 'completed', 'dropped'] as CompletionStatus[]).map(
                     (st) => {
                       const active = selectedStatuses.includes(st);
@@ -696,6 +742,17 @@ export function CategoryEditorModal({
                   Generation
                 </span>
                 <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedGenerations([])}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      selectedGenerations.length === 0
+                        ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                        : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    All
+                  </button>
                   {settings.generations.map((gen) => {
                     const active = selectedGenerations.includes(gen.id);
                     return (
@@ -710,6 +767,43 @@ export function CategoryEditorModal({
                         }`}
                       >
                         {gen.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Release Type */}
+              <div>
+                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Release Type
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedEditionTags([])}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      selectedEditionTags.length === 0
+                        ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                        : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {(['remaster', 'remake'] as EditionTag[]).map((tag) => {
+                    const active = selectedEditionTags.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => toggleEditionTag(tag)}
+                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                            : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        {EDITION_TAG_LABELS[tag]}
                       </button>
                     );
                   })}

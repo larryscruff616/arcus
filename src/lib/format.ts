@@ -1,6 +1,7 @@
 import type {
   CompletionStatus,
   ControllerSupport,
+  EditionTag,
   Game,
   GenerationRule,
   LauncherType,
@@ -13,6 +14,99 @@ import type {
   SourceMetadataRoute,
   StoreLauncherType,
 } from '../types/arcus';
+
+export function stripTrademarkSymbols(raw: string): string {
+  return raw
+    .replace(/[®™©℠]/g, '')
+    .replace(/\((?:r|tm|c)\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const TITLE_CASE_PREPOSITIONS = new Set([
+  'of',
+  'in',
+  'on',
+  'at',
+  'to',
+  'for',
+  'by',
+  'with',
+  'from',
+  'into',
+  'onto',
+  'upon',
+  'over',
+  'under',
+  'about',
+  'as',
+  'per',
+  'via',
+  'between',
+  'through',
+  'without',
+  'against',
+  'during',
+  'before',
+  'after',
+  'above',
+  'below',
+  'among',
+  'near',
+  'past',
+  'off',
+  'out',
+  'up',
+  'down',
+]);
+
+export function toSmartTitleCase(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  const parts = trimmed.split(/(\s+)/);
+  const wordIndices: number[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] && !/^\s+$/.test(parts[i])) {
+      wordIndices.push(i);
+    }
+  }
+  const lastWordIdx = wordIndices[wordIndices.length - 1];
+  const firstWordIdx = wordIndices[0];
+
+  let afterColonOrDash = false;
+
+  for (const idx of wordIndices) {
+    const token = parts[idx];
+    const isFirstWord = idx === firstWordIdx;
+    const isLastWord = idx === lastWordIdx;
+
+    if (token.includes('-')) {
+      parts[idx] = token
+        .split(/(-)/)
+        .map((seg) => {
+          if (seg === '-' || !seg || /[A-Z]/.test(seg)) return seg;
+          return seg.replace(/[a-z]/, (ch) => ch.toUpperCase());
+        })
+        .join('');
+    } else if (!/[A-Z]/.test(token)) {
+      const m = token.match(/^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$/);
+      const coreLower = m ? m[2].toLowerCase() : token.replace(/[^a-zA-Z]/g, '').toLowerCase();
+      const shouldKeepLower =
+        !isFirstWord &&
+        !isLastWord &&
+        !afterColonOrDash &&
+        TITLE_CASE_PREPOSITIONS.has(coreLower);
+      if (!shouldKeepLower) {
+        parts[idx] = token.replace(/[a-z]/, (ch) => ch.toUpperCase());
+      }
+    }
+
+    afterColonOrDash = token.endsWith(':') || token.endsWith('—') || token === '-';
+  }
+
+  return parts.join('');
+}
 
 export function formatBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return 'Unknown size';
@@ -154,6 +248,11 @@ export const STATUS_LABELS: Record<CompletionStatus, string> = {
   dropped: 'Dropped',
 };
 
+export const EDITION_TAG_LABELS: Record<EditionTag, string> = {
+  remaster: 'Remaster',
+  remake: 'Remake',
+};
+
 export const METADATA_SOURCE_META: Record<
   MetadataSourceId,
   { name: string; requiresKey: boolean; description: string }
@@ -273,6 +372,8 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
       'PC Engine',
       'TurboGrafx-16',
       'Neo Geo',
+      'Neo Geo CD',
+      'SNK Neo Geo CD',
       'Game Boy',
       'Nintendo Game Boy',
       'Game Gear',
@@ -455,6 +556,32 @@ export function getGenerationRangeLabel(
   return `${startLabel} – ${formatIsoToDDMMYYYY(endIso)}`;
 }
 
+export function getGameGenerations(
+  game: Game,
+  generations: GenerationRule[]
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const primary = game.generation_id ?? computeGameGeneration(game, generations);
+  if (primary) {
+    const trimmed = primary.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  }
+  const activeIds =
+    generations.length > 0 ? new Set(generations.map((g) => g.id)) : null;
+  for (const extra of game.extra_generation_ids ?? []) {
+    const trimmed = extra.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    if (activeIds && !activeIds.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
 export function evaluateSmartCategory(
   game: Game,
   rulesJson: string | null | undefined,
@@ -491,8 +618,14 @@ export function evaluateSmartCategory(
   }
 
   if (rules.generation_ids && rules.generation_ids.length > 0) {
-    const genId = game.generation_id ?? computeGameGeneration(game, generations);
-    if (!genId || !rules.generation_ids.includes(genId)) {
+    const gameGens = getGameGenerations(game, generations);
+    if (!gameGens.some((id) => rules.generation_ids!.includes(id))) {
+      return false;
+    }
+  }
+
+  if (rules.edition_tags && rules.edition_tags.length > 0) {
+    if (!game.edition_tag || !rules.edition_tags.includes(game.edition_tag)) {
       return false;
     }
   }

@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Check, Loader2, Plus, Search } from 'lucide-react';
+import { toSmartTitleCase } from '../lib/format';
 
 export interface CollectionPickerItem {
   id: string;
@@ -57,6 +58,7 @@ export function CollectionPicker({
   const [creating, setCreating] = useState(false);
 
   const trimmed = query.trim();
+  const formattedCreateName = toSmartTitleCase(trimmed);
   const normalizedQuery = trimmed.toLowerCase();
 
   const exactMatch = useMemo(() => {
@@ -85,7 +87,7 @@ export function CollectionPicker({
     if (!onCreate || !trimmed || exactMatch || creating) return;
     setCreating(true);
     try {
-      await onCreate(trimmed);
+      await onCreate(formattedCreateName);
       setQuery('');
     } finally {
       setCreating(false);
@@ -135,7 +137,7 @@ export function CollectionPicker({
               exactMatch
                 ? 'Already exists'
                 : trimmed
-                ? `Create "${trimmed}"`
+                ? `Create "${formattedCreateName}"`
                 : 'Type a name to create'
             }
             className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md bg-[#06C8C8] text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-35"
@@ -148,6 +150,11 @@ export function CollectionPicker({
           </button>
         )}
       </div>
+      {trimmed && exactMatch && (
+        <div className="mb-1 truncate px-1.5 text-[10px] text-slate-400">
+          Matches existing &ldquo;{exactMatch.label}&rdquo; below
+        </div>
+      )}
 
       {/* Scrollable option list */}
       <div className={`overflow-y-auto ${listClassName}`}>
@@ -184,7 +191,7 @@ export function CollectionPicker({
         {filteredItems.length === 0 ? (
           <div className="px-2.5 py-2 text-center text-[11px] text-slate-500">
             {trimmed && onCreate && !exactMatch
-              ? `Press + or Enter to create "${trimmed}"`
+              ? `Press + or Enter to create "${formattedCreateName}"`
               : emptyLabel}
           </div>
         ) : (

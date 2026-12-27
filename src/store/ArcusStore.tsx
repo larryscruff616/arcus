@@ -44,6 +44,7 @@ import {
   METADATA_ROUTING_KEYS,
   normalizeControllerSupport,
   STORE_LAUNCHERS,
+  toSmartTitleCase,
 } from '../lib/format';
 
 export type ActiveView =
@@ -56,6 +57,7 @@ export type ActiveView =
 
 export type SettingsTab =
   | 'general'
+  | 'collections'
   | 'sync'
   | 'metadata'
   | 'emulators'
@@ -139,6 +141,7 @@ const DEFAULT_FILTERS: LibraryFilterState = {
   platforms: [],
   generation_ids: [],
   completion_statuses: [],
+  edition_tags: [],
   favorites_only: false,
   show_hidden: false,
   category_id: null,
@@ -403,6 +406,11 @@ interface ArcusCoreContextValue {
   addManualGame: (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => Promise<void>;
   updateGame: (game: Game, categoryIds?: string[]) => Promise<void>;
   bulkUpdateGames: (req: BulkUpdateGamesRequest) => Promise<void>;
+  bulkUpdateMetadata: (
+    targetKind: 'store' | 'platform',
+    targetValue: string,
+    overwriteArtwork: boolean
+  ) => Promise<void>;
   setGameStatus: (gameId: string, status: CompletionStatus) => Promise<void>;
   toggleFavorite: (gameId: string) => Promise<void>;
   toggleHideGame: (gameIds: string[], hidden: boolean) => Promise<void>;
@@ -542,6 +550,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   selectedKeysRef.current = selectedKeys;
   const lastSelectedKeyRef = useRef<string | null>(lastSelectedKey);
   lastSelectedKeyRef.current = lastSelectedKey;
+  const lastSelectionActionRef = useRef<'select' | 'deselect'>('select');
   const selectedGameIdRef = useRef<string | null>(selectedGameId);
   selectedGameIdRef.current = selectedGameId;
   const selectedSeriesIdRef = useRef<string | null>(selectedSeriesId);
@@ -982,14 +991,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       const cat = categories.find((c) => c.id === categoryId);
       if (!cat) return [];
       if (cat.is_smart_filter) {
-        return games.filter((g) =>
-          evaluateSmartCategory(g, cat.filter_rules_json, settings.generations)
+        return games.filter(
+          (g) => !g.is_hidden && evaluateSmartCategory(g, cat.filter_rules_json, settings.generations)
         );
       }
       const memberIds = new Set(
         categoryItems.filter((ci) => ci.category_id === categoryId).map((ci) => ci.game_id)
       );
-      return games.filter((g) => memberIds.has(g.id));
+      return games.filter((g) => !g.is_hidden && memberIds.has(g.id));
     },
     [categories, categoryItems, games, settings.generations]
   );
@@ -1010,21 +1019,36 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         if (start !== -1 && end !== -1) {
           const [lo, hi] = start < end ? [start, end] : [end, start];
           const range = visibleKeys.slice(lo, hi + 1);
-          setSelectedKeys((prev) => Array.from(new Set([...prev, ...range])));
+          const current = selectedKeysRef.current;
+          const shouldDeselect =
+            current.includes(key) &&
+            (lastSelectionActionRef.current === 'deselect' ||
+              range.every((k) => current.includes(k)));
+          if (shouldDeselect) {
+            const removeSet = new Set(range);
+            setSelectedKeys((prev) => prev.filter((k) => !removeSet.has(k)));
+            lastSelectionActionRef.current = 'deselect';
+          } else {
+            setSelectedKeys((prev) => Array.from(new Set([...prev, ...range])));
+            lastSelectionActionRef.current = 'select';
+          }
           setLastSelectedKey(key);
           lastSelectedKeyRef.current = key;
           return;
         }
       }
-      if (ctrl || selectedKeysRef.current.length > 0) {
+      if (ctrl) {
+        const wasSelected = selectedKeysRef.current.includes(key);
         setSelectedKeys((prev) =>
           prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
         );
+        lastSelectionActionRef.current = wasSelected ? 'deselect' : 'select';
         setLastSelectedKey(key);
         lastSelectedKeyRef.current = key;
         return;
       }
       setSelectedKeys([key]);
+      lastSelectionActionRef.current = 'select';
       setLastSelectedKey(key);
       lastSelectedKeyRef.current = key;
     },
@@ -1034,6 +1058,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const selectAllKeys = useCallback((keys: string[]) => {
     const unique = Array.from(new Set(keys));
     setSelectedKeys(unique);
+    lastSelectionActionRef.current = 'select';
     const last = unique[unique.length - 1] ?? null;
     setLastSelectedKey(last);
     lastSelectedKeyRef.current = last;
@@ -1041,6 +1066,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const clearSelection = useCallback(() => {
     setSelectedKeys([]);
+    lastSelectionActionRef.current = 'select';
     setLastSelectedKey(null);
     lastSelectedKeyRef.current = null;
   }, []);
@@ -1124,6 +1150,23 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         pushToast(`Updated ${req.game_ids.length} game${req.game_ids.length === 1 ? '' : 's'}`, 'success');
       } catch (err) {
         pushToast(`Bulk update failed: ${errMessage(err)}`, 'error');
+        throw err;
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const bulkUpdateMetadata = useCallback(
+    async (targetKind: 'store' | 'platform', targetValue: string, overwriteArtwork: boolean) => {
+      try {
+        await arcusApi.bulkUpdateMetadata(targetKind, targetValue, overwriteArtwork);
+        await refreshLibrary();
+        pushToast(
+          `Metadata update complete for ${targetValue}`,
+          'success'
+        );
+      } catch (err) {
+        pushToast(`Metadata update failed: ${errMessage(err)}`, 'error');
         throw err;
       }
     },
@@ -1311,11 +1354,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const createSeries = useCallback(
     async (name: string, parentSeriesId: string | null = null): Promise<Series | null> => {
       try {
-        const created = await arcusApi.createSeries(name.trim(), parentSeriesId);
+        const formattedName = toSmartTitleCase(name);
+        const created = await arcusApi.createSeries(formattedName, parentSeriesId);
         setSeries((prev) =>
           [...prev, created].sort((a, b) => compareNamesAZ(a.name, b.name))
         );
-        pushToast(`Created "${name}"`, 'success');
+        pushToast(`Created "${formattedName}"`, 'success');
         return created;
       } catch (err) {
         pushToast(`Failed to create collection: ${errMessage(err)}`, 'error');
@@ -1327,9 +1371,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const updateSeries = useCallback(
     async (updated: Series) => {
-      const nextSeries: Series = { ...updated, is_manual_override: true };
+      const nextSeries: Series = {
+        ...updated,
+        name: toSmartTitleCase(updated.name),
+        is_manual_override: true,
+      };
       setSeries((prev) => prev.map((s) => (s.id === updated.id ? nextSeries : s)));
-      pushToast(`Updated "${updated.name}"`, 'success');
+      pushToast(`Updated "${nextSeries.name}"`, 'success');
       try {
         await arcusApi.updateSeries(nextSeries);
       } catch (err) {
@@ -1427,6 +1475,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       opts?: { isSmartFilter?: boolean; filterRulesJson?: string | null; pinToHome?: boolean }
     ): Promise<Category | null> => {
       try {
+        const formattedName = toSmartTitleCase(name);
         const isSmartFilter = Boolean(opts?.isSmartFilter);
         const filterRulesJson = opts?.filterRulesJson ?? null;
         const pinToHome = Boolean(opts?.pinToHome);
@@ -1436,16 +1485,16 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
             throw new Error('Tauri desktop runtime is required for "create_category".');
           }
           created = await invoke<Category>('create_category', {
-            name: name.trim(),
+            name: formattedName,
             isSmartFilter,
             filterRulesJson,
             pinToHome,
           });
         } else {
-          created = await arcusApi.createCategory(name.trim(), pinToHome);
+          created = await arcusApi.createCategory(formattedName, pinToHome);
         }
         setCategories((prev) => [...prev, created]);
-        pushToast(`Created category "${name}"`, 'success');
+        pushToast(`Created category "${formattedName}"`, 'success');
         return created;
       } catch (err) {
         pushToast(`Failed to create category: ${errMessage(err)}`, 'error');
@@ -1457,10 +1506,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const updateCategory = useCallback(
     async (cat: Category) => {
-      setCategories((prev) => prev.map((c) => (c.id === cat.id ? cat : c)));
-      pushToast(`Updated category "${cat.name}"`, 'success');
+      const nextCat: Category = { ...cat, name: toSmartTitleCase(cat.name) };
+      setCategories((prev) => prev.map((c) => (c.id === cat.id ? nextCat : c)));
+      pushToast(`Updated category "${nextCat.name}"`, 'success');
       try {
-        await arcusApi.updateCategory(cat);
+        await arcusApi.updateCategory(nextCat);
       } catch (err) {
         await refreshLibrary();
         pushToast(`Failed to update category: ${errMessage(err)}`, 'error');
@@ -1838,6 +1888,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       addManualGame,
       updateGame,
       bulkUpdateGames,
+      bulkUpdateMetadata,
       setGameStatus,
       toggleFavorite,
       toggleHideGame,
@@ -1928,6 +1979,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       addManualGame,
       updateGame,
       bulkUpdateGames,
+      bulkUpdateMetadata,
       setGameStatus,
       toggleFavorite,
       toggleHideGame,

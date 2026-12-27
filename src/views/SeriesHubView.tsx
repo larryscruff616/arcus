@@ -41,7 +41,7 @@ export function SeriesListView() {
         return { s, rawMembers, visibleMembers, allHidden };
       })
       .filter((entry) => {
-        if (entry.rawMembers.length > 0 && entry.visibleMembers.length === 0 && !filters.show_hidden) {
+        if (!filters.show_hidden && entry.visibleMembers.length < 2) {
           return false;
         }
         return true;
@@ -54,7 +54,7 @@ export function SeriesListView() {
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-100">Collections</h1>
           <p className="mt-1 text-xs text-slate-400">
-            {visibleSeriesEntries.length} collection hub{visibleSeriesEntries.length === 1 ? '' : 's'} with smart-matched entries and customizable sub-collections.
+            {visibleSeriesEntries.length} collection hub{visibleSeriesEntries.length === 1 ? '' : 's'} with franchise-grouped games and customizable sub-collections.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -102,6 +102,7 @@ export function SeriesListView() {
               subtitle={`${visibleMembers.length} game${visibleMembers.length === 1 ? '' : 's'}`}
               installed={visibleMembers.some((m) => isGameInstalled(m))}
               isHidden={allHidden}
+              memberGames={visibleMembers}
               onClick={() => navigateSeriesHub(s.id)}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -262,6 +263,24 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
     clearSelection,
     requestRemoveGames,
   ]);
+
+  // Clear selection on plain left-click outside cards, context menu, and bulk action bar
+  useEffect(() => {
+    if (!currentSeries || selectedKeys.length === 0 || activeModal.type !== 'none' || removeConfirm !== null) {
+      return;
+    }
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (
+        !(e.target instanceof Element) ||
+        !e.target.closest('[data-bulk-action-bar], [data-context-menu], [data-selectable-card]')
+      ) {
+        clearSelection();
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    return () => window.removeEventListener('mousedown', onMouseDown);
+  }, [currentSeries, selectedKeys.length, activeModal.type, removeConfirm, clearSelection]);
 
   if (!currentSeries) {
     return (
@@ -475,6 +494,7 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                   subtitle={`${visibleSubGames.length} game${visibleSubGames.length === 1 ? '' : 's'} • Sub-collection`}
                   installed={visibleSubGames.some((g) => isGameInstalled(g))}
                   isHidden={allHidden}
+                  memberGames={visibleSubGames}
                   onClick={() => navigateSeriesHub(sub.id)}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -557,12 +577,14 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                           }}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
                               toggleSelectKey(key, {
-                                ctrl: true,
+                                ctrl: e.ctrlKey || e.metaKey,
                                 shift: e.shiftKey,
                                 visibleKeys: visibleGameKeys,
                               });
+                            } else if (selectedKeys.length > 0) {
+                              clearSelection();
                             } else {
                               navigateGameDetail(game.id);
                             }
@@ -639,12 +661,14 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
+                      if (e.ctrlKey || e.metaKey || e.shiftKey) {
                         toggleSelectKey(key, {
-                          ctrl: true,
+                          ctrl: e.ctrlKey || e.metaKey,
                           shift: e.shiftKey,
                           visibleKeys: visibleGameKeys,
                         });
+                      } else if (selectedKeys.length > 0) {
+                        clearSelection();
                       } else {
                         navigateGameDetail(game.id);
                       }

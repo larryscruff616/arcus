@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { FolderOpen, Plus, X } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
+import { toSmartTitleCase } from '../lib/format';
 
 export function AddManualGameModal({ onClose }: { onClose: () => void }) {
   const { addManualGame, pushToast } = useArcus();
@@ -18,7 +19,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
         setExecutablePath(picked);
         if (!title.trim()) {
           const base = picked.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') ?? '';
-          if (base) setTitle(base);
+          if (base) setTitle(toSmartTitleCase(base));
         }
       }
     } catch (err) {
@@ -28,18 +29,20 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
+    const formattedTitle = toSmartTitleCase(title);
+    if (!formattedTitle) return;
     if (!executablePath.trim()) {
       pushToast('Please select or enter an executable path.', 'warning');
       return;
     }
+    const formattedPlatform = toSmartTitleCase(platform) || 'PC';
     setSaving(true);
     try {
       await addManualGame({
-        title: title.trim(),
+        title: formattedTitle,
         executablePath: executablePath.trim(),
         launchArgs: launchArgs.trim(),
-        platform: platform.trim() || 'PC',
+        platform: formattedPlatform,
       });
       onClose();
     } catch {
@@ -100,6 +103,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
               required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
+              onBlur={() => setTitle((prev) => toSmartTitleCase(prev))}
               placeholder="Enter game title"
               className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
             />
@@ -113,6 +117,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
               <input
                 value={platform}
                 onChange={(e) => setPlatform(e.target.value)}
+                onBlur={() => setPlatform((prev) => toSmartTitleCase(prev))}
                 className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
               />
             </label>

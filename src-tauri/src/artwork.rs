@@ -507,7 +507,7 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources/banners/manifest.json");
         let summary = load_banner_summary(&path).expect("manifest summary should load");
-        assert_eq!(summary.platform_count, 50);
+        assert_eq!(summary.platform_count, 52);
         assert_eq!(summary.default_region, "EU");
 
         let manifest = load_banner_manifest(&path).expect("full manifest should load");

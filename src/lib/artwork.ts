@@ -117,6 +117,7 @@ export function findBannerEntry(
     wii: ['nintendo wii', 'wii'],
     'wii-u': ['nintendo wii u', 'wii u', 'wiiu'],
     switch: ['nintendo switch', 'switch'],
+    'neo-geo-cd': ['neo geo cd', 'snk neo geo cd', 'neogeo cd', 'neo-geo cd'],
   };
 
   for (const [key, list] of Object.entries(synonyms)) {
@@ -241,4 +242,32 @@ export function resolveGameBannerUrl(
   }
 
   return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);
+}
+
+/**
+ * Resolve the banner URL for a collection based on its member games.
+ * Returns the shared platform/storefront banner when all resolved games match,
+ * or the `multi-system` banner when 2+ distinct banners are represented.
+ */
+export function resolveCollectionBannerUrl(
+  manifest: BannerManifest | null,
+  memberGames: Game[],
+  selectedMap: Record<string, string>,
+  customMap: Record<string, string> = {}
+): string | undefined {
+  if (!manifest || memberGames.length === 0) return undefined;
+
+  const uniqueUrls = new Set<string>();
+  for (const game of memberGames) {
+    const url = resolveGameBannerUrl(manifest, game, selectedMap, customMap);
+    if (url) uniqueUrls.add(url);
+  }
+
+  if (uniqueUrls.size === 1) {
+    return uniqueUrls.values().next().value;
+  }
+  if (uniqueUrls.size >= 2) {
+    return resolvePlatformBannerUrl(manifest, 'multi-system', selectedMap, customMap);
+  }
+  return undefined;
 }

@@ -515,7 +515,7 @@ pub fn run() {
             commands::sync_store,
             commands::sync_all_stores,
             commands::cancel_sync,
-            commands::run_smart_match,
+            commands::bulk_update_metadata,
             commands::import_artwork_local,
             commands::import_artwork_url,
             commands::generate_series_collage,

@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   FolderKanban,
@@ -115,6 +117,7 @@ export function Sidebar() {
 
   const [dragState, setDragState] = useState<{ group: DragGroup; id: string } | null>(null);
   const [dragOver, setDragOver] = useState<{ group: DragGroup; id: string } | null>(null);
+  const [categoriesExpanded, setCategoriesExpanded] = useState(true);
 
   const layout = settings.sidebar_layout ?? DEFAULT_SIDEBAR_LAYOUT;
 
@@ -397,13 +400,34 @@ export function Sidebar() {
         {(isEditingSidebar || layout.show_categories_section) && (
           <div className="mt-6">
             <div className="mb-1.5 flex items-center justify-between px-3">
-              <span
-                className={`text-[10px] font-semibold tracking-[0.12em] uppercase ${
-                  layout.show_categories_section ? 'text-slate-500' : 'text-slate-600 line-through'
-                }`}
-              >
-                Categories
-              </span>
+              {isEditingSidebar ? (
+                <span
+                  className={`text-[10px] font-semibold tracking-[0.12em] uppercase ${
+                    layout.show_categories_section ? 'text-slate-500' : 'text-slate-600 line-through'
+                  }`}
+                >
+                  Categories
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCategoriesExpanded((prev) => !prev)}
+                  className="flex items-center gap-1 text-[10px] font-semibold tracking-[0.12em] text-slate-500 uppercase transition-colors hover:text-slate-300"
+                  aria-expanded={categoriesExpanded}
+                >
+                  {categoriesExpanded ? (
+                    <ChevronDown className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>Categories</span>
+                  {!categoriesExpanded && visibleCategoryIds.length > 0 && (
+                    <span className="ml-0.5 text-[10px] font-normal text-slate-600">
+                      ({visibleCategoryIds.length})
+                    </span>
+                  )}
+                </button>
+              )}
               <div className="flex items-center gap-1">
                 {isEditingSidebar && (
                   <button
@@ -442,89 +466,101 @@ export function Sidebar() {
               </div>
             </div>
 
-            <div className={isEditingSidebar ? 'space-y-1.5' : 'space-y-0.5'}>
-              {visibleCategoryIds.length === 0 ? (
-                <p className="px-3 py-1 text-[11px] text-slate-600">
-                  {categories.length === 0 ? 'No categories yet' : 'All categories hidden'}
-                </p>
-              ) : (
-                visibleCategoryIds.map((catId) => {
-                  const cat = categoryMap.get(catId);
-                  if (!cat) return null;
-                  const active = activeView === 'library' && filters.category_id === cat.id;
-                  const count = getCategoryGameCount(cat.id);
+            {(isEditingSidebar || categoriesExpanded) && (
+              <div
+                className={
+                  isEditingSidebar
+                    ? 'space-y-1.5'
+                    : 'max-h-[42vh] space-y-0.5 overflow-y-auto pr-0.5'
+                }
+              >
+                {visibleCategoryIds.length === 0 ? (
+                  <p className="px-3 py-1 text-[11px] text-slate-600">
+                    {categories.length === 0 ? 'No categories yet' : 'All categories hidden'}
+                  </p>
+                ) : (
+                  visibleCategoryIds.map((catId) => {
+                    const cat = categoryMap.get(catId);
+                    if (!cat) return null;
+                    const active = activeView === 'library' && filters.category_id === cat.id;
+                    const count = getCategoryGameCount(cat.id);
 
-                  if (isEditingSidebar) {
+                    if (isEditingSidebar) {
+                      return (
+                        <div
+                          key={cat.id}
+                          draggable
+                          onDragStart={handleDragStart('categories', cat.id)}
+                          onDragOver={handleDragOver('categories', cat.id)}
+                          onDrop={handleDrop('categories', cat.id)}
+                          onDragEnd={handleDragEnd}
+                          className={editRowClass('categories', cat.id)}
+                        >
+                          <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-500 active:cursor-grabbing" />
+                          <FolderKanban className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          <span className="flex-1 truncate">{cat.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => hideItem('categories', cat.id)}
+                            className="rounded p-0.5 text-slate-500 transition-colors hover:bg-white/10 hover:text-slate-200"
+                            title={`Hide ${cat.name}`}
+                            aria-label={`Hide ${cat.name}`}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    }
+
                     return (
-                      <div
-                        key={cat.id}
-                        draggable
-                        onDragStart={handleDragStart('categories', cat.id)}
-                        onDragOver={handleDragOver('categories', cat.id)}
-                        onDrop={handleDrop('categories', cat.id)}
-                        onDragEnd={handleDragEnd}
-                        className={editRowClass('categories', cat.id)}
-                      >
-                        <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-500 active:cursor-grabbing" />
-                        <FolderKanban className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        <span className="flex-1 truncate">{cat.name}</span>
+                      <div key={cat.id} className="group flex items-center">
                         <button
                           type="button"
-                          onClick={() => hideItem('categories', cat.id)}
-                          className="rounded p-0.5 text-slate-500 transition-colors hover:bg-white/10 hover:text-slate-200"
-                          title={`Hide ${cat.name}`}
-                          aria-label={`Hide ${cat.name}`}
+                          onClick={() => selectCategory(cat.id)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openCategoryContextMenu(e.clientX, e.clientY, cat.id);
+                          }}
+                          className={`group relative flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
+                            active
+                              ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                              : 'text-slate-300 hover:bg-white/[0.04] hover:text-white'
+                          }`}
                         >
-                          <X className="h-3.5 w-3.5" />
+                          {active && (
+                            <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
+                          )}
+                          <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                          <span className="flex-1 truncate text-left">{cat.name}</span>
+                          <span className="text-[10px] text-slate-500 group-hover:hidden">
+                            {count}
+                          </span>
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveModal({ type: 'edit_category', categoryId: cat.id });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.stopPropagation();
+                                setActiveModal({ type: 'edit_category', categoryId: cat.id });
+                              }
+                            }}
+                            className="hidden rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white group-hover:inline-flex"
+                            title={`Edit ${cat.name}`}
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </span>
                         </button>
                       </div>
                     );
-                  }
-
-                  return (
-                    <div key={cat.id} className="group flex items-center">
-                      <button
-                        type="button"
-                        onClick={() => selectCategory(cat.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          openCategoryContextMenu(e.clientX, e.clientY, cat.id);
-                        }}
-                        className={navItemClass(active)}
-                      >
-                        {active && (
-                          <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
-                        )}
-                        <FolderKanban className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                        <span className="flex-1 truncate text-left">{cat.name}</span>
-                        <span className="text-[10px] text-slate-500 group-hover:hidden">
-                          {count}
-                        </span>
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveModal({ type: 'edit_category', categoryId: cat.id });
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.stopPropagation();
-                              setActiveModal({ type: 'edit_category', categoryId: cat.id });
-                            }
-                          }}
-                          className="hidden rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white group-hover:inline-flex"
-                          title={`Edit ${cat.name}`}
-                        >
-                          <Pencil className="h-3 w-3" />
-                        </span>
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                  })
+                )}
+              </div>
+            )}
           </div>
         )}
 

@@ -18,20 +18,24 @@ import type {
   BulkUpdateGamesRequest,
   CompletionStatus,
   ControllerSupport,
+  EditionTag,
   Game,
 } from '../types/arcus';
 import {
   compareNamesAZ,
   computeGameGeneration,
   CONTROLLER_LABELS,
+  EDITION_TAG_LABELS,
   LAUNCHER_LABELS,
   STATUS_LABELS,
+  toSmartTitleCase,
 } from '../lib/format';
 import { StoreIcon } from './StoreIcons';
 import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
 import { MediaSearchModal, MetadataSearchModal } from './MetadataSearchModal';
 
 type ModalTab = 'general' | 'collection' | 'artwork' | 'sources';
+type TriLock = 'mixed' | 'locked' | 'unlocked';
 
 interface EditGameModalProps {
   gameId?: string;
@@ -82,11 +86,44 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return { mixed: !allSame, value: allSame ? first : '' };
   };
 
+  const sharedLock = (getter: (g: (typeof targetGames)[number]) => boolean | undefined): TriLock => {
+    if (targetGames.length === 0) return 'unlocked';
+    const first = Boolean(getter(targetGames[0]));
+    const allSame = targetGames.every((g) => Boolean(getter(g)) === first);
+    if (!allSame) return 'mixed';
+    return first ? 'locked' : 'unlocked';
+  };
+
   const devInit = useMemo(() => sharedString((g) => g.developer), [targetGames]);
   const pubInit = useMemo(() => sharedString((g) => g.publisher), [targetGames]);
   const ctrlInit = useMemo(() => sharedString((g) => g.controller_support), [targetGames]);
   const statusInit = useMemo(() => sharedString((g) => g.completion_status), [targetGames]);
   const genInit = useMemo(() => sharedString((g) => g.generation_id), [targetGames]);
+  const editionInit = useMemo(() => sharedString((g) => g.edition_tag), [targetGames]);
+  const franchiseInit = useMemo(() => sharedString((g) => g.franchise), [targetGames]);
+  const franchiseLockInit = useMemo(
+    () => sharedLock((g) => g.is_franchise_locked),
+    [targetGames]
+  );
+  const seriesLockInit = useMemo(
+    () => sharedLock((g) => g.is_series_manual_override),
+    [targetGames]
+  );
+  const extraGensInit = useMemo(() => {
+    if (targetGames.length === 0) return { mixed: false, values: [] as string[] };
+    const normalize = (ids: string[] | undefined) =>
+      Array.from(new Set((ids ?? []).filter(Boolean))).sort();
+    const first = normalize(targetGames[0].extra_generation_ids);
+    const firstKey = first.join('|');
+    const allSame = targetGames.every((g) => normalize(g.extra_generation_ids).join('|') === firstKey);
+    return { mixed: !allSame, values: allSame ? first : [] };
+  }, [targetGames]);
+
+  // Initial values for dirty/smart-title-case checks (Issue #21)
+  const [initialTitle, setInitialTitle] = useState(singleGame?.title ?? '');
+  const [initialSortTitle, setInitialSortTitle] = useState(singleGame?.sort_title ?? '');
+  const [initialDev, setInitialDev] = useState(isBulk ? devInit.value : singleGame?.developer ?? '');
+  const [initialPub, setInitialPub] = useState(isBulk ? pubInit.value : singleGame?.publisher ?? '');
 
   // Single-game fields
   const [title, setTitle] = useState(singleGame?.title ?? '');
@@ -107,6 +144,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [completionStatus, setCompletionStatus] = useState<string>(
     isBulk ? (statusInit.mixed ? '__mixed__' : statusInit.value) : singleGame?.completion_status ?? 'unplayed'
   );
+  const [editionTag, setEditionTag] = useState<string>(
+    isBulk ? (editionInit.mixed ? '__mixed__' : editionInit.value) : singleGame?.edition_tag ?? ''
+  );
   const [generationId, setGenerationId] = useState<string>(
     isBulk
       ? genInit.mixed
@@ -116,14 +156,37 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       ? singleGame.generation_id ?? ''
       : ''
   );
+  const [extraGenerationIds, setExtraGenerationIds] = useState<string[]>(
+    isBulk
+      ? extraGensInit.values
+      : Array.from(new Set((singleGame?.extra_generation_ids ?? []).filter(Boolean)))
+  );
+  const [franchise, setFranchise] = useState<string>(
+    isBulk
+      ? franchiseInit.mixed
+        ? '__unchanged__'
+        : franchiseInit.value
+      : singleGame?.franchise ?? ''
+  );
+  const [franchiseLock, setFranchiseLock] = useState<TriLock>(
+    isBulk ? franchiseLockInit : singleGame?.is_franchise_locked ? 'locked' : 'unlocked'
+  );
+  const [createdFranchises, setCreatedFranchises] = useState<string[]>([]);
 
-  // Track which bulk fields were touched so untouched fields are never overwritten
+  // Track which fields were touched so untouched fields are never overwritten
+  const [touchedTitle, setTouchedTitle] = useState(false);
+  const [touchedSortTitle, setTouchedSortTitle] = useState(false);
   const [touchedDev, setTouchedDev] = useState(false);
   const [touchedPub, setTouchedPub] = useState(false);
   const [touchedCtrl, setTouchedCtrl] = useState(false);
   const [touchedStatus, setTouchedStatus] = useState(false);
+  const [touchedEdition, setTouchedEdition] = useState(false);
   const [touchedGen, setTouchedGen] = useState(false);
+  const [touchedExtraGens, setTouchedExtraGens] = useState(false);
+  const [touchedFranchise, setTouchedFranchise] = useState(false);
+  const [touchedFranchiseLock, setTouchedFranchiseLock] = useState(false);
   const [touchedSeries, setTouchedSeries] = useState(false);
+  const [touchedSeriesLock, setTouchedSeriesLock] = useState(false);
   const [touchedCategories, setTouchedCategories] = useState(false);
 
   // Collection & Categories state
@@ -135,12 +198,23 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   const [mainSeriesId, setMainSeriesId] = useState(isBulk ? '__unchanged__' : initialMainId);
   const [subSeriesId, setSubSeriesId] = useState(isBulk ? '' : initialSubId);
-  const [lockCollection, setLockCollection] = useState(true);
+  const [collectionLock, setCollectionLock] = useState<TriLock>(
+    isBulk ? seriesLockInit : singleGame?.is_series_manual_override ? 'locked' : 'unlocked'
+  );
   const [selectedCategories, setSelectedCategories] = useState<string[]>(
     singleGame ? getGameCategoryIds(singleGame.id) : []
   );
 
-  // Obsidian picker dropdown popover state (Main Collection, Sub-Collection, Categories)
+  // Indeterminate checkbox refs for bulk tri-state locks
+  const franchiseLockRef = useRef<HTMLInputElement | null>(null);
+  const collectionLockRef = useRef<HTMLInputElement | null>(null);
+
+  // Obsidian picker dropdown popover state (Franchise, Main Collection, Sub-Collection, Categories)
+  const [franchiseDropdownOpen, setFranchiseDropdownOpen] = useState(false);
+  const [franchiseFlipUp, setFranchiseFlipUp] = useState(false);
+  const franchiseDropdownRef = useRef<HTMLDivElement | null>(null);
+  const franchiseTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   const [mainDropdownOpen, setMainDropdownOpen] = useState(false);
   const [mainFlipUp, setMainFlipUp] = useState(false);
   const mainDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -162,6 +236,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [urlPromptKind, setUrlPromptKind] = useState<ArtworkKind | null>(null);
   const [urlInput, setUrlInput] = useState('');
 
+  useEffect(() => {
+    if (franchiseLockRef.current) {
+      franchiseLockRef.current.indeterminate = franchiseLock === 'mixed';
+    }
+  }, [franchiseLock, tab]);
+
+  useEffect(() => {
+    if (collectionLockRef.current) {
+      collectionLockRef.current.indeterminate = collectionLock === 'mixed';
+    }
+  }, [collectionLock, tab]);
+
   const autoDetectedGenId = useMemo(() => {
     if (!singleGame) return null;
     return computeGameGeneration(
@@ -179,6 +265,45 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (!autoDetectedGenId) return 'None';
     return settings.generations.find((r) => r.id === autoDetectedGenId)?.name ?? autoDetectedGenId;
   }, [autoDetectedGenId, settings.generations]);
+
+  const effectivePrimaryGenId = useMemo(() => {
+    if (isBulk) {
+      return generationId && generationId !== '__mixed__' ? generationId : '';
+    }
+    return generationId !== '' ? generationId : autoDetectedGenId ?? '';
+  }, [isBulk, generationId, autoDetectedGenId]);
+
+  const visibleExtraGenIds = useMemo(() => {
+    return extraGenerationIds.filter((id) => id && id !== effectivePrimaryGenId);
+  }, [extraGenerationIds, effectivePrimaryGenId]);
+
+  const availableExtraGenerations = useMemo(() => {
+    const taken = new Set(visibleExtraGenIds);
+    if (effectivePrimaryGenId) taken.add(effectivePrimaryGenId);
+    return settings.generations.filter((g) => !taken.has(g.id));
+  }, [settings.generations, visibleExtraGenIds, effectivePrimaryGenId]);
+
+  const franchiseItems = useMemo<CollectionPickerItem[]>(() => {
+    const byLower = new Map<string, string>();
+    const addCandidate = (raw: string | null | undefined) => {
+      const trimmed = raw?.trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (!byLower.has(key)) {
+        byLower.set(key, trimmed);
+      }
+    };
+    for (const g of games) addCandidate(g.franchise);
+    for (const s of series) {
+      if (s.parent_series_id === null) addCandidate(s.name);
+    }
+    for (const name of createdFranchises) addCandidate(name);
+    if (franchise && franchise !== '__unchanged__') addCandidate(franchise);
+
+    return Array.from(byLower.values())
+      .sort((a, b) => compareNamesAZ(a, b))
+      .map((name) => ({ id: name, label: name }));
+  }, [games, series, createdFranchises, franchise]);
 
   const mainSeriesItems = useMemo<CollectionPickerItem[]>(() => {
     return series
@@ -206,6 +331,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       }));
   }, [categories]);
 
+  const selectedFranchiseLabel = useMemo(() => {
+    if (franchise === '__unchanged__') return 'Keep Unchanged (Mixed)';
+    if (!franchise) return 'None';
+    return franchise;
+  }, [franchise]);
+
   const selectedMainLabel = useMemo(() => {
     if (mainSeriesId === '__unchanged__') return 'Keep Unchanged (Mixed)';
     if (!mainSeriesId) return 'None / Standalone';
@@ -221,6 +352,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (showMetaSearch || mediaSearchKind) return;
+      if (franchiseDropdownOpen) {
+        e.stopPropagation();
+        setFranchiseDropdownOpen(false);
+        return;
+      }
       if (mainDropdownOpen) {
         e.stopPropagation();
         setMainDropdownOpen(false);
@@ -240,12 +376,27 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, mainDropdownOpen, subDropdownOpen, catDropdownOpen, showMetaSearch, mediaSearchKind]);
+  }, [
+    onClose,
+    franchiseDropdownOpen,
+    mainDropdownOpen,
+    subDropdownOpen,
+    catDropdownOpen,
+    showMetaSearch,
+    mediaSearchKind,
+  ]);
 
   useEffect(() => {
-    if (!mainDropdownOpen && !subDropdownOpen && !catDropdownOpen) return;
+    if (!franchiseDropdownOpen && !mainDropdownOpen && !subDropdownOpen && !catDropdownOpen) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
+      if (
+        franchiseDropdownOpen &&
+        franchiseDropdownRef.current &&
+        !franchiseDropdownRef.current.contains(target)
+      ) {
+        setFranchiseDropdownOpen(false);
+      }
       if (mainDropdownOpen && mainDropdownRef.current && !mainDropdownRef.current.contains(target)) {
         setMainDropdownOpen(false);
       }
@@ -258,11 +409,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     };
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [mainDropdownOpen, subDropdownOpen, catDropdownOpen]);
+  }, [franchiseDropdownOpen, mainDropdownOpen, subDropdownOpen, catDropdownOpen]);
 
   if (targetGames.length === 0) return null;
 
   const canPickSub = Boolean(mainSeriesId && mainSeriesId !== '__unchanged__');
+
+  const formatIfEdited = (raw: string, initial: string, touched: boolean): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (!touched || trimmed === initial.trim()) return trimmed;
+    return toSmartTitleCase(trimmed);
+  };
 
   const handleToggleCategory = (catId: string) => {
     setTouchedCategories(true);
@@ -277,9 +435,20 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return window.innerHeight - rect.bottom < 280 && rect.top > 240;
   };
 
+  const handleToggleFranchiseDropdown = () => {
+    if (!franchiseDropdownOpen) {
+      setFranchiseFlipUp(shouldFlipUp(franchiseTriggerRef.current));
+      setMainDropdownOpen(false);
+      setSubDropdownOpen(false);
+      setCatDropdownOpen(false);
+    }
+    setFranchiseDropdownOpen((open) => !open);
+  };
+
   const handleToggleMainDropdown = () => {
     if (!mainDropdownOpen) {
       setMainFlipUp(shouldFlipUp(mainTriggerRef.current));
+      setFranchiseDropdownOpen(false);
       setSubDropdownOpen(false);
       setCatDropdownOpen(false);
     }
@@ -290,6 +459,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (!canPickSub) return;
     if (!subDropdownOpen) {
       setSubFlipUp(shouldFlipUp(subTriggerRef.current));
+      setFranchiseDropdownOpen(false);
       setMainDropdownOpen(false);
       setCatDropdownOpen(false);
     }
@@ -299,10 +469,43 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const handleToggleCatDropdown = () => {
     if (!catDropdownOpen) {
       setCatFlipUp(shouldFlipUp(catTriggerRef.current));
+      setFranchiseDropdownOpen(false);
       setMainDropdownOpen(false);
       setSubDropdownOpen(false);
     }
     setCatDropdownOpen((open) => !open);
+  };
+
+  const handleSelectFranchise = (name: string) => {
+    setFranchise(name);
+    setTouchedFranchise(true);
+    setFranchiseLock('locked');
+    setTouchedFranchiseLock(true);
+    setFranchiseDropdownOpen(false);
+  };
+
+  const handleCreateFranchise = (rawName: string) => {
+    const formatted = toSmartTitleCase(rawName);
+    if (!formatted) return;
+    setCreatedFranchises((prev) =>
+      prev.some((f) => f.toLowerCase() === formatted.toLowerCase()) ? prev : [...prev, formatted]
+    );
+    setFranchise(formatted);
+    setTouchedFranchise(true);
+    setFranchiseLock('locked');
+    setTouchedFranchiseLock(true);
+    setFranchiseDropdownOpen(false);
+  };
+
+  const handleAddExtraGeneration = (genId: string) => {
+    if (!genId) return;
+    setTouchedExtraGens(true);
+    setExtraGenerationIds((prev) => (prev.includes(genId) ? prev : [...prev, genId]));
+  };
+
+  const handleRemoveExtraGeneration = (genId: string) => {
+    setTouchedExtraGens(true);
+    setExtraGenerationIds((prev) => prev.filter((id) => id !== genId));
   };
 
   const handleCreateMainSeries = async (name: string) => {
@@ -311,6 +514,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       setMainSeriesId(created.id);
       setSubSeriesId('');
       setTouchedSeries(true);
+      setCollectionLock('locked');
+      setTouchedSeriesLock(true);
       setMainDropdownOpen(false);
     }
   };
@@ -321,6 +526,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (created) {
       setSubSeriesId(created.id);
       setTouchedSeries(true);
+      setCollectionLock('locked');
+      setTouchedSeriesLock(true);
       setSubDropdownOpen(false);
     }
   };
@@ -340,21 +547,45 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         const req: BulkUpdateGamesRequest = {
           game_ids: targetGames.map((g) => g.id),
         };
-        if (touchedDev) req.developer = developer.trim();
-        if (touchedPub) req.publisher = publisher.trim();
+        if (touchedDev) req.developer = formatIfEdited(developer, initialDev, touchedDev);
+        if (touchedPub) req.publisher = formatIfEdited(publisher, initialPub, touchedPub);
         if (touchedCtrl && controllerSupport !== '__mixed__') {
           req.controller_support = controllerSupport as ControllerSupport;
         }
         if (touchedStatus && completionStatus !== '__mixed__') {
           req.completion_status = completionStatus as CompletionStatus;
         }
+        if (touchedEdition && editionTag !== '__mixed__') {
+          req.edition_tag = editionTag ? (editionTag as EditionTag) : null;
+        }
         if (touchedGen && generationId !== '__mixed__') {
           req.generation_id = generationId || null;
           req.lock_generation = Boolean(generationId);
         }
+        if (touchedExtraGens) {
+          const primaryForExclude =
+            touchedGen && generationId !== '__mixed__' && generationId ? generationId : null;
+          req.extra_generation_ids = Array.from(
+            new Set(extraGenerationIds.filter((id) => id && id !== primaryForExclude))
+          );
+        }
+        if (touchedFranchise && franchise !== '__unchanged__') {
+          req.franchise = franchise.trim() ? toSmartTitleCase(franchise) : null;
+        }
+        if (
+          (touchedFranchiseLock || (touchedFranchise && franchise !== '__unchanged__')) &&
+          franchiseLock !== 'mixed'
+        ) {
+          req.lock_franchise = franchiseLock === 'locked';
+        }
         if (touchedSeries && mainSeriesId !== '__unchanged__') {
           req.series_id = subSeriesId || mainSeriesId || null;
-          req.lock_series = lockCollection;
+        }
+        if (
+          (touchedSeriesLock || (touchedSeries && mainSeriesId !== '__unchanged__')) &&
+          collectionLock !== 'mixed'
+        ) {
+          req.lock_series = collectionLock === 'locked';
         }
         if (touchedCategories) {
           req.category_ids_add = selectedCategories;
@@ -369,20 +600,47 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       const finalSeriesId = subSeriesId || mainSeriesId || null;
       const isManualGen = generationId !== '';
       const finalGenId = isManualGen ? generationId : autoDetectedGenId;
+      const finalTitle = formatIfEdited(title, initialTitle, touchedTitle) || singleGame.title;
+      const finalSortTitle =
+        formatIfEdited(sortTitle, initialSortTitle, touchedSortTitle) || finalTitle;
+      const finalDev = formatIfEdited(developer, initialDev, touchedDev) || null;
+      const finalPub = formatIfEdited(publisher, initialPub, touchedPub) || null;
+      const finalFranchise = touchedFranchise
+        ? franchise.trim()
+          ? toSmartTitleCase(franchise)
+          : null
+        : singleGame.franchise ?? null;
+      const finalFranchiseLocked =
+        touchedFranchise || touchedFranchiseLock
+          ? franchiseLock === 'locked'
+          : Boolean(singleGame.is_franchise_locked);
+      const finalSeriesLocked =
+        touchedSeries || touchedSeriesLock
+          ? collectionLock === 'locked'
+          : Boolean(singleGame.is_series_manual_override);
+      const finalExtraGenIds = Array.from(
+        new Set(extraGenerationIds.filter((id) => id && id !== finalGenId))
+      );
+
       await updateGame(
         {
           ...singleGame,
-          title: title.trim() || singleGame.title,
-          sort_title: sortTitle.trim() || title.trim() || singleGame.title,
+          title: finalTitle,
+          sort_title: finalSortTitle,
           release_date: releaseDate.trim() || null,
-          developer: developer.trim() || null,
-          publisher: publisher.trim() || null,
+          developer: finalDev,
+          publisher: finalPub,
           description: description.trim() || null,
           controller_support: controllerSupport as ControllerSupport,
           completion_status: completionStatus as CompletionStatus,
+          edition_tag: editionTag ? (editionTag as EditionTag) : null,
           generation_id: finalGenId,
           is_generation_manual_override: isManualGen,
+          extra_generation_ids: finalExtraGenIds,
+          franchise: finalFranchise,
+          is_franchise_locked: finalFranchiseLocked,
           series_id: finalSeriesId,
+          is_series_manual_override: finalSeriesLocked,
           poster_path: posterPath,
           icon_path: iconPath,
           hero_path: heroPath,
@@ -550,7 +808,15 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     disabled={isBulk}
                     value={isBulk ? '' : title}
                     placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-                    onChange={(e) => setTitle(e.target.value)}
+                    onChange={(e) => {
+                      setTitle(e.target.value);
+                      setTouchedTitle(true);
+                    }}
+                    onBlur={() => {
+                      if (!isBulk && touchedTitle && title.trim() !== initialTitle.trim()) {
+                        setTitle(toSmartTitleCase(title));
+                      }
+                    }}
                     className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 </label>
@@ -564,7 +830,19 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       disabled={isBulk}
                       value={isBulk ? '' : sortTitle}
                       placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-                      onChange={(e) => setSortTitle(e.target.value)}
+                      onChange={(e) => {
+                        setSortTitle(e.target.value);
+                        setTouchedSortTitle(true);
+                      }}
+                      onBlur={() => {
+                        if (
+                          !isBulk &&
+                          touchedSortTitle &&
+                          sortTitle.trim() !== initialSortTitle.trim()
+                        ) {
+                          setSortTitle(toSmartTitleCase(sortTitle));
+                        }
+                      }}
                       className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
@@ -595,6 +873,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setDeveloper(e.target.value);
                         setTouchedDev(true);
                       }}
+                      onBlur={() => {
+                        if (touchedDev && developer.trim() !== initialDev.trim()) {
+                          setDeveloper(toSmartTitleCase(developer));
+                        }
+                      }}
                       className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                   </label>
@@ -609,9 +892,95 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setPublisher(e.target.value);
                         setTouchedPub(true);
                       }}
+                      onBlur={() => {
+                        if (touchedPub && publisher.trim() !== initialPub.trim()) {
+                          setPublisher(toSmartTitleCase(publisher));
+                        }
+                      }}
                       className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                   </label>
+                </div>
+
+                {/* Franchise picker + compact Lock checkbox (Issue #11) */}
+                <div className="block">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Franchise
+                    </span>
+                    <label
+                      title="Never override Franchise on metadata updates"
+                      className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-400 select-none hover:text-slate-200"
+                    >
+                      <input
+                        ref={franchiseLockRef}
+                        type="checkbox"
+                        checked={franchiseLock === 'locked'}
+                        onChange={(e) => {
+                          setFranchiseLock(e.target.checked ? 'locked' : 'unlocked');
+                          setTouchedFranchiseLock(true);
+                        }}
+                        className="h-3.5 w-3.5 rounded accent-[#06C8C8]"
+                      />
+                      Lock
+                    </label>
+                  </div>
+                  <div className="relative" ref={franchiseDropdownRef}>
+                    <button
+                      ref={franchiseTriggerRef}
+                      type="button"
+                      onClick={handleToggleFranchiseDropdown}
+                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
+                    >
+                      <span
+                        className={`truncate ${
+                          !franchise || franchise === '__unchanged__'
+                            ? 'text-slate-400'
+                            : 'text-slate-100'
+                        }`}
+                      >
+                        {selectedFranchiseLabel}
+                      </span>
+                      <ChevronDown
+                        className={`ml-2 h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                          franchiseDropdownOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {franchiseDropdownOpen && (
+                      <div
+                        className={`absolute right-0 left-0 z-30 ${
+                          franchiseFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                        }`}
+                      >
+                        <CollectionPicker
+                          items={franchiseItems}
+                          placeholder="Search or create franchise..."
+                          selectedId={
+                            franchise && franchise !== '__unchanged__' ? franchise : null
+                          }
+                          showUnchanged={isBulk}
+                          unchangedLabel="Keep Unchanged (Mixed)"
+                          unchangedActive={franchise === '__unchanged__'}
+                          onSelectUnchanged={() => {
+                            setFranchise('__unchanged__');
+                            setTouchedFranchise(false);
+                            setFranchiseDropdownOpen(false);
+                          }}
+                          showStandalone
+                          standaloneLabel="None"
+                          standaloneActive={franchise === ''}
+                          onSelectStandalone={() => handleSelectFranchise('')}
+                          onSelect={(id) => handleSelectFranchise(id)}
+                          onCreate={handleCreateFranchise}
+                          emptyLabel="No franchises yet"
+                          autoFocusSearch
+                          className="w-full"
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4">
@@ -662,31 +1031,113 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </label>
                 </div>
 
-                <label className="block">
-                  <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                    Generation
-                  </span>
-                  <select
-                    value={generationId}
-                    onChange={(e) => {
-                      setGenerationId(e.target.value);
-                      setTouchedGen(true);
-                    }}
-                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                  >
-                    {isBulk && genInit.mixed && (
-                      <option value="__mixed__">— Mixed —</option>
-                    )}
-                    <option value="">
-                      {isBulk ? 'Auto (re-detect)' : `Auto (${autoDetectedGenLabel})`}
-                    </option>
-                    {settings.generations.map((rule) => (
-                      <option key={rule.id} value={rule.id}>
-                        {rule.name}
+                <div className="grid grid-cols-2 gap-4">
+                  <label className="block">
+                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Generation
+                    </span>
+                    <select
+                      value={generationId}
+                      onChange={(e) => {
+                        setGenerationId(e.target.value);
+                        setTouchedGen(true);
+                      }}
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    >
+                      {isBulk && genInit.mixed && (
+                        <option value="__mixed__">— Mixed —</option>
+                      )}
+                      <option value="">
+                        {isBulk ? 'Auto (re-detect)' : `Auto (${autoDetectedGenLabel})`}
                       </option>
-                    ))}
-                  </select>
-                </label>
+                      {settings.generations.map((rule) => (
+                        <option key={rule.id} value={rule.id}>
+                          {rule.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="block">
+                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Release Type
+                    </span>
+                    <select
+                      value={editionTag}
+                      onChange={(e) => {
+                        setEditionTag(e.target.value);
+                        setTouchedEdition(true);
+                      }}
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    >
+                      {isBulk && editionInit.mixed && (
+                        <option value="__mixed__">— Mixed —</option>
+                      )}
+                      <option value="">None</option>
+                      {(['remaster', 'remake'] as EditionTag[]).map((tag) => (
+                        <option key={tag} value={tag}>
+                          {EDITION_TAG_LABELS[tag]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {/* Additional Generations (Issue #14) */}
+                <div className="rounded-lg border border-white/[0.06] bg-[#131722] px-3 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Additional Generations
+                    </span>
+                    <select
+                      value=""
+                      disabled={availableExtraGenerations.length === 0}
+                      onChange={(e) => {
+                        handleAddExtraGeneration(e.target.value);
+                        e.target.value = '';
+                      }}
+                      className="rounded-md border border-white/10 bg-[#0E1015] px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <option value="">+ Add Generation</option>
+                      {availableExtraGenerations.map((rule) => (
+                        <option key={rule.id} value={rule.id}>
+                          {rule.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {visibleExtraGenIds.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {visibleExtraGenIds.map((genId) => {
+                        const rule = settings.generations.find((r) => r.id === genId);
+                        const label = rule?.name ?? genId;
+                        return (
+                          <span
+                            key={genId}
+                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2.5 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
+                          >
+                            <span className="max-w-[180px] truncate">{label}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveExtraGeneration(genId)}
+                              className="rounded-full p-0.5 hover:bg-[#06C8C8]/25 hover:text-white"
+                              aria-label={`Remove ${label}`}
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {isBulk && extraGensInit.mixed && !touchedExtraGens && (
+                    <p className="mt-1.5 text-[11px] text-slate-500">
+                      Mixed across selected games — leave unchanged to preserve existing values.
+                    </p>
+                  )}
+                </div>
 
                 <label className="block">
                   <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
@@ -707,9 +1158,27 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             {tab === 'collection' && (
               <div className="space-y-5">
                 <div className="rounded-xl border border-white/[0.08] bg-[#131722] p-4">
-                  <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-slate-200">
-                    <Layers className="h-4 w-4 text-[#06C8C8]" />
-                    Collection Assignment (Franchise Nesting)
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                      <Layers className="h-4 w-4 text-[#06C8C8]" />
+                      Collection Assignment
+                    </div>
+                    <label
+                      title="Lock collection (never override on metadata updates)"
+                      className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-400 select-none hover:text-slate-200"
+                    >
+                      <input
+                        ref={collectionLockRef}
+                        type="checkbox"
+                        checked={collectionLock === 'locked'}
+                        onChange={(e) => {
+                          setCollectionLock(e.target.checked ? 'locked' : 'unlocked');
+                          setTouchedSeriesLock(true);
+                        }}
+                        className="h-3.5 w-3.5 rounded accent-[#06C8C8]"
+                      />
+                      Lock
+                    </label>
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -761,7 +1230,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                               onSelectUnchanged={() => {
                                 setMainSeriesId('__unchanged__');
                                 setSubSeriesId('');
-                                setTouchedSeries(true);
+                                setTouchedSeries(false);
                                 setMainDropdownOpen(false);
                               }}
                               showStandalone
@@ -771,12 +1240,16 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                                 setMainSeriesId('');
                                 setSubSeriesId('');
                                 setTouchedSeries(true);
+                                setCollectionLock('locked');
+                                setTouchedSeriesLock(true);
                                 setMainDropdownOpen(false);
                               }}
                               onSelect={(id) => {
                                 setMainSeriesId(id);
                                 setSubSeriesId('');
                                 setTouchedSeries(true);
+                                setCollectionLock('locked');
+                                setTouchedSeriesLock(true);
                                 setMainDropdownOpen(false);
                               }}
                               onCreate={handleCreateMainSeries}
@@ -832,11 +1305,15 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                               onSelectStandalone={() => {
                                 setSubSeriesId('');
                                 setTouchedSeries(true);
+                                setCollectionLock('locked');
+                                setTouchedSeriesLock(true);
                                 setSubDropdownOpen(false);
                               }}
                               onSelect={(id) => {
                                 setSubSeriesId(id);
                                 setTouchedSeries(true);
+                                setCollectionLock('locked');
+                                setTouchedSeriesLock(true);
                                 setSubDropdownOpen(false);
                               }}
                               onCreate={handleCreateSubSeries}
@@ -849,16 +1326,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       </div>
                     </div>
                   </div>
-
-                  <label className="mt-4 flex items-center gap-2 text-xs text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={lockCollection}
-                      onChange={(e) => setLockCollection(e.target.checked)}
-                      className="accent-[#06C8C8]"
-                    />
-                    Lock collection assignment so future Smart Match syncs never revert it
-                  </label>
                 </div>
 
                 {/* User Categories */}
@@ -1283,12 +1750,25 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         initialSource={initialMetaSource}
         onApplied={(updated: Game) => {
           setTitle(updated.title);
+          setInitialTitle(updated.title);
+          setTouchedTitle(false);
           setSortTitle(updated.sort_title);
+          setInitialSortTitle(updated.sort_title);
+          setTouchedSortTitle(false);
           setReleaseDate(updated.release_date ?? '');
           setDeveloper(updated.developer ?? '');
+          setInitialDev(updated.developer ?? '');
+          setTouchedDev(false);
           setPublisher(updated.publisher ?? '');
+          setInitialPub(updated.publisher ?? '');
+          setTouchedPub(false);
           setDescription(updated.description ?? '');
           setControllerSupport(updated.controller_support);
+          setFranchise(updated.franchise ?? '');
+          setFranchiseLock(updated.is_franchise_locked ? 'locked' : 'unlocked');
+          setTouchedFranchise(false);
+          setTouchedFranchiseLock(false);
+          setEditionTag(updated.edition_tag ?? '');
           setPosterPath(updated.poster_path);
           setIconPath(updated.icon_path ?? null);
           setHeroPath(updated.hero_path);

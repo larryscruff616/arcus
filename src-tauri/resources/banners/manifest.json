@@ -4,8 +4,8 @@
   "repo_commit": "40e754a5670f6dfbeeb3a42694bb18c112cb4c0a",
   "default_region": "EU",
   "format": "webp",
-  "platform_count": 50,
-  "banner_count": 159,
+  "platform_count": 52,
+  "banner_count": 168,
   "platforms": [
     {
       "id": "3do",
@@ -580,6 +580,61 @@
       ]
     },
     {
+      "id": "multi-system",
+      "name": "Multi-System (Collections)",
+      "category": "Collections",
+      "default_banner": "images/multi-system/multi-system-obsidian.webp",
+      "aliases": [
+        "Multi-System",
+        "Multi-Platform",
+        "Collection"
+      ],
+      "variants": [
+        {
+          "file": "images/multi-system/multi-system-obsidian.webp",
+          "label": "Obsidian Monochrome (Default)",
+          "region": "Global",
+          "source_path": "builtin/multi-system/multi-system-obsidian.webp",
+          "artist": "Arcus"
+        },
+        {
+          "file": "images/multi-system/multi-system-silver.webp",
+          "label": "Silver Monochrome",
+          "region": "Global",
+          "source_path": "builtin/multi-system/multi-system-silver.webp",
+          "artist": "Arcus"
+        },
+        {
+          "file": "images/multi-system/multi-system-silver-quad.webp",
+          "label": "Silver Console Quad",
+          "region": "Global",
+          "source_path": "builtin/multi-system/multi-system-silver-quad.webp",
+          "artist": "Arcus"
+        },
+        {
+          "file": "images/multi-system/multi-system-obsidian-quad.webp",
+          "label": "Obsidian Console Quad",
+          "region": "Global",
+          "source_path": "builtin/multi-system/multi-system-obsidian-quad.webp",
+          "artist": "Arcus"
+        },
+        {
+          "file": "images/multi-system/multi-system-graphite-teal.webp",
+          "label": "Graphite Teal",
+          "region": "Global",
+          "source_path": "builtin/multi-system/multi-system-graphite-teal.webp",
+          "artist": "Arcus"
+        },
+        {
+          "file": "images/multi-system/multi-system-silver-centered.webp",
+          "label": "Silver Centered",
+          "region": "Global",
+          "source_path": "builtin/multi-system/multi-system-silver-centered.webp",
+          "artist": "Arcus"
+        }
+      ]
+    },
+    {
       "id": "n64",
       "name": "N64",
       "category": "Nintendo",
@@ -648,6 +703,33 @@
           "region": "Global",
           "source_path": "image/SNK/Neo-Geo_psimetalify.png",
           "artist": "psimetalify"
+        }
+      ]
+    },
+    {
+      "id": "neo-geo-cd",
+      "name": "Neo Geo CD",
+      "category": "SNK",
+      "default_banner": "images/neo-geo-cd/neo-geo-cd-marmar.webp",
+      "aliases": [
+        "SNK Neo Geo CD",
+        "NEOGEO CD",
+        "Neo-Geo CD"
+      ],
+      "variants": [
+        {
+          "file": "images/neo-geo-cd/neo-geo-cd-marmar.webp",
+          "label": "Neo Geo CD (MarMar)",
+          "region": "Global",
+          "source_path": "image/SNK/Neo Geo CD_MarMar.png",
+          "artist": "MarMar"
+        },
+        {
+          "file": "images/neo-geo-cd/snk-neo-geo-cd-emmalisemelanie.webp",
+          "label": "SNK Neo Geo CD (emmalisemelanie)",
+          "region": "Global",
+          "source_path": "image/SNK/SNK_Neo_Geo_CD_emmalisemelanie.png",
+          "artist": "emmalisemelanie"
         }
       ]
     },
@@ -1635,6 +1717,13 @@
           "region": "Global",
           "source_path": "image/Xbox/Xbox Series S_PrynceAssassins.jpg",
           "artist": "PrynceAssassins"
+        },
+        {
+          "file": "images/xbox-series-x/xbox-series-natspectrum.webp",
+          "label": "Xbox Series (NatSpectrum)",
+          "region": "Global",
+          "source_path": "image/Xbox/xbox_series_NatSpectrum.png",
+          "artist": "NatSpectrum"
         }
       ]
     },

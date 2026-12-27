@@ -41,15 +41,26 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+/// Strips trademark/copyright symbols (`®`, `™`, `©`, `℠`, `(R)`, `(TM)`, `(C)`,
+/// case-insensitive) and collapses whitespace.
+pub fn strip_trademark_symbols(raw: &str) -> String {
+    static TRADEMARK_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let tm_re = TRADEMARK_RE.get_or_init(|| Regex::new(r"(?i)[®™©℠]|\((?:r|tm|c)\)").unwrap());
+    let multi_space_re = MULTI_SPACE_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
+
+    let stripped = tm_re.replace_all(raw, "");
+    multi_space_re.replace_all(stripped.trim(), " ").to_string()
+}
+
 /// Cleans edition tags, trademarks, and region/dump tags from a game title
 /// before querying external metadata providers.
 pub fn clean_game_title(title: &str) -> String {
-    static TRADEMARK_RE: OnceLock<Regex> = OnceLock::new();
     static EDITION_RE: OnceLock<Regex> = OnceLock::new();
     static REGION_RE: OnceLock<Regex> = OnceLock::new();
     static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
 
-    let tm_re = TRADEMARK_RE.get_or_init(|| Regex::new(r"[™®©]").unwrap());
     let region_re = REGION_RE.get_or_init(|| {
         Regex::new(r"(?i)\s*(\[[^\]]*\]|\((?:usa|europe|japan|world|pal|ntsc|rev\s*\d+|disc\s*\d+)\))")
             .unwrap()
@@ -67,7 +78,7 @@ pub fn clean_game_title(title: &str) -> String {
     });
     let multi_space_re = MULTI_SPACE_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
 
-    let mut s = tm_re.replace_all(title, "").to_string();
+    let mut s = strip_trademark_symbols(title);
     s = region_re.replace_all(&s, " ").to_string();
     s = edition_re.replace_all(&s, "").to_string();
     s = multi_space_re.replace_all(&s, " ").to_string();
@@ -167,6 +178,105 @@ pub fn parse_steam_controller_support(data: &serde_json::Value) -> String {
     }
 
     "km_only".to_string()
+}
+
+/// Inspects GOG `/_embedded/features` and `/features` arrays; returns
+/// `Some("controller")` if any entry (string or object with `id`, `slug`, or `name`)
+/// contains `"controller"` (case-insensitive).
+pub fn parse_gog_features_controller_support(val: &serde_json::Value) -> Option<String> {
+    for ptr in ["/_embedded/features", "/features"] {
+        if let Some(arr) = val.pointer(ptr).and_then(|v| v.as_array()) {
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    if s.to_ascii_lowercase().contains("controller") {
+                        return Some("controller".to_string());
+                    }
+                } else if let Some(obj) = entry.as_object() {
+                    for key in ["id", "slug", "name"] {
+                        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                            if s.to_ascii_lowercase().contains("controller") {
+                                return Some("controller".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_month_name(raw: &str) -> Option<u32> {
+    match raw.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+/// Normalizes release date strings (`"YYYY-MM-DD..."`, `"YYYY.MM.DD"`, `"YYYY/MM/DD"`,
+/// `"May 17, 2011"`, `"17 May 2011"`, and ISO timestamps) to strict `"YYYY-MM-DD"`.
+/// Returns `None` for empty or unparseable values.
+pub fn normalize_release_date_iso(raw: &str) -> Option<String> {
+    static YMD_RE: OnceLock<Regex> = OnceLock::new();
+    static MDY_RE: OnceLock<Regex> = OnceLock::new();
+    static DMY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let ymd_re = YMD_RE.get_or_init(|| {
+        Regex::new(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:$|[T\s])").unwrap()
+    });
+    if let Some(cap) = ymd_re.captures(s) {
+        let y: u32 = cap[1].parse().ok()?;
+        let m: u32 = cap[2].parse().ok()?;
+        let d: u32 = cap[3].parse().ok()?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some(format!("{y:04}-{m:02}-{d:02}"));
+        }
+        return None;
+    }
+
+    let mdy_re = MDY_RE.get_or_init(|| {
+        Regex::new(r"(?i)^([a-z]+)\s+(\d{1,2}),?\s+(\d{4})$").unwrap()
+    });
+    if let Some(cap) = mdy_re.captures(s) {
+        let m = parse_month_name(&cap[1])?;
+        let d: u32 = cap[2].parse().ok()?;
+        let y: u32 = cap[3].parse().ok()?;
+        if (1..=31).contains(&d) {
+            return Some(format!("{y:04}-{m:02}-{d:02}"));
+        }
+        return None;
+    }
+
+    let dmy_re = DMY_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(\d{1,2})\s+([a-z]+),?\s+(\d{4})$").unwrap()
+    });
+    if let Some(cap) = dmy_re.captures(s) {
+        let d: u32 = cap[1].parse().ok()?;
+        let m = parse_month_name(&cap[2])?;
+        let y: u32 = cap[3].parse().ok()?;
+        if (1..=31).contains(&d) {
+            return Some(format!("{y:04}-{m:02}-{d:02}"));
+        }
+        return None;
+    }
+
+    None
 }
 
 /// Fetches lean metadata for a game by iterating through `enabled_sources` in
@@ -377,6 +487,14 @@ pub async fn fetch_game_metadata_with_route(
     };
 
     let primary_key = route.primary.trim().to_ascii_lowercase();
+    let mut tried_igdb = primary_key == "igdb";
+    let mut fallback_queried = false;
+    let fb_key_opt = route
+        .fallback
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != &primary_key);
+
     if let Some(pm) = query_single_metadata_source(
         &primary_key,
         &cleaned,
@@ -394,21 +512,22 @@ pub async fn fetch_game_metadata_with_route(
         && meta.steam_poster_url.is_some();
 
     if !has_core_and_poster {
-        if let Some(fb) = route.fallback.as_deref() {
-            let fb_key = fb.trim().to_ascii_lowercase();
-            if !fb_key.is_empty() && fb_key != primary_key {
-                if let Some(fm) = query_single_metadata_source(
-                    &fb_key,
-                    &cleaned,
-                    release_year,
-                    steam_app_id,
-                    gog_product_id,
-                    is_rom,
-                )
-                .await
-                {
-                    merge_missing(&mut meta, fm, is_rom);
-                }
+        if let Some(ref fb_key) = fb_key_opt {
+            fallback_queried = true;
+            if fb_key == "igdb" {
+                tried_igdb = true;
+            }
+            if let Some(fm) = query_single_metadata_source(
+                fb_key,
+                &cleaned,
+                release_year,
+                steam_app_id,
+                gog_product_id,
+                is_rom,
+            )
+            .await
+            {
+                merge_missing(&mut meta, fm, is_rom);
             }
         }
     }
@@ -438,12 +557,79 @@ pub async fn fetch_game_metadata_with_route(
         }
     }
 
-    // Skip Wikidata during routed sync unless primary + fallback found nothing at all.
-    if meta.source == "none" && meta.franchise_name.is_none() {
+    // Lightweight keyless Steam Store fallback for controller support on non-ROM PC games
+    // when neither the primary provider nor PCGamingWiki returned a value.
+    if !is_rom && meta.controller_support.is_none() {
+        if let Ok(Some(found_id)) = search_steam_app_id(&cleaned).await {
+            if let Ok(Some(sm)) = fetch_steam_appdetails(&found_id).await {
+                let title_matches = sm
+                    .title
+                    .as_deref()
+                    .map(|t| is_title_match(&cleaned, t))
+                    .unwrap_or(false);
+                if title_matches {
+                    if let Some(cs) = sm.controller_support {
+                        meta.controller_support = Some(cs);
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure franchise_name is populated even when the primary source (e.g. Steam/GOG)
+    // lacks franchise data: try skipped IGDB/LaunchBox fallback, then IGDB if configured,
+    // then always fall back to Wikidata (P179).
+    if meta.franchise_name.is_none() && !fallback_queried {
+        if let Some(ref fb_key) = fb_key_opt {
+            if fb_key == "igdb" || fb_key == "launchbox" {
+                if fb_key == "igdb" {
+                    tried_igdb = true;
+                }
+                if let Some(fm) = query_single_metadata_source(
+                    fb_key,
+                    &cleaned,
+                    release_year,
+                    steam_app_id,
+                    gog_product_id,
+                    is_rom,
+                )
+                .await
+                {
+                    merge_missing(&mut meta, fm, is_rom);
+                }
+            }
+        }
+    }
+
+    if meta.franchise_name.is_none() && !tried_igdb {
+        if let Some(igdb_meta) = query_single_metadata_source(
+            "igdb",
+            &cleaned,
+            release_year,
+            steam_app_id,
+            gog_product_id,
+            is_rom,
+        )
+        .await
+        {
+            merge_missing(&mut meta, igdb_meta, is_rom);
+        }
+    }
+
+    if meta.franchise_name.is_none() {
         if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
             meta.franchise_name = Some(franchise);
             meta.external_franchise_id = Some(qid);
-            meta.source = "wikidata".to_string();
+            if meta.source == "none" {
+                meta.source = "wikidata".to_string();
+            }
+        }
+    }
+
+    // Normalize release date to strict YYYY-MM-DD when parseable (helps all providers).
+    if let Some(ref rd) = meta.release_date {
+        if let Some(iso) = normalize_release_date_iso(rd) {
+            meta.release_date = Some(iso);
         }
     }
 
@@ -525,7 +711,8 @@ pub async fn fetch_artwork_by_source(
     source: &str,
     steam_app_id: Option<&str>,
 ) -> Result<ArtworkCandidates, String> {
-    let cleaned = clean_game_title(title);
+    let stripped = strip_trademark_symbols(title);
+    let cleaned = clean_game_title(&stripped);
     match source.trim().to_ascii_lowercase().as_str() {
         "steamgriddb" => fetch_steamgriddb_artwork(&cleaned, steam_app_id).await,
         "igdb" => {
@@ -1240,10 +1427,11 @@ async fn fetch_gog_product_details(
     let mut release_date = dv
         .get("release_date")
         .and_then(|v| v.as_str())
-        .map(|s| s.split('T').next().unwrap_or(s).to_string())
-        .filter(|s| !s.is_empty());
+        .and_then(normalize_release_date_iso);
     let mut developer: Option<String> = None;
     let mut publisher: Option<String> = None;
+    let mut controller_support: Option<String> = None;
+    let mut franchise_name: Option<String> = None;
 
     let mut art = ArtworkCandidates::default();
     if let Some(bg) = dv
@@ -1370,6 +1558,25 @@ async fn fetch_gog_product_details(
                         .and_then(|v| v.as_str())
                         .map(String::from);
                 }
+                if controller_support.is_none() {
+                    controller_support = parse_gog_features_controller_support(&vv);
+                }
+                if release_date.is_none() {
+                    release_date = vv
+                        .pointer("/_embedded/product/globalReleaseDate")
+                        .or_else(|| vv.get("globalReleaseDate"))
+                        .or_else(|| vv.get("releaseDate"))
+                        .and_then(|v| v.as_str())
+                        .and_then(normalize_release_date_iso);
+                }
+                if franchise_name.is_none() {
+                    franchise_name = vv
+                        .pointer("/_embedded/series/name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                }
             }
         }
     }
@@ -1451,8 +1658,10 @@ async fn fetch_gog_product_details(
                                 release_date = card
                                     .get("globalReleaseDate")
                                     .and_then(|v| v.as_str())
-                                    .map(|s| s.split('T').next().unwrap_or(s).to_string())
-                                    .filter(|s| !s.is_empty());
+                                    .and_then(normalize_release_date_iso);
+                            }
+                            if controller_support.is_none() {
+                                controller_support = parse_gog_features_controller_support(&card);
                             }
                         }
                     }
@@ -1538,6 +1747,15 @@ async fn fetch_gog_product_details(
                                     .and_then(|v| v.as_str())
                                     .map(String::from);
                             }
+                            if release_date.is_none() {
+                                release_date = prod
+                                    .get("releaseDate")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(normalize_release_date_iso);
+                            }
+                            if controller_support.is_none() {
+                                controller_support = parse_gog_features_controller_support(prod);
+                            }
                         }
                     }
                 }
@@ -1549,14 +1767,14 @@ async fn fetch_gog_product_details(
 
     let meta = FetchedMetadata {
         title,
-        franchise_name: None,
+        franchise_name,
         external_franchise_id: None,
         release_date,
         release_year,
         description,
         developer,
         publisher,
-        controller_support: None,
+        controller_support,
         is_non_numbered_mainline: false,
         source: "gog".to_string(),
         external_id: Some(product_id.to_string()),
@@ -1608,6 +1826,11 @@ async fn fetch_from_gog(
         .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
 
     let mut description = None;
+    let mut release_date = product
+        .get("releaseDate")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_release_date_iso);
+    let mut controller_support = parse_gog_features_controller_support(product);
     let mut art = ArtworkCandidates::default();
     if let Some(ref pid) = product_id {
         let detail_url = format!("https://api.gog.com/products/{pid}?expand=description&locale=en");
@@ -1626,6 +1849,15 @@ async fn fetch_from_gog(
                         .map(remove_gog_description_promos)
                         .map(|s| strip_html_tags(&s))
                         .filter(|s| !s.is_empty());
+                    if release_date.is_none() {
+                        release_date = dv
+                            .get("release_date")
+                            .and_then(|v| v.as_str())
+                            .and_then(normalize_release_date_iso);
+                    }
+                    if controller_support.is_none() {
+                        controller_support = parse_gog_features_controller_support(&dv);
+                    }
                     if let Some(icon) = dv
                         .pointer("/images/icon")
                         .and_then(|v| v.as_str())
@@ -1644,10 +1876,6 @@ async fn fetch_from_gog(
         }
     }
 
-    let release_date = product
-        .get("releaseDate")
-        .and_then(|v| v.as_str())
-        .map(String::from);
     let release_year = release_date.as_deref().and_then(extract_year_from_str);
 
     if let Some(cover) = product
@@ -1692,9 +1920,17 @@ async fn fetch_from_gog(
         }
     }
 
+    let franchise_name = product.get("series").and_then(|s| {
+        s.as_str()
+            .or_else(|| s.get("name").and_then(|n| n.as_str()))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    });
+
     let meta = FetchedMetadata {
         title: product.get("title").and_then(|v| v.as_str()).map(String::from),
-        franchise_name: None,
+        franchise_name,
         external_franchise_id: None,
         release_date,
         release_year,
@@ -1711,7 +1947,7 @@ async fn fetch_from_gog(
             .and_then(|a| a.first())
             .and_then(|v| v.as_str())
             .map(String::from),
-        controller_support: None,
+        controller_support,
         is_non_numbered_mainline: false,
         source: "gog".to_string(),
         external_id: product_id,
@@ -2055,9 +2291,42 @@ async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, 
 // PCGamingWiki Cargo API (Keyless Controller Support Fallback)
 // ---------------------------------------------------------------------------
 
-async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, String> {
-    let client = http_client()?;
-    let escaped = title.replace('\'', "''");
+fn parse_pcgw_controller_row(row: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let full = row
+        .get("Full controller support")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let partial = row
+        .get("Controller support")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let is_positive = |v: &str| {
+        matches!(
+            v,
+            "true" | "yes" | "partial" | "native" | "limited" | "full"
+        )
+    };
+    let is_negative = |v: &str| matches!(v, "false" | "no");
+
+    if is_positive(&full) || is_positive(&partial) {
+        Some("controller".to_string())
+    } else if is_negative(&full) && is_negative(&partial) {
+        Some("km_only".to_string())
+    } else {
+        None
+    }
+}
+
+async fn query_pcgw_controller_exact(
+    client: &reqwest::Client,
+    page_name: &str,
+) -> Result<Option<String>, String> {
+    let escaped = page_name.replace('\'', "''");
     let where_clause = format!("_pageName='{escaped}'");
     let resp = client
         .get("https://www.pcgamingwiki.com/w/api.php")
@@ -2084,24 +2353,21 @@ async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, St
         return Ok(None);
     };
 
-    let full = row
-        .get("Full controller support")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let partial = row
-        .get("Controller support")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    Ok(parse_pcgw_controller_row(row))
+}
 
-    if full == "true" || partial == "true" {
-        Ok(Some("controller".to_string()))
-    } else if full == "false" && partial == "false" {
-        Ok(Some("km_only".to_string()))
-    } else {
-        Ok(None)
+async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, String> {
+    let client = http_client()?;
+    if let Some(res) = query_pcgw_controller_exact(&client, title).await? {
+        return Ok(Some(res));
     }
+
+    let base_title = clean_game_title(title);
+    if !base_title.is_empty() && base_title != title.trim() {
+        return query_pcgw_controller_exact(&client, &base_title).await;
+    }
+
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -2113,7 +2379,8 @@ pub async fn search_metadata_by_source(
     query: &str,
     source: &str,
 ) -> Result<Vec<MetadataSearchResult>, String> {
-    let trimmed = query.trim();
+    let cleaned_query = strip_trademark_symbols(query);
+    let trimmed = cleaned_query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
@@ -2282,9 +2549,9 @@ pub async fn search_metadata_by_source(
                     let release_date = p
                         .get("releaseDate")
                         .and_then(|v| v.as_str())
-                        .map(|s| s.split('T').next().unwrap_or(s).to_string())
-                        .filter(|s| !s.is_empty());
+                        .and_then(normalize_release_date_iso);
                     let release_year = release_date.as_deref().and_then(extract_year_from_str);
+                    let controller_support = parse_gog_features_controller_support(&p);
                     let cover_url = p
                         .get("coverVertical")
                         .or_else(|| p.get("boxArtImage"))
@@ -2320,7 +2587,7 @@ pub async fn search_metadata_by_source(
                         description: None,
                         franchise_name: None,
                         external_franchise_id: None,
-                        controller_support: None,
+                        controller_support,
                         cover_thumb_url: cover_url.clone(),
                         cover_url,
                         hero_url,
@@ -2613,6 +2880,12 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                 if enriched.publisher.is_none() {
                     enriched.publisher = meta.publisher;
                 }
+                if enriched.controller_support.is_none() {
+                    enriched.controller_support = meta.controller_support;
+                }
+                if enriched.franchise_name.is_none() {
+                    enriched.franchise_name = meta.franchise_name;
+                }
                 if let Some(p) = art.posters.first() {
                     enriched.cover_url = Some(p.url.clone());
                 } else if enriched.cover_url.is_none() {
@@ -2679,6 +2952,40 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
         }
         _ => {}
     }
+
+    if enriched.franchise_name.is_none() {
+        let cleaned = clean_game_title(&enriched.title);
+        if !cleaned.is_empty() {
+            if result.source.trim().to_ascii_lowercase() != "igdb" {
+                if let Some(igdb_meta) = query_single_metadata_source(
+                    "igdb",
+                    &cleaned,
+                    enriched.release_year,
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                {
+                    if enriched.franchise_name.is_none() {
+                        enriched.franchise_name = igdb_meta.franchise_name;
+                    }
+                    if enriched.external_franchise_id.is_none() {
+                        enriched.external_franchise_id = igdb_meta.external_franchise_id;
+                    }
+                }
+            }
+            if enriched.franchise_name.is_none() {
+                if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+                    enriched.franchise_name = Some(franchise);
+                    if enriched.external_franchise_id.is_none() {
+                        enriched.external_franchise_id = Some(qid);
+                    }
+                }
+            }
+        }
+    }
+
     enriched
 }
 
@@ -2859,5 +3166,110 @@ mod tests {
         "#;
         let parsed2 = parse_gog_productcard_data(html_balanced).expect("should parse balanced JSON");
         assert_eq!(parsed2.get("title").and_then(|v| v.as_str()), Some("Test {Game}"));
+    }
+
+    #[test]
+    fn strips_trademark_and_copyright_symbols() {
+        assert_eq!(strip_trademark_symbols("DOOM® Eternal™"), "DOOM Eternal");
+        assert_eq!(strip_trademark_symbols("Game© 2024℠"), "Game 2024");
+        assert_eq!(
+            strip_trademark_symbols("Title (TM)   Edition (r)  (C)"),
+            "Title Edition"
+        );
+        assert_eq!(strip_trademark_symbols("  Hollow   Knight  "), "Hollow Knight");
+        assert_eq!(strip_trademark_symbols("(tm)(R)(c)"), "");
+    }
+
+    #[test]
+    fn parses_gog_features_for_controller_support() {
+        let embedded_obj = serde_json::json!({
+            "_embedded": {
+                "features": [
+                    { "id": "single", "name": "Single-player" },
+                    { "id": "controller_support", "name": "Controller support" }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_gog_features_controller_support(&embedded_obj),
+            Some("controller".to_string())
+        );
+
+        let top_level_slug = serde_json::json!({
+            "features": [{ "slug": "full-controller-support", "name": "Gamepad" }]
+        });
+        assert_eq!(
+            parse_gog_features_controller_support(&top_level_slug),
+            Some("controller".to_string())
+        );
+
+        let string_arr = serde_json::json!({
+            "features": ["single_player", "Controller Support"]
+        });
+        assert_eq!(
+            parse_gog_features_controller_support(&string_arr),
+            Some("controller".to_string())
+        );
+
+        let no_controller = serde_json::json!({
+            "_embedded": {
+                "features": [{ "id": "cloud_saves", "name": "Cloud saves" }]
+            }
+        });
+        assert_eq!(parse_gog_features_controller_support(&no_controller), None);
+        assert_eq!(parse_gog_features_controller_support(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn normalizes_release_dates_to_iso() {
+        assert_eq!(
+            normalize_release_date_iso("2011-05-17T00:00:00+02:00"),
+            Some("2011-05-17".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("2011-05-17"),
+            Some("2011-05-17".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("2011.05.17"),
+            Some("2011-05-17".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("2011/5/7"),
+            Some("2011-05-07".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("May 17, 2011"),
+            Some("2011-05-17".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("17 May 2011"),
+            Some("2011-05-17".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("Apr 10, 2020"),
+            Some("2020-04-10".to_string())
+        );
+        assert_eq!(normalize_release_date_iso(""), None);
+        assert_eq!(normalize_release_date_iso("Coming soon"), None);
+        assert_eq!(normalize_release_date_iso("2011-13-01"), None);
+        assert_eq!(normalize_release_date_iso("2011-05-32"), None);
+    }
+
+    #[test]
+    fn parses_pcgw_controller_support_values() {
+        for positive in ["true", "yes", "partial", "native", "limited", "full", "Full", "YES"] {
+            let mut m = serde_json::Map::new();
+            m.insert("Controller support".to_string(), serde_json::json!(positive));
+            assert_eq!(parse_pcgw_controller_row(&m), Some("controller".to_string()));
+        }
+
+        let mut neg = serde_json::Map::new();
+        neg.insert("Full controller support".to_string(), serde_json::json!("false"));
+        neg.insert("Controller support".to_string(), serde_json::json!("no"));
+        assert_eq!(parse_pcgw_controller_row(&neg), Some("km_only".to_string()));
+
+        let empty = serde_json::Map::new();
+        assert_eq!(parse_pcgw_controller_row(&empty), None);
     }
 }

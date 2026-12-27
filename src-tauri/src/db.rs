@@ -6,13 +6,13 @@
 //! - `synchronous = NORMAL`
 //! - `temp_store = MEMORY`
 //! - FTS5 full-text search index kept in sync via triggers
-//! - `is_series_manual_override` and `is_manual_override` flags protect user edits from Smart Match.
+//! - `is_series_manual_override`, `is_franchise_locked`, and `is_manual_override` flags protect user edits from metadata updates.
 
 use crate::models::{
     compute_game_generation, normalize_controller_support, AppSettings, BlacklistedItem,
     BulkUpdateGamesRequest, Category, CategoryItem, CreateManualGameRequest, DiscoveredGame,
     Emulator, EmulatorPlatform, Game, GameSource, GenerationRule, LibraryPayload, Series,
-    SmartMatchResult, StoreSyncStatus, SyncStatus,
+    StoreSyncStatus, SyncStatus,
 };
 use crate::smart_match;
 use chrono::Utc;
@@ -106,7 +106,11 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             is_series_manual_override INTEGER NOT NULL DEFAULT 0,
             last_played_at TEXT NULL,
             generation_id TEXT NULL,
-            is_generation_manual_override INTEGER NOT NULL DEFAULT 0
+            is_generation_manual_override INTEGER NOT NULL DEFAULT 0,
+            franchise TEXT NULL,
+            is_franchise_locked INTEGER NOT NULL DEFAULT 0,
+            extra_generation_ids TEXT NULL,
+            edition_tag TEXT NULL
         );
 
         CREATE TABLE IF NOT EXISTS emulators (
@@ -241,6 +245,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_4_cleanup(conn)?;
     migrate_v0_5_updates(conn)?;
     migrate_v0_6_updates(conn)?;
+    migrate_v0_7_updates(conn)?;
     Ok(())
 }
 
@@ -269,6 +274,16 @@ fn migrate_game_columns(conn: &Connection) -> Result<(), String> {
             "ALTER TABLE games ADD COLUMN is_generation_manual_override INTEGER NOT NULL DEFAULT 0",
         ),
         ("icon_path", "ALTER TABLE games ADD COLUMN icon_path TEXT NULL"),
+        ("franchise", "ALTER TABLE games ADD COLUMN franchise TEXT NULL"),
+        (
+            "is_franchise_locked",
+            "ALTER TABLE games ADD COLUMN is_franchise_locked INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "extra_generation_ids",
+            "ALTER TABLE games ADD COLUMN extra_generation_ids TEXT NULL",
+        ),
+        ("edition_tag", "ALTER TABLE games ADD COLUMN edition_tag TEXT NULL"),
     ];
 
     for (name, sql) in required {
@@ -578,6 +593,171 @@ fn migrate_v0_6_updates(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// One-time v0.7.0 migration:
+/// 1. Backfills `games.franchise` from `metadata_json`'s `"franchise_name"` when `franchise IS NULL`.
+/// 2. Appends `"Neo Geo CD"` and `"SNK Neo Geo CD"` to saved `gen-4` generation rule if missing.
+/// 3. Seeds 15 default Smart Categories (skipping any whose `lower(trim(name))` already exists).
+fn migrate_v0_7_updates(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_7_updates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    // 1. Backfill games.franchise from metadata_json.franchise_name
+    let games_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(games)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if games_cols.iter().any(|c| c.eq_ignore_ascii_case("franchise"))
+        && games_cols.iter().any(|c| c.eq_ignore_ascii_case("metadata_json"))
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, metadata_json FROM games
+                 WHERE franchise IS NULL AND metadata_json IS NOT NULL AND metadata_json != ''",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        for (game_id, meta_json) in rows {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&meta_json) {
+                if let Some(fr) = val
+                    .get("franchise_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    conn.execute(
+                        "UPDATE games SET franchise = ?2 WHERE id = ?1 AND franchise IS NULL",
+                        params![game_id, fr],
+                    )
+                    .map_err(|e| format!("Failed to backfill franchise for {game_id}: {e}"))?;
+                }
+            }
+        }
+    }
+
+    // 2. Append "Neo Geo CD" and "SNK Neo Geo CD" to saved gen-4 rule in app_settings
+    let raw_settings: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(raw) = raw_settings {
+        if let Ok(mut settings_val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let mut changed = false;
+            if let Some(gens) = settings_val
+                .get_mut("generations")
+                .and_then(|v| v.as_array_mut())
+            {
+                for g in gens.iter_mut() {
+                    if g.get("id").and_then(|v| v.as_str()) == Some("gen-4") {
+                        if let Some(platforms) = g
+                            .get_mut("platforms")
+                            .and_then(|v| v.as_array_mut())
+                        {
+                            for needed in ["Neo Geo CD", "SNK Neo Geo CD"] {
+                                let exists = platforms.iter().any(|p| {
+                                    p.as_str()
+                                        .map(|s| s.trim().eq_ignore_ascii_case(needed))
+                                        .unwrap_or(false)
+                                });
+                                if !exists {
+                                    platforms.push(serde_json::Value::String(needed.to_string()));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if changed {
+                let updated_json = serde_json::to_string(&settings_val)
+                    .map_err(|e| format!("Failed to serialize migrated app_settings: {e}"))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                    params![updated_json],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // 3. Seed 15 default Smart Categories (skip any whose lower(trim(name)) already exists)
+    let cat_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(categories)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if !cat_cols.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT lower(trim(name)) FROM categories")
+            .map_err(|e| e.to_string())?;
+        let existing_names: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let defaults: Vec<(&str, &str)> = vec![
+            ("Generation 1", r#"{"generation_ids":["gen-1"]}"#),
+            ("Generation 2", r#"{"generation_ids":["gen-2"]}"#),
+            ("Generation 3", r#"{"generation_ids":["gen-3"]}"#),
+            ("Generation 4", r#"{"generation_ids":["gen-4"]}"#),
+            ("Generation 5", r#"{"generation_ids":["gen-5"]}"#),
+            ("Generation 6", r#"{"generation_ids":["gen-6"]}"#),
+            ("Generation 7", r#"{"generation_ids":["gen-7"]}"#),
+            ("Generation 8", r#"{"generation_ids":["gen-8"]}"#),
+            ("Generation 9", r#"{"generation_ids":["gen-9"]}"#),
+            ("Remasters", r#"{"edition_tags":["remaster"]}"#),
+            ("Remakes", r#"{"edition_tags":["remake"]}"#),
+            ("Unplayed", r#"{"completion_statuses":["unplayed"]}"#),
+            ("Playing", r#"{"completion_statuses":["playing"]}"#),
+            ("Completed", r#"{"completion_statuses":["completed"]}"#),
+            ("Dropped", r#"{"completion_statuses":["dropped"]}"#),
+        ];
+
+        for (name, rules_json) in defaults {
+            if !existing_names.contains(&name.trim().to_ascii_lowercase()) {
+                create_category(conn, name, true, Some(rules_json), false)?;
+            }
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_7_updates', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 /// Returns distinct game IDs linked to a source of `launcher_type` whose `poster_path` is missing or empty.
 pub fn list_store_game_ids_missing_poster(
     conn: &Connection,
@@ -778,7 +958,8 @@ pub fn search_games_fts(conn: &Connection, query: &str) -> Result<Vec<Game>, Str
                     g.completion_status, g.is_favorite, g.is_hidden,
                     g.poster_path, g.hero_path, g.logo_path, g.metadata_json,
                     g.added_at, g.is_series_manual_override,
-                    g.last_played_at, g.generation_id, g.is_generation_manual_override, g.icon_path
+                    g.last_played_at, g.generation_id, g.is_generation_manual_override, g.icon_path,
+                    g.franchise, g.is_franchise_locked, g.extra_generation_ids, g.edition_tag
              FROM games g
              INNER JOIN games_fts f ON f.id = g.id
              WHERE games_fts MATCH ?1
@@ -1023,7 +1204,8 @@ pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, 
                 completion_status, is_favorite, is_hidden,
                 poster_path, hero_path, logo_path, metadata_json,
                 added_at, is_series_manual_override,
-                last_played_at, generation_id, is_generation_manual_override, icon_path
+                last_played_at, generation_id, is_generation_manual_override, icon_path,
+                franchise, is_franchise_locked, extra_generation_ids, edition_tag
          FROM games ORDER BY sort_title ASC"
     } else {
         "SELECT id, series_id, series_position, title, sort_title, description,
@@ -1031,7 +1213,8 @@ pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, 
                 completion_status, is_favorite, is_hidden,
                 poster_path, hero_path, logo_path, metadata_json,
                 added_at, is_series_manual_override,
-                last_played_at, generation_id, is_generation_manual_override, icon_path
+                last_played_at, generation_id, is_generation_manual_override, icon_path,
+                franchise, is_franchise_locked, extra_generation_ids, edition_tag
          FROM games WHERE is_hidden = 0 ORDER BY sort_title ASC"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -1053,7 +1236,8 @@ pub fn get_game(conn: &Connection, game_id: &str) -> Result<Option<Game>, String
                     completion_status, is_favorite, is_hidden,
                     poster_path, hero_path, logo_path, metadata_json,
                     added_at, is_series_manual_override,
-                    last_played_at, generation_id, is_generation_manual_override, icon_path
+                    last_played_at, generation_id, is_generation_manual_override, icon_path,
+                    franchise, is_franchise_locked, extra_generation_ids, edition_tag
              FROM games WHERE id = ?1",
             params![game_id],
             map_game_row,
@@ -1067,8 +1251,55 @@ pub fn get_game(conn: &Connection, game_id: &str) -> Result<Option<Game>, String
     Ok(game)
 }
 
+fn parse_extra_generation_ids(raw: Option<String>) -> Vec<String> {
+    let Some(s) = raw else {
+        return Vec::new();
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let parsed: Vec<String> = serde_json::from_str(trimmed).unwrap_or_default();
+    dedup_trimmed_vec(&parsed)
+}
+
+fn dedup_trimmed_vec(ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        let t = id.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn serialize_extra_generation_ids(ids: &[String]) -> Option<String> {
+    let cleaned = dedup_trimmed_vec(ids);
+    if cleaned.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&cleaned).ok()
+    }
+}
+
+fn normalize_optional_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn normalize_edition_tag(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
 fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
     let raw_controller: Option<String> = row.get(9)?;
+    let raw_extra_gens: Option<String> = row.get(25).unwrap_or(None);
     Ok(Game {
         id: row.get(0)?,
         series_id: row.get(1)?,
@@ -1093,6 +1324,10 @@ fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
         last_played_at: row.get(19)?,
         generation_id: row.get(20)?,
         is_generation_manual_override: row.get::<_, i32>(21).unwrap_or(0) != 0,
+        franchise: row.get(23).unwrap_or(None),
+        is_franchise_locked: row.get::<_, i32>(24).unwrap_or(0) != 0,
+        extra_generation_ids: parse_extra_generation_ids(raw_extra_gens),
+        edition_tag: row.get(26).unwrap_or(None),
         sources: None,
     })
 }
@@ -1146,6 +1381,9 @@ pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> R
 
 pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
     let controller = normalize_controller_support(Some(&game.controller_support));
+    let franchise = normalize_optional_trimmed(game.franchise.as_deref());
+    let extra_gens = serialize_extra_generation_ids(&game.extra_generation_ids);
+    let edition_tag = normalize_edition_tag(game.edition_tag.as_deref());
     conn.execute(
         "UPDATE games SET
             series_id = ?2,
@@ -1168,7 +1406,11 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             last_played_at = COALESCE(?19, last_played_at),
             generation_id = ?20,
             is_generation_manual_override = ?21,
-            icon_path = ?22
+            icon_path = ?22,
+            franchise = ?23,
+            is_franchise_locked = ?24,
+            extra_generation_ids = ?25,
+            edition_tag = ?26
          WHERE id = ?1",
         params![
             game.id,
@@ -1193,6 +1435,10 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             game.generation_id,
             if game.is_generation_manual_override { 1 } else { 0 },
             game.icon_path,
+            franchise,
+            if game.is_franchise_locked { 1 } else { 0 },
+            extra_gens,
+            edition_tag,
         ],
     )
     .map_err(|e| format!("Failed to update game: {}", e))?;
@@ -1284,6 +1530,37 @@ pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Res
                 conn.execute(
                     "UPDATE games SET is_generation_manual_override = ?2 WHERE id = ?1",
                     params![gid, if lock { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref fr_opt) = req.franchise {
+                let fr = normalize_optional_trimmed(fr_opt.as_deref());
+                let lock_flag = if req.lock_franchise.unwrap_or(true) { 1 } else { 0 };
+                conn.execute(
+                    "UPDATE games SET franchise = ?2, is_franchise_locked = ?3 WHERE id = ?1",
+                    params![gid, fr, lock_flag],
+                )
+                .map_err(|e| e.to_string())?;
+            } else if let Some(lock) = req.lock_franchise {
+                conn.execute(
+                    "UPDATE games SET is_franchise_locked = ?2 WHERE id = ?1",
+                    params![gid, if lock { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref extra_list) = req.extra_generation_ids {
+                let serialized = serialize_extra_generation_ids(extra_list);
+                conn.execute(
+                    "UPDATE games SET extra_generation_ids = ?2 WHERE id = ?1",
+                    params![gid, serialized],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref tag_opt) = req.edition_tag {
+                let tag = normalize_edition_tag(tag_opt.as_deref());
+                conn.execute(
+                    "UPDATE games SET edition_tag = ?2 WHERE id = ?1",
+                    params![gid, tag],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1964,7 +2241,8 @@ pub fn list_recently_played_games(conn: &Connection, limit: usize) -> Result<Vec
                     completion_status, is_favorite, is_hidden,
                     poster_path, hero_path, logo_path, metadata_json,
                     added_at, is_series_manual_override,
-                    last_played_at, generation_id, is_generation_manual_override, icon_path
+                    last_played_at, generation_id, is_generation_manual_override, icon_path,
+                    franchise, is_franchise_locked, extra_generation_ids, edition_tag
              FROM games
              WHERE last_played_at IS NOT NULL
              ORDER BY last_played_at DESC
@@ -2736,87 +3014,96 @@ pub fn reset_stale_sync_states(conn: &Connection) -> Result<usize, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Smart Match Reconciliation (protects manual overrides!)
+// Franchise -> Top-Level Collection Auto-Assignment
 // ---------------------------------------------------------------------------
 
-pub fn apply_smart_match_results(
+/// Assigns a game (and any other unlocked games sharing the same `franchise`)
+/// to a top-level collection (`parent_series_id IS NULL`) matching `franchise_name`
+/// (case-insensitive, trimmed).
+/// - If no matching top-level collection exists and fewer than 2 games match
+///   (`id = game_id OR lower(trim(COALESCE(franchise, ''))) = lower(trim(franchise_name))`),
+///   NO collection is created and `Ok(None)` is returned.
+/// - NEVER sets `is_series_manual_override = 1`, NEVER creates sub-collections,
+///   and NEVER overwrites games that already have `is_series_manual_override = 1`.
+/// Returns `Ok(Some(series_id))` if `game_id` now belongs to `series_id`,
+/// otherwise `Ok(None)`.
+pub fn assign_game_to_franchise_collection(
     conn: &Connection,
-    results: &[SmartMatchResult],
-) -> Result<Vec<SmartMatchResult>, String> {
-    let mut updated = Vec::with_capacity(results.len());
-    for res in results {
-        if res.source == "manual_override" || res.matched_series_name.is_none() {
-            updated.push(res.clone());
-            continue;
-        }
+    game_id: &str,
+    franchise_name: &str,
+) -> Result<Option<String>, String> {
+    let trimmed = franchise_name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
 
-        // Double-check DB flag so manual overrides are NEVER overwritten
-        let is_locked: Option<i32> = conn
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin franchise collection transaction: {}", e))?;
+
+    let result = (|| -> Result<Option<String>, String> {
+        let existing: Option<String> = conn
             .query_row(
-                "SELECT is_series_manual_override FROM games WHERE id = ?1",
-                params![res.game_id],
+                "SELECT id FROM series
+                 WHERE lower(trim(name)) = lower(trim(?1))
+                   AND parent_series_id IS NULL
+                 LIMIT 1",
+                params![trimmed],
                 |r| r.get(0),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        if is_locked.unwrap_or(0) != 0 {
-            updated.push(res.clone());
-            continue;
-        }
 
-        let main_name = res.matched_series_name.as_deref().unwrap();
-        let main_id = find_or_create_series(conn, main_name, None)?;
-        let target_id = if res.is_sub_group {
-            let sub_name = res
-                .suggested_sub_group_name
-                .as_deref()
-                .unwrap_or(smart_match::DEFAULT_SUB_GROUP_NAME);
-            find_or_create_series(conn, sub_name, Some(&main_id))?
-        } else {
-            main_id
+        let match_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM games
+                 WHERE id = ?2 OR lower(trim(COALESCE(franchise, ''))) = lower(trim(?1))",
+                params![trimmed, game_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let series_id = match existing {
+            Some(id) => id,
+            None if match_count >= 2 => create_series(conn, trimmed, None, None, None, false)?.id,
+            None => return Ok(None),
         };
 
-        let pos = res.canonical_number.unwrap_or(999);
         conn.execute(
-            "UPDATE games SET series_id = ?2, series_position = ?3 WHERE id = ?1 AND is_series_manual_override = 0",
-            params![res.game_id, target_id, pos],
+            "UPDATE games SET series_id = ?2
+             WHERE (id = ?3 OR lower(trim(COALESCE(franchise, ''))) = lower(trim(?1)))
+               AND is_series_manual_override = 0",
+            params![trimmed, series_id, game_id],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Failed to assign game(s) to franchise collection: {}", e))?;
 
-        let mut copy = res.clone();
-        copy.matched_series_id = Some(target_id);
-        updated.push(copy);
-    }
-    Ok(updated)
-}
-
-fn find_or_create_series(
-    conn: &Connection,
-    name: &str,
-    parent_series_id: Option<&str>,
-) -> Result<String, String> {
-    let existing: Option<String> = match parent_series_id {
-        Some(pid) => conn
+        let current_series_id: Option<String> = conn
             .query_row(
-                "SELECT id FROM series WHERE lower(name) = lower(?1) AND parent_series_id = ?2 LIMIT 1",
-                params![name, pid],
+                "SELECT series_id FROM games WHERE id = ?1",
+                params![game_id],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?,
-        None => conn
-            .query_row(
-                "SELECT id FROM series WHERE lower(name) = lower(?1) AND parent_series_id IS NULL LIMIT 1",
-                params![name],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?,
-    };
-    if let Some(id) = existing {
-        return Ok(id);
+            .map_err(|e| e.to_string())?
+            .flatten();
+
+        if current_series_id.as_deref() == Some(series_id.as_str()) {
+            Ok(Some(series_id))
+        } else {
+            Ok(None)
+        }
+    })();
+
+    match result {
+        Ok(val) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit franchise collection transaction: {}", e))?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
     }
-    Ok(create_series(conn, name, parent_series_id, None, None, false)?.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -2884,20 +3171,10 @@ mod tests {
         assert!(promoted.parent_series_id.is_none());
         assert!(promoted.is_manual_override);
 
-        // Manual override blocks Smart Match overwrite
+        // Manual override blocks automatic franchise collection assignment
         move_game_to_series(&conn, &g1.id, Some(&sub.id), Some(0), true).unwrap();
-        let sm = vec![SmartMatchResult {
-            game_id: g1.id.clone(),
-            matched_series_id: None,
-            matched_series_name: Some("Wrong Series".into()),
-            is_sub_group: false,
-            suggested_sub_group_name: None,
-            canonical_number: Some(1),
-            confidence: 0.9,
-            source: "igdb".into(),
-            release_year: Some(1997),
-        }];
-        apply_smart_match_results(&conn, &sm).unwrap();
+        let assigned = assign_game_to_franchise_collection(&conn, &g1.id, "Wrong Series").unwrap();
+        assert!(assigned.is_none());
         let refreshed = get_game(&conn, &g1.id).unwrap().unwrap();
         assert_eq!(refreshed.series_id.as_deref(), Some(sub.id.as_str()));
 
@@ -3629,5 +3906,281 @@ mod tests {
         assert_eq!(pending, vec![gog_bad_id]);
         // Second call returns empty after clearing
         assert!(take_pending_gog_poster_repair(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn v070_new_game_columns_roundtrip() {
+        let conn = open_in_memory().unwrap();
+        let mut g = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Resident Evil 2".into(),
+                executable_path: "/games/re2.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+        assert!(g.franchise.is_none());
+        assert!(!g.is_franchise_locked);
+        assert!(g.extra_generation_ids.is_empty());
+        assert!(g.edition_tag.is_none());
+
+        g.franchise = Some("  Resident Evil  ".into());
+        g.is_franchise_locked = true;
+        g.extra_generation_ids = vec!["gen-8".into(), "gen-9".into(), " gen-8 ".into(), "".into()];
+        g.edition_tag = Some("Remake".into());
+        update_game(&conn, &g).unwrap();
+
+        let reloaded = get_game(&conn, &g.id).unwrap().unwrap();
+        assert_eq!(reloaded.franchise.as_deref(), Some("Resident Evil"));
+        assert!(reloaded.is_franchise_locked);
+        assert_eq!(reloaded.extra_generation_ids, vec!["gen-8", "gen-9"]);
+        assert_eq!(reloaded.edition_tag.as_deref(), Some("remake"));
+
+        let fts_hits = search_games_fts(&conn, "Resident").unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].franchise.as_deref(), Some("Resident Evil"));
+        assert_eq!(fts_hits[0].edition_tag.as_deref(), Some("remake"));
+
+        // Invalid JSON in extra_generation_ids falls back to empty Vec
+        conn.execute(
+            "UPDATE games SET extra_generation_ids = '{not-json' WHERE id = ?1",
+            params![g.id],
+        )
+        .unwrap();
+        let bad_json = get_game(&conn, &g.id).unwrap().unwrap();
+        assert!(bad_json.extra_generation_ids.is_empty());
+    }
+
+    #[test]
+    fn v070_bulk_update_franchise_lock_extra_gens_and_edition_tag() {
+        let conn = open_in_memory().unwrap();
+        let g = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Metroid Prime Remastered".into(),
+                executable_path: "/games/mpr.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+
+        // Setting franchise auto-locks; extra_generation_ids deduplicates & trims; edition_tag sets
+        let req: BulkUpdateGamesRequest = serde_json::from_value(serde_json::json!({
+            "game_ids": [g.id],
+            "franchise": "  Metroid  ",
+            "extra_generation_ids": ["gen-6", "gen-8", "gen-6", "  "],
+            "edition_tag": "remaster"
+        }))
+        .unwrap();
+        assert_eq!(req.franchise, Some(Some("  Metroid  ".into())));
+        assert_eq!(req.edition_tag, Some(Some("remaster".into())));
+        bulk_update_games(&conn, &req).unwrap();
+
+        let after1 = get_game(&conn, &g.id).unwrap().unwrap();
+        assert_eq!(after1.franchise.as_deref(), Some("Metroid"));
+        assert!(after1.is_franchise_locked);
+        assert_eq!(after1.extra_generation_ids, vec!["gen-6", "gen-8"]);
+        assert_eq!(after1.edition_tag.as_deref(), Some("remaster"));
+
+        // Explicit unlock without changing franchise
+        let req_unlock: BulkUpdateGamesRequest = serde_json::from_value(serde_json::json!({
+            "game_ids": [g.id],
+            "lock_franchise": false
+        }))
+        .unwrap();
+        assert_eq!(req_unlock.franchise, None);
+        bulk_update_games(&conn, &req_unlock).unwrap();
+
+        let after2 = get_game(&conn, &g.id).unwrap().unwrap();
+        assert_eq!(after2.franchise.as_deref(), Some("Metroid"));
+        assert!(!after2.is_franchise_locked);
+
+        // Explicit null clears franchise (auto-locking unless lock_franchise: false), clears edition_tag, empty extra_gens -> NULL
+        let req_clear: BulkUpdateGamesRequest = serde_json::from_value(serde_json::json!({
+            "game_ids": [g.id],
+            "franchise": null,
+            "lock_franchise": false,
+            "extra_generation_ids": [],
+            "edition_tag": null
+        }))
+        .unwrap();
+        assert_eq!(req_clear.franchise, Some(None));
+        assert_eq!(req_clear.edition_tag, Some(None));
+        bulk_update_games(&conn, &req_clear).unwrap();
+
+        let after3 = get_game(&conn, &g.id).unwrap().unwrap();
+        assert!(after3.franchise.is_none());
+        assert!(!after3.is_franchise_locked);
+        assert!(after3.extra_generation_ids.is_empty());
+        assert!(after3.edition_tag.is_none());
+    }
+
+    #[test]
+    fn v070_assign_game_to_franchise_collection_respects_manual_override() {
+        let conn = open_in_memory().unwrap();
+        let mut g1 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "BioShock".into(),
+                executable_path: "/games/bs.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+
+        // Blank name does nothing
+        assert!(assign_game_to_franchise_collection(&conn, &g1.id, "   ").unwrap().is_none());
+
+        // 1st single game stores franchise WITHOUT creating a series row
+        g1.franchise = Some("BioShock".into());
+        update_game(&conn, &g1).unwrap();
+        assert!(assign_game_to_franchise_collection(&conn, &g1.id, "  BioShock  ")
+            .unwrap()
+            .is_none());
+        assert!(list_series(&conn).unwrap().is_empty());
+        assert!(get_game(&conn, &g1.id).unwrap().unwrap().series_id.is_none());
+
+        // 2nd game with same franchise triggers top-level Collection creation and pulls BOTH unlocked games
+        let g2 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "BioShock 2".into(),
+                executable_path: "/games/bs2.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+        let sid = assign_game_to_franchise_collection(&conn, &g2.id, "bioshock")
+            .unwrap()
+            .expect("2nd game should create collection and assign both");
+        let after1 = get_game(&conn, &g1.id).unwrap().unwrap();
+        let after2 = get_game(&conn, &g2.id).unwrap().unwrap();
+        assert_eq!(after1.series_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(after2.series_id.as_deref(), Some(sid.as_str()));
+        assert!(!after1.is_series_manual_override);
+        assert!(!after2.is_series_manual_override);
+        assert_eq!(list_series(&conn).unwrap().len(), 1);
+
+        // 3rd game with is_series_manual_override = 1 is skipped even when matching franchise
+        let custom = create_series(&conn, "Favorites Shelf", None, None, None, true).unwrap();
+        let mut g3 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "BioShock Infinite".into(),
+                executable_path: "/games/bsi.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(custom.id.clone()),
+            },
+        )
+        .unwrap();
+        g3.franchise = Some("BioShock".into());
+        update_game(&conn, &g3).unwrap();
+        let blocked = assign_game_to_franchise_collection(&conn, &g3.id, "BioShock").unwrap();
+        assert!(blocked.is_none());
+        assert_eq!(
+            get_game(&conn, &g3.id).unwrap().unwrap().series_id.as_deref(),
+            Some(custom.id.as_str())
+        );
+    }
+
+    #[test]
+    fn v070_migrate_updates_idempotent() {
+        let conn = open_in_memory().unwrap();
+        // Fresh DB already ran migrate_v0_7_updates during open_in_memory:
+        let initial_cats = list_categories(&conn).unwrap();
+        assert_eq!(initial_cats.len(), 15);
+        assert!(initial_cats.iter().all(|c| c.is_smart_filter));
+
+        // Reset guard & simulate pre-v0.7 state
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_7_updates'",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM categories WHERE name = 'Remasters'", [])
+            .unwrap();
+        let existing_remakes = list_categories(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "Remakes")
+            .unwrap();
+        let g = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Halo CE".into(),
+                executable_path: "/games/halo.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE games SET franchise = NULL, metadata_json = ?2 WHERE id = ?1",
+            params![g.id, r#"{"franchise_name":"Halo"}"#],
+        )
+        .unwrap();
+
+        let custom_settings = serde_json::json!({
+            "generations": [
+                { "id": "gen-4", "name": "Generation 4", "start_date": "1988-10-29", "platforms": ["SNES"], "is_custom": false }
+            ]
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![custom_settings.to_string()],
+        )
+        .unwrap();
+
+        migrate_v0_7_updates(&conn).unwrap();
+        // Idempotent second call
+        migrate_v0_7_updates(&conn).unwrap();
+
+        // 1. Franchise backfilled from metadata_json
+        assert_eq!(
+            get_game(&conn, &g.id).unwrap().unwrap().franchise.as_deref(),
+            Some("Halo")
+        );
+
+        // 2. gen-4 updated with Neo Geo CD & SNK Neo Geo CD without overwriting start_date
+        let raw: String = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let gen4 = &val["generations"][0];
+        assert_eq!(gen4["start_date"], "1988-10-29");
+        let plats: Vec<&str> = gen4["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(plats, vec!["SNES", "Neo Geo CD", "SNK Neo Geo CD"]);
+
+        // 3. Seeded Smart Categories skipped existing Remakes (preserving ID) and re-added missing Remasters
+        let cats_after = list_categories(&conn).unwrap();
+        assert_eq!(cats_after.len(), 15);
+        let remakes_after = cats_after.iter().find(|c| c.name == "Remakes").unwrap();
+        assert_eq!(remakes_after.id, existing_remakes.id);
     }
 }

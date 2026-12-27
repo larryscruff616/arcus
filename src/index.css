@@ -88,52 +88,6 @@
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(6, 200, 200, 0.22);
 }
 
-/* Stacked top edge for Series cards */
-.arcus-series-stack {
-  position: relative;
-}
-
-.arcus-series-stack::before,
-.arcus-series-stack::after {
-  content: "";
-  position: absolute;
-  left: 8%;
-  right: 8%;
-  height: 6px;
-  border-top-left-radius: 8px;
-  border-top-right-radius: 8px;
-  pointer-events: none;
-  transition: transform var(--arcus-transition-fast), background-color var(--arcus-transition-fast);
-}
-
-.arcus-series-stack::before {
-  top: -5px;
-  background: #232B3D;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-bottom: none;
-  z-index: 1;
-}
-
-.arcus-series-stack::after {
-  top: -9px;
-  left: 15%;
-  right: 15%;
-  height: 5px;
-  background: #1A202E;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-bottom: none;
-  z-index: 0;
-}
-
-.arcus-series-stack:hover::before {
-  transform: translateY(-1px);
-  border-color: rgba(6, 200, 200, 0.45);
-}
-
-.arcus-series-stack:hover::after {
-  transform: translateY(-2px);
-}
-
 /* Custom turquoise range slider for poster zoom */
 input[type="range"].arcus-slider {
   -webkit-appearance: none;

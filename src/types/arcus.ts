@@ -34,6 +34,8 @@ export type ControllerFilterMode = 'both' | 'controller' | 'km_only';
 
 export type CompletionStatus = 'unplayed' | 'playing' | 'completed' | 'dropped';
 
+export type EditionTag = 'remaster' | 'remake';
+
 export type SeriesDisplayMode = 'cards' | 'sections';
 
 export type SeriesSortMode = 'release_date' | 'chronological' | 'custom';
@@ -103,6 +105,7 @@ export interface SmartCategoryRules {
   controller_mode?: ControllerFilterMode;
   completion_statuses?: CompletionStatus[];
   generation_ids?: string[];
+  edition_tags?: EditionTag[];
 }
 
 export interface Series {
@@ -146,6 +149,10 @@ export interface Game {
   generation_id: string | null;
   is_generation_manual_override?: boolean;
   is_series_manual_override?: boolean;
+  franchise?: string | null;
+  is_franchise_locked?: boolean;
+  extra_generation_ids?: string[];
+  edition_tag?: EditionTag | null;
   sources?: GameSource[];
 }
 
@@ -419,6 +426,10 @@ export interface BulkUpdateGamesRequest {
   lock_series?: boolean;
   generation_id?: string | null;
   lock_generation?: boolean;
+  franchise?: string | null;
+  lock_franchise?: boolean;
+  extra_generation_ids?: string[];
+  edition_tag?: EditionTag | null;
   category_ids_add?: string[];
   category_ids_set?: string[];
   developer?: string;
@@ -446,6 +457,7 @@ export interface LibraryFilterState {
   sources: LauncherType[];
   platforms: string[];
   generation_ids: string[];
+  edition_tags: EditionTag[];
   completion_statuses: CompletionStatus[];
   favorites_only: boolean;
   show_hidden: boolean;

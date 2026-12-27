@@ -9,6 +9,7 @@ import type {
   MetadataSourceId,
 } from '../types/arcus';
 import { arcusApi } from '../lib/api';
+import { stripTrademarkSymbols } from '../lib/format';
 import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
 
 export const METADATA_SOURCE_OPTIONS: { id: MetadataSourceId; label: string }[] = [
@@ -52,7 +53,7 @@ export function MetadataSearchModal({
   const { refreshLibrary } = useArcusCore();
   const { pushToast } = useArcusToasts();
 
-  const [query, setQuery] = useState(initialTitle);
+  const [query, setQuery] = useState(() => stripTrademarkSymbols(initialTitle));
   const [source, setSource] = useState<MetadataSourceId>(initialSource);
   const [results, setResults] = useState<MetadataSearchResult[]>([]);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
@@ -372,7 +373,7 @@ export function MediaSearchModal({
   const { refreshLibrary } = useArcusCore();
   const { pushToast } = useArcusToasts();
 
-  const [query, setQuery] = useState(gameTitle);
+  const [query, setQuery] = useState(() => stripTrademarkSymbols(gameTitle));
   const [source, setSource] = useState<MetadataSourceId>(initialSource);
   const [candidates, setCandidates] = useState<ArtworkCandidate[]>([]);
   const [loading, setLoading] = useState(false);

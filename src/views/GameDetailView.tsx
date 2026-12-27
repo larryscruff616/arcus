@@ -15,8 +15,10 @@ import { toAssetUrl } from '../lib/artwork';
 import type { CompletionStatus } from '../types/arcus';
 import {
   CONTROLLER_LABELS,
+  EDITION_TAG_LABELS,
   extractYear,
   formatBytes,
+  getGameGenerations,
   LAUNCHER_LABELS,
   STATUS_LABELS,
 } from '../lib/format';
@@ -28,6 +30,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     games,
     series,
     categories,
+    settings,
     getGameCategoryIds,
     getSeriesMembers,
     isGameInstalled,
@@ -70,7 +73,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     if (!parentSeries) return [];
     const rootId = parentSeries.parent_series_id ?? parentSeries.id;
     return getSeriesMembers(rootId, true)
-      .filter((g) => g.id !== gameId)
+      .filter((g) => g.id !== gameId && !g.is_hidden)
       .slice(0, 8);
   }, [parentSeries, getSeriesMembers, gameId]);
 
@@ -92,6 +95,11 @@ export function GameDetailView({ gameId }: { gameId: string }) {
   const gameCategoryNames = getGameCategoryIds(game.id)
     .map((cid) => categories.find((c) => c.id === cid)?.name)
     .filter(Boolean) as string[];
+
+  const generationNames = getGameGenerations(game, settings.generations)
+    .map((genId) => settings.generations.find((g) => g.id === genId)?.name)
+    .filter((name): name is string => Boolean(name));
+  const franchiseName = game.franchise?.trim() ?? '';
 
   const creditParts = [
     extractYear(game.release_date),
@@ -161,9 +169,32 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                 </h1>
               )}
 
-              <p className="mb-5 text-xs font-medium tracking-wide text-slate-300">
+              <p className="mb-2 text-xs font-medium tracking-wide text-slate-300">
                 {creditParts.join('  •  ')}
               </p>
+
+              {(franchiseName || generationNames.length > 0) ? (
+                <div className="mb-5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400">
+                  {franchiseName && (
+                    <span>
+                      <span className="text-slate-500">Franchise:</span>{' '}
+                      <span className="font-medium text-slate-200">{franchiseName}</span>
+                    </span>
+                  )}
+                  {generationNames.length > 0 && (
+                    <span>
+                      <span className="text-slate-500">
+                        {generationNames.length > 1 ? 'Generations:' : 'Generation:'}
+                      </span>{' '}
+                      <span className="font-medium text-slate-200">
+                        {generationNames.join(' · ')}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div className="mb-5" />
+              )}
 
               {/* Primary CTA row */}
               <div className="mb-5 flex flex-wrap items-center gap-2.5">
@@ -274,6 +305,12 @@ export function GameDetailView({ gameId }: { gameId: string }) {
 
               {/* Controller & Status Pills (NO playtime) */}
               <div className="mb-4 flex flex-wrap items-center gap-2 text-xs">
+                {game.edition_tag && (
+                  <span className="inline-flex items-center rounded-full border border-[#06C8C8]/35 bg-[#06C8C8]/14 px-3 py-1 font-medium text-[#5EEAD4]">
+                    {EDITION_TAG_LABELS[game.edition_tag]}
+                  </span>
+                )}
+
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-3 py-1 font-medium text-[#2DD4BF]">
                   <Gamepad2 className="h-3.5 w-3.5" />
                   {CONTROLLER_LABELS[game.controller_support]}

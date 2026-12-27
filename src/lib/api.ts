@@ -207,6 +207,16 @@ export const arcusApi = {
     callIpc<MetadataSearchResult[]>('search_metadata_by_source', { query, source }),
   applyMetadataSearchResult: (gameId: string, result: MetadataSearchResult, applyFields = true, applyMedia = true) =>
     callIpc<Game>('apply_metadata_search_result', { gameId, result, applyFields, applyMedia }),
+  bulkUpdateMetadata: (
+    targetKind: 'store' | 'platform',
+    targetValue: string,
+    overwriteArtwork: boolean
+  ) =>
+    callIpc<StoreSyncStatus>('bulk_update_metadata', {
+      targetKind,
+      targetValue,
+      overwriteArtwork,
+    }),
   uploadCustomBanner: (platformId: string, sourcePath: string) =>
     callIpc<ArtworkPaths>('upload_custom_banner', { platformId, sourcePath }),
   checkBannerUpdates: () =>
