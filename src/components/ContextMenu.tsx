@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   CloudDownload,
@@ -6,17 +6,50 @@ import {
   EyeOff,
   FolderKanban,
   FolderOpen,
+  Layers,
   Pencil,
   Play,
   Trash2,
 } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
+import {
+  type ContextMenuState,
+  useArcusCore,
+  useArcusContextMenu,
+} from '../store/ArcusStore';
+import { compareNamesAZ, sortSeriesFlatAZ } from '../lib/format';
+import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
 
 export function ContextMenu() {
+  const { contextMenu, closeContextMenu } = useArcusContextMenu();
+
+  if (!contextMenu) return null;
+
+  const targetId =
+    contextMenu.kind === 'game'
+      ? contextMenu.gameId
+      : contextMenu.kind === 'series'
+      ? contextMenu.seriesId
+      : contextMenu.categoryId;
+
+  return (
+    <ContextMenuPanel
+      key={`${contextMenu.kind}:${targetId}:${contextMenu.x}:${contextMenu.y}`}
+      contextMenu={contextMenu}
+      closeContextMenu={closeContextMenu}
+    />
+  );
+}
+
+function ContextMenuPanel({
+  contextMenu,
+  closeContextMenu,
+}: {
+  contextMenu: ContextMenuState;
+  closeContextMenu: () => void;
+}) {
   const {
-    contextMenu,
-    closeContextMenu,
     games,
+    series,
     categories,
     selectedGameIds,
     isGameInstalled,
@@ -24,30 +57,35 @@ export function ContextMenu() {
     installGame,
     openInstallFolder,
     setActiveModal,
+    moveGamesToSeries,
+    createSeries,
     addGamesToCategory,
+    createCategory,
+    deleteCategory,
     toggleHideGame,
+    hideSeries,
+    getSeriesMembers,
     requestRemoveGames,
-  } = useArcus();
+  } = useArcusCore();
 
-  const [submenu, setSubmenu] = useState<'none' | 'category'>('none');
-  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [submenu, setSubmenu] = useState<'none' | 'series' | 'category'>('none');
+  const [confirmDeleteCategory, setConfirmDeleteCategory] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({
+    left: contextMenu.x,
+    top: contextMenu.y,
+  });
   const [submenuAlign, setSubmenuAlign] = useState<{ flipX: boolean; flipY: boolean }>({
     flipX: false,
     flipY: false,
   });
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const seriesRowRef = useRef<HTMLDivElement>(null);
   const categoryRowRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    setSubmenu('none');
-    setMenuPos(null);
-    setSubmenuAlign({ flipX: false, flipY: false });
-  }, [contextMenu?.gameId, contextMenu?.x, contextMenu?.y]);
-
   useLayoutEffect(() => {
-    if (!contextMenu || !menuRef.current) return;
+    if (!menuRef.current) return;
     const rect = menuRef.current.getBoundingClientRect();
     const pad = 8;
     let left = contextMenu.x;
@@ -68,58 +106,197 @@ export function ContextMenu() {
     }
 
     setMenuPos({ left, top });
-  }, [contextMenu]);
+  }, [contextMenu.x, contextMenu.y]);
 
   useLayoutEffect(() => {
-    if (submenu !== 'category' || !categoryRowRef.current) return;
+    const anchor =
+      submenu === 'series'
+        ? seriesRowRef.current
+        : submenu === 'category'
+        ? categoryRowRef.current
+        : null;
+    if (!anchor) return;
+
     const pad = 8;
-    const rowRect = categoryRowRef.current.getBoundingClientRect();
+    const rowRect = anchor.getBoundingClientRect();
     const subRect = submenuRef.current?.getBoundingClientRect();
-    const subWidth = subRect?.width ?? 176;
-    const subHeight = subRect?.height ?? 200;
+    const subWidth = subRect?.width ?? 232;
+    const subHeight = subRect?.height ?? 260;
 
     const flipX = rowRect.right + subWidth + 4 > window.innerWidth - pad;
     const flipY = rowRect.top + subHeight > window.innerHeight - pad;
 
     setSubmenuAlign({ flipX, flipY });
-  }, [submenu, categories.length, menuPos]);
+  }, [submenu, menuPos]);
 
   useEffect(() => {
-    if (!contextMenu) return;
-    const onDown = () => closeContextMenu();
+    const onMouseDown = (e: MouseEvent) => {
+      // Allow right-clicks to reach target onContextMenu handlers so switching targets is seamless.
+      if (e.button === 2) return;
+      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
+      closeContextMenu();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeContextMenu();
     };
-    window.addEventListener('click', onDown);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('click', onDown);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [contextMenu, closeContextMenu]);
+    const onBlur = () => closeContextMenu();
 
-  if (!contextMenu) return null;
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [closeContextMenu]);
+
+  const seriesItems = useMemo<CollectionPickerItem[]>(() => {
+    const sorted = sortSeriesFlatAZ(series);
+    const byId = new Map(series.map((s) => [s.id, s]));
+    return sorted.map((s) => ({
+      id: s.id,
+      label: s.name,
+      isSub: Boolean(s.parent_series_id),
+      parentLabel: s.parent_series_id ? byId.get(s.parent_series_id)?.name : undefined,
+    }));
+  }, [series]);
+
+  const categoryItems = useMemo<CollectionPickerItem[]>(() => {
+    return [...categories]
+      .sort((a, b) => compareNamesAZ(a.name, b.name))
+      .map((cat) => ({
+        id: cat.id,
+        label: cat.name,
+        disabled: Boolean(cat.is_smart_filter),
+        badge: cat.is_smart_filter ? 'Smart' : undefined,
+      }));
+  }, [categories]);
+
+  const submenuWrapperClass = `absolute z-50 ${
+    submenuAlign.flipX ? 'right-full pr-1' : 'left-full pl-1'
+  } ${submenuAlign.flipY ? 'bottom-0' : 'top-0'}`;
+
+  if (contextMenu.kind === 'series') {
+    const targetSeries = series.find((s) => s.id === contextMenu.seriesId);
+    if (!targetSeries) return null;
+    const members = getSeriesMembers(targetSeries.id, true);
+    const allHidden = members.length > 0 && members.every((g) => g.is_hidden);
+
+    return (
+      <div
+        ref={menuRef}
+        className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+        style={{ left: menuPos.left, top: menuPos.top }}
+        onClick={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
+          {targetSeries.name}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveModal({ type: 'edit_series', seriesId: targetSeries.id });
+            closeContextMenu();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+        >
+          <Pencil className="h-3.5 w-3.5 text-slate-400" />
+          Edit Collection
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            void hideSeries(targetSeries.id, !allHidden);
+            closeContextMenu();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+        >
+          {allHidden ? (
+            <Eye className="h-3.5 w-3.5 text-slate-400" />
+          ) : (
+            <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+          )}
+          {allHidden ? 'Unhide Collection' : 'Hide Collection'}
+        </button>
+      </div>
+    );
+  }
+
+  if (contextMenu.kind === 'category') {
+    const targetCategory = categories.find((c) => c.id === contextMenu.categoryId);
+    if (!targetCategory) return null;
+
+    return (
+      <div
+        ref={menuRef}
+        className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+        style={{ left: menuPos.left, top: menuPos.top }}
+        onClick={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
+          {targetCategory.name}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveModal({ type: 'edit_category', categoryId: targetCategory.id });
+            closeContextMenu();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+        >
+          <Pencil className="h-3.5 w-3.5 text-slate-400" />
+          Edit / Rename Category
+        </button>
+
+        <div className="my-1 h-px bg-white/6" />
+
+        <button
+          type="button"
+          onClick={() => {
+            if (!confirmDeleteCategory) {
+              setConfirmDeleteCategory(true);
+              return;
+            }
+            void deleteCategory(targetCategory.id);
+            closeContextMenu();
+          }}
+          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+            confirmDeleteCategory
+              ? 'bg-rose-500/22 font-semibold text-rose-200 hover:bg-rose-500/30'
+              : 'text-rose-400 hover:bg-rose-500/12'
+          }`}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          {confirmDeleteCategory ? 'Confirm Delete?' : 'Delete Category'}
+        </button>
+      </div>
+    );
+  }
+
   const game = games.find((g) => g.id === contextMenu.gameId);
   if (!game) return null;
 
-  const isBulk =
-    selectedGameIds.length > 1 && selectedGameIds.includes(game.id);
+  const isBulk = selectedGameIds.length > 1 && selectedGameIds.includes(game.id);
   const targetIds = isBulk ? selectedGameIds : [game.id];
   const installed = isGameInstalled(game);
+  const showStandalone = isBulk || Boolean(game.series_id);
 
   return (
     <div
       ref={menuRef}
       className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
-      style={{
-        left: menuPos?.left ?? contextMenu.x,
-        top: menuPos?.top ?? contextMenu.y,
-        visibility: menuPos ? 'visible' : 'hidden',
-      }}
+      style={{ left: menuPos.left, top: menuPos.top }}
       onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
     >
       <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
-        {isBulk ? `${targetIds.length} selected games` : game.title}
+        {isBulk ? `${targetIds.length} Games Selected` : game.title}
       </div>
 
       {!isBulk && (
@@ -152,16 +329,78 @@ export function ContextMenu() {
         {isBulk ? `Edit ${targetIds.length} Games` : 'Edit Game'}
       </button>
 
-      {/* Add to Category submenu (Move to Series/Collection intentionally removed) */}
+      {/* Add to Collection submenu */}
+      <div
+        ref={seriesRowRef}
+        className="relative"
+        onMouseEnter={() => setSubmenu('series')}
+        onMouseLeave={() => setSubmenu((cur) => (cur === 'series' ? 'none' : cur))}
+      >
+        <button
+          type="button"
+          onClick={() => setSubmenu((cur) => (cur === 'series' ? 'none' : 'series'))}
+          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+            submenu === 'series'
+              ? 'bg-white/8 text-white'
+              : 'text-slate-200 hover:bg-white/6'
+          }`}
+        >
+          <span className="flex items-center gap-2.5">
+            <Layers className="h-3.5 w-3.5 text-slate-400" />
+            Add to Collection
+          </span>
+          <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+        </button>
+
+        {submenu === 'series' && (
+          <div className={submenuWrapperClass}>
+            <div ref={submenuRef}>
+              <CollectionPicker
+                items={seriesItems}
+                placeholder="Search or create collection..."
+                selectedId={!isBulk ? game.series_id : undefined}
+                showStandalone={showStandalone}
+                standaloneLabel="None / Standalone"
+                standaloneActive={!isBulk && !game.series_id}
+                onSelectStandalone={() => {
+                  void moveGamesToSeries(targetIds, null);
+                  closeContextMenu();
+                }}
+                onSelect={(seriesId) => {
+                  void moveGamesToSeries(targetIds, seriesId);
+                  closeContextMenu();
+                }}
+                onCreate={async (name) => {
+                  const created = await createSeries(name, null);
+                  if (created) {
+                    void moveGamesToSeries(targetIds, created.id);
+                    closeContextMenu();
+                  }
+                }}
+                emptyLabel="No collections yet"
+                className="w-60"
+                listClassName="max-h-[55vh]"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Add to Category submenu */}
       <div
         ref={categoryRowRef}
         className="relative"
         onMouseEnter={() => setSubmenu('category')}
-        onMouseLeave={() => setSubmenu('none')}
+        onMouseLeave={() => setSubmenu((cur) => (cur === 'category' ? 'none' : cur))}
       >
         <button
           type="button"
-          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          onClick={() => setSubmenu((cur) => (cur === 'category' ? 'none' : 'category'))}
+          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+            submenu === 'category'
+              ? 'bg-white/8 text-white'
+              : 'text-slate-200 hover:bg-white/6'
+          }`}
         >
           <span className="flex items-center gap-2.5">
             <FolderKanban className="h-3.5 w-3.5 text-slate-400" />
@@ -171,38 +410,32 @@ export function ContextMenu() {
         </button>
 
         {submenu === 'category' && (
-          <div
-            className={`absolute z-50 ${
-              submenuAlign.flipX ? 'right-full pr-1' : 'left-full pl-1'
-            } ${submenuAlign.flipY ? 'bottom-0' : 'top-0'}`}
-          >
-            <div
-              ref={submenuRef}
-              className="max-h-[60vh] w-44 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
-            >
-              {categories.length === 0 ? (
-                <div className="px-2.5 py-1.5 text-[11px] text-slate-500">No categories</div>
-              ) : (
-                categories.map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => {
-                      void addGamesToCategory(targetIds, cat.id);
-                      closeContextMenu();
-                    }}
-                    className="flex w-full items-center truncate rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-white/6"
-                  >
-                    {cat.name}
-                  </button>
-                ))
-              )}
+          <div className={submenuWrapperClass}>
+            <div ref={submenuRef}>
+              <CollectionPicker
+                items={categoryItems}
+                placeholder="Search or create category..."
+                onSelect={(catId) => {
+                  void addGamesToCategory(targetIds, catId);
+                  closeContextMenu();
+                }}
+                onCreate={async (name) => {
+                  const created = await createCategory(name);
+                  if (created) {
+                    void addGamesToCategory(targetIds, created.id);
+                    closeContextMenu();
+                  }
+                }}
+                emptyLabel="No categories yet"
+                className="w-60"
+                listClassName="max-h-[55vh]"
+              />
             </div>
           </div>
         )}
       </div>
 
-      {!isBulk && (
+      {!isBulk && installed && (
         <button
           type="button"
           onClick={() => {

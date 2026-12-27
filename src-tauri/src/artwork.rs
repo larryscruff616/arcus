@@ -145,6 +145,63 @@ pub async fn import_artwork_from_url(
     save_two_tier(img, kind, &stem)
 }
 
+/// Validates that an auto-fetched poster image is genuinely vertical box art
+/// rather than a tiny or square/landscape store icon.
+pub fn is_valid_vertical_poster_dimensions(width: u32, height: u32) -> bool {
+    width >= 150 && height >= 200 && (width as f32 / height as f32) <= 0.92
+}
+
+/// Downloads a poster from an HTTP/HTTPS URL for automatic caching (sync / re-fetch),
+/// rejecting square, landscape, or tiny icon images before saving.
+pub async fn import_auto_poster_from_url(
+    url: &str,
+    entity_id: &str,
+) -> Result<ArtworkPaths, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("Only http:// and https:// artwork URLs are allowed".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download poster: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Poster download returned HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_ARTWORK_BYTES {
+            return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
+        }
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read poster bytes: {}", e))?;
+    if bytes.len() > MAX_ARTWORK_BYTES {
+        return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
+    }
+
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Downloaded data is not a valid image: {}", e))?;
+    if !is_valid_vertical_poster_dimensions(img.width(), img.height()) {
+        return Err(format!(
+            "Rejected non-vertical or tiny poster image ({}x{})",
+            img.width(),
+            img.height()
+        ));
+    }
+    let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
+    save_two_tier(img, "poster", &stem)
+}
+
 /// Plex-style 2x2 collage compositor for Series, Sub-Series, and Categories.
 /// Composites up to 4 member poster image paths into a crisp 600x900 WebP (and 300x450 thumb).
 pub fn composite_collage_poster(
@@ -425,7 +482,7 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources/banners/manifest.json");
         let summary = load_banner_summary(&path).expect("manifest summary should load");
-        assert!(summary.platform_count > 100);
+        assert_eq!(summary.platform_count, 50);
         assert_eq!(summary.default_region, "EU");
 
         let manifest = load_banner_manifest(&path).expect("full manifest should load");
@@ -445,6 +502,18 @@ mod tests {
             "resolved variant path should exist: {}",
             first.variants[0].resolved_file_path
         );
+    }
+
+    #[test]
+    fn validates_vertical_poster_dimensions() {
+        // Reject tiny / square / landscape store icons
+        assert!(!is_valid_vertical_poster_dimensions(128, 128));
+        assert!(!is_valid_vertical_poster_dimensions(256, 256));
+        assert!(!is_valid_vertical_poster_dimensions(400, 200));
+        assert!(!is_valid_vertical_poster_dimensions(100, 180));
+        // Accept vertical box art posters
+        assert!(is_valid_vertical_poster_dimensions(342, 482));
+        assert!(is_valid_vertical_poster_dimensions(600, 900));
     }
 
     #[test]

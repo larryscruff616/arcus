@@ -14,7 +14,7 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
+import { useArcusCore, useArcusContextMenu } from '../store/ArcusStore';
 import type { Category, LauncherType, SidebarLayoutSettings } from '../types/arcus';
 import { DEFAULT_SIDEBAR_LAYOUT, LAUNCHER_LABELS } from '../lib/format';
 import { StoreIcon } from './StoreIcons';
@@ -110,7 +110,8 @@ export function Sidebar() {
     navigateSeriesList,
     updateFilters,
     setActiveModal,
-  } = useArcus();
+  } = useArcusCore();
+  const { openCategoryContextMenu } = useArcusContextMenu();
 
   const [dragState, setDragState] = useState<{ group: DragGroup; id: string } | null>(null);
   const [dragOver, setDragOver] = useState<{ group: DragGroup; id: string } | null>(null);
@@ -485,6 +486,11 @@ export function Sidebar() {
                       <button
                         type="button"
                         onClick={() => selectCategory(cat.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openCategoryContextMenu(e.clientX, e.clientY, cat.id);
+                        }}
                         className={navItemClass(active)}
                       >
                         {active && (

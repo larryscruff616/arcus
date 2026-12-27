@@ -4,6 +4,21 @@
 //! Clicking an entry invokes `arcus.exe --launch-game <game_id>`.
 //! No-op on non-Windows platforms.
 
+/// Explicitly sets the process AppUserModelID so Windows taskbar pins and Jump Lists
+/// consistently associate with `com.arcus.launcher` across upgrades and launches.
+#[cfg(not(target_os = "windows"))]
+pub fn set_app_user_model_id() {}
+
+#[cfg(target_os = "windows")]
+pub fn set_app_user_model_id() {
+    use windows::core::w;
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!(
+            "com.arcus.launcher"
+        ));
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn update_jump_list(_conn: &rusqlite::Connection) -> Result<(), String> {
     Ok(())

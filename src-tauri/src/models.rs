@@ -150,6 +150,14 @@ pub struct BlacklistedItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlacklistGameEntry {
+    pub game_id: String,
+    pub source_type: String,
+    pub identifier: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreConnectionSettings {
     pub enabled: bool,
     pub connected: bool,
@@ -214,7 +222,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
     vec![
         GenerationRule {
             id: "gen-1".to_string(),
-            name: "Gen 1".to_string(),
+            name: "Generation 1".to_string(),
             start_date: "1972-09-01".to_string(),
             platforms: vec![
                 "Magnavox Odyssey".to_string(),
@@ -226,7 +234,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-2".to_string(),
-            name: "Gen 2".to_string(),
+            name: "Generation 2".to_string(),
             start_date: "1976-11-01".to_string(),
             platforms: vec![
                 "Atari 2600".to_string(),
@@ -242,7 +250,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-3".to_string(),
-            name: "Gen 3".to_string(),
+            name: "Generation 3".to_string(),
             start_date: "1985-10-18".to_string(),
             platforms: vec![
                 "Nintendo Entertainment System".to_string(),
@@ -257,7 +265,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-4".to_string(),
-            name: "Gen 4".to_string(),
+            name: "Generation 4".to_string(),
             start_date: "1989-08-14".to_string(),
             platforms: vec![
                 "Sega Genesis".to_string(),
@@ -284,7 +292,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-5".to_string(),
-            name: "Gen 5".to_string(),
+            name: "Generation 5".to_string(),
             start_date: "1995-05-11".to_string(),
             platforms: vec![
                 "Sega Saturn".to_string(),
@@ -307,7 +315,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-6".to_string(),
-            name: "Gen 6".to_string(),
+            name: "Generation 6".to_string(),
             start_date: "2000-10-26".to_string(),
             platforms: vec![
                 "PlayStation 2".to_string(),
@@ -328,7 +336,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-7".to_string(),
-            name: "Gen 7".to_string(),
+            name: "Generation 7".to_string(),
             start_date: "2005-11-22".to_string(),
             platforms: vec![
                 "Xbox 360".to_string(),
@@ -345,7 +353,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-8".to_string(),
-            name: "Gen 8".to_string(),
+            name: "Generation 8".to_string(),
             start_date: "2013-11-15".to_string(),
             platforms: vec![
                 "PlayStation 4".to_string(),
@@ -364,7 +372,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
         },
         GenerationRule {
             id: "gen-9".to_string(),
-            name: "Gen 9".to_string(),
+            name: "Generation 9".to_string(),
             start_date: "2020-11-10".to_string(),
             platforms: vec![
                 "PlayStation 5".to_string(),
@@ -620,6 +628,10 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub show_platform_banners: bool,
     #[serde(default)]
+    pub enabled_banner_platforms: Vec<String>,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
     pub selected_platform_banners: HashMap<String, String>,
     #[serde(default)]
     pub custom_platform_banners: HashMap<String, String>,
@@ -653,6 +665,8 @@ impl Default for AppSettings {
             start_with_windows: false,
             on_game_launch: default_on_game_launch(),
             show_platform_banners: true,
+            enabled_banner_platforms: Vec::new(),
+            sidebar_collapsed: false,
             selected_platform_banners: HashMap::new(),
             custom_platform_banners: HashMap::new(),
             poster_zoom: default_poster_zoom(),

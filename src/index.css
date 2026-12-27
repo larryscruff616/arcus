@@ -79,6 +79,7 @@
   background-color: var(--arcus-bg-card);
   border: 1px solid var(--arcus-border-subtle);
   border-radius: var(--arcus-radius-card);
+  contain: layout style;
   transition: transform var(--arcus-transition-fast), border-color var(--arcus-transition-fast), box-shadow var(--arcus-transition-fast);
 }
 

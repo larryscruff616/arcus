@@ -362,6 +362,8 @@ pub fn run() {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use tauri::Manager;
 
+    jump_list::set_app_user_model_id();
+
     // Ensure local SQLite schema is initialized, clear stale sync states, and refresh Jump List
     if let Ok(conn) = db::open_db(&db::default_db_path()) {
         let _ = db::reset_stale_sync_states(&conn);
@@ -469,7 +471,9 @@ pub fn run() {
             commands::update_game,
             commands::bulk_update_games,
             commands::remove_game,
+            commands::remove_games_batch,
             commands::move_game_to_series,
+            commands::move_games_to_series_batch,
             commands::reorder_games_in_series,
             commands::set_games_hidden,
             commands::set_games_completion_status,
@@ -523,6 +527,7 @@ pub fn run() {
             commands::test_steamgriddb_connection,
             commands::list_blacklisted_items,
             commands::blacklist_game,
+            commands::blacklist_games_batch,
             commands::remove_blacklisted_item,
             commands::clear_blacklist,
             commands::get_app_settings,

@@ -7,6 +7,7 @@ import type {
   MetadataRoutingKey,
   MetadataSourceConfig,
   MetadataSourceId,
+  Series,
   SidebarLayoutSettings,
   SmartCategoryRules,
   SourceMetadataRoute,
@@ -217,14 +218,14 @@ export const DEFAULT_SIDEBAR_LAYOUT: SidebarLayoutSettings = {
 export const DEFAULT_GENERATIONS: GenerationRule[] = [
   {
     id: 'gen-1',
-    name: 'Gen 1',
+    name: 'Generation 1',
     start_date: '1972-09-01',
     platforms: ['Magnavox Odyssey', 'Odyssey', 'Atari Home Pong', 'Pong'],
     is_custom: false,
   },
   {
     id: 'gen-2',
-    name: 'Gen 2',
+    name: 'Generation 2',
     start_date: '1976-11-01',
     platforms: [
       'Atari 2600',
@@ -240,7 +241,7 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
   },
   {
     id: 'gen-3',
-    name: 'Gen 3',
+    name: 'Generation 3',
     start_date: '1985-10-18',
     platforms: [
       'Nintendo Entertainment System',
@@ -255,7 +256,7 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
   },
   {
     id: 'gen-4',
-    name: 'Gen 4',
+    name: 'Generation 4',
     start_date: '1989-08-14',
     platforms: [
       'Sega Genesis',
@@ -282,7 +283,7 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
   },
   {
     id: 'gen-5',
-    name: 'Gen 5',
+    name: 'Generation 5',
     start_date: '1995-05-11',
     platforms: [
       'Sega Saturn',
@@ -305,7 +306,7 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
   },
   {
     id: 'gen-6',
-    name: 'Gen 6',
+    name: 'Generation 6',
     start_date: '2000-10-26',
     platforms: [
       'PlayStation 2',
@@ -326,7 +327,7 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
   },
   {
     id: 'gen-7',
-    name: 'Gen 7',
+    name: 'Generation 7',
     start_date: '2005-11-22',
     platforms: [
       'Xbox 360',
@@ -343,7 +344,7 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
   },
   {
     id: 'gen-8',
-    name: 'Gen 8',
+    name: 'Generation 8',
     start_date: '2013-11-15',
     platforms: [
       'PlayStation 4',
@@ -362,7 +363,7 @@ export const DEFAULT_GENERATIONS: GenerationRule[] = [
   },
   {
     id: 'gen-9',
-    name: 'Gen 9',
+    name: 'Generation 9',
     start_date: '2020-11-10',
     platforms: [
       'PlayStation 5',
@@ -497,4 +498,46 @@ export function evaluateSmartCategory(
   }
 
   return true;
+}
+
+export function compareNamesAZ(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
+}
+
+export function sortSeriesFlatAZ(series: Series[]): Series[] {
+  const byId = new Set(series.map((s) => s.id));
+  const mains = series
+    .filter((s) => s.parent_series_id === null)
+    .sort((a, b) => compareNamesAZ(a.name, b.name));
+
+  const childrenByParent = new Map<string, Series[]>();
+  const orphans: Series[] = [];
+
+  for (const s of series) {
+    if (s.parent_series_id === null) continue;
+    if (byId.has(s.parent_series_id)) {
+      const list = childrenByParent.get(s.parent_series_id) ?? [];
+      list.push(s);
+      childrenByParent.set(s.parent_series_id, list);
+    } else {
+      orphans.push(s);
+    }
+  }
+
+  const result: Series[] = [];
+  for (const main of mains) {
+    result.push(main);
+    const children = childrenByParent.get(main.id);
+    if (children) {
+      children.sort((a, b) => compareNamesAZ(a.name, b.name));
+      result.push(...children);
+    }
+  }
+
+  if (orphans.length > 0) {
+    orphans.sort((a, b) => compareNamesAZ(a.name, b.name));
+    result.push(...orphans);
+  }
+
+  return result;
 }

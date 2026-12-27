@@ -8,6 +8,7 @@ import type {
   BannerManifest,
   BannerUpdateStatus,
   BlacklistedItem,
+  BlacklistGameEntry,
   BulkUpdateGamesRequest,
   Category,
   DetectedEmulator,
@@ -72,6 +73,8 @@ export const arcusApi = {
     callIpc<void>('set_game_categories', { gameId, categoryIds }),
   removeGame: (gameId: string) =>
     callIpc<void>('remove_game', { gameId }),
+  removeGamesBatch: (gameIds: string[]) =>
+    callIpc<void>('remove_games_batch', { gameIds }),
   blacklistGame: (input: {
     gameId: string;
     sourceType: string;
@@ -84,6 +87,10 @@ export const arcusApi = {
       identifier: input.identifier,
       title: input.title,
     }),
+  blacklistGamesBatch: (items: BlacklistGameEntry[]) =>
+    callIpc<BlacklistedItem[]>('blacklist_games_batch', { items }),
+  setGamesHidden: (gameIds: string[], isHidden: boolean) =>
+    callIpc<void>('set_games_hidden', { gameIds, isHidden }),
   listBlacklistedItems: () =>
     callIpc<BlacklistedItem[]>('list_blacklisted_items'),
   removeBlacklistedItem: (id: string) =>
@@ -116,6 +123,16 @@ export const arcusApi = {
       gameId,
       seriesId,
       position: null,
+      lockManualOverride,
+    }),
+  moveGamesToSeriesBatch: (
+    gameIds: string[],
+    seriesId: string | null,
+    lockManualOverride = true
+  ) =>
+    callIpc<void>('move_games_to_series_batch', {
+      gameIds,
+      seriesId,
       lockManualOverride,
     }),
   reorderGamesInSeries: (orderedGameIds: string[]) =>

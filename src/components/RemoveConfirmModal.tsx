@@ -70,7 +70,7 @@ export function RemoveConfirmModal() {
             {isSingle ? 'It' : 'They'} will re-appear on the next sync.
           </p>
           <p>
-            <strong className="text-slate-100">Remove &amp; Blacklist</strong> removes{' '}
+            <strong className="text-slate-100">Blacklist</strong> removes{' '}
             {isSingle ? 'it' : 'them'} and prevents future syncs from re-importing{' '}
             {isSingle ? 'it' : 'them'}. You can restore blacklisted items anytime in{' '}
             <span className="text-slate-100">Settings → Blacklist</span>.
@@ -103,7 +103,7 @@ export function RemoveConfirmModal() {
             }}
             className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-3.5 py-2 text-xs font-semibold text-rose-200 transition-colors hover:bg-rose-500/30"
           >
-            Remove &amp; Blacklist
+            Blacklist
           </button>
         </div>
       </div>

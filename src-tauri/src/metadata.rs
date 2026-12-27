@@ -1111,11 +1111,16 @@ async fn fetch_gog_product_details(
         }
     };
 
+    let is_rejected_icon_url = |u: &str| {
+        let lower = u.to_ascii_lowercase();
+        lower.contains("_sbicon") || lower.contains("menu_notification_av")
+    };
+
     let mut art = ArtworkCandidates::default();
     if let Some(bg) = dv
         .pointer("/images/background")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
     {
         art.heroes.push(ArtworkCandidate {
             url: norm_img(bg),
@@ -1129,7 +1134,7 @@ async fn fetch_gog_product_details(
         .pointer("/images/logo2x")
         .or_else(|| dv.pointer("/images/logo"))
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
     {
         art.logos.push(ArtworkCandidate {
             url: norm_img(logo),
@@ -1139,72 +1144,121 @@ async fn fetch_gog_product_details(
             source: "gog".to_string(),
         });
     }
-    if let Some(poster) = dv
-        .pointer("/images/sidebarIcon2x")
-        .or_else(|| dv.pointer("/images/sidebarIcon"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        art.posters.push(ArtworkCandidate {
-            url: norm_img(poster),
-            thumb_url: None,
-            width: None,
-            height: None,
-            source: "gog".to_string(),
-        });
+    // NOTE: Never push sidebarIcon2x / sidebarIcon / icon / menuNotificationAv into art.posters.
+
+    // Query GOG v2 games endpoint for official high-res vertical cover, hero, and logo.
+    let v2_url = format!("https://api.gog.com/v2/games/{product_id}");
+    if let Ok(vr) = client.get(&v2_url).send().await {
+        if vr.status().is_success() {
+            if let Ok(vv) = vr.json::<serde_json::Value>().await {
+                if let Some(box_art) = vv
+                    .pointer("/_links/boxArtImage/href")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
+                {
+                    art.posters.push(ArtworkCandidate {
+                        url: norm_img(box_art),
+                        thumb_url: None,
+                        width: None,
+                        height: None,
+                        source: "gog".to_string(),
+                    });
+                }
+                if let Some(bg) = vv
+                    .pointer("/_links/backgroundImage/href")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
+                {
+                    art.heroes.insert(
+                        0,
+                        ArtworkCandidate {
+                            url: norm_img(bg),
+                            thumb_url: None,
+                            width: None,
+                            height: None,
+                            source: "gog".to_string(),
+                        },
+                    );
+                }
+                if let Some(logo) = vv
+                    .pointer("/_links/logo/href")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
+                {
+                    art.logos.insert(
+                        0,
+                        ArtworkCandidate {
+                            url: norm_img(logo),
+                            thumb_url: None,
+                            width: None,
+                            height: None,
+                            source: "gog".to_string(),
+                        },
+                    );
+                }
+            }
+        }
     }
 
-    // Best-effort vertical cover from catalog endpoint if title exists.
-    if let Some(ref t) = title {
-        let encoded = percent_encode(t);
-        let cat_url = format!(
-            "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=5&productType=in:game,pack"
-        );
-        if let Ok(cr) = client.get(&cat_url).send().await {
-            if cr.status().is_success() {
-                if let Ok(cv) = cr.json::<serde_json::Value>().await {
-                    if let Some(prod) = cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
-                        arr.iter().find(|p| {
-                            let pid = p.get("id").and_then(|v| {
-                                v.as_str()
-                                    .map(String::from)
-                                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-                            });
-                            pid.as_deref() == Some(product_id)
-                        })
-                    }) {
-                        if let Some(cover) = prod
-                            .get("coverVertical")
-                            .or_else(|| prod.get("boxArtImage"))
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            art.posters.insert(
-                                0,
-                                ArtworkCandidate {
-                                    url: cover.to_string(),
-                                    thumb_url: None,
-                                    width: None,
-                                    height: None,
-                                    source: "gog".to_string(),
-                                },
-                            );
-                        }
-                        if let Some(hero) = prod
-                            .get("coverHorizontal")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            art.heroes.insert(
-                                0,
-                                ArtworkCandidate {
-                                    url: hero.to_string(),
-                                    thumb_url: None,
-                                    width: None,
-                                    height: None,
-                                    source: "gog".to_string(),
-                                },
-                            );
+    // Best-effort vertical cover from catalog endpoint if v2 did not provide one.
+    if art.posters.is_empty() {
+        if let Some(ref t) = title {
+            let cleaned_t = clean_game_title(t);
+            let encoded = percent_encode(&cleaned_t);
+            let cat_url = format!(
+                "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=5&productType=in:game,pack"
+            );
+            if let Ok(cr) = client.get(&cat_url).send().await {
+                if cr.status().is_success() {
+                    if let Ok(cv) = cr.json::<serde_json::Value>().await {
+                        if let Some(prod) = cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
+                            arr.iter().find(|p| {
+                                let pid = p.get("id").and_then(|v| {
+                                    v.as_str()
+                                        .map(String::from)
+                                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                });
+                                let exact_id = pid.as_deref() == Some(product_id);
+                                let title_match = p
+                                    .get("title")
+                                    .and_then(|v| v.as_str())
+                                    .map(|pt| is_title_match(&cleaned_t, pt))
+                                    .unwrap_or(false);
+                                exact_id || title_match
+                            })
+                        }) {
+                            if let Some(cover) = prod
+                                .get("coverVertical")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
+                            {
+                                art.posters.insert(
+                                    0,
+                                    ArtworkCandidate {
+                                        url: norm_img(cover),
+                                        thumb_url: None,
+                                        width: None,
+                                        height: None,
+                                        source: "gog".to_string(),
+                                    },
+                                );
+                            }
+                            if let Some(hero) = prod
+                                .get("coverHorizontal")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
+                            {
+                                art.heroes.insert(
+                                    0,
+                                    ArtworkCandidate {
+                                        url: norm_img(hero),
+                                        thumb_url: None,
+                                        width: None,
+                                        height: None,
+                                        source: "gog".to_string(),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -1237,7 +1291,8 @@ async fn fetch_from_gog(
     title: &str,
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
     let client = http_client()?;
-    let encoded = percent_encode(title);
+    let cleaned_title = clean_game_title(title);
+    let encoded = percent_encode(&cleaned_title);
     let url = format!(
         "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=5&productType=in:game,pack"
     );
@@ -1258,7 +1313,7 @@ async fn fetch_from_gog(
             arr.iter().find(|p| {
                 p.get("title")
                     .and_then(|v| v.as_str())
-                    .map(|pt| is_title_match(title, pt))
+                    .map(|pt| is_title_match(&cleaned_title, pt))
                     .unwrap_or(false)
             })
         })
@@ -1269,6 +1324,18 @@ async fn fetch_from_gog(
     let product_id = product
         .get("id")
         .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
+
+    let norm_img = |s: &str| {
+        if s.starts_with("//") {
+            format!("https:{s}")
+        } else {
+            s.to_string()
+        }
+    };
+    let is_rejected_icon_url = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("_sbicon") || lower.contains("menu_notification_av")
+    };
 
     let mut description = None;
     let mut logo_url = None;
@@ -1287,7 +1354,8 @@ async fn fetch_from_gog(
                         .pointer("/images/logo2x")
                         .or_else(|| dv.pointer("/images/logo"))
                         .and_then(|v| v.as_str())
-                        .map(|s| if s.starts_with("//") { format!("https:{s}") } else { s.to_string() });
+                        .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
+                        .map(norm_img);
                 }
             }
         }
@@ -1304,10 +1372,10 @@ async fn fetch_from_gog(
         .get("coverVertical")
         .or_else(|| product.get("boxArtImage"))
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
     {
         art.posters.push(ArtworkCandidate {
-            url: cover.to_string(),
+            url: norm_img(cover),
             thumb_url: None,
             width: None,
             height: None,
@@ -1317,10 +1385,10 @@ async fn fetch_from_gog(
     if let Some(hero) = product
         .get("coverHorizontal")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_rejected_icon_url(s))
     {
         art.heroes.push(ArtworkCandidate {
-            url: hero.to_string(),
+            url: norm_img(hero),
             thumb_url: None,
             width: None,
             height: None,

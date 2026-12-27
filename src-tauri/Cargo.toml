@@ -1,6 +1,6 @@
 [package]
 name = "arcus"
-version = "0.4.0"
+version = "0.5.0"
 description = "Standalone Plex-style PC game launcher with nested series and smart matching"
 authors = ["Arcus"]
 edition = "2021"

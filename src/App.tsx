@@ -27,6 +27,7 @@ function ArcusShell() {
     setActiveModal,
     isEditingSidebar,
     setIsEditingSidebar,
+    sidebarCollapsed,
     createSeries,
   } = useArcus();
 
@@ -35,7 +36,7 @@ function ArcusShell() {
       <Header />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {activeView !== 'settings' && <Sidebar />}
+        {activeView !== 'settings' && !sidebarCollapsed && <Sidebar />}
 
         <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
           {activeView === 'library' && <LibraryView />}

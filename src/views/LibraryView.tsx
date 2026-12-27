@@ -7,11 +7,14 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  FolderKanban,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
+  Trash2,
 } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
+import { useArcusCore, useArcusContextMenu } from '../store/ArcusStore';
 import type {
   CompletionStatus,
   ControllerFilterMode,
@@ -81,7 +84,6 @@ export function LibraryView() {
     selectedKeys,
     activeModal,
     removeConfirm,
-    contextMenu,
     isLoading,
     libraryScrollTopRef,
     pendingLibraryScrollRestore,
@@ -92,21 +94,24 @@ export function LibraryView() {
     isGameInstalled,
     getCategoryGames,
     getSeriesMembers,
+    deleteCategory,
+    requestRemoveGames,
     navigateGameDetail,
     navigateSeriesHub,
     navigateSettings,
     toggleSelectKey,
     selectAllKeys,
     clearSelection,
-    openContextMenu,
     launchGame,
     installGame,
     setActiveModal,
-  } = useArcus();
+  } = useArcusCore();
+  const { contextMenu, openContextMenu, openSeriesContextMenu } = useArcusContextMenu();
 
   const [openFilter, setOpenFilter] = useState<
     'none' | 'platform' | 'controller' | 'status' | 'generation' | 'sort'
   >('none');
+  const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<string | null>(null);
   const [activeLetter, setActiveLetter] = useState<string>('A');
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
@@ -162,6 +167,21 @@ export function LibraryView() {
     [settings.generations]
   );
 
+  const seriesById = useMemo(() => {
+    const map = new Map<string, Series>();
+    for (const s of series) map.set(s.id, s);
+    return map;
+  }, [series]);
+
+  const activeCategory = useMemo(
+    () => (filters.category_id ? categories.find((c) => c.id === filters.category_id) ?? null : null),
+    [filters.category_id, categories]
+  );
+
+  useEffect(() => {
+    setConfirmDeleteCategoryId(null);
+  }, [filters.category_id]);
+
   const activeCategoryGameIds = useMemo<Set<string> | null>(() => {
     if (!filters.category_id) return null;
     const catGames = getCategoryGames(filters.category_id);
@@ -205,7 +225,7 @@ export function LibraryView() {
     }
     const q = filters.search_query.trim().toLowerCase();
     if (q) {
-      const parentSeries = series.find((s) => s.id === game.series_id);
+      const parentSeries = game.series_id ? seriesById.get(game.series_id) : undefined;
       const matchTitle = game.title.toLowerCase().includes(q);
       const matchSeries = parentSeries?.name.toLowerCase().includes(q) ?? false;
       const matchPlatform = (game.sources ?? []).some((s) => s.platform_label.toLowerCase().includes(q));
@@ -224,6 +244,9 @@ export function LibraryView() {
 
       for (const s of topSeries) {
         const allMembers = getSeriesMembers(s.id, true);
+        const visiblePool = filters.show_hidden
+          ? allMembers
+          : allMembers.filter((g) => !g.is_hidden);
         const matching = allMembers.filter(gameMatchesFilters);
         for (const m of allMembers) handledGameIds.add(m.id);
         if (matching.length === 0) continue;
@@ -241,7 +264,7 @@ export function LibraryView() {
           addedTs: added,
           series: s,
           matchingGames: matching,
-          totalGames: allMembers.length,
+          totalGames: visiblePool.length,
           posters: matching.map((g) => g.poster_path).filter(Boolean) as string[],
         });
       }
@@ -292,6 +315,7 @@ export function LibraryView() {
   }, [
     games,
     series,
+    seriesById,
     filters,
     settings.library_view_mode,
     availableGenerations,
@@ -302,8 +326,21 @@ export function LibraryView() {
   ]);
 
   const visibleKeys = useMemo(() => gridItems.map((i) => i.key), [gridItems]);
+  const selectedKeySet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+  const selectedGameIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const key of selectedKeys) {
+      if (key.startsWith('game:')) {
+        ids.add(key.slice(5));
+      } else if (key.startsWith('series:')) {
+        const sId = key.slice(7);
+        for (const m of getSeriesMembers(sId, true)) ids.add(m.id);
+      }
+    }
+    return Array.from(ids);
+  }, [selectedKeys, getSeriesMembers]);
 
-  // Ctrl+A selects all visible games (not UI text); Escape clears selection
+  // Ctrl+A selects all visible games (not UI text); Delete removes selected; Escape clears selection
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (activeModal.type !== 'none' || removeConfirm !== null) return;
@@ -320,6 +357,9 @@ export function LibraryView() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         selectAllKeys(visibleKeys);
+      } else if (e.key === 'Delete' && selectedGameIds.length > 0) {
+        e.preventDefault();
+        requestRemoveGames(selectedGameIds);
       } else if (e.key === 'Escape' && selectedKeys.length > 0 && !contextMenu) {
         clearSelection();
       }
@@ -331,9 +371,11 @@ export function LibraryView() {
     removeConfirm,
     contextMenu,
     selectedKeys.length,
+    selectedGameIds,
     visibleKeys,
     selectAllKeys,
     clearSelection,
+    requestRemoveGames,
   ]);
 
   const cardWidth = settings.poster_zoom;
@@ -342,7 +384,7 @@ export function LibraryView() {
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
-  const rowHeight = Math.round(exactCardWidth * 1.5 + 48);
+  const rowHeight = Math.round(exactCardWidth * 1.5 + 56);
 
   const rows = useMemo(() => {
     const out: GridItem[][] = [];
@@ -421,15 +463,105 @@ export function LibraryView() {
 
   const currentSortLabel =
     SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
-  const currentControllerLabel =
+  const platformLabel = `Platform: ${
+    filters.platforms.length === 0
+      ? 'All'
+      : filters.platforms.length === 1
+      ? filters.platforms[0]
+      : `${filters.platforms[0]} +${filters.platforms.length - 1}`
+  }`;
+  const controllerLabel = `Controller: ${
     filters.controller_mode === 'controller'
       ? 'Controller Support'
       : filters.controller_mode === 'km_only'
       ? 'Keyboard & Mouse'
-      : 'Controller';
+      : 'Both'
+  }`;
+  const statusLabel = `Status: ${
+    filters.completion_statuses.length === 0
+      ? 'All'
+      : filters.completion_statuses.length === 1
+      ? STATUS_LABELS[filters.completion_statuses[0]]
+      : `${STATUS_LABELS[filters.completion_statuses[0]]} +${filters.completion_statuses.length - 1}`
+  }`;
+  const firstGenName =
+    filters.generation_ids.length > 0
+      ? availableGenerations.find((g) => g.id === filters.generation_ids[0])?.name ??
+        filters.generation_ids[0]
+      : '';
+  const generationLabel = `Generation: ${
+    filters.generation_ids.length === 0
+      ? 'All'
+      : filters.generation_ids.length === 1
+      ? firstGenName
+      : `${firstGenName} +${filters.generation_ids.length - 1}`
+  }`;
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col bg-[#0E1015]">
+      {/* Category Header Bar */}
+      {activeCategory && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.05] bg-[#131823]/70 px-6 py-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <FolderKanban className="h-4 w-4 shrink-0 text-[#06C8C8]" />
+            <h2 className="truncate text-sm font-semibold text-slate-100">{activeCategory.name}</h2>
+            <span
+              className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${
+                activeCategory.is_smart_filter
+                  ? 'border-[#06C8C8]/40 bg-[#06C8C8]/12 text-[#2DD4BF]'
+                  : 'border-white/10 bg-white/5 text-slate-300'
+              }`}
+            >
+              {activeCategory.is_smart_filter ? 'Smart Filter' : 'Manual'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setActiveModal({ type: 'edit_category', categoryId: activeCategory.id })
+              }
+              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white"
+            >
+              <Pencil className="h-3 w-3" />
+              Edit Category
+            </button>
+
+            {confirmDeleteCategoryId === activeCategory.id ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void deleteCategory(activeCategory.id);
+                    setConfirmDeleteCategoryId(null);
+                  }}
+                  className="flex items-center gap-1 rounded-lg border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-xs font-semibold text-rose-200 transition-colors hover:bg-rose-500/30"
+                >
+                  Confirm Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteCategoryId(null)}
+                  className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteCategoryId(activeCategory.id)}
+                className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:bg-rose-500/12 hover:text-rose-200"
+              >
+                <Trash2 className="h-3 w-3" />
+                Delete
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Filter Toolbar */}
       <div
         ref={toolbarRef}
@@ -476,8 +608,7 @@ export function LibraryView() {
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
             >
-              Platform
-              {filters.platforms.length > 0 && ` (${filters.platforms.length})`}
+              <span>{platformLabel}</span>
               <ChevronDown className="h-3.5 w-3.5 opacity-75" />
             </button>
             {openFilter === 'platform' && (
@@ -515,7 +646,7 @@ export function LibraryView() {
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
             >
-              {currentControllerLabel}
+              <span>{controllerLabel}</span>
               <ChevronDown className="h-3.5 w-3.5 opacity-75" />
             </button>
             {openFilter === 'controller' && (
@@ -556,8 +687,7 @@ export function LibraryView() {
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
             >
-              Status
-              {filters.completion_statuses.length > 0 && ` (${filters.completion_statuses.length})`}
+              <span>{statusLabel}</span>
               <ChevronDown className="h-3.5 w-3.5 opacity-75" />
             </button>
             {openFilter === 'status' && (
@@ -591,8 +721,7 @@ export function LibraryView() {
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
             >
-              Generation
-              {filters.generation_ids.length > 0 && ` (${filters.generation_ids.length})`}
+              <span>{generationLabel}</span>
               <ChevronDown className="h-3.5 w-3.5 opacity-75" />
             </button>
             {openFilter === 'generation' && (
@@ -795,7 +924,7 @@ export function LibraryView() {
                     }}
                   >
                     {rowItems.map((item) => {
-                      const selected = selectedKeys.includes(item.key);
+                      const selected = selectedKeySet.has(item.key);
                       if (item.kind === 'series') {
                         const badge =
                           item.matchingGames.length === item.totalGames
@@ -808,6 +937,7 @@ export function LibraryView() {
                             posters={item.posters}
                             badgeText={badge}
                             selected={selected}
+                            isHidden={item.matchingGames.every((g) => g.is_hidden)}
                             onClick={(e) => {
                               e.stopPropagation();
                               if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -819,6 +949,11 @@ export function LibraryView() {
                               } else {
                                 navigateSeriesHub(item.series.id);
                               }
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              openSeriesContextMenu(e.clientX, e.clientY, item.series.id);
                             }}
                           />
                         );

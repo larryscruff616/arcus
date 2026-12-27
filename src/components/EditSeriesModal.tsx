@@ -424,6 +424,7 @@ export function CategoryEditorModal({
     startingRules.generation_ids ?? []
   );
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -729,19 +730,39 @@ export function CategoryEditorModal({
         </div>
 
         <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-5 py-3">
-          <div>
+          <div className="flex items-center gap-2">
             {isEditing && target && (
-              <button
-                type="button"
-                onClick={() => {
-                  void deleteCategory(target.id);
-                  onClose();
-                }}
-                className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/12"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Delete
-              </button>
+              confirmDelete ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void deleteCategory(target.id);
+                      onClose();
+                    }}
+                    className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/30"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Confirm Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#232B3D]"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/12"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
+              )
             )}
           </div>
           <div className="flex gap-2">

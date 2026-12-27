@@ -1,6 +1,7 @@
+import { memo } from 'react';
 import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
 import type { Game, Series } from '../types/arcus';
-import { useArcus } from '../store/ArcusStore';
+import { useArcusBannerSettings } from '../store/ArcusStore';
 import { resolveGameBannerUrl, toAssetUrl } from '../lib/artwork';
 
 interface SeriesCardProps {
@@ -9,19 +10,23 @@ interface SeriesCardProps {
   badgeText: string;
   subtitle?: string;
   selected?: boolean;
+  isHidden?: boolean;
   onClick: (e: React.MouseEvent) => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
   onUnmerge?: () => void;
   onDragOver?: (e: React.DragEvent) => void;
   onDrop?: (e: React.DragEvent) => void;
 }
 
-export function SeriesPosterCard({
+export const SeriesPosterCard = memo(function SeriesPosterCard({
   seriesItem,
   posters,
   badgeText,
   subtitle,
   selected = false,
+  isHidden = false,
   onClick,
+  onContextMenu,
   onUnmerge,
   onDragOver,
   onDrop,
@@ -36,6 +41,7 @@ export function SeriesPosterCard({
     <div
       className="group flex cursor-pointer flex-col select-none"
       onClick={onClick}
+      onContextMenu={onContextMenu}
       onDragOver={onDragOver}
       onDrop={onDrop}
     >
@@ -50,6 +56,7 @@ export function SeriesPosterCard({
               src={customPoster}
               alt={seriesItem.name}
               loading="lazy"
+              decoding="async"
               className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
             />
           ) : collagePosters.length >= 2 ? (
@@ -63,6 +70,7 @@ export function SeriesPosterCard({
                         src={src}
                         alt=""
                         loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04]"
                       />
                     )}
@@ -75,6 +83,7 @@ export function SeriesPosterCard({
               src={collagePosters[0]}
               alt={seriesItem.name}
               loading="lazy"
+              decoding="async"
               className="h-full w-full object-cover"
             />
           ) : (
@@ -87,6 +96,14 @@ export function SeriesPosterCard({
           {selected && (
             <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
               <Check className="h-3.5 w-3.5 stroke-[3]" />
+            </span>
+          )}
+
+          {/* Hidden indicator */}
+          {isHidden && !selected && (
+            <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
+              <EyeOff className="h-3 w-3" />
+              Hidden
             </span>
           )}
 
@@ -121,7 +138,7 @@ export function SeriesPosterCard({
       </div>
     </div>
   );
-}
+});
 
 interface GameCardProps {
   game: Game;
@@ -138,7 +155,7 @@ interface GameCardProps {
   onDrop?: (e: React.DragEvent) => void;
 }
 
-export function GamePosterCard({
+export const GamePosterCard = memo(function GamePosterCard({
   game,
   installed,
   selected = false,
@@ -152,15 +169,16 @@ export function GamePosterCard({
   onDragOver,
   onDrop,
 }: GameCardProps) {
-  const { settings, bannerManifest } = useArcus();
+  const { showPlatformBanners, selectedPlatformBanners, customPlatformBanners, bannerManifest } =
+    useArcusBannerSettings();
 
   const platformLabel = game.sources?.[0]?.platform_label ?? 'PC';
-  const bannerUrl = settings.show_platform_banners
+  const bannerUrl = showPlatformBanners
     ? resolveGameBannerUrl(
         bannerManifest,
         game,
-        settings.selected_platform_banners,
-        settings.custom_platform_banners
+        selectedPlatformBanners,
+        customPlatformBanners
       )
     : undefined;
   const posterUrl = toAssetUrl(game.poster_path);
@@ -186,6 +204,7 @@ export function GamePosterCard({
               src={posterUrl}
               alt={game.title}
               loading="lazy"
+              decoding="async"
               className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${
                 installed ? '' : 'opacity-65 saturate-50'
               }`}
@@ -200,13 +219,14 @@ export function GamePosterCard({
             </div>
           )}
 
-          {/* Real Banner Depot WebP Platform Banner Overlay */}
+          {/* Real Banner Depot WebP Platform Banner Overlay (exact 6:1 proportional scaling) */}
           {bannerUrl && (
             <img
               src={bannerUrl}
               alt={`${platformLabel} banner`}
               loading="lazy"
-              className={`pointer-events-none absolute top-0 right-0 left-0 z-10 h-6 w-full object-cover shadow ${
+              decoding="async"
+              className={`pointer-events-none absolute top-0 right-0 left-0 z-10 h-auto w-full aspect-[6/1] object-contain shadow ${
                 installed ? '' : 'opacity-65 saturate-50'
               }`}
             />
@@ -221,7 +241,7 @@ export function GamePosterCard({
 
           {/* Hidden indicator */}
           {game.is_hidden && !selected && (
-            <span className="absolute top-2 left-2 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
+            <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
               <EyeOff className="h-3 w-3" />
               Hidden
             </span>
@@ -282,4 +302,4 @@ export function GamePosterCard({
       </div>
     </div>
   );
-}
+});

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
   ChevronDown,
   FolderOpen,
   Image as ImageIcon,
@@ -8,7 +7,6 @@ import {
   Link2,
   Loader2,
   Lock,
-  Plus,
   RefreshCw,
   Search,
   Sparkles,
@@ -27,12 +25,14 @@ import type {
   MetadataSourceId,
 } from '../types/arcus';
 import {
+  compareNamesAZ,
   computeGameGeneration,
   CONTROLLER_LABELS,
   LAUNCHER_LABELS,
   STATUS_LABELS,
 } from '../lib/format';
 import { StoreIcon } from './StoreIcons';
+import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
 
 type ModalTab = 'general' | 'collection' | 'artwork' | 'sources';
 
@@ -137,7 +137,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [touchedCategories, setTouchedCategories] = useState(false);
 
   // Collection & Categories state
-  const topSeries = series.filter((s) => s.parent_series_id === null);
   const currentSeriesObj = singleGame?.series_id
     ? series.find((s) => s.id === singleGame.series_id)
     : null;
@@ -151,19 +150,19 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     singleGame ? getGameCategoryIds(singleGame.id) : []
   );
 
-  // Inline collection creation state
-  const [showNewMain, setShowNewMain] = useState(false);
-  const [newMainName, setNewMainName] = useState('');
-  const [creatingMain, setCreatingMain] = useState(false);
-  const [showNewSub, setShowNewSub] = useState(false);
-  const [newSubName, setNewSubName] = useState('');
-  const [creatingSub, setCreatingSub] = useState(false);
+  // Obsidian picker dropdown popover state (Main Collection, Sub-Collection, Categories)
+  const [mainDropdownOpen, setMainDropdownOpen] = useState(false);
+  const [mainFlipUp, setMainFlipUp] = useState(false);
+  const mainDropdownRef = useRef<HTMLDivElement | null>(null);
+  const mainTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  // Category dropdown popover state
+  const [subDropdownOpen, setSubDropdownOpen] = useState(false);
+  const [subFlipUp, setSubFlipUp] = useState(false);
+  const subDropdownRef = useRef<HTMLDivElement | null>(null);
+  const subTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   const [catDropdownOpen, setCatDropdownOpen] = useState(false);
   const [catFlipUp, setCatFlipUp] = useState(false);
-  const [newCatName, setNewCatName] = useState('');
-  const [creatingCat, setCreatingCat] = useState(false);
   const catDropdownRef = useRef<HTMLDivElement | null>(null);
   const catTriggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -194,49 +193,88 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return settings.generations.find((r) => r.id === autoDetectedGenId)?.name ?? autoDetectedGenId;
   }, [autoDetectedGenId, settings.generations]);
 
+  const mainSeriesItems = useMemo<CollectionPickerItem[]>(() => {
+    return series
+      .filter((s) => s.parent_series_id === null)
+      .sort((a, b) => compareNamesAZ(a.name, b.name))
+      .map((s) => ({ id: s.id, label: s.name }));
+  }, [series]);
+
+  const subSeriesItems = useMemo<CollectionPickerItem[]>(() => {
+    if (!mainSeriesId || mainSeriesId === '__unchanged__') return [];
+    return series
+      .filter((s) => s.parent_series_id === mainSeriesId)
+      .sort((a, b) => compareNamesAZ(a.name, b.name))
+      .map((s) => ({ id: s.id, label: s.name }));
+  }, [series, mainSeriesId]);
+
+  const categoryItems = useMemo<CollectionPickerItem[]>(() => {
+    return [...categories]
+      .sort((a, b) => compareNamesAZ(a.name, b.name))
+      .map((cat) => ({
+        id: cat.id,
+        label: cat.name,
+        disabled: Boolean(cat.is_smart_filter),
+        badge: cat.is_smart_filter ? 'Smart' : undefined,
+      }));
+  }, [categories]);
+
+  const selectedMainLabel = useMemo(() => {
+    if (mainSeriesId === '__unchanged__') return 'Keep Unchanged (Mixed)';
+    if (!mainSeriesId) return 'None / Standalone';
+    return series.find((s) => s.id === mainSeriesId)?.name ?? 'None / Standalone';
+  }, [mainSeriesId, series]);
+
+  const selectedSubLabel = useMemo(() => {
+    if (!subSeriesId) return 'None (place in Main Collection)';
+    return series.find((s) => s.id === subSeriesId)?.name ?? 'None (place in Main Collection)';
+  }, [subSeriesId, series]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (mainDropdownOpen) {
+        e.stopPropagation();
+        setMainDropdownOpen(false);
+        return;
+      }
+      if (subDropdownOpen) {
+        e.stopPropagation();
+        setSubDropdownOpen(false);
+        return;
+      }
       if (catDropdownOpen) {
         e.stopPropagation();
         setCatDropdownOpen(false);
-        return;
-      }
-      if (showNewMain) {
-        e.stopPropagation();
-        setShowNewMain(false);
-        setNewMainName('');
-        return;
-      }
-      if (showNewSub) {
-        e.stopPropagation();
-        setShowNewSub(false);
-        setNewSubName('');
         return;
       }
       onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, catDropdownOpen, showNewMain, showNewSub]);
+  }, [onClose, mainDropdownOpen, subDropdownOpen, catDropdownOpen]);
 
   useEffect(() => {
-    if (!catDropdownOpen) return;
+    if (!mainDropdownOpen && !subDropdownOpen && !catDropdownOpen) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (catDropdownRef.current && !catDropdownRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (mainDropdownOpen && mainDropdownRef.current && !mainDropdownRef.current.contains(target)) {
+        setMainDropdownOpen(false);
+      }
+      if (subDropdownOpen && subDropdownRef.current && !subDropdownRef.current.contains(target)) {
+        setSubDropdownOpen(false);
+      }
+      if (catDropdownOpen && catDropdownRef.current && !catDropdownRef.current.contains(target)) {
         setCatDropdownOpen(false);
       }
     };
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [catDropdownOpen]);
+  }, [mainDropdownOpen, subDropdownOpen, catDropdownOpen]);
 
   if (targetGames.length === 0) return null;
 
-  const subOptions =
-    mainSeriesId && mainSeriesId !== '__unchanged__'
-      ? series.filter((s) => s.parent_series_id === mainSeriesId)
-      : [];
+  const canPickSub = Boolean(mainSeriesId && mainSeriesId !== '__unchanged__');
 
   const handleToggleCategory = (catId: string) => {
     setTouchedCategories(true);
@@ -245,62 +283,65 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     );
   };
 
+  const shouldFlipUp = (btn: HTMLButtonElement | null) => {
+    if (!btn) return false;
+    const rect = btn.getBoundingClientRect();
+    return window.innerHeight - rect.bottom < 280 && rect.top > 240;
+  };
+
+  const handleToggleMainDropdown = () => {
+    if (!mainDropdownOpen) {
+      setMainFlipUp(shouldFlipUp(mainTriggerRef.current));
+      setSubDropdownOpen(false);
+      setCatDropdownOpen(false);
+    }
+    setMainDropdownOpen((open) => !open);
+  };
+
+  const handleToggleSubDropdown = () => {
+    if (!canPickSub) return;
+    if (!subDropdownOpen) {
+      setSubFlipUp(shouldFlipUp(subTriggerRef.current));
+      setMainDropdownOpen(false);
+      setCatDropdownOpen(false);
+    }
+    setSubDropdownOpen((open) => !open);
+  };
+
   const handleToggleCatDropdown = () => {
-    if (!catDropdownOpen && catTriggerRef.current) {
-      const rect = catTriggerRef.current.getBoundingClientRect();
-      setCatFlipUp(window.innerHeight - rect.bottom < 280 && rect.top > 240);
+    if (!catDropdownOpen) {
+      setCatFlipUp(shouldFlipUp(catTriggerRef.current));
+      setMainDropdownOpen(false);
+      setSubDropdownOpen(false);
     }
     setCatDropdownOpen((open) => !open);
   };
 
-  const handleCreateMainSeries = async () => {
-    const trimmed = newMainName.trim();
-    if (!trimmed || creatingMain) return;
-    setCreatingMain(true);
-    try {
-      const created = await createSeries(trimmed, null);
-      if (created) {
-        setMainSeriesId(created.id);
-        setSubSeriesId('');
-        setTouchedSeries(true);
-        setNewMainName('');
-        setShowNewMain(false);
-      }
-    } finally {
-      setCreatingMain(false);
+  const handleCreateMainSeries = async (name: string) => {
+    const created = await createSeries(name, null);
+    if (created) {
+      setMainSeriesId(created.id);
+      setSubSeriesId('');
+      setTouchedSeries(true);
+      setMainDropdownOpen(false);
     }
   };
 
-  const handleCreateSubSeries = async () => {
-    const trimmed = newSubName.trim();
-    if (!trimmed || creatingSub || !mainSeriesId || mainSeriesId === '__unchanged__') return;
-    setCreatingSub(true);
-    try {
-      const created = await createSeries(trimmed, mainSeriesId);
-      if (created) {
-        setSubSeriesId(created.id);
-        setTouchedSeries(true);
-        setNewSubName('');
-        setShowNewSub(false);
-      }
-    } finally {
-      setCreatingSub(false);
+  const handleCreateSubSeries = async (name: string) => {
+    if (!canPickSub) return;
+    const created = await createSeries(name, mainSeriesId);
+    if (created) {
+      setSubSeriesId(created.id);
+      setTouchedSeries(true);
+      setSubDropdownOpen(false);
     }
   };
 
-  const handleQuickCreateCategory = async () => {
-    const trimmed = newCatName.trim();
-    if (!trimmed || creatingCat) return;
-    setCreatingCat(true);
-    try {
-      const created = await createCategory(trimmed);
-      if (created) {
-        setTouchedCategories(true);
-        setSelectedCategories((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
-        setNewCatName('');
-      }
-    } finally {
-      setCreatingCat(false);
+  const handleQuickCreateCategory = async (name: string) => {
+    const created = await createCategory(name);
+    if (created) {
+      setTouchedCategories(true);
+      setSelectedCategories((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
     }
   };
 
@@ -742,126 +783,140 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    {/* Main Collection custom obsidian dropdown */}
                     <div className="block">
-                      <div className="mb-1.5 flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                          Main Collection
-                        </span>
+                      <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                        Main Collection
+                      </span>
+                      <div className="relative" ref={mainDropdownRef}>
                         <button
+                          ref={mainTriggerRef}
                           type="button"
-                          onClick={() => {
-                            setShowNewMain((v) => !v);
-                            setNewMainName('');
-                          }}
-                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/12"
+                          onClick={handleToggleMainDropdown}
+                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
                         >
-                          <Plus className="h-3 w-3" />
-                          New
-                        </button>
-                      </div>
-                      <select
-                        value={mainSeriesId}
-                        onChange={(e) => {
-                          setMainSeriesId(e.target.value);
-                          setSubSeriesId('');
-                          setTouchedSeries(true);
-                        }}
-                        className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                      >
-                        {isBulk && <option value="__unchanged__">— Keep unchanged —</option>}
-                        <option value="">None / Standalone</option>
-                        {topSeries.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name}
-                          </option>
-                        ))}
-                      </select>
-                      {showNewMain && (
-                        <div className="mt-2 flex items-center gap-1.5">
-                          <input
-                            autoFocus
-                            value={newMainName}
-                            onChange={(e) => setNewMainName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void handleCreateMainSeries();
-                              }
-                            }}
-                            placeholder="New collection name..."
-                            className="min-w-0 flex-1 rounded-lg border border-[#06C8C8]/50 bg-[#0E1015] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
-                          />
-                          <button
-                            type="button"
-                            disabled={!newMainName.trim() || creatingMain}
-                            onClick={() => void handleCreateMainSeries()}
-                            className="shrink-0 rounded-lg bg-[#06C8C8] px-2.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                          <span
+                            className={`truncate ${
+                              !mainSeriesId || mainSeriesId === '__unchanged__'
+                                ? 'text-slate-400'
+                                : 'text-slate-100'
+                            }`}
                           >
-                            {creatingMain ? '...' : 'Add'}
-                          </button>
-                        </div>
-                      )}
+                            {selectedMainLabel}
+                          </span>
+                          <ChevronDown
+                            className={`ml-2 h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                              mainDropdownOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+
+                        {mainDropdownOpen && (
+                          <div
+                            className={`absolute right-0 left-0 z-30 ${
+                              mainFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                            }`}
+                          >
+                            <CollectionPicker
+                              items={mainSeriesItems}
+                              placeholder="Search or create collection..."
+                              selectedId={
+                                mainSeriesId && mainSeriesId !== '__unchanged__'
+                                  ? mainSeriesId
+                                  : null
+                              }
+                              showUnchanged={isBulk}
+                              unchangedLabel="Keep Unchanged (Mixed)"
+                              unchangedActive={mainSeriesId === '__unchanged__'}
+                              onSelectUnchanged={() => {
+                                setMainSeriesId('__unchanged__');
+                                setSubSeriesId('');
+                                setTouchedSeries(true);
+                                setMainDropdownOpen(false);
+                              }}
+                              showStandalone
+                              standaloneLabel="None / Standalone"
+                              standaloneActive={mainSeriesId === ''}
+                              onSelectStandalone={() => {
+                                setMainSeriesId('');
+                                setSubSeriesId('');
+                                setTouchedSeries(true);
+                                setMainDropdownOpen(false);
+                              }}
+                              onSelect={(id) => {
+                                setMainSeriesId(id);
+                                setSubSeriesId('');
+                                setTouchedSeries(true);
+                                setMainDropdownOpen(false);
+                              }}
+                              onCreate={handleCreateMainSeries}
+                              emptyLabel="No collections yet"
+                              autoFocusSearch
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                      </div>
                     </div>
 
+                    {/* Sub-Collection custom obsidian dropdown */}
                     <div className="block">
-                      <div className="mb-1.5 flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                          Sub-Collection (Optional)
-                        </span>
+                      <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                        Sub-Collection (Optional)
+                      </span>
+                      <div className="relative" ref={subDropdownRef}>
                         <button
+                          ref={subTriggerRef}
                           type="button"
-                          disabled={!mainSeriesId || mainSeriesId === '__unchanged__'}
-                          onClick={() => {
-                            setShowNewSub((v) => !v);
-                            setNewSubName('');
-                          }}
-                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/12 disabled:cursor-not-allowed disabled:opacity-40"
+                          disabled={!canPickSub}
+                          onClick={handleToggleSubDropdown}
+                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
                         >
-                          <Plus className="h-3 w-3" />
-                          New
-                        </button>
-                      </div>
-                      <select
-                        value={subSeriesId}
-                        disabled={!mainSeriesId || mainSeriesId === '__unchanged__' || subOptions.length === 0}
-                        onChange={(e) => {
-                          setSubSeriesId(e.target.value);
-                          setTouchedSeries(true);
-                        }}
-                        className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-45"
-                      >
-                        <option value="">None (place in Main Collection)</option>
-                        {subOptions.map((sub) => (
-                          <option key={sub.id} value={sub.id}>
-                            {sub.name}
-                          </option>
-                        ))}
-                      </select>
-                      {showNewSub && mainSeriesId && mainSeriesId !== '__unchanged__' && (
-                        <div className="mt-2 flex items-center gap-1.5">
-                          <input
-                            autoFocus
-                            value={newSubName}
-                            onChange={(e) => setNewSubName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void handleCreateSubSeries();
-                              }
-                            }}
-                            placeholder="New sub-collection name..."
-                            className="min-w-0 flex-1 rounded-lg border border-[#06C8C8]/50 bg-[#0E1015] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
-                          />
-                          <button
-                            type="button"
-                            disabled={!newSubName.trim() || creatingSub}
-                            onClick={() => void handleCreateSubSeries()}
-                            className="shrink-0 rounded-lg bg-[#06C8C8] px-2.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                          <span
+                            className={`truncate ${
+                              !subSeriesId ? 'text-slate-400' : 'text-slate-100'
+                            }`}
                           >
-                            {creatingSub ? '...' : 'Add'}
-                          </button>
-                        </div>
-                      )}
+                            {selectedSubLabel}
+                          </span>
+                          <ChevronDown
+                            className={`ml-2 h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                              subDropdownOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+
+                        {subDropdownOpen && canPickSub && (
+                          <div
+                            className={`absolute right-0 left-0 z-30 ${
+                              subFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                            }`}
+                          >
+                            <CollectionPicker
+                              items={subSeriesItems}
+                              placeholder="Search or create sub-collection..."
+                              selectedId={subSeriesId || null}
+                              showStandalone
+                              standaloneLabel="None (place in Main Collection)"
+                              standaloneActive={!subSeriesId}
+                              onSelectStandalone={() => {
+                                setSubSeriesId('');
+                                setTouchedSeries(true);
+                                setSubDropdownOpen(false);
+                              }}
+                              onSelect={(id) => {
+                                setSubSeriesId(id);
+                                setTouchedSeries(true);
+                                setSubDropdownOpen(false);
+                              }}
+                              onCreate={handleCreateSubSeries}
+                              emptyLabel="No sub-collections yet"
+                              autoFocusSearch
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -928,81 +983,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
                     {catDropdownOpen && (
                       <div
-                        className={`absolute right-0 left-0 z-30 overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl ${
+                        className={`absolute right-0 left-0 z-30 ${
                           catFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
                         }`}
                       >
-                        <div className="max-h-56 overflow-y-auto p-1.5">
-                          {categories.length === 0 ? (
-                            <p className="px-2.5 py-3 text-center text-xs text-slate-500">
-                              No categories yet. Add one below.
-                            </p>
-                          ) : (
-                            categories.map((cat) => {
-                              const checked = selectedCategories.includes(cat.id);
-                              const isSmart = Boolean(cat.is_smart_filter);
-                              return (
-                                <button
-                                  key={cat.id}
-                                  type="button"
-                                  disabled={isSmart}
-                                  onClick={() => !isSmart && handleToggleCategory(cat.id)}
-                                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                                    isSmart
-                                      ? 'cursor-not-allowed text-slate-500'
-                                      : checked
-                                      ? 'bg-[#06C8C8]/12 text-[#2DD4BF]'
-                                      : 'text-slate-200 hover:bg-white/6'
-                                  }`}
-                                >
-                                  <span className="flex min-w-0 items-center gap-2">
-                                    <span
-                                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                                        isSmart
-                                          ? 'border-white/10 bg-white/[0.03]'
-                                          : checked
-                                          ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]'
-                                          : 'border-white/20 bg-[#0E1015]'
-                                      }`}
-                                    >
-                                      {checked && !isSmart && <Check className="h-3 w-3 stroke-[3]" />}
-                                    </span>
-                                    <span className="truncate">{cat.name}</span>
-                                  </span>
-                                  {isSmart && (
-                                    <span className="shrink-0 rounded border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]/80">
-                                      Smart
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 border-t border-white/[0.07] bg-[#131722] p-2">
-                          <Plus className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
-                          <input
-                            value={newCatName}
-                            onChange={(e) => setNewCatName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void handleQuickCreateCategory();
-                              }
-                            }}
-                            placeholder="New category..."
-                            className="min-w-0 flex-1 rounded-md border border-white/10 bg-[#0E1015] px-2 py-1 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
-                          />
-                          <button
-                            type="button"
-                            disabled={!newCatName.trim() || creatingCat}
-                            onClick={() => void handleQuickCreateCategory()}
-                            className="shrink-0 rounded-md bg-[#06C8C8] px-2.5 py-1 text-[11px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
-                          >
-                            {creatingCat ? '...' : 'Add'}
-                          </button>
-                        </div>
+                        <CollectionPicker
+                          items={categoryItems}
+                          placeholder="Search or create category..."
+                          selectedIds={selectedCategories}
+                          multiSelect
+                          onSelect={handleToggleCategory}
+                          onCreate={handleQuickCreateCategory}
+                          emptyLabel="No categories yet"
+                          autoFocusSearch
+                          className="w-full"
+                        />
                       </div>
                     )}
                   </div>

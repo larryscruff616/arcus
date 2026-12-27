@@ -8,9 +8,9 @@ use crate::metadata;
 use crate::models::{
     compute_game_generation, default_source_metadata_routes, normalize_controller_support,
     AppSettings, AppUpdateInfo, ArtworkCandidates, ArtworkPaths, BackupResult, BannerManifest,
-    BannerUpdateStatus, BlacklistedItem, BulkUpdateGamesRequest, Category, CreateManualGameRequest,
-    DetectedEmulator, Emulator, EmulatorUpdateInfo, FetchedMetadata, Game, GameSource,
-    GenerationRule, LibraryPayload, Series, SmartMatchResult, SourceMetadataRoute,
+    BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem, BulkUpdateGamesRequest, Category,
+    CreateManualGameRequest, DetectedEmulator, Emulator, EmulatorUpdateInfo, FetchedMetadata, Game,
+    GameSource, GenerationRule, LibraryPayload, Series, SmartMatchResult, SourceMetadataRoute,
     StoreConnectionSettings, StoreSyncStatus, SyncStatus,
 };
 use crate::smart_match::{self, MatchCandidate};
@@ -238,6 +238,13 @@ pub fn remove_game(game_id: String) -> Result<(), String> {
     db::delete_game_from_db(&conn, &game_id)
 }
 
+/// Safe batch removal: deletes multiple DB entries in a single transaction.
+#[tauri::command]
+pub fn remove_games_batch(game_ids: Vec<String>) -> Result<(), String> {
+    let conn = open_default_db()?;
+    db::delete_games_batch(&conn, &game_ids)
+}
+
 #[tauri::command]
 pub fn move_game_to_series(
     game_id: String,
@@ -251,6 +258,21 @@ pub fn move_game_to_series(
         &game_id,
         series_id.as_deref(),
         position,
+        lock_manual_override.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+pub fn move_games_to_series_batch(
+    game_ids: Vec<String>,
+    series_id: Option<String>,
+    lock_manual_override: Option<bool>,
+) -> Result<(), String> {
+    let conn = open_default_db()?;
+    db::move_games_to_series_batch(
+        &conn,
+        &game_ids,
+        series_id.as_deref(),
         lock_manual_override.unwrap_or(true),
     )
 }
@@ -757,6 +779,7 @@ async fn enrich_new_games_with_metadata(
 
     let semaphore = Arc::new(tokio::sync::Semaphore::new(6));
     let completed = Arc::new(AtomicI32::new(0));
+    let last_library_emit = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let mut join_set = tokio::task::JoinSet::new();
 
     for gid in new_game_ids {
@@ -766,6 +789,7 @@ async fn enrich_new_games_with_metadata(
 
         let sem = Arc::clone(&semaphore);
         let done_counter = Arc::clone(&completed);
+        let last_emit = Arc::clone(&last_library_emit);
         let app_handle = app.clone();
         let store = store_key.to_string();
         let game_id = gid.clone();
@@ -869,7 +893,7 @@ async fn enrich_new_games_with_metadata(
             if let Ok(meta) = meta_res {
                 let poster_fut = async {
                     if let Some(ref url) = meta.steam_poster_url {
-                        artwork::import_artwork_from_url(url, "poster", &game_id)
+                        artwork::import_auto_poster_from_url(url, &game_id)
                             .await
                             .ok()
                             .map(|p| p.full_path)
@@ -965,7 +989,17 @@ async fn enrich_new_games_with_metadata(
                 let _ = db::save_store_sync_status(&conn, &progress);
             }
             emit_sync_progress(&app_handle, &progress);
-            if done % 10 == 0 {
+            let should_emit = if let Ok(mut guard) = last_emit.lock() {
+                if done % 15 == 0 || guard.elapsed() >= std::time::Duration::from_secs(2) {
+                    *guard = std::time::Instant::now();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                done % 15 == 0
+            };
+            if should_emit {
                 emit_library_updated(&app_handle);
             }
         });
@@ -1402,6 +1436,15 @@ pub async fn refetch_game_metadata(
     )
     .await?;
 
+    let fresh_poster = if let Some(ref url) = meta.steam_poster_url {
+        artwork::import_auto_poster_from_url(url, &game_id)
+            .await
+            .ok()
+            .map(|p| p.full_path)
+    } else {
+        None
+    };
+
     let mut updated = game;
     if let Some(ref d) = meta.description {
         updated.description = Some(d.clone());
@@ -1417,6 +1460,9 @@ pub async fn refetch_game_metadata(
     }
     if let Some(ref cs) = meta.controller_support {
         updated.controller_support = normalize_controller_support(Some(cs));
+    }
+    if let Some(poster_path) = fresh_poster {
+        updated.poster_path = Some(poster_path);
     }
     if !updated.is_generation_manual_override {
         updated.generation_id = compute_game_generation(
@@ -1480,6 +1526,12 @@ pub fn blacklist_game(
     let item = db::add_blacklisted_item(&conn, &source_type, &identifier, &title)?;
     db::delete_game_from_db(&conn, &game_id)?;
     Ok(item)
+}
+
+#[tauri::command]
+pub fn blacklist_games_batch(items: Vec<BlacklistGameEntry>) -> Result<Vec<BlacklistedItem>, String> {
+    let conn = open_default_db()?;
+    db::blacklist_games_batch(&conn, &items)
 }
 
 #[tauri::command]

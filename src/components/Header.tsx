@@ -5,6 +5,8 @@ import {
   Copy,
   Layers,
   Minus,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Search,
@@ -12,7 +14,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
+import { useArcusCore, useArcusSync } from '../store/ArcusStore';
 import { isTauriRuntime } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
 import { formatRelativeDate, LAUNCHER_LABELS, STORE_LAUNCHERS } from '../lib/format';
@@ -26,18 +28,18 @@ export function Header() {
     series,
     filters,
     settings,
-    syncStatus,
     appUpdate,
+    sidebarCollapsed,
+    toggleSidebarCollapsed,
     updateFilters,
     navigateLibrary,
     navigateGameDetail,
     navigateSeriesHub,
     navigateSettings,
     setActiveModal,
-    triggerSync,
-    cancelSync,
     isGameInstalled,
-  } = useArcus();
+  } = useArcusCore();
+  const { syncStatus, triggerSync, cancelSync } = useArcusSync();
 
   const [syncOpen, setSyncOpen] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
@@ -164,15 +166,34 @@ export function Header() {
       onDoubleClick={handleHeaderDoubleClick}
       className="arcus-header relative z-30 flex h-12 shrink-0 items-center justify-between gap-3 pl-4 pr-0 select-none"
     >
-      {/* Brand mark */}
-      <button
-        type="button"
-        onClick={() => navigateLibrary({ resetSource: true, resetCategory: true, favoritesOnly: false })}
-        className="flex shrink-0 items-center gap-2.5 pr-4 text-left transition-opacity hover:opacity-90"
-      >
-        <ArcusLogo className="h-6 w-6 shrink-0" />
-        <span className="text-[16px] font-semibold tracking-tight text-slate-100">Arcus</span>
-      </button>
+      {/* Brand mark + sidebar toggle */}
+      <div className="flex shrink-0 items-center gap-2">
+        {activeView !== 'settings' && (
+          <button
+            type="button"
+            data-no-drag
+            onClick={() => toggleSidebarCollapsed()}
+            title={sidebarCollapsed ? 'Show side panel' : 'Hide side panel'}
+            aria-label={sidebarCollapsed ? 'Show side panel' : 'Hide side panel'}
+            className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-[#161B26] text-slate-300 transition-colors hover:border-[#06C8C8]/45 hover:text-white"
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-3.5 w-3.5" />
+            ) : (
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+        <button
+          type="button"
+          data-no-drag
+          onClick={() => navigateLibrary({ resetSource: true, resetCategory: true, favoritesOnly: false })}
+          className="flex shrink-0 items-center gap-2.5 pr-4 text-left transition-opacity hover:opacity-90"
+        >
+          <ArcusLogo className="h-6 w-6 shrink-0" />
+          <span className="text-[16px] font-semibold tracking-tight text-slate-100">Arcus</span>
+        </button>
+      </div>
 
       {/* Drag spacer */}
       <div data-tauri-drag-region className="hidden h-full min-w-4 flex-1 md:block" />

@@ -252,6 +252,13 @@ export interface BlacklistedItem {
   added_at: string;
 }
 
+export interface BlacklistGameEntry {
+  game_id: string;
+  source_type: BlacklistSourceType;
+  identifier: string;
+  title: string;
+}
+
 export interface StoreConnectionSettings {
   enabled: boolean;
   connected: boolean;
@@ -265,6 +272,8 @@ export interface AppSettings {
   start_with_windows: boolean;
   on_game_launch: OnGameLaunchBehavior;
   show_platform_banners: boolean;
+  enabled_banner_platforms: string[];
+  sidebar_collapsed: boolean;
   selected_platform_banners: Record<string, string>;
   custom_platform_banners?: Record<string, string>;
   poster_zoom: number;

@@ -5,6 +5,7 @@ import {
   Ban,
   CalendarRange,
   Check,
+  ChevronDown,
   ChevronRight,
   Cpu,
   Database,
@@ -28,6 +29,7 @@ import { arcusApi } from '../lib/api';
 import { getStorefrontBannerVariants, toAssetUrl } from '../lib/artwork';
 import type {
   ArtworkProviderId,
+  PlatformBannerEntry,
   DetectedEmulator,
   Emulator,
   EmulatorPreset,
@@ -88,6 +90,67 @@ const ARTWORK_PROVIDER_OPTIONS: { value: ArtworkProviderId; label: string }[] = 
   { value: 'launchbox', label: 'LaunchBox' },
 ];
 
+const BANNER_GROUP_ORDER = [
+  'PC Storefronts',
+  'Nintendo',
+  'PlayStation',
+  'Sega',
+  'Xbox',
+  'Classics & Arcade',
+] as const;
+
+type BannerGroupName = (typeof BANNER_GROUP_ORDER)[number];
+
+const PC_STOREFRONT_BANNER_IDS = [
+  'gog',
+  'steam',
+  'epic-games',
+  'ea-app',
+  'xbox-pc',
+  'ubisoft-connect',
+  'pc',
+] as const;
+
+const PC_STOREFRONT_ORDER_MAP = new Map<string, number>(
+  PC_STOREFRONT_BANNER_IDS.map((id, idx) => [id, idx])
+);
+
+function getBannerGroup(plat: PlatformBannerEntry): BannerGroupName {
+  if (PC_STOREFRONT_ORDER_MAP.has(plat.id)) return 'PC Storefronts';
+  const cat = (plat.category ?? '').toLowerCase();
+  if (cat === 'nintendo') return 'Nintendo';
+  if (cat === 'playstation') return 'PlayStation';
+  if (cat === 'sega') return 'Sega';
+  if (cat === 'xbox') return 'Xbox';
+  return 'Classics & Arcade';
+}
+
+function groupBannerPlatforms(
+  platforms: PlatformBannerEntry[]
+): { group: BannerGroupName; platforms: PlatformBannerEntry[] }[] {
+  const buckets = new Map<BannerGroupName, PlatformBannerEntry[]>();
+  for (const name of BANNER_GROUP_ORDER) buckets.set(name, []);
+  for (const plat of platforms) {
+    buckets.get(getBannerGroup(plat))!.push(plat);
+  }
+  const result: { group: BannerGroupName; platforms: PlatformBannerEntry[] }[] = [];
+  for (const group of BANNER_GROUP_ORDER) {
+    const items = buckets.get(group)!;
+    if (items.length === 0) continue;
+    if (group === 'PC Storefronts') {
+      items.sort(
+        (a, b) =>
+          (PC_STOREFRONT_ORDER_MAP.get(a.id) ?? 999) -
+          (PC_STOREFRONT_ORDER_MAP.get(b.id) ?? 999)
+      );
+    } else {
+      items.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    result.push({ group, platforms: items });
+  }
+  return result;
+}
+
 export function SettingsView() {
   const {
     activeSettingsTab,
@@ -122,7 +185,6 @@ export function SettingsView() {
 
   // Banner browser state
   const [bannerSearch, setBannerSearch] = useState('');
-  const [bannerCategory, setBannerCategory] = useState('All');
   const [checkingBanners, setCheckingBanners] = useState(false);
 
   // Metadata API key state
@@ -145,6 +207,7 @@ export function SettingsView() {
   const [genDateErrors, setGenDateErrors] = useState<Record<string, string>>({});
   const [newPlatformInputs, setNewPlatformInputs] = useState<Record<string, string>>({});
   const [savingGenerations, setSavingGenerations] = useState(false);
+  const [expandedGens, setExpandedGens] = useState<Record<string, boolean>>({});
 
   // Blacklist state
   const [blacklistSearch, setBlacklistSearch] = useState('');
@@ -185,30 +248,55 @@ export function SettingsView() {
     setEmuRomFolders(map);
   }, [emulators]);
 
-  const bannerCategories = useMemo(() => {
-    if (!bannerManifest) return ['All'];
-    const set = new Set<string>();
-    for (const p of bannerManifest.platforms) {
-      if (p.category) set.add(p.category);
-    }
-    return ['All', ...Array.from(set).sort()];
-  }, [bannerManifest]);
+  const enabledBannerIds = useMemo(
+    () => settings.enabled_banner_platforms ?? [],
+    [settings.enabled_banner_platforms]
+  );
 
-  const filteredBannerPlatforms = useMemo(() => {
+  const enabledBannerSet = useMemo(() => new Set(enabledBannerIds), [enabledBannerIds]);
+
+  const groupedBannerPlatforms = useMemo(() => {
     if (!bannerManifest) return [];
     const q = bannerSearch.trim().toLowerCase();
-    return bannerManifest.platforms
-      .filter((p) => {
-        if (bannerCategory !== 'All' && p.category !== bannerCategory) return false;
-        if (!q) return true;
-        return (
-          p.name.toLowerCase().includes(q) ||
-          p.id.toLowerCase().includes(q) ||
-          p.aliases.some((a) => a.toLowerCase().includes(q))
-        );
-      })
-      .slice(0, 80);
-  }, [bannerManifest, bannerSearch, bannerCategory]);
+    const matched = bannerManifest.platforms.filter((p) => {
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        p.aliases.some((a) => a.toLowerCase().includes(q))
+      );
+    });
+    return groupBannerPlatforms(matched);
+  }, [bannerManifest, bannerSearch]);
+
+  const enabledGroupedBannerPlatforms = useMemo(() => {
+    if (!bannerManifest || enabledBannerSet.size === 0) return [];
+    const enabledPlats = bannerManifest.platforms.filter((p) => enabledBannerSet.has(p.id));
+    return groupBannerPlatforms(enabledPlats);
+  }, [bannerManifest, enabledBannerSet]);
+
+  const handleToggleBannerPlatform = (platId: string) => {
+    const next = enabledBannerSet.has(platId)
+      ? enabledBannerIds.filter((id) => id !== platId)
+      : [...enabledBannerIds, platId];
+    void updateSettings({ enabled_banner_platforms: next });
+  };
+
+  const handleEnablePcStoreBanners = () => {
+    const availableIds = bannerManifest
+      ? new Set(bannerManifest.platforms.map((p) => p.id))
+      : null;
+    const toAdd = PC_STOREFRONT_BANNER_IDS.filter(
+      (id) => (!availableIds || availableIds.has(id)) && !enabledBannerSet.has(id)
+    );
+    if (toAdd.length === 0) return;
+    void updateSettings({ enabled_banner_platforms: [...enabledBannerIds, ...toAdd] });
+  };
+
+  const handleClearBannerPlatforms = () => {
+    if (enabledBannerIds.length === 0) return;
+    void updateSettings({ enabled_banner_platforms: [] });
+  };
 
   const filteredPresets = useMemo(() => {
     const q = presetSearch.trim().toLowerCase();
@@ -378,19 +466,33 @@ export function SettingsView() {
     );
   };
 
+  const allGensExpanded =
+    genDraft.length > 0 && genDraft.every((g) => Boolean(expandedGens[g.id]));
+
+  const handleToggleAllGens = () => {
+    if (allGensExpanded) {
+      setExpandedGens({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const g of genDraft) next[g.id] = true;
+      setExpandedGens(next);
+    }
+  };
+
   const handleAddCustomGeneration = () => {
     const todayIso = new Date().toISOString().slice(0, 10);
     const id = `gen-custom-${Date.now()}`;
     const nextNum = genDraft.length + 1;
     const newRule: GenerationRule = {
       id,
-      name: `Gen ${nextNum}`,
+      name: `Generation ${nextNum}`,
       start_date: todayIso,
       platforms: [],
       is_custom: true,
     };
     setGenDraft((prev) => [...prev, newRule]);
     setGenDateDrafts((prev) => ({ ...prev, [id]: formatIsoToDDMMYYYY(todayIso) }));
+    setExpandedGens((prev) => ({ ...prev, [id]: true }));
   };
 
   const handleDeleteGeneration = (id: string) => {
@@ -401,6 +503,12 @@ export function SettingsView() {
       return copy;
     });
     setGenDateErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    setExpandedGens((prev) => {
+      if (!prev[id]) return prev;
       const copy = { ...prev };
       delete copy[id];
       return copy;
@@ -437,6 +545,13 @@ export function SettingsView() {
     }
     if (Object.keys(errors).length > 0) {
       setGenDateErrors(errors);
+      setExpandedGens((prev) => {
+        const next = { ...prev };
+        for (const errId of Object.keys(errors)) {
+          next[errId] = true;
+        }
+        return next;
+      });
       pushToast('Fix invalid generation start dates (DD/MM/YYYY) before saving', 'error');
       return;
     }
@@ -831,8 +946,8 @@ export function SettingsView() {
                 </label>
               </section>
 
-              {/* REAL 564 Banner Depot WebP Browser */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
+              {/* Curated Opt-In Platform Banners (Banner Depot WebP) */}
+              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-sm font-semibold text-slate-100">
@@ -871,143 +986,219 @@ export function SettingsView() {
                   </div>
                 </div>
 
-                {/* Search + Category filter pills */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5">
-                    <Search className="h-3.5 w-3.5 text-slate-400" />
-                    <input
-                      value={bannerSearch}
-                      onChange={(e) => setBannerSearch(e.target.value)}
-                      placeholder="Search 265 platforms (e.g. PlayStation 2, Mega Drive, GameCube, PC)..."
-                      className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
-                    />
-                  </div>
-                  <div className="arcus-no-scrollbar flex gap-1.5 overflow-x-auto pb-1">
-                    {bannerCategories.map((cat) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => setBannerCategory(cat)}
-                        className={`shrink-0 rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
-                          bannerCategory === cat
-                            ? 'bg-[#06C8C8] text-[#081214]'
-                            : 'border border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        {cat}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
                 {!bannerManifest ? (
                   <p className="py-8 text-center text-xs text-slate-500">
                     Banner Depot manifest is available inside the Arcus desktop runtime.
                   </p>
                 ) : (
-                  <div className="max-h-[480px] space-y-3 overflow-y-auto pr-1">
-                    {filteredBannerPlatforms.map((plat) => {
-                      const variants = getStorefrontBannerVariants(bannerManifest, plat);
-                      const ownVariantFiles = new Set(plat.variants.map((v) => v.file));
-                      const selectedFile =
-                        settings.selected_platform_banners[plat.id] ?? plat.default_banner;
-                      const customPath = settings.custom_platform_banners?.[plat.id];
-                      return (
-                        <div
-                          key={plat.id}
-                          className="rounded-xl border border-white/[0.06] bg-[#0E1015]/80 p-3"
-                        >
-                          <div className="mb-2 flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <span className="text-xs font-semibold text-slate-100">
-                                {plat.name}
-                              </span>
-                              <span className="ml-2 text-[10px] text-slate-500">
-                                {plat.category} • {variants.length} variant
-                                {variants.length === 1 ? '' : 's'}
-                              </span>
-                            </div>
+                  <div className="space-y-5">
+                    {/* Step 1 — Choose Platforms (Opt-In Enable Grid) */}
+                    <div className="rounded-xl border border-white/[0.06] bg-[#0E1015]/70 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-semibold tracking-wider text-slate-200 uppercase">
+                            Step 1 — Choose Platforms
+                          </span>
+                          <span className="rounded-full border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+                            {enabledBannerIds.length} enabled
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleEnablePcStoreBanners}
+                            className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
+                          >
+                            PC Stores
+                          </button>
+                          {enabledBannerIds.length > 0 && (
                             <button
                               type="button"
-                              onClick={() => void handleUploadCustomBanner(plat.id)}
-                              className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                              onClick={handleClearBannerPlatforms}
+                              className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-300 hover:border-rose-400/50 hover:text-rose-200"
                             >
-                              <Upload className="h-3 w-3" />
-                              Upload Custom
+                              Clear All
                             </button>
-                          </div>
+                          )}
+                        </div>
+                      </div>
 
-                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
-                            {customPath && (
-                              <div className="overflow-hidden rounded-lg border-2 border-[#06C8C8] bg-[#161B26]">
-                                <img
-                                  src={toAssetUrl(customPath)}
-                                  alt={`${plat.name} custom`}
-                                  loading="lazy"
-                                  className="h-8 w-full object-cover"
-                                />
-                                <div className="truncate px-1.5 py-1 text-[10px] text-[#2DD4BF]">
-                                  Custom Upload
-                                </div>
+                      <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5">
+                        <Search className="h-3.5 w-3.5 text-slate-400" />
+                        <input
+                          value={bannerSearch}
+                          onChange={(e) => setBannerSearch(e.target.value)}
+                          placeholder="Search platforms (e.g. GOG, Steam, PS2, GameCube)..."
+                          className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                        />
+                      </div>
+
+                      {groupedBannerPlatforms.length === 0 ? (
+                        <p className="py-4 text-center text-[11px] text-slate-500">
+                          No platforms match &ldquo;{bannerSearch}&rdquo;.
+                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          {groupedBannerPlatforms.map(({ group, platforms }) => (
+                            <div key={group} className="space-y-1.5">
+                              <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                {group}
                               </div>
-                            )}
-                            {variants.map((v) => {
-                              const active = !customPath && selectedFile === v.file;
-                              const imgSrc = toAssetUrl(v.resolved_file_path ?? v.file);
-                              const isFromPc = !ownVariantFiles.has(v.file);
-                              return (
-                                <button
-                                  key={v.file}
-                                  type="button"
-                                  onClick={() =>
-                                    void updateSettings({
-                                      selected_platform_banners: {
-                                        ...settings.selected_platform_banners,
-                                        [plat.id]: v.file,
-                                      },
-                                    })
-                                  }
-                                  className={`overflow-hidden rounded-lg border text-left transition-colors ${
-                                    active
-                                      ? 'border-[#06C8C8] ring-1 ring-[#06C8C8]/50'
-                                      : 'border-white/10 hover:border-white/30'
-                                  }`}
-                                >
-                                  {imgSrc && (
-                                    <img
-                                      src={imgSrc}
-                                      alt={v.label}
-                                      loading="lazy"
-                                      className="h-8 w-full object-cover bg-[#161B26]"
-                                    />
-                                  )}
-                                  <div className="flex items-center justify-between gap-1 bg-[#161B26] px-1.5 py-1 text-[10px]">
-                                    <span className="truncate text-slate-300">{v.label}</span>
-                                    <div className="flex shrink-0 items-center gap-1">
-                                      {isFromPc && (
-                                        <span className="rounded border border-[#06C8C8]/30 bg-[#06C8C8]/12 px-1 text-[9px] font-medium text-[#2DD4BF]">
-                                          PC
+                              <div className="flex flex-wrap gap-1.5">
+                                {platforms.map((plat) => {
+                                  const isEnabled = enabledBannerSet.has(plat.id);
+                                  return (
+                                    <button
+                                      key={plat.id}
+                                      type="button"
+                                      onClick={() => handleToggleBannerPlatform(plat.id)}
+                                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                        isEnabled
+                                          ? 'border-[#06C8C8] bg-[#06C8C8]/15 text-[#2DD4BF]'
+                                          : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/25 hover:text-white'
+                                      }`}
+                                    >
+                                      {isEnabled && <Check className="h-3 w-3 shrink-0" />}
+                                      {plat.name}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Step 2 — Customize Banners (ONLY Enabled Platforms Shown) */}
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold tracking-wider text-slate-200 uppercase">
+                          Step 2 — Customize Banners
+                        </span>
+                        {enabledBannerIds.length > 0 && (
+                          <span className="text-[10px] text-slate-400">
+                            Showing {enabledBannerIds.length} enabled platform
+                            {enabledBannerIds.length === 1 ? '' : 's'}
+                          </span>
+                        )}
+                      </div>
+
+                      {enabledGroupedBannerPlatforms.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-white/10 bg-[#0E1015]/50 px-4 py-8 text-center text-xs text-slate-400">
+                          Select platforms above to customize their poster banners.
+                        </div>
+                      ) : (
+                        <div className="max-h-[540px] space-y-5 overflow-y-auto pr-1">
+                          {enabledGroupedBannerPlatforms.map(({ group, platforms }) => (
+                            <div key={group} className="space-y-2.5">
+                              <div className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                                {group}
+                              </div>
+                              {platforms.map((plat) => {
+                                const variants = getStorefrontBannerVariants(bannerManifest, plat);
+                                const ownVariantFiles = new Set(plat.variants.map((v) => v.file));
+                                const selectedFile =
+                                  settings.selected_platform_banners[plat.id] ?? plat.default_banner;
+                                const customPath = settings.custom_platform_banners?.[plat.id];
+                                return (
+                                  <div
+                                    key={plat.id}
+                                    className="rounded-xl border border-white/[0.06] bg-[#0E1015]/80 p-3"
+                                  >
+                                    <div className="mb-2 flex items-center justify-between gap-2">
+                                      <div className="min-w-0">
+                                        <span className="text-xs font-semibold text-slate-100">
+                                          {plat.name}
                                         </span>
-                                      )}
-                                      {v.region && (
-                                        <span className="rounded bg-white/5 px-1 text-[9px] text-slate-400">
-                                          {v.region}
+                                        <span className="ml-2 text-[10px] text-slate-500">
+                                          {plat.category} • {variants.length} variant
+                                          {variants.length === 1 ? '' : 's'}
                                         </span>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleUploadCustomBanner(plat.id)}
+                                        className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                                      >
+                                        <Upload className="h-3 w-3" />
+                                        Upload Custom
+                                      </button>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+                                      {customPath && (
+                                        <div className="overflow-hidden rounded-lg border-2 border-[#06C8C8] bg-[#161B26]">
+                                          <img
+                                            src={toAssetUrl(customPath)}
+                                            alt={`${plat.name} custom`}
+                                            loading="lazy"
+                                            decoding="async"
+                                            className="aspect-[6/1] w-full bg-[#161B26] object-contain"
+                                          />
+                                          <div className="truncate px-1.5 py-1 text-[10px] text-[#2DD4BF]">
+                                            Custom Upload
+                                          </div>
+                                        </div>
                                       )}
+                                      {variants.map((v) => {
+                                        const active = !customPath && selectedFile === v.file;
+                                        const imgSrc = toAssetUrl(v.resolved_file_path ?? v.file);
+                                        const isFromPc = !ownVariantFiles.has(v.file);
+                                        return (
+                                          <button
+                                            key={v.file}
+                                            type="button"
+                                            onClick={() =>
+                                              void updateSettings({
+                                                selected_platform_banners: {
+                                                  ...settings.selected_platform_banners,
+                                                  [plat.id]: v.file,
+                                                },
+                                              })
+                                            }
+                                            className={`overflow-hidden rounded-lg border text-left transition-colors ${
+                                              active
+                                                ? 'border-[#06C8C8] ring-1 ring-[#06C8C8]/50'
+                                                : 'border-white/10 hover:border-white/30'
+                                            }`}
+                                          >
+                                            {imgSrc && (
+                                              <img
+                                                src={imgSrc}
+                                                alt={v.label}
+                                                loading="lazy"
+                                                decoding="async"
+                                                className="aspect-[6/1] w-full bg-[#161B26] object-contain"
+                                              />
+                                            )}
+                                            <div className="flex items-center justify-between gap-1 bg-[#161B26] px-1.5 py-1 text-[10px]">
+                                              <span className="truncate text-slate-300">{v.label}</span>
+                                              <div className="flex shrink-0 items-center gap-1">
+                                                {isFromPc && (
+                                                  <span className="rounded border border-[#06C8C8]/30 bg-[#06C8C8]/12 px-1 text-[9px] font-medium text-[#2DD4BF]">
+                                                    PC
+                                                  </span>
+                                                )}
+                                                {v.region && (
+                                                  <span className="rounded bg-white/5 px-1 text-[9px] text-slate-400">
+                                                    {v.region}
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </div>
+                                          </button>
+                                        );
+                                      })}
                                     </div>
                                   </div>
-                                </button>
-                              );
-                            })}
-                          </div>
+                                );
+                              })}
+                            </div>
+                          ))}
                         </div>
-                      );
-                    })}
-                    {bannerManifest.platforms.length > 80 && !bannerSearch && bannerCategory === 'All' && (
-                      <p className="text-center text-[11px] text-slate-500">
-                        Showing first 80 of {bannerManifest.platforms.length} platforms. Use search or category pills to browse all.
-                      </p>
-                    )}
+                      )}
+                    </div>
                   </div>
                 )}
               </section>
@@ -1685,6 +1876,18 @@ export function SettingsView() {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    onClick={handleToggleAllGens}
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                  >
+                    {allGensExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                    )}
+                    {allGensExpanded ? 'Collapse All' : 'Expand All'}
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleResetGenerations}
                     className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
                   >
@@ -1715,66 +1918,63 @@ export function SettingsView() {
                 </div>
               </div>
 
-              <div className="space-y-3">
+              <div className="space-y-2.5">
                 {genDraft.map((g) => {
                   const dateError = genDateErrors[g.id];
                   const rawDate = genDateDrafts[g.id] ?? formatIsoToDDMMYYYY(g.start_date);
                   const rangeLabel = getGenerationRangeLabel(g, genDraft);
                   const addInput = newPlatformInputs[g.id] ?? '';
+                  const isExpanded = Boolean(expandedGens[g.id]);
 
                   return (
                     <section
                       key={g.id}
-                      className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-4 space-y-3"
+                      className={`overflow-hidden rounded-2xl border bg-[#161B26] transition-colors ${
+                        dateError ? 'border-rose-500/50' : 'border-white/[0.08]'
+                      }`}
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="flex flex-1 flex-wrap items-center gap-3 min-w-[240px]">
-                          <div className="w-36">
-                            <label className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                              Name
-                            </label>
-                            <input
-                              value={g.name}
-                              onChange={(e) => handleGenNameChange(g.id, e.target.value)}
-                              placeholder="e.g. Gen 1"
-                              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                            />
-                          </div>
-
-                          <div className="w-40">
-                            <label className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                              Start Date (DD/MM/YYYY)
-                            </label>
-                            <input
-                              value={rawDate}
-                              onChange={(e) => handleGenDateChange(g.id, e.target.value)}
-                              placeholder="DD/MM/YYYY"
-                              className={`w-full rounded-lg border bg-[#0E1015] px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none ${
-                                dateError
-                                  ? 'border-rose-500 ring-1 ring-rose-500/40'
-                                  : 'border-white/10 focus:border-[#06C8C8]/60'
-                              }`}
-                            />
-                            {dateError && (
-                              <p className="mt-1 text-[10px] text-rose-400">{dateError}</p>
-                            )}
-                          </div>
-
-                          <div className="min-w-[180px]">
-                            <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                              PC Date Range
+                      <div className="flex items-center gap-2 px-4 py-3">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedGens((prev) => ({
+                              ...prev,
+                              [g.id]: !prev[g.id],
+                            }))
+                          }
+                          aria-expanded={isExpanded}
+                          className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5 text-left"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                          )}
+                          <span className="truncate text-xs font-semibold text-slate-100">
+                            {g.name || g.id}
+                          </span>
+                          <span className="inline-flex items-center rounded-md border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
+                            {rangeLabel}
+                          </span>
+                          <span className="inline-flex items-center rounded-full border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-400">
+                            {g.platforms.length} platform{g.platforms.length === 1 ? '' : 's'}
+                          </span>
+                          {dateError && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-300">
+                              <AlertTriangle className="h-3 w-3" />
+                              Invalid date
                             </span>
-                            <span className="inline-flex items-center rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2.5 py-1.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
-                              {rangeLabel}
-                            </span>
-                          </div>
-                        </div>
+                          )}
+                        </button>
 
                         {g.is_custom && (
                           <button
                             type="button"
-                            onClick={() => handleDeleteGeneration(g.id)}
-                            className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteGeneration(g.id);
+                            }}
+                            className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
                             title="Delete custom generation"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -1782,57 +1982,103 @@ export function SettingsView() {
                         )}
                       </div>
 
-                      <div className="space-y-2">
-                        <span className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                          Assigned Console Platforms ({g.platforms.length})
-                        </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {g.platforms.map((plat) => (
-                            <span
-                              key={plat}
-                              className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200"
-                            >
-                              {plat}
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveGenPlatform(g.id, plat)}
-                                className="rounded-full p-0.5 text-slate-500 hover:bg-white/10 hover:text-rose-300"
-                                title={`Remove ${plat}`}
-                              >
-                                <X className="h-2.5 w-2.5" />
-                              </button>
+                      {isExpanded && (
+                        <div className="border-t border-white/[0.06] px-4 pb-4 pt-3.5 space-y-3">
+                          <div className="flex flex-wrap items-start gap-3">
+                            <div className="w-44">
+                              <label className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                Name
+                              </label>
+                              <input
+                                value={g.name}
+                                onChange={(e) => handleGenNameChange(g.id, e.target.value)}
+                                placeholder="e.g. Generation 1"
+                                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                              />
+                            </div>
+
+                            <div className="w-40">
+                              <label className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                Start Date (DD/MM/YYYY)
+                              </label>
+                              <input
+                                value={rawDate}
+                                onChange={(e) => handleGenDateChange(g.id, e.target.value)}
+                                placeholder="DD/MM/YYYY"
+                                className={`w-full rounded-lg border bg-[#0E1015] px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none ${
+                                  dateError
+                                    ? 'border-rose-500 ring-1 ring-rose-500/40'
+                                    : 'border-white/10 focus:border-[#06C8C8]/60'
+                                }`}
+                              />
+                              {dateError && (
+                                <p className="mt-1 text-[10px] text-rose-400">{dateError}</p>
+                              )}
+                            </div>
+
+                            <div className="min-w-[180px]">
+                              <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                PC Date Range
+                              </span>
+                              <span className="inline-flex items-center rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2.5 py-1.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
+                                {rangeLabel}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            <span className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              Assigned Console Platforms ({g.platforms.length})
                             </span>
-                          ))}
-                          <div className="inline-flex items-center gap-1">
-                            <input
-                              value={addInput}
-                              onChange={(e) =>
-                                setNewPlatformInputs((prev) => ({
-                                  ...prev,
-                                  [g.id]: e.target.value,
-                                }))
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  handleAddGenPlatform(g.id);
-                                }
-                              }}
-                              placeholder="+ Add platform"
-                              className="w-36 rounded-full border border-dashed border-white/15 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
-                            />
-                            {addInput.trim() && (
-                              <button
-                                type="button"
-                                onClick={() => handleAddGenPlatform(g.id)}
-                                className="rounded-full bg-[#06C8C8]/15 px-2 py-1 text-[10px] font-semibold text-[#2DD4BF] hover:bg-[#06C8C8]/25"
-                              >
-                                Add
-                              </button>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {g.platforms.map((plat) => (
+                                <span
+                                  key={plat}
+                                  className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200"
+                                >
+                                  {plat}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveGenPlatform(g.id, plat)}
+                                    className="rounded-full p-0.5 text-slate-500 hover:bg-white/10 hover:text-rose-300"
+                                    title={`Remove ${plat}`}
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                </span>
+                              ))}
+                              <div className="inline-flex items-center gap-1">
+                                <input
+                                  value={addInput}
+                                  onChange={(e) =>
+                                    setNewPlatformInputs((prev) => ({
+                                      ...prev,
+                                      [g.id]: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleAddGenPlatform(g.id);
+                                    }
+                                  }}
+                                  placeholder="+ Add platform"
+                                  className="w-36 rounded-full border border-dashed border-white/15 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
+                                />
+                                {addInput.trim() && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAddGenPlatform(g.id)}
+                                    className="rounded-full bg-[#06C8C8]/15 px-2 py-1 text-[10px] font-semibold text-[#2DD4BF] hover:bg-[#06C8C8]/25"
+                                  >
+                                    Add
+                                  </button>
+                                )}
+                              </div>
+                            </div>
                           </div>
                         </div>
-                      </div>
+                      )}
                     </section>
                   );
                 })}

@@ -477,23 +477,10 @@ pub fn resolve_series_batch(candidates: &[MatchCandidate]) -> Vec<SmartMatchResu
                 "title_prefix"
             };
 
-            let (is_sub_group, suggested_sub_group_name) = if is_numbered_series {
-                // Pure base title (1) and pure numbered entries -> Main Series.
-                // Non-numbered entries AND numbered entries with subtitles/sub-designations -> Sub-Group.
-                let is_pure_main = parsed.canonical_number.is_some() && !parsed.has_subtitle_or_suffix;
-                if is_pure_main {
-                    (false, None)
-                } else {
-                    (true, Some(DEFAULT_SUB_GROUP_NAME.to_string()))
-                }
-            } else if is_non_numbered_mainline {
-                // Non-numbered mainline series (e.g. Batman: Arkham, A Plague Tale):
-                // Keep all mainline subtitle entries in Main Series sorted by release date.
-                (false, None)
-            } else {
-                // Fallback multi-game prefix group with no numbers: keep together in Main Series.
-                (false, None)
-            };
+            // Smart Match only assigns Main Collections — never auto-creates sub-collections.
+            let _ = is_numbered_series;
+            let _ = is_non_numbered_mainline;
+            let (is_sub_group, suggested_sub_group_name) = (false, None);
 
             let confidence = if source == "igdb" || source == "wikidata" {
                 0.95
@@ -629,15 +616,16 @@ mod tests {
             let r = by_id[id];
             assert_eq!(r.matched_series_name.as_deref(), Some("Final Fantasy"));
             assert!(!r.is_sub_group, "{} should be in Main Series", id);
+            assert_eq!(r.suggested_sub_group_name, None);
             assert_eq!(r.canonical_number, Some(expected_num));
         }
 
-        // Sub-group: non-numbered & numbered with subtitle / sub-designation
+        // Non-numbered & subtitled entries also stay in Main Collection (no auto sub-groups)
         for id in ["ff7r", "ffx2", "ff13_2", "fft"] {
             let r = by_id[id];
             assert_eq!(r.matched_series_name.as_deref(), Some("Final Fantasy"));
-            assert!(r.is_sub_group, "{} should be routed to auto sub-group", id);
-            assert_eq!(r.suggested_sub_group_name.as_deref(), Some(DEFAULT_SUB_GROUP_NAME));
+            assert!(!r.is_sub_group, "{} should stay in Main Collection", id);
+            assert_eq!(r.suggested_sub_group_name, None);
         }
     }
 

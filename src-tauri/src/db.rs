@@ -238,6 +238,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
 
     migrate_v0_3_store_reset(conn)?;
     migrate_v0_4_cleanup(conn)?;
+    migrate_v0_5_updates(conn)?;
     Ok(())
 }
 
@@ -342,6 +343,103 @@ fn migrate_v0_4_cleanup(conn: &Connection) -> Result<(), String> {
 
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_4_cleanup', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// One-time v0.5.0 migration:
+/// 1. Renames saved generation labels `"Gen 1"`..`"Gen 9"` (ids `"gen-1"`..`"gen-9"`) to `"Generation 1"`..`"Generation 9"`.
+/// 2. Moves games out of auto-created `'Spin-offs & Subtitled Titles'` sub-collections (`is_manual_override = 0`)
+///    back to their `parent_series_id`, then deletes those auto sub-collections.
+fn migrate_v0_5_updates(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_5_updates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    // 1. Rename saved generation rule names "Gen N" -> "Generation N"
+    let raw_settings: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(raw) = raw_settings {
+        if let Ok(mut settings_val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let mut changed = false;
+            if let Some(gens) = settings_val
+                .get_mut("generations")
+                .and_then(|v| v.as_array_mut())
+            {
+                for g in gens.iter_mut() {
+                    let id_num = g
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| id.strip_prefix("gen-"))
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .filter(|n| (1..=9).contains(n));
+                    if let Some(n) = id_num {
+                        let old_name = format!("Gen {n}");
+                        if g.get("name").and_then(|v| v.as_str()) == Some(old_name.as_str()) {
+                            g["name"] = serde_json::Value::String(format!("Generation {n}"));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                let updated_json = serde_json::to_string(&settings_val)
+                    .map_err(|e| format!("Failed to serialize migrated app_settings: {e}"))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                    params![updated_json],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // 2. Flatten auto-created 'Spin-offs & Subtitled Titles' sub-collections back to their parent
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, parent_series_id
+             FROM series
+             WHERE parent_series_id IS NOT NULL
+               AND name = 'Spin-offs & Subtitled Titles'
+               AND is_manual_override = 0",
+        )
+        .map_err(|e| e.to_string())?;
+    let sub_groups: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    for (sub_id, parent_id) in sub_groups {
+        conn.execute(
+            "UPDATE games SET series_id = ?1 WHERE series_id = ?2",
+            params![parent_id, sub_id],
+        )
+        .map_err(|e| format!("Failed to move games out of auto sub-collection {sub_id}: {e}"))?;
+        conn.execute("DELETE FROM series WHERE id = ?1", params![sub_id])
+            .map_err(|e| format!("Failed to delete auto sub-collection {sub_id}: {e}"))?;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_5_updates', 'true')",
         [],
     )
     .map_err(|e| e.to_string())?;
@@ -532,7 +630,7 @@ pub fn list_series(conn: &Connection) -> Result<Vec<Series>, String> {
                     sort_position, poster_path, hero_path, logo_path, external_franchise_id,
                     is_manual_override, collapse_in_library
              FROM series
-             ORDER BY sort_position ASC, sort_title ASC",
+             ORDER BY LOWER(name) ASC, name ASC",
         )
         .map_err(|e| e.to_string())?;
 
@@ -932,98 +1030,110 @@ pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Res
         .as_deref()
         .map(|c| normalize_controller_support(Some(c)));
 
-    for gid in &req.game_ids {
-        if let Some(ref series_opt) = req.series_id {
-            let sid = series_opt.as_deref();
-            let pos = if let Some(s) = sid {
-                conn.query_row(
-                    "SELECT COALESCE(MAX(series_position), -1) + 1 FROM games WHERE series_id = ?1",
-                    params![s],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0)
-            } else {
-                0
-            };
-            if let Some(lock) = req.lock_series {
-                conn.execute(
-                    "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = ?4 WHERE id = ?1",
-                    params![gid, sid, pos, if lock { 1 } else { 0 }],
-                )
-                .map_err(|e| e.to_string())?;
-            } else {
-                conn.execute(
-                    "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = 1 WHERE id = ?1",
-                    params![gid, sid, pos],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        } else if let Some(lock) = req.lock_series {
-            conn.execute(
-                "UPDATE games SET is_series_manual_override = ?2 WHERE id = ?1",
-                params![gid, if lock { 1 } else { 0 }],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin transaction: {}", e))?;
 
-        if let Some(ref dev) = req.developer {
-            conn.execute("UPDATE games SET developer = ?2 WHERE id = ?1", params![gid, dev])
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(ref pub_name) = req.publisher {
-            conn.execute("UPDATE games SET publisher = ?2 WHERE id = ?1", params![gid, pub_name])
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(ref cs) = normalized_controller {
-            conn.execute(
-                "UPDATE games SET controller_support = ?2 WHERE id = ?1",
-                params![gid, cs],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        if let Some(ref status) = req.completion_status {
-            conn.execute(
-                "UPDATE games SET completion_status = ?2 WHERE id = ?1",
-                params![gid, status],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        if let Some(ref gen_opt) = req.generation_id {
-            let gen_id = gen_opt.as_deref();
-            let lock_flag = if req.lock_generation.unwrap_or(true) { 1 } else { 0 };
-            conn.execute(
-                "UPDATE games SET generation_id = ?2, is_generation_manual_override = ?3 WHERE id = ?1",
-                params![gid, gen_id, lock_flag],
-            )
-            .map_err(|e| e.to_string())?;
-        } else if let Some(lock) = req.lock_generation {
-            conn.execute(
-                "UPDATE games SET is_generation_manual_override = ?2 WHERE id = ?1",
-                params![gid, if lock { 1 } else { 0 }],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        if let Some(ref cat_ids) = req.category_ids_set {
-            set_game_categories(conn, gid, cat_ids)?;
-        }
-        if let Some(ref cat_ids) = req.category_ids_add {
-            for cid in cat_ids {
-                let pos: i32 = conn
-                    .query_row(
-                        "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
-                        params![cid],
+    let result: Result<(), String> = (|| {
+        for gid in &req.game_ids {
+            if let Some(ref series_opt) = req.series_id {
+                let sid = series_opt.as_deref();
+                let pos = if let Some(s) = sid {
+                    conn.query_row(
+                        "SELECT COALESCE(MAX(series_position), -1) + 1 FROM games WHERE series_id = ?1",
+                        params![s],
                         |r| r.get(0),
                     )
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Some(lock) = req.lock_series {
+                    conn.execute(
+                        "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = ?4 WHERE id = ?1",
+                        params![gid, sid, pos, if lock { 1 } else { 0 }],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    conn.execute(
+                        "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = 1 WHERE id = ?1",
+                        params![gid, sid, pos],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            } else if let Some(lock) = req.lock_series {
                 conn.execute(
-                    "INSERT OR IGNORE INTO category_items (category_id, game_id, position) VALUES (?1, ?2, ?3)",
-                    params![cid, gid, pos],
+                    "UPDATE games SET is_series_manual_override = ?2 WHERE id = ?1",
+                    params![gid, if lock { 1 } else { 0 }],
                 )
                 .map_err(|e| e.to_string())?;
             }
-        }
-    }
 
+            if let Some(ref dev) = req.developer {
+                conn.execute("UPDATE games SET developer = ?2 WHERE id = ?1", params![gid, dev])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref pub_name) = req.publisher {
+                conn.execute("UPDATE games SET publisher = ?2 WHERE id = ?1", params![gid, pub_name])
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref cs) = normalized_controller {
+                conn.execute(
+                    "UPDATE games SET controller_support = ?2 WHERE id = ?1",
+                    params![gid, cs],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref status) = req.completion_status {
+                conn.execute(
+                    "UPDATE games SET completion_status = ?2 WHERE id = ?1",
+                    params![gid, status],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref gen_opt) = req.generation_id {
+                let gen_id = gen_opt.as_deref();
+                let lock_flag = if req.lock_generation.unwrap_or(true) { 1 } else { 0 };
+                conn.execute(
+                    "UPDATE games SET generation_id = ?2, is_generation_manual_override = ?3 WHERE id = ?1",
+                    params![gid, gen_id, lock_flag],
+                )
+                .map_err(|e| e.to_string())?;
+            } else if let Some(lock) = req.lock_generation {
+                conn.execute(
+                    "UPDATE games SET is_generation_manual_override = ?2 WHERE id = ?1",
+                    params![gid, if lock { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref cat_ids) = req.category_ids_set {
+                set_game_categories(conn, gid, cat_ids)?;
+            }
+            if let Some(ref cat_ids) = req.category_ids_add {
+                for cid in cat_ids {
+                    let pos: i32 = conn
+                        .query_row(
+                            "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
+                            params![cid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    conn.execute(
+                        "INSERT OR IGNORE INTO category_items (category_id, game_id, position) VALUES (?1, ?2, ?3)",
+                        params![cid, gid, pos],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(err);
+    }
+    conn.execute_batch("COMMIT")
+        .map_err(|e| format!("Failed to commit transaction: {}", e))?;
     Ok(())
 }
 
@@ -1032,6 +1142,91 @@ pub fn delete_game_from_db(conn: &Connection, game_id: &str) -> Result<(), Strin
     conn.execute("DELETE FROM games WHERE id = ?1", params![game_id])
         .map_err(|e| format!("Failed to delete game from database: {}", e))?;
     Ok(())
+}
+
+/// Removes multiple game entries from SQLite in a single transaction.
+/// Never deletes any files on disk.
+pub fn delete_games_batch(conn: &Connection, game_ids: &[String]) -> Result<(), String> {
+    if game_ids.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin transaction: {}", e))?;
+    let result: Result<(), String> = (|| {
+        let mut stmt = conn
+            .prepare("DELETE FROM games WHERE id = ?1")
+            .map_err(|e| format!("Failed to prepare batch delete: {}", e))?;
+        for gid in game_ids {
+            stmt.execute(params![gid])
+                .map_err(|e| format!("Failed to delete game {} from database: {}", gid, e))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(err);
+    }
+    conn.execute_batch("COMMIT")
+        .map_err(|e| format!("Failed to commit transaction: {}", e))?;
+    Ok(())
+}
+
+/// Inserts multiple blacklist entries and deletes the corresponding game rows
+/// in a single transaction. Never deletes any files on disk.
+pub fn blacklist_games_batch(
+    conn: &Connection,
+    items: &[crate::models::BlacklistGameEntry],
+) -> Result<Vec<BlacklistedItem>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin transaction: {}", e))?;
+    let result: Result<Vec<BlacklistedItem>, String> = (|| {
+        let added_at = now_iso();
+        let mut created = Vec::with_capacity(items.len());
+        let mut ins = conn
+            .prepare(
+                "INSERT OR REPLACE INTO blacklisted_items (id, source_type, identifier, title, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut del = conn
+            .prepare("DELETE FROM games WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        for entry in items {
+            let id = Uuid::new_v4().to_string();
+            ins.execute(params![
+                id,
+                entry.source_type,
+                entry.identifier,
+                entry.title,
+                added_at
+            ])
+            .map_err(|e| e.to_string())?;
+            del.execute(params![entry.game_id])
+                .map_err(|e| format!("Failed to delete game {}: {}", entry.game_id, e))?;
+            created.push(BlacklistedItem {
+                id,
+                source_type: entry.source_type.clone(),
+                identifier: entry.identifier.clone(),
+                title: entry.title.clone(),
+                added_at: added_at.clone(),
+            });
+        }
+        Ok(created)
+    })();
+    match result {
+        Ok(created) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit transaction: {}", e))?;
+            Ok(created)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 /// Freely moves a game to a Series, Sub-Series, or Standalone (`series_id = None`).
@@ -1068,6 +1263,58 @@ pub fn move_game_to_series(
     Ok(())
 }
 
+/// Moves multiple games to a Series, Sub-Series, or Standalone (`series_id = None`)
+/// in a single transaction.
+pub fn move_games_to_series_batch(
+    conn: &Connection,
+    game_ids: &[String],
+    series_id: Option<&str>,
+    lock_manual_override: bool,
+) -> Result<(), String> {
+    if game_ids.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin transaction: {}", e))?;
+    let result: Result<(), String> = (|| {
+        let mut next_pos: i32 = if let Some(sid) = series_id {
+            conn.query_row(
+                "SELECT COALESCE(MAX(series_position), -1) + 1 FROM games WHERE series_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let lock_flag = if lock_manual_override { 1 } else { 0 };
+        let mut stmt = conn
+            .prepare(
+                "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = ?4 WHERE id = ?1",
+            )
+            .map_err(|e| format!("Failed to prepare batch move: {}", e))?;
+        for gid in game_ids {
+            let pos = if series_id.is_some() {
+                let p = next_pos;
+                next_pos += 1;
+                p
+            } else {
+                0
+            };
+            stmt.execute(params![gid, series_id, pos, lock_flag])
+                .map_err(|e| format!("Failed to move game {} to series: {}", gid, e))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(err);
+    }
+    conn.execute_batch("COMMIT")
+        .map_err(|e| format!("Failed to commit transaction: {}", e))?;
+    Ok(())
+}
+
 pub fn reorder_games_in_series(conn: &Connection, ordered_game_ids: &[String]) -> Result<(), String> {
     for (idx, gid) in ordered_game_ids.iter().enumerate() {
         conn.execute(
@@ -1080,11 +1327,28 @@ pub fn reorder_games_in_series(conn: &Connection, ordered_game_ids: &[String]) -
 }
 
 pub fn set_games_hidden(conn: &Connection, game_ids: &[String], is_hidden: bool) -> Result<(), String> {
-    let flag = if is_hidden { 1 } else { 0 };
-    for gid in game_ids {
-        conn.execute("UPDATE games SET is_hidden = ?2 WHERE id = ?1", params![gid, flag])
-            .map_err(|e| e.to_string())?;
+    if game_ids.is_empty() {
+        return Ok(());
     }
+    let flag = if is_hidden { 1 } else { 0 };
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin transaction: {}", e))?;
+    let result: Result<(), String> = (|| {
+        let mut stmt = conn
+            .prepare("UPDATE games SET is_hidden = ?2 WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        for gid in game_ids {
+            stmt.execute(params![gid, flag])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(err);
+    }
+    conn.execute_batch("COMMIT")
+        .map_err(|e| format!("Failed to commit transaction: {}", e))?;
     Ok(())
 }
 
@@ -2911,5 +3175,140 @@ mod tests {
         let games = list_games(&conn, true).unwrap();
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].id, "good1");
+    }
+
+    #[test]
+    fn batch_delete_move_and_blacklist_transactions() {
+        let conn = open_in_memory().unwrap();
+        let series = create_series(&conn, "Halo", None, None, None, false).unwrap();
+
+        let make_req = |title: &str| CreateManualGameRequest {
+            title: title.to_string(),
+            executable_path: "C:/Games/game.exe".to_string(),
+            launch_args: None,
+            working_dir: None,
+            platform_label: Some("PC".to_string()),
+            series_id: None,
+        };
+        let g1 = create_manual_game(&conn, &make_req("Halo CE")).unwrap();
+        let g2 = create_manual_game(&conn, &make_req("Halo 2")).unwrap();
+        let g3 = create_manual_game(&conn, &make_req("Halo 3")).unwrap();
+
+        move_games_to_series_batch(&conn, &[g1.id.clone(), g2.id.clone()], Some(&series.id), true)
+            .unwrap();
+        let g1_after = get_game(&conn, &g1.id).unwrap().unwrap();
+        let g2_after = get_game(&conn, &g2.id).unwrap().unwrap();
+        assert_eq!(g1_after.series_id.as_deref(), Some(series.id.as_str()));
+        assert_eq!(g2_after.series_id.as_deref(), Some(series.id.as_str()));
+        assert!(g1_after.is_series_manual_override);
+        assert_eq!(g1_after.series_position, 0);
+        assert_eq!(g2_after.series_position, 1);
+
+        let bl = blacklist_games_batch(
+            &conn,
+            &[crate::models::BlacklistGameEntry {
+                game_id: g1.id.clone(),
+                source_type: "steam".to_string(),
+                identifier: "976730".to_string(),
+                title: "Halo CE".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(bl.len(), 1);
+        assert!(is_blacklisted(&conn, "steam", "976730").unwrap());
+        assert!(get_game(&conn, &g1.id).unwrap().is_none());
+
+        delete_games_batch(&conn, &[g2.id.clone(), g3.id.clone()]).unwrap();
+        assert!(list_games(&conn, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn v050_migration_renames_generations_and_flattens_auto_subgroups_once() {
+        let conn = open_in_memory().unwrap();
+        // Reset migration guard to simulate upgrading from v0.4.0
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_5_updates'",
+            [],
+        )
+        .unwrap();
+
+        let legacy_settings = serde_json::json!({
+            "generations": [
+                { "id": "gen-1", "name": "Gen 1", "sort_order": 0, "platforms": [], "year_start": 1972, "year_end": 1982 },
+                { "id": "gen-5", "name": "Gen 5", "sort_order": 4, "platforms": [], "year_start": 1993, "year_end": 1999 },
+                { "id": "gen-custom", "name": "Gen 1", "sort_order": 9, "platforms": [], "year_start": 2000, "year_end": 2005 }
+            ]
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![legacy_settings.to_string()],
+        )
+        .unwrap();
+
+        let parent = create_series(&conn, "Final Fantasy", None, None, None, false).unwrap();
+        conn.execute(
+            "INSERT INTO series (id, parent_series_id, name, sort_title, is_manual_override) VALUES
+                ('sub-auto', ?1, 'Spin-offs & Subtitled Titles', 'Spin-offs & Subtitled Titles', 0),
+                ('sub-manual', ?1, 'Spin-offs & Subtitled Titles', 'Spin-offs & Subtitled Titles', 1),
+                ('sub-renamed', ?1, 'My Tactics Shelf', 'My Tactics Shelf', 0)",
+            params![parent.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, series_id, title, sort_title, added_at) VALUES
+                ('g-auto', 'sub-auto', 'Final Fantasy Tactics', 'Final Fantasy Tactics', '2026-01-01T00:00:00Z'),
+                ('g-manual', 'sub-manual', 'Final Fantasy X-2', 'Final Fantasy X-2', '2026-01-01T00:00:00Z'),
+                ('g-renamed', 'sub-renamed', 'Final Fantasy Tactics Advance', 'Final Fantasy Tactics Advance', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        migrate_v0_5_updates(&conn).unwrap();
+        // Idempotent second call
+        migrate_v0_5_updates(&conn).unwrap();
+
+        // Check generation names renamed only for gen-1..=gen-9
+        let raw: String = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let gens = val["generations"].as_array().unwrap();
+        assert_eq!(gens[0]["name"], "Generation 1");
+        assert_eq!(gens[1]["name"], "Generation 5");
+        assert_eq!(gens[2]["name"], "Gen 1");
+
+        // Auto sub-group flattened & deleted; manual and renamed preserved
+        let series_list = list_series(&conn).unwrap();
+        assert!(!series_list.iter().any(|s| s.id == "sub-auto"));
+        assert!(series_list.iter().any(|s| s.id == "sub-manual"));
+        assert!(series_list.iter().any(|s| s.id == "sub-renamed"));
+
+        assert_eq!(
+            get_game(&conn, "g-auto").unwrap().unwrap().series_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(
+            get_game(&conn, "g-manual").unwrap().unwrap().series_id.as_deref(),
+            Some("sub-manual")
+        );
+        assert_eq!(
+            get_game(&conn, "g-renamed").unwrap().unwrap().series_id.as_deref(),
+            Some("sub-renamed")
+        );
+    }
+
+    #[test]
+    fn list_series_sorts_alphabetically_case_insensitive() {
+        let conn = open_in_memory().unwrap();
+        create_series(&conn, "Zelda", None, None, None, false).unwrap();
+        create_series(&conn, "alan Wake", None, None, None, false).unwrap();
+        create_series(&conn, "BioShock", None, None, None, false).unwrap();
+
+        let names: Vec<String> = list_series(&conn).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["alan Wake", "BioShock", "Zelda"]);
     }
 }
