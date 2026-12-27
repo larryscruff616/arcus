@@ -9,9 +9,10 @@
 //! - `is_series_manual_override` and `is_manual_override` flags protect user edits from Smart Match.
 
 use crate::models::{
-    normalize_controller_support, AppSettings, BlacklistedItem, BulkUpdateGamesRequest, Category,
-    CategoryItem, CreateManualGameRequest, DiscoveredGame, Emulator, EmulatorPlatform, Game,
-    GameSource, LibraryPayload, Series, SmartMatchResult, StoreSyncStatus, SyncStatus,
+    compute_game_generation, normalize_controller_support, AppSettings, BlacklistedItem,
+    BulkUpdateGamesRequest, Category, CategoryItem, CreateManualGameRequest, DiscoveredGame,
+    Emulator, EmulatorPlatform, Game, GameSource, GenerationRule, LibraryPayload, Series,
+    SmartMatchResult, StoreSyncStatus, SyncStatus,
 };
 use crate::smart_match;
 use chrono::Utc;
@@ -101,7 +102,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             logo_path TEXT NULL,
             metadata_json TEXT NULL,
             added_at TEXT NOT NULL,
-            is_series_manual_override INTEGER NOT NULL DEFAULT 0
+            is_series_manual_override INTEGER NOT NULL DEFAULT 0,
+            last_played_at TEXT NULL,
+            generation_id TEXT NULL,
+            is_generation_manual_override INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS emulators (
@@ -223,7 +227,125 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
 
+    migrate_game_columns(conn)?;
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_games_last_played ON games(last_played_at);
+        CREATE INDEX IF NOT EXISTS idx_games_generation ON games(generation_id);
+        ",
+    )
+    .map_err(|e| format!("Failed to create v0.4.0 indexes: {}", e))?;
+
     migrate_v0_3_store_reset(conn)?;
+    migrate_v0_4_cleanup(conn)?;
+    Ok(())
+}
+
+/// Idempotently adds v0.4.0 columns to `games` for existing pre-0.4.0 databases.
+fn migrate_game_columns(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(games)")
+        .map_err(|e| format!("Failed to inspect games columns: {}", e))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    // Only attempt ALTER TABLE when the games table exists (older test fixtures may omit it)
+    if cols.is_empty() {
+        return Ok(());
+    }
+
+    let required = [
+        ("last_played_at", "ALTER TABLE games ADD COLUMN last_played_at TEXT NULL"),
+        ("generation_id", "ALTER TABLE games ADD COLUMN generation_id TEXT NULL"),
+        (
+            "is_generation_manual_override",
+            "ALTER TABLE games ADD COLUMN is_generation_manual_override INTEGER NOT NULL DEFAULT 0",
+        ),
+    ];
+
+    for (name, sql) in required {
+        if !cols.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            conn.execute_batch(sql)
+                .map_err(|e| format!("Failed to add column {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// One-time v0.4.0 cleanup removing stray `Xbox360BackwardCompat` entries.
+fn migrate_v0_4_cleanup(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_4_cleanup'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    // Delete games whose title starts with Xbox360BackwardCompat (case-insensitive)
+    // or whose sole game_sources row has external_app_id containing Xbox360BackwardCompat.
+    let has_matches: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM games WHERE lower(title) LIKE 'xbox360backwardcompat%'
+                UNION ALL
+                SELECT 1 FROM games WHERE id IN (
+                    SELECT game_id FROM game_sources
+                    GROUP BY game_id
+                    HAVING COUNT(*) = 1
+                       AND MAX(CASE WHEN lower(COALESCE(external_app_id, '')) LIKE '%xbox360backwardcompat%' THEN 1 ELSE 0 END) = 1
+                )
+            )",
+            [],
+            |r| r.get::<_, i32>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+
+    if has_matches {
+        if conn
+            .execute(
+                "DELETE FROM games WHERE lower(title) LIKE 'xbox360backwardcompat%'",
+                [],
+            )
+            .is_err()
+        {
+            // Older/partial DBs may have an un-synced FTS5 index; rebuild and retry once.
+            let _ = conn.execute("INSERT INTO games_fts(games_fts) VALUES('rebuild')", []);
+            conn.execute(
+                "DELETE FROM games WHERE lower(title) LIKE 'xbox360backwardcompat%'",
+                [],
+            )
+            .map_err(|e| format!("Failed v0.4.0 title cleanup: {}", e))?;
+        }
+
+        conn.execute(
+            "DELETE FROM games
+             WHERE id IN (
+                 SELECT game_id FROM game_sources
+                 GROUP BY game_id
+                 HAVING COUNT(*) = 1
+                    AND MAX(CASE WHEN lower(COALESCE(external_app_id, '')) LIKE '%xbox360backwardcompat%' THEN 1 ELSE 0 END) = 1
+             )",
+            [],
+        )
+        .map_err(|e| format!("Failed v0.4.0 source cleanup: {}", e))?;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_4_cleanup', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
     Ok(())
 }
 
@@ -378,7 +500,8 @@ pub fn search_games_fts(conn: &Connection, query: &str) -> Result<Vec<Game>, Str
                     g.release_date, g.developer, g.publisher, g.controller_support,
                     g.completion_status, g.is_favorite, g.is_hidden,
                     g.poster_path, g.hero_path, g.logo_path, g.metadata_json,
-                    g.added_at, g.is_series_manual_override
+                    g.added_at, g.is_series_manual_override,
+                    g.last_played_at, g.generation_id, g.is_generation_manual_override
              FROM games g
              INNER JOIN games_fts f ON f.id = g.id
              WHERE games_fts MATCH ?1
@@ -622,14 +745,16 @@ pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, 
                 release_date, developer, publisher, controller_support,
                 completion_status, is_favorite, is_hidden,
                 poster_path, hero_path, logo_path, metadata_json,
-                added_at, is_series_manual_override
+                added_at, is_series_manual_override,
+                last_played_at, generation_id, is_generation_manual_override
          FROM games ORDER BY sort_title ASC"
     } else {
         "SELECT id, series_id, series_position, title, sort_title, description,
                 release_date, developer, publisher, controller_support,
                 completion_status, is_favorite, is_hidden,
                 poster_path, hero_path, logo_path, metadata_json,
-                added_at, is_series_manual_override
+                added_at, is_series_manual_override,
+                last_played_at, generation_id, is_generation_manual_override
          FROM games WHERE is_hidden = 0 ORDER BY sort_title ASC"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -650,7 +775,8 @@ pub fn get_game(conn: &Connection, game_id: &str) -> Result<Option<Game>, String
                     release_date, developer, publisher, controller_support,
                     completion_status, is_favorite, is_hidden,
                     poster_path, hero_path, logo_path, metadata_json,
-                    added_at, is_series_manual_override
+                    added_at, is_series_manual_override,
+                    last_played_at, generation_id, is_generation_manual_override
              FROM games WHERE id = ?1",
             params![game_id],
             map_game_row,
@@ -686,6 +812,9 @@ fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
         metadata_json: row.get(16)?,
         added_at: row.get(17)?,
         is_series_manual_override: row.get::<_, i32>(18)? != 0,
+        last_played_at: row.get(19)?,
+        generation_id: row.get(20)?,
+        is_generation_manual_override: row.get::<_, i32>(21).unwrap_or(0) != 0,
         sources: None,
     })
 }
@@ -705,8 +834,8 @@ pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> R
         "INSERT INTO games (
             id, series_id, series_position, title, sort_title, controller_support,
             completion_status, is_favorite, is_hidden, added_at,
-            is_series_manual_override
-         ) VALUES (?1, ?2, 0, ?3, ?4, 'km_only', 'unplayed', 0, 0, ?5, ?6)",
+            is_series_manual_override, last_played_at, generation_id, is_generation_manual_override
+         ) VALUES (?1, ?2, 0, ?3, ?4, 'km_only', 'unplayed', 0, 0, ?5, ?6, NULL, NULL, 0)",
         params![
             game_id,
             req.series_id,
@@ -757,7 +886,10 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             hero_path = ?15,
             logo_path = ?16,
             metadata_json = ?17,
-            is_series_manual_override = ?18
+            is_series_manual_override = ?18,
+            last_played_at = COALESCE(?19, last_played_at),
+            generation_id = ?20,
+            is_generation_manual_override = ?21
          WHERE id = ?1",
         params![
             game.id,
@@ -778,6 +910,9 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             game.logo_path,
             game.metadata_json,
             if game.is_series_manual_override { 1 } else { 0 },
+            game.last_played_at,
+            game.generation_id,
+            if game.is_generation_manual_override { 1 } else { 0 },
         ],
     )
     .map_err(|e| format!("Failed to update game: {}", e))?;
@@ -850,6 +985,21 @@ pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Res
             conn.execute(
                 "UPDATE games SET completion_status = ?2 WHERE id = ?1",
                 params![gid, status],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(ref gen_opt) = req.generation_id {
+            let gen_id = gen_opt.as_deref();
+            let lock_flag = if req.lock_generation.unwrap_or(true) { 1 } else { 0 };
+            conn.execute(
+                "UPDATE games SET generation_id = ?2, is_generation_manual_override = ?3 WHERE id = ?1",
+                params![gid, gen_id, lock_flag],
+            )
+            .map_err(|e| e.to_string())?;
+        } else if let Some(lock) = req.lock_generation {
+            conn.execute(
+                "UPDATE games SET is_generation_manual_override = ?2 WHERE id = ?1",
+                params![gid, if lock { 1 } else { 0 }],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1043,12 +1193,22 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
         } else {
             normalize_controller_support(discovered.controller_support.as_deref())
         };
+        let generation_rules = get_app_settings(conn)
+            .map(|s| s.generations)
+            .unwrap_or_else(|_| crate::models::default_generations());
+        let is_rom = discovered.launcher_type == "emulator";
+        let gen_id = compute_game_generation(
+            is_rom,
+            &discovered.platform_label,
+            discovered.release_date.as_deref(),
+            &generation_rules,
+        );
         conn.execute(
             "INSERT INTO games (
                 id, title, sort_title, release_date, controller_support,
                 completion_status, is_favorite, is_hidden, added_at,
-                is_series_manual_override
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, 0)",
+                is_series_manual_override, last_played_at, generation_id, is_generation_manual_override
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, 0, NULL, ?7, 0)",
             params![
                 game_id,
                 discovered.title,
@@ -1056,6 +1216,7 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
                 discovered.release_date,
                 controller,
                 now_iso(),
+                gen_id,
             ],
         )
         .map_err(|e| format!("Failed to insert discovered game: {}", e))?;
@@ -1090,6 +1251,337 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
     .map_err(|e| format!("Failed to insert game source: {}", e))?;
 
     Ok(Some(game_id))
+}
+
+/// Fast O(N) transactional batch upsert for store/emulator sync.
+/// Loads existing game titles once into an in-memory map keyed by normalized title,
+/// skips blacklisted items, updates exact `game_sources` matches, merges cross-store
+/// duplicates inside the normalized-title bucket, and returns `(upserted_count, newly_created_game_ids)`.
+pub fn upsert_discovered_games_batch(
+    conn: &Connection,
+    discovered: &[DiscoveredGame],
+    generation_rules: &[GenerationRule],
+) -> Result<(i32, Vec<String>), String> {
+    if discovered.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to start batch upsert transaction: {}", e))?;
+
+    // Load existing games once: normalized_title -> Vec<(game_id, title, release_date)>
+    let mut title_buckets: HashMap<String, Vec<(String, String, Option<String>)>> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, title, release_date FROM games")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, title, release_date) = row.map_err(|e| e.to_string())?;
+            let key = smart_match::normalize_title_for_comparison(&title);
+            if !key.is_empty() {
+                title_buckets
+                    .entry(key)
+                    .or_default()
+                    .push((id, title, release_date));
+            }
+        }
+    }
+
+    // Load blacklist once into a HashSet
+    let mut blacklist: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT source_type, identifier FROM blacklisted_items")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            blacklist.insert(row.map_err(|e| e.to_string())?);
+        }
+    }
+
+    let mut upserted_count = 0i32;
+    let mut created_ids = Vec::new();
+    let now = now_iso();
+
+    for d in discovered {
+        let blacklist_type = if d.launcher_type == "emulator" {
+            "rom"
+        } else {
+            d.launcher_type.as_str()
+        };
+        let identifier = d
+            .external_app_id
+            .as_deref()
+            .or(d.rom_path.as_deref())
+            .unwrap_or(d.title.as_str());
+
+        if blacklist.contains(&(blacklist_type.to_string(), identifier.to_string())) {
+            continue;
+        }
+
+        // 1. Check exact existing source match
+        let existing_source_game: Option<(String, String)> = if let Some(ext_id) = &d.external_app_id {
+            tx.query_row(
+                "SELECT id, game_id FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
+                params![d.launcher_type, ext_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else if let Some(rom) = &d.rom_path {
+            tx.query_row(
+                "SELECT id, game_id FROM game_sources WHERE rom_path = ?1 LIMIT 1",
+                params![rom],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+
+        if let Some((source_id, game_id)) = existing_source_game {
+            tx.execute(
+                "UPDATE game_sources SET
+                    is_installed = ?2,
+                    install_dir = COALESCE(?3, install_dir),
+                    executable_path = COALESCE(?4, executable_path),
+                    launch_uri = COALESCE(?5, launch_uri),
+                    install_uri = COALESCE(?6, install_uri),
+                    install_size_bytes = COALESCE(?7, install_size_bytes)
+                 WHERE id = ?1",
+                params![
+                    source_id,
+                    if d.is_installed { 1 } else { 0 },
+                    d.install_dir,
+                    d.executable_path,
+                    d.launch_uri,
+                    d.install_uri,
+                    d.install_size_bytes,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            // Backfill generation_id only when missing and not manually locked
+            let is_rom = d.launcher_type == "emulator";
+            if let Some(gen_id) = compute_game_generation(
+                is_rom,
+                &d.platform_label,
+                d.release_date.as_deref(),
+                generation_rules,
+            ) {
+                tx.execute(
+                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
+                    params![game_id, gen_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            upserted_count += 1;
+            continue;
+        }
+
+        // 2. Cross-store duplicate merge using ONLY the normalized title bucket
+        let norm_key = smart_match::normalize_title_for_comparison(&d.title);
+        let mut target_game_id: Option<String> = None;
+        if d.launcher_type != "emulator" && !norm_key.is_empty() {
+            if let Some(bucket) = title_buckets.get(&norm_key) {
+                for (gid, gtitle, grelease) in bucket {
+                    if smart_match::should_merge_as_duplicate(
+                        gtitle,
+                        grelease.as_deref(),
+                        &d.title,
+                        d.release_date.as_deref(),
+                    ) {
+                        target_game_id = Some(gid.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let is_new_game = target_game_id.is_none();
+        let game_id = target_game_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        if is_new_game {
+            let sort_title = make_sort_title(&d.title);
+            let is_rom = d.launcher_type == "emulator";
+            let controller = if is_rom {
+                normalize_controller_support(d.controller_support.as_deref().or(Some("controller")))
+            } else {
+                normalize_controller_support(d.controller_support.as_deref())
+            };
+            let gen_id = compute_game_generation(
+                is_rom,
+                &d.platform_label,
+                d.release_date.as_deref(),
+                generation_rules,
+            );
+            tx.execute(
+                "INSERT INTO games (
+                    id, title, sort_title, release_date, controller_support,
+                    completion_status, is_favorite, is_hidden, added_at,
+                    is_series_manual_override, last_played_at, generation_id, is_generation_manual_override
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, 0, NULL, ?7, 0)",
+                params![
+                    game_id,
+                    d.title,
+                    sort_title,
+                    d.release_date,
+                    controller,
+                    now,
+                    gen_id,
+                ],
+            )
+            .map_err(|e| format!("Failed to insert discovered game: {}", e))?;
+
+            if !norm_key.is_empty() {
+                title_buckets.entry(norm_key).or_default().push((
+                    game_id.clone(),
+                    d.title.clone(),
+                    d.release_date.clone(),
+                ));
+            }
+            created_ids.push(game_id.clone());
+        }
+
+        let source_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO game_sources (
+                id, game_id, launcher_type, external_app_id, edition_label, platform_label,
+                emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
+                launch_args, is_installed, is_default, install_size_bytes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                source_id,
+                game_id,
+                d.launcher_type,
+                d.external_app_id,
+                d.edition_label,
+                d.platform_label,
+                d.emulator_id,
+                d.rom_path,
+                d.install_dir,
+                d.executable_path,
+                d.launch_uri,
+                d.install_uri,
+                d.launch_args,
+                if d.is_installed { 1 } else { 0 },
+                if is_new_game { 1 } else { 0 },
+                d.install_size_bytes,
+            ],
+        )
+        .map_err(|e| format!("Failed to insert game source: {}", e))?;
+
+        upserted_count += 1;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit batch upsert transaction: {}", e))?;
+
+    Ok((upserted_count, created_ids))
+}
+
+/// Records the current UTC timestamp as `last_played_at` for a launched game.
+pub fn record_game_launched(conn: &Connection, game_id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE games SET last_played_at = ?2 WHERE id = ?1",
+        params![game_id, now_iso()],
+    )
+    .map_err(|e| format!("Failed to record game launch: {}", e))?;
+    Ok(())
+}
+
+/// Returns up to `limit` most recently played games (ordered by `last_played_at DESC`) with `sources` attached.
+pub fn list_recently_played_games(conn: &Connection, limit: usize) -> Result<Vec<Game>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, series_id, series_position, title, sort_title, description,
+                    release_date, developer, publisher, controller_support,
+                    completion_status, is_favorite, is_hidden,
+                    poster_path, hero_path, logo_path, metadata_json,
+                    added_at, is_series_manual_override,
+                    last_played_at, generation_id, is_generation_manual_override
+             FROM games
+             WHERE last_played_at IS NOT NULL
+             ORDER BY last_played_at DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![limit as i64], map_game_row)
+        .map_err(|e| e.to_string())?;
+    let mut games = Vec::new();
+    for r in rows {
+        games.push(r.map_err(|e| e.to_string())?);
+    }
+    for g in &mut games {
+        g.sources = Some(list_sources_for_game(conn, &g.id)?);
+    }
+    Ok(games)
+}
+
+/// Recomputes `generation_id` for every game where `is_generation_manual_override = 0`.
+/// Returns the number of games whose `generation_id` changed.
+pub fn recompute_all_generations(
+    conn: &Connection,
+    rules: &[GenerationRule],
+) -> Result<usize, String> {
+    let games = list_games(conn, true)?;
+    let all_sources = list_all_sources(conn)?;
+    let mut sources_by_game: HashMap<String, Vec<GameSource>> = HashMap::new();
+    for s in all_sources {
+        sources_by_game.entry(s.game_id.clone()).or_default().push(s);
+    }
+
+    let mut updated = 0usize;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to start generation recompute transaction: {}", e))?;
+
+    for g in &games {
+        if g.is_generation_manual_override {
+            continue;
+        }
+        let primary_source = sources_by_game
+            .get(&g.id)
+            .and_then(|list| list.iter().find(|s| s.is_default).or_else(|| list.first()));
+        let (is_rom, platform_label) = match primary_source {
+            Some(s) => (s.launcher_type == "emulator", s.platform_label.as_str()),
+            None => (false, "PC"),
+        };
+        let computed = compute_game_generation(
+            is_rom,
+            platform_label,
+            g.release_date.as_deref(),
+            rules,
+        );
+        if computed != g.generation_id {
+            tx.execute(
+                "UPDATE games SET generation_id = ?2 WHERE id = ?1",
+                params![g.id, computed],
+            )
+            .map_err(|e| e.to_string())?;
+            updated += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit generation recompute transaction: {}", e))?;
+    Ok(updated)
 }
 
 /// Reconciles `is_installed` state for a store after a scan:
@@ -1649,6 +2141,13 @@ pub fn is_blacklisted(conn: &Connection, source_type: &str, identifier: &str) ->
     Ok(exists.is_some())
 }
 
+pub fn clear_blacklist(conn: &Connection) -> Result<usize, String> {
+    let deleted = conn
+        .execute("DELETE FROM blacklisted_items", [])
+        .map_err(|e| format!("Failed to clear blacklist: {}", e))?;
+    Ok(deleted)
+}
+
 // ---------------------------------------------------------------------------
 // App Settings & Sync State
 // ---------------------------------------------------------------------------
@@ -1742,6 +2241,48 @@ pub fn save_store_sync_status(conn: &Connection, status: &StoreSyncStatus) -> Re
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Resets any sync_state entries left in a running state after a crash or forced exit.
+/// Returns the number of rows reset.
+pub fn reset_stale_sync_states(conn: &Connection) -> Result<usize, String> {
+    let entries: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT store, status_json FROM sync_state")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        list
+    };
+
+    let mut reset_count = 0usize;
+    for (store, json) in entries {
+        if let Ok(mut status) = serde_json::from_str::<StoreSyncStatus>(&json) {
+            let phase_is_active = matches!(
+                status.phase.as_str(),
+                "scanning_installed" | "syncing_owned" | "fetching_metadata" | "running" | "scanning" | "syncing" | "fetching"
+            );
+            if status.is_running || phase_is_active {
+                status.is_running = false;
+                if phase_is_active {
+                    status.phase = "idle".to_string();
+                }
+                let updated = serde_json::to_string(&status).map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO sync_state (store, status_json) VALUES (?1, ?2)",
+                    params![store, updated],
+                )
+                .map_err(|e| e.to_string())?;
+                reset_count += 1;
+            }
+        }
+    }
+    Ok(reset_count)
 }
 
 // ---------------------------------------------------------------------------
@@ -2141,5 +2682,234 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sync_count, 0);
+    }
+
+    #[test]
+    fn v040_batch_upsert_dedup_and_blacklist_and_generations() {
+        let conn = open_in_memory().unwrap();
+        let rules = crate::models::default_generations();
+        add_blacklisted_item(&conn, "gog", "blocked-gog-1", "Blocked GOG").unwrap();
+
+        let items = vec![
+            DiscoveredGame {
+                title: "Fallout: New Vegas".into(),
+                launcher_type: "steam".into(),
+                external_app_id: Some("22380".into()),
+                edition_label: None,
+                platform_label: "PC".into(),
+                emulator_id: None,
+                rom_path: None,
+                install_dir: None,
+                executable_path: None,
+                launch_uri: Some("steam://rungameid/22380".into()),
+                install_uri: None,
+                launch_args: None,
+                is_installed: true,
+                install_size_bytes: None,
+                release_date: Some("2010-10-19".into()),
+                controller_support: Some("full".into()),
+            },
+            // Same game from GOG without release date should merge into the Steam game!
+            DiscoveredGame {
+                title: "Fallout: New Vegas".into(),
+                launcher_type: "gog".into(),
+                external_app_id: Some("1454587428".into()),
+                edition_label: Some("Ultimate Edition".into()),
+                platform_label: "PC".into(),
+                emulator_id: None,
+                rom_path: None,
+                install_dir: None,
+                executable_path: None,
+                launch_uri: Some("goggalaxy://openGameView/1454587428".into()),
+                install_uri: None,
+                launch_args: None,
+                is_installed: false,
+                install_size_bytes: None,
+                release_date: None,
+                controller_support: None,
+            },
+            // Blacklisted item must be skipped
+            DiscoveredGame {
+                title: "Blocked GOG".into(),
+                launcher_type: "gog".into(),
+                external_app_id: Some("blocked-gog-1".into()),
+                edition_label: None,
+                platform_label: "PC".into(),
+                emulator_id: None,
+                rom_path: None,
+                install_dir: None,
+                executable_path: None,
+                launch_uri: None,
+                install_uri: None,
+                launch_args: None,
+                is_installed: false,
+                install_size_bytes: None,
+                release_date: None,
+                controller_support: None,
+            },
+        ];
+
+        let (upserted, created) = upsert_discovered_games_batch(&conn, &items, &rules).unwrap();
+        assert_eq!(upserted, 2);
+        assert_eq!(created.len(), 1);
+
+        let games = list_games(&conn, true).unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].generation_id.as_deref(), Some("gen-7")); // 2010-10-19 -> Gen 7
+
+        let sources = list_sources_for_game(&conn, &games[0].id).unwrap();
+        assert_eq!(sources.len(), 2);
+
+        // Clear blacklist
+        assert_eq!(clear_blacklist(&conn).unwrap(), 1);
+        assert!(!is_blacklisted(&conn, "gog", "blocked-gog-1").unwrap());
+    }
+
+    #[test]
+    fn v040_reset_stale_sync_states_and_recently_played_and_recompute() {
+        let conn = open_in_memory().unwrap();
+        let rules = crate::models::default_generations();
+
+        save_store_sync_status(
+            &conn,
+            &StoreSyncStatus {
+                store: "gog".into(),
+                phase: "fetching_metadata".into(),
+                is_running: true,
+                progress_current: 5,
+                progress_total: 10,
+                last_synced_at: None,
+                game_count: 10,
+                error_message: None,
+                detail_message: Some("Working...".into()),
+            },
+        )
+        .unwrap();
+        save_store_sync_status(
+            &conn,
+            &StoreSyncStatus {
+                store: "steam".into(),
+                phase: "complete".into(),
+                is_running: false,
+                progress_current: 20,
+                progress_total: 20,
+                last_synced_at: Some("2026-12-01T00:00:00Z".into()),
+                game_count: 20,
+                error_message: None,
+                detail_message: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reset_stale_sync_states(&conn).unwrap(), 1);
+        let status = get_sync_status(&conn).unwrap();
+        assert!(!status.is_syncing);
+        assert_eq!(status.stores["gog"].phase, "idle");
+        assert!(!status.stores["gog"].is_running);
+        assert_eq!(status.stores["steam"].phase, "complete");
+
+        let g1 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Recent Game 1".into(),
+                executable_path: "/r1.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+        let mut g1_edit = g1.clone();
+        g1_edit.release_date = Some("2020-11-10".into());
+        update_game(&conn, &g1_edit).unwrap();
+
+        let g2 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Locked Game 2".into(),
+                executable_path: "/r2.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+        let mut g2_edit = g2.clone();
+        g2_edit.release_date = Some("2020-11-10".into());
+        g2_edit.generation_id = Some("gen-4".into());
+        g2_edit.is_generation_manual_override = true;
+        update_game(&conn, &g2_edit).unwrap();
+
+        assert_eq!(recompute_all_generations(&conn, &rules).unwrap(), 1);
+        assert_eq!(get_game(&conn, &g1.id).unwrap().unwrap().generation_id.as_deref(), Some("gen-9"));
+        assert_eq!(get_game(&conn, &g2.id).unwrap().unwrap().generation_id.as_deref(), Some("gen-4"));
+
+        record_game_launched(&conn, &g1.id).unwrap();
+        // Verify update_game with stale None last_played_at preserves recorded timestamp
+        let mut stale = get_game(&conn, &g1.id).unwrap().unwrap();
+        assert!(stale.last_played_at.is_some());
+        stale.last_played_at = None;
+        stale.developer = Some("Dev".into());
+        update_game(&conn, &stale).unwrap();
+        assert!(get_game(&conn, &g1.id).unwrap().unwrap().last_played_at.is_some());
+
+        let recent = list_recently_played_games(&conn, 5).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, g1.id);
+    }
+
+    #[test]
+    fn v040_cleanup_removes_xbox360_backward_compat_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+             CREATE TABLE games (
+                id TEXT PRIMARY KEY,
+                series_id TEXT NULL,
+                series_position INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                sort_title TEXT NOT NULL,
+                description TEXT NULL,
+                release_date TEXT NULL,
+                developer TEXT NULL,
+                publisher TEXT NULL,
+                controller_support TEXT NOT NULL DEFAULT 'km_only',
+                completion_status TEXT NOT NULL DEFAULT 'unplayed',
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                poster_path TEXT NULL,
+                hero_path TEXT NULL,
+                logo_path TEXT NULL,
+                metadata_json TEXT NULL,
+                added_at TEXT NOT NULL,
+                is_series_manual_override INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE game_sources (
+                id TEXT PRIMARY KEY,
+                game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                launcher_type TEXT NOT NULL,
+                external_app_id TEXT NULL,
+                rom_path TEXT NULL
+             );
+             INSERT INTO games (id, title, sort_title, added_at) VALUES
+                ('bad1', 'Xbox360BackwardCompat_Foo', 'Xbox360BackwardCompat_Foo', '2026-01-01T00:00:00Z'),
+                ('bad2', 'Some Hidden Package', 'Some Hidden Package', '2026-01-01T00:00:00Z'),
+                ('good1', 'Halo Infinite', 'Halo Infinite', '2026-01-01T00:00:00Z');
+             INSERT INTO game_sources (id, game_id, launcher_type, external_app_id) VALUES
+                ('s1', 'bad2', 'xbox', 'Microsoft.Xbox360BackwardCompat.123'),
+                ('s2', 'good1', 'xbox', 'Microsoft.254428597CFE2');",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        // Idempotent second call
+        init_schema(&conn).unwrap();
+
+        let games = list_games(&conn, true).unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, "good1");
     }
 }

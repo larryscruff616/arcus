@@ -110,6 +110,17 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                 if path.extension().and_then(|e| e.to_str()) == Some("item") {
                     if let Ok(content) = std::fs::read_to_string(&path) {
                         if let Some(game) = parse_epic_manifest(&content) {
+                            #[cfg(target_os = "windows")]
+                            {
+                                let dir_ok = game
+                                    .install_dir
+                                    .as_deref()
+                                    .map(|d| std::path::Path::new(d).is_dir())
+                                    .unwrap_or(false);
+                                if !dir_ok {
+                                    continue;
+                                }
+                            }
                             if let Some(ref id) = game.external_app_id {
                                 games_by_id.insert(id.clone(), game);
                             }

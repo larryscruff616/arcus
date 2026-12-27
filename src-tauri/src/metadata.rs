@@ -74,6 +74,69 @@ pub fn clean_game_title(title: &str) -> String {
     s.trim().trim_end_matches(&['-', ':'][..]).trim().to_string()
 }
 
+fn normalize_title_for_match(raw: &str) -> String {
+    let cleaned = clean_game_title(raw).to_ascii_lowercase();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_space = true;
+    for c in cleaned.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Returns `true` when `candidate` is a reliable title match for `query`,
+/// preventing garbage matches like `"Xbox360BackwardCompat"` -> `"Caromble!"`
+/// or `"Fallout"` -> `"Fallout Shelter"`.
+pub fn is_title_match(query: &str, candidate: &str) -> bool {
+    let a = normalize_title_for_match(query);
+    let b = normalize_title_for_match(candidate);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+
+    let tokens_a: Vec<&str> = a.split_whitespace().collect();
+    let tokens_b: Vec<&str> = b.split_whitespace().collect();
+    if tokens_a.is_empty() || tokens_b.is_empty() {
+        return false;
+    }
+
+    // Count shared unique tokens (Dice coefficient).
+    let mut set_a = std::collections::HashSet::new();
+    for t in &tokens_a {
+        set_a.insert(*t);
+    }
+    let mut set_b = std::collections::HashSet::new();
+    for t in &tokens_b {
+        set_b.insert(*t);
+    }
+    let shared_count = set_a.intersection(&set_b).count();
+    let dice = (2.0 * shared_count as f64) / (set_a.len() + set_b.len()) as f64;
+    if dice >= 0.65 && (shared_count >= 2 || set_a.len() == set_b.len()) {
+        return true;
+    }
+
+    // Containment fallback with a strict length ratio so single-word titles
+    // do not match unrelated subtitles/spin-offs (e.g. "Fallout" vs "Fallout Shelter").
+    if a.contains(&b) || b.contains(&a) {
+        let shorter = a.chars().count().min(b.chars().count()) as f64;
+        let longer = a.chars().count().max(b.chars().count()) as f64;
+        if longer > 0.0 && (shorter / longer) >= 0.55 {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Normalizes Steam `appdetails` JSON controller support to Arcus's 2-value
 /// taxonomy: `"controller"` (Full id 28, Partial id 18, or `"full"`/`"partial"`)
 /// or `"km_only"` when absent.
@@ -211,6 +274,173 @@ pub async fn fetch_game_metadata(
     if !is_rom && meta.controller_support.as_deref() != Some("controller") {
         if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
             meta.controller_support = Some(support);
+        }
+    }
+
+    // Final canonical normalization: only "controller" or "km_only".
+    meta.controller_support = Some(if is_rom {
+        "controller".to_string()
+    } else {
+        match meta.controller_support.as_deref() {
+            Some("controller") | Some("full") | Some("partial") => "controller".to_string(),
+            _ => "km_only".to_string(),
+        }
+    });
+
+    Ok(meta)
+}
+
+async fn query_single_metadata_source(
+    source: &str,
+    cleaned_title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+    is_rom: bool,
+) -> Option<FetchedMetadata> {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "igdb" => {
+            if let (Ok(Some(client_id)), Ok(Some(client_secret))) = (
+                credentials::get_secret("igdb_client_id"),
+                credentials::get_secret("igdb_client_secret"),
+            ) {
+                if !client_id.trim().is_empty() && !client_secret.trim().is_empty() {
+                    return fetch_from_igdb(
+                        client_id.trim(),
+                        client_secret.trim(),
+                        cleaned_title,
+                        release_year,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(m, _)| m);
+                }
+            }
+            None
+        }
+        "steam" | "steam_store" => {
+            if let Some(app_id) = steam_app_id.filter(|s| !s.trim().is_empty()) {
+                fetch_steam_appdetails(app_id.trim()).await.ok().flatten()
+            } else if !is_rom {
+                match search_steam_app_id(cleaned_title).await.ok().flatten() {
+                    Some(found_id) => fetch_steam_appdetails(&found_id).await.ok().flatten(),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        "launchbox" => fetch_from_launchbox(cleaned_title)
+            .await
+            .ok()
+            .flatten()
+            .map(|(m, _)| m),
+        "gog" => {
+            if let Some(pid) = gog_product_id.filter(|s| !s.trim().is_empty()) {
+                if let Ok(Some((m, _))) = fetch_gog_product_details(pid.trim()).await {
+                    return Some(m);
+                }
+            }
+            fetch_from_gog(cleaned_title)
+                .await
+                .ok()
+                .flatten()
+                .map(|(m, _)| m)
+        }
+        _ => None,
+    }
+}
+
+/// Fetches metadata for a game using an explicit per-source routing rule
+/// (primary source, optional fallback, and optional separate artwork source),
+/// with early-stop when core metadata + poster are already present.
+pub async fn fetch_game_metadata_with_route(
+    title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+    is_rom: bool,
+    route: &crate::models::SourceMetadataRoute,
+) -> Result<FetchedMetadata, String> {
+    let cleaned = clean_game_title(title);
+    let mut meta = FetchedMetadata {
+        title: Some(cleaned.clone()),
+        release_year,
+        controller_support: if is_rom {
+            Some("controller".to_string())
+        } else {
+            None
+        },
+        source: "none".to_string(),
+        ..Default::default()
+    };
+
+    let primary_key = route.primary.trim().to_ascii_lowercase();
+    if let Some(pm) = query_single_metadata_source(
+        &primary_key,
+        &cleaned,
+        release_year,
+        steam_app_id,
+        gog_product_id,
+        is_rom,
+    )
+    .await
+    {
+        merge_missing(&mut meta, pm, is_rom);
+    }
+
+    let has_core_and_poster = (meta.description.is_some() || meta.release_date.is_some())
+        && meta.steam_poster_url.is_some();
+
+    if !has_core_and_poster {
+        if let Some(fb) = route.fallback.as_deref() {
+            let fb_key = fb.trim().to_ascii_lowercase();
+            if !fb_key.is_empty() && fb_key != primary_key {
+                if let Some(fm) = query_single_metadata_source(
+                    &fb_key,
+                    &cleaned,
+                    release_year,
+                    steam_app_id,
+                    gog_product_id,
+                    is_rom,
+                )
+                .await
+                {
+                    merge_missing(&mut meta, fm, is_rom);
+                }
+            }
+        }
+    }
+
+    let art_key = route.artwork.trim().to_ascii_lowercase();
+    if !art_key.is_empty() && art_key != "same" && art_key != primary_key {
+        if let Ok(candidates) = fetch_artwork_by_source(&cleaned, &art_key, steam_app_id).await {
+            if meta.steam_poster_url.is_none() {
+                meta.steam_poster_url = candidates.posters.first().map(|c| c.url.clone());
+            }
+            if meta.steam_hero_url.is_none() {
+                meta.steam_hero_url = candidates.heroes.first().map(|c| c.url.clone());
+            }
+            if meta.steam_logo_url.is_none() {
+                meta.steam_logo_url = candidates.logos.first().map(|c| c.url.clone());
+            }
+        }
+    }
+
+    // Only call PCGamingWiki when controller support is completely missing.
+    if !is_rom && meta.controller_support.is_none() {
+        if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
+            meta.controller_support = Some(support);
+        }
+    }
+
+    // Skip Wikidata during routed sync unless primary + fallback found nothing at all.
+    if meta.source == "none" && meta.franchise_name.is_none() {
+        if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+            meta.franchise_name = Some(franchise);
+            meta.external_franchise_id = Some(qid);
+            meta.source = "wikidata".to_string();
         }
     }
 
@@ -504,7 +734,11 @@ async fn fetch_from_igdb(
         .await
         .map_err(|e| format!("Failed to parse IGDB response: {e}"))?;
 
-    let Some(g) = pick_best_igdb_game(&games, release_year) else {
+    let matched_games: Vec<IgdbGame> = games
+        .into_iter()
+        .filter(|g| g.name.as_deref().map(|n| is_title_match(title, n)).unwrap_or(false))
+        .collect();
+    let Some(g) = pick_best_igdb_game(&matched_games, release_year) else {
         return Ok(None);
     };
 
@@ -812,29 +1046,192 @@ async fn fetch_from_launchbox(
         .text()
         .await
         .map_err(|e| format!("Failed to read LaunchBox search HTML: {e}"))?;
-    let Some(detail_url) = parse_launchbox_search_results(&html).into_iter().next() else {
-        return Ok(None);
-    };
-
-    let detail_resp = client
-        .get(&detail_url)
-        .send()
-        .await
-        .map_err(|e| format!("LaunchBox detail fetch failed: {e}"))?;
-    if !detail_resp.status().is_success() {
-        return Ok(None);
+    let candidates = parse_launchbox_search_results(&html);
+    for detail_url in candidates.into_iter().take(3) {
+        let Ok(detail_resp) = client.get(&detail_url).send().await else {
+            continue;
+        };
+        if !detail_resp.status().is_success() {
+            continue;
+        }
+        let Ok(detail_html) = detail_resp.text().await else {
+            continue;
+        };
+        let (meta, art) = parse_launchbox_detail_page(&detail_html, &detail_url);
+        if meta
+            .title
+            .as_deref()
+            .map(|t| is_title_match(title, t))
+            .unwrap_or(false)
+        {
+            return Ok(Some((meta, art)));
+        }
     }
-    let detail_html = detail_resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read LaunchBox detail HTML: {e}"))?;
 
-    Ok(Some(parse_launchbox_detail_page(&detail_html, &detail_url)))
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
 // 3. GOG Catalog API (Keyless)
 // ---------------------------------------------------------------------------
+
+async fn fetch_gog_product_details(
+    product_id: &str,
+) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
+    let client = http_client()?;
+    let detail_url = format!("https://api.gog.com/products/{product_id}?expand=description");
+    let resp = client
+        .get(&detail_url)
+        .send()
+        .await
+        .map_err(|e| format!("GOG product details request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let dv: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let title = dv.get("title").and_then(|v| v.as_str()).map(String::from);
+    let description = dv
+        .pointer("/description/lead")
+        .or_else(|| dv.pointer("/description/full"))
+        .and_then(|v| v.as_str())
+        .map(strip_html_tags)
+        .filter(|s| !s.is_empty());
+    let release_date = dv
+        .get("release_date")
+        .and_then(|v| v.as_str())
+        .map(|s| s.split('T').next().unwrap_or(s).to_string())
+        .filter(|s| !s.is_empty());
+    let release_year = release_date.as_deref().and_then(extract_year_from_str);
+
+    let norm_img = |s: &str| {
+        if s.starts_with("//") {
+            format!("https:{s}")
+        } else {
+            s.to_string()
+        }
+    };
+
+    let mut art = ArtworkCandidates::default();
+    if let Some(bg) = dv
+        .pointer("/images/background")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        art.heroes.push(ArtworkCandidate {
+            url: norm_img(bg),
+            thumb_url: None,
+            width: None,
+            height: None,
+            source: "gog".to_string(),
+        });
+    }
+    if let Some(logo) = dv
+        .pointer("/images/logo2x")
+        .or_else(|| dv.pointer("/images/logo"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        art.logos.push(ArtworkCandidate {
+            url: norm_img(logo),
+            thumb_url: None,
+            width: None,
+            height: None,
+            source: "gog".to_string(),
+        });
+    }
+    if let Some(poster) = dv
+        .pointer("/images/sidebarIcon2x")
+        .or_else(|| dv.pointer("/images/sidebarIcon"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        art.posters.push(ArtworkCandidate {
+            url: norm_img(poster),
+            thumb_url: None,
+            width: None,
+            height: None,
+            source: "gog".to_string(),
+        });
+    }
+
+    // Best-effort vertical cover from catalog endpoint if title exists.
+    if let Some(ref t) = title {
+        let encoded = percent_encode(t);
+        let cat_url = format!(
+            "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=5&productType=in:game,pack"
+        );
+        if let Ok(cr) = client.get(&cat_url).send().await {
+            if cr.status().is_success() {
+                if let Ok(cv) = cr.json::<serde_json::Value>().await {
+                    if let Some(prod) = cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
+                        arr.iter().find(|p| {
+                            let pid = p.get("id").and_then(|v| {
+                                v.as_str()
+                                    .map(String::from)
+                                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                            });
+                            pid.as_deref() == Some(product_id)
+                        })
+                    }) {
+                        if let Some(cover) = prod
+                            .get("coverVertical")
+                            .or_else(|| prod.get("boxArtImage"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            art.posters.insert(
+                                0,
+                                ArtworkCandidate {
+                                    url: cover.to_string(),
+                                    thumb_url: None,
+                                    width: None,
+                                    height: None,
+                                    source: "gog".to_string(),
+                                },
+                            );
+                        }
+                        if let Some(hero) = prod
+                            .get("coverHorizontal")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            art.heroes.insert(
+                                0,
+                                ArtworkCandidate {
+                                    url: hero.to_string(),
+                                    thumb_url: None,
+                                    width: None,
+                                    height: None,
+                                    source: "gog".to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let meta = FetchedMetadata {
+        title,
+        franchise_name: None,
+        external_franchise_id: None,
+        release_date,
+        release_year,
+        description,
+        developer: None,
+        publisher: None,
+        controller_support: None,
+        is_non_numbered_mainline: false,
+        source: "gog".to_string(),
+        external_id: Some(product_id.to_string()),
+        steam_poster_url: art.posters.first().map(|c| c.url.clone()),
+        steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
+        steam_logo_url: art.logos.first().map(|c| c.url.clone()),
+    };
+
+    Ok(Some((meta, art)))
+}
 
 async fn fetch_from_gog(
     title: &str,
@@ -857,7 +1254,14 @@ async fn fetch_from_gog(
     let Some(product) = val
         .get("products")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            arr.iter().find(|p| {
+                p.get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|pt| is_title_match(title, pt))
+                    .unwrap_or(false)
+            })
+        })
     else {
         return Ok(None);
     };
@@ -998,7 +1402,14 @@ async fn search_steam_app_id(title: &str) -> Result<Option<String>, String> {
     Ok(val
         .get("items")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            arr.iter().find(|item| {
+                item.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|name| is_title_match(title, name))
+                    .unwrap_or(false)
+            })
+        })
         .and_then(|item| item.get("id"))
         .and_then(|id| id.as_u64())
         .map(|id| id.to_string()))
@@ -1092,6 +1503,7 @@ struct SgdbSearchResponse {
 #[derive(Deserialize)]
 struct SgdbGame {
     id: u64,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1149,7 +1561,14 @@ async fn fetch_sgdb_with_key(
                 .json()
                 .await
                 .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
-            match body.data.and_then(|d| d.into_iter().next()) {
+            match body.data.and_then(|d| {
+                d.into_iter().find(|g| {
+                    g.name
+                        .as_deref()
+                        .map(|n| is_title_match(&cleaned, n))
+                        .unwrap_or(false)
+                })
+            }) {
                 Some(g) => g.id,
                 None => return Ok(ArtworkCandidates::default()),
             }
@@ -1422,5 +1841,22 @@ mod tests {
         assert_eq!(art.posters[0].source, "launchbox");
         assert_eq!(art.heroes.len(), 1);
         assert_eq!(art.logos.len(), 1);
+    }
+
+    #[test]
+    fn matches_titles_strictly() {
+        assert!(is_title_match("Fallout New Vegas", "Fallout: New Vegas"));
+        assert!(is_title_match("The Witcher 3 Wild Hunt", "The Witcher 3"));
+        assert!(is_title_match(
+            "Batman™: Arkham City - Game of the Year Edition",
+            "Batman: Arkham City"
+        ));
+        assert!(is_title_match("Control Ultimate Edition", "Control"));
+
+        assert!(!is_title_match("Xbox360BackwardCompat", "Caromble!"));
+        assert!(!is_title_match("Deus Ex", "Caromble!"));
+        assert!(!is_title_match("Fallout", "Fallout Shelter"));
+        assert!(!is_title_match("", "Hades"));
+        assert!(!is_title_match("Hades", ""));
     }
 }

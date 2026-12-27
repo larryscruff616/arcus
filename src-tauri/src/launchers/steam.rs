@@ -245,6 +245,7 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
     let keywords = [
         "dedicated server",
         "soundtrack",
+        "original soundtrack",
         "original score",
         "ost",
         "redistributable",
@@ -253,6 +254,17 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
         "creation kit",
         "sdk",
         "authoring tools",
+        "season pass",
+        "expansion pass",
+        "artbook",
+        "art book",
+        "wallpaper",
+        "starter pack",
+        "upgrade pack",
+        "bonus content",
+        "digital deluxe upgrade",
+        "dlc - ",
+        " dlc",
     ];
     keywords.iter().any(|kw| {
         if *kw == "ost" || *kw == "sdk" {
@@ -353,6 +365,17 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                 if fname.starts_with("appmanifest_") && fname.ends_with(".acf") {
                     if let Ok(acf) = std::fs::read_to_string(entry.path()) {
                         if let Some(game) = parse_app_manifest(&acf, &apps_dir) {
+                            #[cfg(target_os = "windows")]
+                            {
+                                let dir_ok = game
+                                    .install_dir
+                                    .as_deref()
+                                    .map(|d| Path::new(d).is_dir())
+                                    .unwrap_or(false);
+                                if game.is_installed && !dir_ok {
+                                    continue;
+                                }
+                            }
                             if let Some(ref id) = game.external_app_id {
                                 games_by_id.insert(id.clone(), game);
                             }

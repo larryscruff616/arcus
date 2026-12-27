@@ -3,9 +3,10 @@ import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
 import { ContextMenu } from './components/ContextMenu';
 import { BulkActionBar } from './components/BulkActionBar';
+import { RemoveConfirmModal } from './components/RemoveConfirmModal';
 import { EditGameModal } from './components/EditGameModal';
 import {
-  EditCategoryModal,
+  CategoryEditorModal,
   EditSeriesModal,
   SimpleNameModal,
 } from './components/EditSeriesModal';
@@ -24,32 +25,44 @@ function ArcusShell() {
     selectedSeriesId,
     activeModal,
     setActiveModal,
+    isEditingSidebar,
+    setIsEditingSidebar,
     createSeries,
-    createCategory,
   } = useArcus();
 
   return (
-    <div className="flex h-full w-full flex-col bg-[#0E1015] text-slate-100">
+    <div className="flex h-full w-full flex-col bg-[#0E1015] text-slate-100 select-none">
       <Header />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {activeView !== 'settings' && <Sidebar />}
 
-        {activeView === 'library' && <LibraryView />}
-        {activeView === 'home' && <HomeView />}
-        {activeView === 'series' && <SeriesListView />}
-        {activeView === 'series_hub' && selectedSeriesId && (
-          <SeriesHubView seriesId={selectedSeriesId} />
-        )}
-        {activeView === 'game_detail' && selectedGameId && (
-          <GameDetailView gameId={selectedGameId} />
-        )}
-        {activeView === 'settings' && <SettingsView />}
+        <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          {activeView === 'library' && <LibraryView />}
+          {activeView === 'home' && <HomeView />}
+          {activeView === 'series' && <SeriesListView />}
+          {activeView === 'series_hub' && selectedSeriesId && (
+            <SeriesHubView seriesId={selectedSeriesId} />
+          )}
+          {activeView === 'game_detail' && selectedGameId && (
+            <GameDetailView gameId={selectedGameId} />
+          )}
+          {activeView === 'settings' && <SettingsView />}
+
+          {isEditingSidebar && activeView !== 'settings' && (
+            <div
+              className="absolute inset-0 z-20 cursor-pointer bg-black/35 transition-opacity"
+              onClick={() => setIsEditingSidebar(false)}
+              aria-label="Exit sidebar edit mode"
+            />
+          )}
+        </div>
       </div>
 
       {/* Interactive overlays */}
       <ContextMenu />
       <BulkActionBar />
+      <RemoveConfirmModal />
       <ToastContainer />
 
       {/* Modals */}
@@ -75,7 +88,7 @@ function ArcusShell() {
       )}
 
       {activeModal.type === 'edit_category' && (
-        <EditCategoryModal
+        <CategoryEditorModal
           categoryId={activeModal.categoryId}
           onClose={() => setActiveModal({ type: 'none' })}
         />
@@ -106,11 +119,8 @@ function ArcusShell() {
       )}
 
       {activeModal.type === 'create_category' && (
-        <SimpleNameModal
-          title="Create Category"
-          placeholder="e.g. Weekend RPGs"
-          confirmLabel="Create"
-          onConfirm={(name) => void createCategory(name)}
+        <CategoryEditorModal
+          initialRules={activeModal.initialRules}
           onClose={() => setActiveModal({ type: 'none' })}
         />
       )}

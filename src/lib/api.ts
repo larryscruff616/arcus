@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppSettings,
+  AppUpdateInfo,
   ArtworkCandidates,
   ArtworkPaths,
   BackupResult,
@@ -87,6 +88,8 @@ export const arcusApi = {
     callIpc<BlacklistedItem[]>('list_blacklisted_items'),
   removeBlacklistedItem: (id: string) =>
     callIpc<void>('remove_blacklisted_item', { id }),
+  clearBlacklist: () =>
+    callIpc<number>('clear_blacklist'),
   launchGame: (gameId: string, sourceId?: string) =>
     callIpc<void>('launch_game', { gameId, sourceId: sourceId ?? null }),
   installGame: (gameId: string, sourceId?: string) =>
@@ -155,6 +158,8 @@ export const arcusApi = {
     store === 'all'
       ? callIpc<StoreSyncStatus[]>('sync_all_stores', { includeOwned })
       : callIpc<StoreSyncStatus>('sync_store', { store, includeOwned }),
+  cancelSync: () =>
+    callIpc<void>('cancel_sync'),
 
   // Metadata & Artwork
   saveCredential: (key: string, value: string) =>
@@ -205,4 +210,12 @@ export const arcusApi = {
     callIpc<BackupResult>('backup_library', { destPath, includeArtwork }),
   restoreLibrary: (srcPath: string) =>
     callIpc<number>('restore_library', { srcPath }),
+
+  // Generations & App Updates
+  recomputeGenerations: () =>
+    callIpc<number>('recompute_generations'),
+  checkAppUpdate: () =>
+    callIpc<AppUpdateInfo>('check_app_update'),
+  installAppUpdate: (downloadUrl: string) =>
+    callIpc<void>('install_app_update', { downloadUrl }),
 };

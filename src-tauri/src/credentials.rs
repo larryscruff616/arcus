@@ -203,7 +203,7 @@ pub fn clear_store_credentials(store: &str) {
             "gog_token",
         ],
         "ea" => &["ea_access_token", "ea_token"],
-        "xbox" => &["xbox_xsts_token", "xbox_uhs", "xbox_msa_token", "xbox_token"],
+        "xbox" => &["xbox_xsts_token", "xbox_uhs", "xbox_xuid", "xbox_msa_token", "xbox_token"],
         "ubisoft" => &["ubisoft_access_token", "ubisoft_token"],
         _ => &[],
     };

@@ -1,5 +1,5 @@
 /**
- * Shared TypeScript contracts for Arcus v0.2.0.
+ * Shared TypeScript contracts for Arcus v0.4.0.
  * Mirrors the local SQLite schema and Tauri v2 IPC payloads 1:1.
  */
 
@@ -14,6 +14,8 @@ export type LauncherType =
   | 'custom';
 
 export type StoreLauncherType = Exclude<LauncherType, 'emulator' | 'custom'>;
+
+export type MetadataRoutingKey = StoreLauncherType | 'emulator' | 'custom';
 
 export type BlacklistSourceType =
   | 'steam'
@@ -46,6 +48,8 @@ export type LibrarySortField =
   | 'release_date_asc'
   | 'recently_added';
 
+export type MetadataProviderId = 'steam' | 'igdb' | 'launchbox' | 'gog';
+
 export type MetadataSourceId =
   | 'steam'
   | 'igdb'
@@ -53,9 +57,52 @@ export type MetadataSourceId =
   | 'gog'
   | 'steamgriddb';
 
+export type ArtworkProviderId = 'same' | MetadataSourceId;
+
 export interface MetadataSourceConfig {
   id: MetadataSourceId;
   enabled: boolean;
+}
+
+export interface SourceMetadataRoute {
+  primary: MetadataProviderId;
+  fallback: MetadataProviderId | null;
+  artwork: ArtworkProviderId;
+}
+
+export interface GenerationRule {
+  id: string;
+  name: string;
+  start_date: string; // YYYY-MM-DD
+  platforms: string[];
+  is_custom: boolean;
+}
+
+export interface SidebarLayoutSettings {
+  nav_order: string[];
+  hidden_nav: string[];
+  categories_order: string[];
+  hidden_categories: string[];
+  show_categories_section: boolean;
+  sources_order: string[];
+  hidden_sources: string[];
+  show_sources_section: boolean;
+}
+
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  installer_download_url: string | null;
+  release_notes: string | null;
+}
+
+export interface SmartCategoryRules {
+  platforms?: string[];
+  controller_mode?: ControllerFilterMode;
+  completion_statuses?: CompletionStatus[];
+  generation_ids?: string[];
 }
 
 export interface Series {
@@ -94,6 +141,10 @@ export interface Game {
   logo_path: string | null;
   metadata_json: string | null;
   added_at: string;
+  last_played_at: string | null;
+  generation_id: string | null;
+  is_generation_manual_override?: boolean;
+  is_series_manual_override?: boolean;
   sources?: GameSource[];
 }
 
@@ -218,6 +269,9 @@ export interface AppSettings {
   custom_platform_banners?: Record<string, string>;
   poster_zoom: number;
   metadata_sources: MetadataSourceConfig[];
+  source_metadata_routes: Record<MetadataRoutingKey, SourceMetadataRoute>;
+  generations: GenerationRule[];
+  sidebar_layout: SidebarLayoutSettings;
   stores: Record<StoreLauncherType, StoreConnectionSettings>;
   has_igdb_credentials: boolean;
   has_steamgriddb_key: boolean;
@@ -229,7 +283,8 @@ export type SyncPhase =
   | 'syncing_owned'
   | 'fetching_metadata'
   | 'complete'
-  | 'error';
+  | 'error'
+  | 'cancelled';
 
 export interface StoreSyncStatus {
   store: LauncherType;
@@ -240,6 +295,7 @@ export interface StoreSyncStatus {
   last_synced_at: string | null;
   game_count: number;
   error_message: string | null;
+  detail_message?: string | null;
 }
 
 export interface SyncStatus {
@@ -329,6 +385,8 @@ export interface BulkUpdateGamesRequest {
   game_ids: string[];
   series_id?: string | null;
   lock_series?: boolean;
+  generation_id?: string | null;
+  lock_generation?: boolean;
   category_ids_add?: string[];
   category_ids_set?: string[];
   developer?: string;
@@ -355,6 +413,7 @@ export interface LibraryFilterState {
   controller_mode: ControllerFilterMode;
   sources: LauncherType[];
   platforms: string[];
+  generation_ids: string[];
   completion_statuses: CompletionStatus[];
   favorites_only: boolean;
   show_hidden: boolean;

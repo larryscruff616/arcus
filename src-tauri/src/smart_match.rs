@@ -367,10 +367,7 @@ pub fn should_merge_as_duplicate(
 
     match (year_a, year_b) {
         (Some(ya), Some(yb)) => (ya - yb).abs() <= 2,
-        // If either year is missing, be conservative: only merge exact normalized titles
-        // when at least one matches and the user isn't trying to separate remakes.
-        (None, None) => true,
-        _ => false,
+        _ => true,
     }
 }
 
@@ -694,6 +691,14 @@ mod tests {
             Some("2019-08-27"),
             "Control: Ultimate Edition",
             Some("2020-08-27"),
+        ));
+
+        // Same title where one store lacks release date (Steam + GOG Fallout: New Vegas) SHOULD merge
+        assert!(should_merge_as_duplicate(
+            "Fallout: New Vegas",
+            Some("2010-10-19"),
+            "Fallout: New Vegas",
+            None,
         ));
     }
 

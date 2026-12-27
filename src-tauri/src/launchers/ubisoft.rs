@@ -54,7 +54,7 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             continue;
         };
         let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
-        if dir_clean.is_empty() {
+        if dir_clean.is_empty() || !Path::new(&dir_clean).is_dir() {
             continue;
         }
         let title = Path::new(&dir_clean)

@@ -604,17 +604,27 @@ async fn handle_xbox_msa_token(msa_token: &str) {
     if let Some(xsts_token) = xsts_auth.token.filter(|s| !s.trim().is_empty()) {
         let _ = credentials::save_secret("xbox_xsts_token", &xsts_token);
     }
-    if let Some(uhs) = xsts_auth
+    if let Some(xui0) = xsts_auth
         .display_claims
         .as_ref()
         .and_then(|c| c.get("xui"))
         .and_then(|x| x.as_array())
         .and_then(|a| a.first())
-        .and_then(|o| o.get("uhs"))
-        .and_then(|u| u.as_str())
-        .filter(|s| !s.trim().is_empty())
     {
-        let _ = credentials::save_secret("xbox_uhs", uhs);
+        if let Some(uhs) = xui0
+            .get("uhs")
+            .and_then(|u| u.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = credentials::save_secret("xbox_uhs", uhs);
+        }
+        if let Some(xid) = xui0
+            .get("xid")
+            .and_then(|u| u.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = credentials::save_secret("xbox_xuid", xid);
+        }
     }
 }
 

@@ -1,9 +1,15 @@
 import type {
   CompletionStatus,
   ControllerSupport,
+  Game,
+  GenerationRule,
   LauncherType,
+  MetadataRoutingKey,
   MetadataSourceConfig,
   MetadataSourceId,
+  SidebarLayoutSettings,
+  SmartCategoryRules,
+  SourceMetadataRoute,
   StoreLauncherType,
 } from '../types/arcus';
 
@@ -37,24 +43,84 @@ export function formatRelativeDate(iso: string | null | undefined): string {
   return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+export function formatIsoToDDMMYYYY(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const trimmed = iso.trim();
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+  }
+  const dmyMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (dmyMatch) {
+    return trimmed;
+  }
+  if (/^\d{4}$/.test(trimmed)) {
+    return `01/01/${trimmed}`;
+  }
+  return '';
+}
+
+export function parseDDMMYYYYToIso(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const dmyMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (dmyMatch) {
+    const day = Number(dmyMatch[1]);
+    const month = Number(dmyMatch[2]);
+    const year = Number(dmyMatch[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return `${dmyMatch[3]}-${dmyMatch[2]}-${dmyMatch[1]}`;
+  }
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  }
+  if (/^\d{4}$/.test(trimmed)) {
+    return `${trimmed}-01-01`;
+  }
+  return null;
+}
+
 export const LAUNCHER_LABELS: Record<LauncherType, string> = {
+  gog: 'GOG',
   steam: 'Steam',
   epic: 'Epic Games',
-  gog: 'GOG',
   ea: 'EA App',
-  xbox: 'Xbox / Game Pass',
+  xbox: 'Xbox',
   ubisoft: 'Ubisoft Connect',
   emulator: 'Emulators',
   custom: 'Manual',
 };
 
 export const STORE_LAUNCHERS: StoreLauncherType[] = [
+  'gog',
   'steam',
   'epic',
-  'gog',
   'ea',
   'xbox',
   'ubisoft',
+];
+
+export const METADATA_ROUTING_KEYS: MetadataRoutingKey[] = [
+  'gog',
+  'steam',
+  'epic',
+  'ea',
+  'xbox',
+  'ubisoft',
+  'emulator',
+  'custom',
 ];
 
 export const STORE_LOGIN_URLS: Record<StoreLauncherType, string> = {
@@ -125,3 +191,310 @@ export const DEFAULT_METADATA_SOURCES: MetadataSourceConfig[] = [
   { id: 'gog', enabled: true },
   { id: 'steamgriddb', enabled: true },
 ];
+
+export const DEFAULT_SOURCE_METADATA_ROUTES: Record<MetadataRoutingKey, SourceMetadataRoute> = {
+  gog: { primary: 'gog', fallback: 'steam', artwork: 'same' },
+  steam: { primary: 'steam', fallback: 'igdb', artwork: 'same' },
+  epic: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
+  ea: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
+  xbox: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
+  ubisoft: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
+  emulator: { primary: 'launchbox', fallback: 'igdb', artwork: 'same' },
+  custom: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
+};
+
+export const DEFAULT_SIDEBAR_LAYOUT: SidebarLayoutSettings = {
+  nav_order: ['home', 'collections', 'favorites'],
+  hidden_nav: [],
+  categories_order: [],
+  hidden_categories: [],
+  show_categories_section: true,
+  sources_order: ['gog', 'steam', 'epic', 'ea', 'xbox', 'ubisoft', 'emulator'],
+  hidden_sources: [],
+  show_sources_section: true,
+};
+
+export const DEFAULT_GENERATIONS: GenerationRule[] = [
+  {
+    id: 'gen-1',
+    name: 'Gen 1',
+    start_date: '1972-09-01',
+    platforms: ['Magnavox Odyssey', 'Odyssey', 'Atari Home Pong', 'Pong'],
+    is_custom: false,
+  },
+  {
+    id: 'gen-2',
+    name: 'Gen 2',
+    start_date: '1976-11-01',
+    platforms: [
+      'Atari 2600',
+      'Atari 5200',
+      'Fairchild Channel F',
+      'Intellivision',
+      'ColecoVision',
+      'Magnavox Odyssey 2',
+      'Odyssey 2',
+      'Vectrex',
+    ],
+    is_custom: false,
+  },
+  {
+    id: 'gen-3',
+    name: 'Gen 3',
+    start_date: '1985-10-18',
+    platforms: [
+      'Nintendo Entertainment System',
+      'NES',
+      'Famicom',
+      'Sega Master System',
+      'Master System',
+      'Sega Mark III',
+      'Atari 7800',
+    ],
+    is_custom: false,
+  },
+  {
+    id: 'gen-4',
+    name: 'Gen 4',
+    start_date: '1989-08-14',
+    platforms: [
+      'Sega Genesis',
+      'Genesis',
+      'Mega Drive',
+      'Sega Mega Drive',
+      'Super Nintendo Entertainment System',
+      'Super Nintendo',
+      'SNES',
+      'Super Famicom',
+      'Sega CD',
+      'Mega CD',
+      'Sega 32X',
+      'PC Engine',
+      'TurboGrafx-16',
+      'Neo Geo',
+      'Game Boy',
+      'Nintendo Game Boy',
+      'Game Gear',
+      'Sega Game Gear',
+      'Atari Lynx',
+    ],
+    is_custom: false,
+  },
+  {
+    id: 'gen-5',
+    name: 'Gen 5',
+    start_date: '1995-05-11',
+    platforms: [
+      'Sega Saturn',
+      'Saturn',
+      'PlayStation',
+      'PlayStation 1',
+      'PS1',
+      'PSX',
+      'Nintendo 64',
+      'N64',
+      '3DO',
+      'Atari Jaguar',
+      'Game Boy Color',
+      'GBC',
+      'Virtual Boy',
+      'Neo Geo Pocket',
+      'Neo Geo Pocket Color',
+    ],
+    is_custom: false,
+  },
+  {
+    id: 'gen-6',
+    name: 'Gen 6',
+    start_date: '2000-10-26',
+    platforms: [
+      'PlayStation 2',
+      'PS2',
+      'Nintendo GameCube',
+      'GameCube',
+      'NGC',
+      'Xbox',
+      'Dreamcast',
+      'Sega Dreamcast',
+      'Game Boy Advance',
+      'GBA',
+      'N-Gage',
+      'WonderSwan',
+      'WonderSwan Color',
+    ],
+    is_custom: false,
+  },
+  {
+    id: 'gen-7',
+    name: 'Gen 7',
+    start_date: '2005-11-22',
+    platforms: [
+      'Xbox 360',
+      'PlayStation 3',
+      'PS3',
+      'Nintendo Wii',
+      'Wii',
+      'Nintendo DS',
+      'NDS',
+      'PSP',
+      'PlayStation Portable',
+    ],
+    is_custom: false,
+  },
+  {
+    id: 'gen-8',
+    name: 'Gen 8',
+    start_date: '2013-11-15',
+    platforms: [
+      'PlayStation 4',
+      'PS4',
+      'Xbox One',
+      'Wii U',
+      'Nintendo Wii U',
+      'Nintendo Switch',
+      'Switch',
+      'Nintendo 3DS',
+      '3DS',
+      'PlayStation Vita',
+      'PS Vita',
+    ],
+    is_custom: false,
+  },
+  {
+    id: 'gen-9',
+    name: 'Gen 9',
+    start_date: '2020-11-10',
+    platforms: [
+      'PlayStation 5',
+      'PS5',
+      'Xbox Series X|S',
+      'Xbox Series X',
+      'Xbox Series S',
+      'Nintendo Switch 2',
+      'Switch 2',
+    ],
+    is_custom: false,
+  },
+];
+
+function parseDateToYmdKey(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const iso = parseDDMMYYYYToIso(raw);
+  return iso;
+}
+
+export function computeGameGeneration(
+  game: Game,
+  rules: GenerationRule[]
+): string | null {
+  if (game.is_generation_manual_override && game.generation_id) {
+    return game.generation_id;
+  }
+  const activeRules = rules.length > 0 ? rules : DEFAULT_GENERATIONS;
+  const sources = game.sources ?? [];
+  const primary = sources.find((s) => s.is_default) ?? sources[0];
+  const isRom = primary?.launcher_type === 'emulator';
+
+  if (isRom) {
+    const target = (primary?.platform_label ?? '').trim().toLowerCase();
+    if (!target) return null;
+    for (const rule of activeRules) {
+      for (const p of rule.platforms) {
+        if (p.trim().toLowerCase() === target) {
+          return rule.id;
+        }
+      }
+    }
+    let bestMatch: { len: number; id: string } | null = null;
+    for (const rule of activeRules) {
+      for (const p of rule.platforms) {
+        const pl = p.trim().toLowerCase();
+        if (pl.length >= 3 && (target.includes(pl) || (target.length >= 3 && pl.includes(target)))) {
+          if (!bestMatch || pl.length > bestMatch.len) {
+            bestMatch = { len: pl.length, id: rule.id };
+          }
+        }
+      }
+    }
+    return bestMatch?.id ?? null;
+  }
+
+  const dateKey = parseDateToYmdKey(game.release_date);
+  if (!dateKey) return null;
+  let best: GenerationRule | null = null;
+  let bestDate = '';
+  for (const rule of activeRules) {
+    const startKey = parseDateToYmdKey(rule.start_date);
+    if (startKey && startKey <= dateKey && startKey >= bestDate) {
+      best = rule;
+      bestDate = startKey;
+    }
+  }
+  return best?.id ?? null;
+}
+
+export function getGenerationRangeLabel(
+  rule: GenerationRule,
+  allRules: GenerationRule[]
+): string {
+  const sorted = [...allRules]
+    .filter((r) => parseDateToYmdKey(r.start_date))
+    .sort((a, b) => (parseDateToYmdKey(a.start_date) ?? '').localeCompare(parseDateToYmdKey(b.start_date) ?? ''));
+  const idx = sorted.findIndex((r) => r.id === rule.id);
+  const startLabel = formatIsoToDDMMYYYY(rule.start_date);
+  if (!startLabel) return rule.name;
+  if (idx === -1 || idx === sorted.length - 1) {
+    return `${startLabel} – Present`;
+  }
+  const nextIso = parseDateToYmdKey(sorted[idx + 1].start_date);
+  if (!nextIso) return `${startLabel} – Present`;
+  const nextDate = new Date(`${nextIso}T00:00:00Z`);
+  nextDate.setUTCDate(nextDate.getUTCDate() - 1);
+  const endIso = nextDate.toISOString().slice(0, 10);
+  return `${startLabel} – ${formatIsoToDDMMYYYY(endIso)}`;
+}
+
+export function evaluateSmartCategory(
+  game: Game,
+  rulesJson: string | null | undefined,
+  generations: GenerationRule[]
+): boolean {
+  if (!rulesJson) return false;
+  let rules: SmartCategoryRules;
+  try {
+    rules = JSON.parse(rulesJson) as SmartCategoryRules;
+  } catch {
+    return false;
+  }
+
+  if (rules.controller_mode && rules.controller_mode !== 'both') {
+    if (game.controller_support !== rules.controller_mode) {
+      return false;
+    }
+  }
+
+  if (rules.completion_statuses && rules.completion_statuses.length > 0) {
+    if (!rules.completion_statuses.includes(game.completion_status)) {
+      return false;
+    }
+  }
+
+  if (rules.platforms && rules.platforms.length > 0) {
+    const allowed = new Set(rules.platforms.map((p) => p.trim().toLowerCase()));
+    const hasMatch = (game.sources ?? []).some((s) =>
+      allowed.has(s.platform_label.trim().toLowerCase())
+    );
+    if (!hasMatch) {
+      return false;
+    }
+  }
+
+  if (rules.generation_ids && rules.generation_ids.length > 0) {
+    const genId = game.generation_id ?? computeGameGeneration(game, generations);
+    if (!genId || !rules.generation_ids.includes(genId)) {
+      return false;
+    }
+  }
+
+  return true;
+}

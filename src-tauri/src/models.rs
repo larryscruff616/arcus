@@ -66,6 +66,12 @@ pub struct Game {
     pub added_at: String,
     #[serde(default)]
     pub is_series_manual_override: bool,
+    #[serde(default)]
+    pub last_played_at: Option<String>,
+    #[serde(default)]
+    pub generation_id: Option<String>,
+    #[serde(default)]
+    pub is_generation_manual_override: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sources: Option<Vec<GameSource>>,
 }
@@ -193,6 +199,398 @@ pub fn default_metadata_sources() -> Vec<MetadataSourceConfig> {
     ]
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenerationRule {
+    pub id: String,
+    pub name: String,
+    pub start_date: String, // YYYY-MM-DD
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+pub fn default_generations() -> Vec<GenerationRule> {
+    vec![
+        GenerationRule {
+            id: "gen-1".to_string(),
+            name: "Gen 1".to_string(),
+            start_date: "1972-09-01".to_string(),
+            platforms: vec![
+                "Magnavox Odyssey".to_string(),
+                "Odyssey".to_string(),
+                "Atari Home Pong".to_string(),
+                "Pong".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-2".to_string(),
+            name: "Gen 2".to_string(),
+            start_date: "1976-11-01".to_string(),
+            platforms: vec![
+                "Atari 2600".to_string(),
+                "Atari 5200".to_string(),
+                "Fairchild Channel F".to_string(),
+                "Intellivision".to_string(),
+                "ColecoVision".to_string(),
+                "Magnavox Odyssey 2".to_string(),
+                "Odyssey 2".to_string(),
+                "Vectrex".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-3".to_string(),
+            name: "Gen 3".to_string(),
+            start_date: "1985-10-18".to_string(),
+            platforms: vec![
+                "Nintendo Entertainment System".to_string(),
+                "NES".to_string(),
+                "Famicom".to_string(),
+                "Sega Master System".to_string(),
+                "Master System".to_string(),
+                "Sega Mark III".to_string(),
+                "Atari 7800".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-4".to_string(),
+            name: "Gen 4".to_string(),
+            start_date: "1989-08-14".to_string(),
+            platforms: vec![
+                "Sega Genesis".to_string(),
+                "Genesis".to_string(),
+                "Mega Drive".to_string(),
+                "Sega Mega Drive".to_string(),
+                "Super Nintendo Entertainment System".to_string(),
+                "Super Nintendo".to_string(),
+                "SNES".to_string(),
+                "Super Famicom".to_string(),
+                "Sega CD".to_string(),
+                "Mega CD".to_string(),
+                "Sega 32X".to_string(),
+                "PC Engine".to_string(),
+                "TurboGrafx-16".to_string(),
+                "Neo Geo".to_string(),
+                "Game Boy".to_string(),
+                "Nintendo Game Boy".to_string(),
+                "Game Gear".to_string(),
+                "Sega Game Gear".to_string(),
+                "Atari Lynx".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-5".to_string(),
+            name: "Gen 5".to_string(),
+            start_date: "1995-05-11".to_string(),
+            platforms: vec![
+                "Sega Saturn".to_string(),
+                "Saturn".to_string(),
+                "PlayStation".to_string(),
+                "PlayStation 1".to_string(),
+                "PS1".to_string(),
+                "PSX".to_string(),
+                "Nintendo 64".to_string(),
+                "N64".to_string(),
+                "3DO".to_string(),
+                "Atari Jaguar".to_string(),
+                "Game Boy Color".to_string(),
+                "GBC".to_string(),
+                "Virtual Boy".to_string(),
+                "Neo Geo Pocket".to_string(),
+                "Neo Geo Pocket Color".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-6".to_string(),
+            name: "Gen 6".to_string(),
+            start_date: "2000-10-26".to_string(),
+            platforms: vec![
+                "PlayStation 2".to_string(),
+                "PS2".to_string(),
+                "Nintendo GameCube".to_string(),
+                "GameCube".to_string(),
+                "NGC".to_string(),
+                "Xbox".to_string(),
+                "Dreamcast".to_string(),
+                "Sega Dreamcast".to_string(),
+                "Game Boy Advance".to_string(),
+                "GBA".to_string(),
+                "N-Gage".to_string(),
+                "WonderSwan".to_string(),
+                "WonderSwan Color".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-7".to_string(),
+            name: "Gen 7".to_string(),
+            start_date: "2005-11-22".to_string(),
+            platforms: vec![
+                "Xbox 360".to_string(),
+                "PlayStation 3".to_string(),
+                "PS3".to_string(),
+                "Nintendo Wii".to_string(),
+                "Wii".to_string(),
+                "Nintendo DS".to_string(),
+                "NDS".to_string(),
+                "PSP".to_string(),
+                "PlayStation Portable".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-8".to_string(),
+            name: "Gen 8".to_string(),
+            start_date: "2013-11-15".to_string(),
+            platforms: vec![
+                "PlayStation 4".to_string(),
+                "PS4".to_string(),
+                "Xbox One".to_string(),
+                "Wii U".to_string(),
+                "Nintendo Wii U".to_string(),
+                "Nintendo Switch".to_string(),
+                "Switch".to_string(),
+                "Nintendo 3DS".to_string(),
+                "3DS".to_string(),
+                "PlayStation Vita".to_string(),
+                "PS Vita".to_string(),
+            ],
+            is_custom: false,
+        },
+        GenerationRule {
+            id: "gen-9".to_string(),
+            name: "Gen 9".to_string(),
+            start_date: "2020-11-10".to_string(),
+            platforms: vec![
+                "PlayStation 5".to_string(),
+                "PS5".to_string(),
+                "Xbox Series X|S".to_string(),
+                "Xbox Series X".to_string(),
+                "Xbox Series S".to_string(),
+                "Nintendo Switch 2".to_string(),
+                "Switch 2".to_string(),
+            ],
+            is_custom: false,
+        },
+    ]
+}
+
+/// Parses a date string into `(year, month, day)`.
+/// Supports:
+/// - `YYYY-MM-DD` (including ISO timestamps prefix like `2020-11-10T12:00:00Z`)
+/// - `DD/MM/YYYY`
+/// - `YYYY` (defaults to `01-01`)
+pub fn parse_date_to_ymd(raw: &str) -> Option<(i32, u32, u32)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // YYYY-MM-DD (or ISO timestamp prefix)
+    if s.len() >= 10 {
+        let bytes = s.as_bytes();
+        if bytes[4] == b'-' && bytes[7] == b'-' {
+            let y: i32 = s[0..4].parse().ok()?;
+            let m: u32 = s[5..7].parse().ok()?;
+            let d: u32 = s[8..10].parse().ok()?;
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return Some((y, m, d));
+            }
+        }
+        // DD/MM/YYYY
+        if bytes[2] == b'/' && bytes[5] == b'/' {
+            let d: u32 = s[0..2].parse().ok()?;
+            let m: u32 = s[3..5].parse().ok()?;
+            let y: i32 = s[6..10].parse().ok()?;
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return Some((y, m, d));
+            }
+        }
+    }
+
+    // YYYY (year-only)
+    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i32 = s.parse().ok()?;
+        return Some((y, 1, 1));
+    }
+
+    None
+}
+
+/// Computes the console generation ID for a game.
+/// - For ROMs (`is_rom == true`): matches `platform_label` case-insensitively against each rule's `platforms`
+///   (exact match first, then substring fallback only when the rule platform name length >= 3).
+/// - For non-ROMs (`is_rom == false`): parses `release_date` to `(y, m, d)` and returns the ID of the rule
+///   whose `start_date` is the greatest date `<= (y, m, d)`.
+pub fn compute_game_generation(
+    is_rom: bool,
+    platform_label: &str,
+    release_date: Option<&str>,
+    rules: &[GenerationRule],
+) -> Option<String> {
+    if is_rom {
+        let target = platform_label.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        // 1. Exact match first
+        for rule in rules {
+            for p in &rule.platforms {
+                if p.trim().to_ascii_lowercase() == target {
+                    return Some(rule.id.clone());
+                }
+            }
+        }
+        // 2. Substring fallback only when platform name length >= 3; pick longest match so
+        // "PlayStation 2" beats "PlayStation", "Game Boy Advance" beats "Game Boy", etc.
+        let mut best: Option<(usize, &str)> = None;
+        for rule in rules {
+            for p in &rule.platforms {
+                let p_lower = p.trim().to_ascii_lowercase();
+                if p_lower.len() >= 3
+                    && (target.contains(&p_lower) || (target.len() >= 3 && p_lower.contains(&target)))
+                {
+                    let score = p_lower.len();
+                    if best.map_or(true, |(best_len, _)| score > best_len) {
+                        best = Some((score, rule.id.as_str()));
+                    }
+                }
+            }
+        }
+        best.map(|(_, id)| id.to_string())
+    } else {
+        let date = parse_date_to_ymd(release_date?)?;
+        rules
+            .iter()
+            .filter_map(|rule| {
+                let start = parse_date_to_ymd(&rule.start_date)?;
+                if start <= date {
+                    Some((start, rule.id.as_str()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(start, _)| *start)
+            .map(|(_, id)| id.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceMetadataRoute {
+    pub primary: String,          // "gog" | "steam" | "igdb" | "launchbox"
+    pub fallback: Option<String>, // None | "gog" | "steam" | "igdb" | "launchbox"
+    pub artwork: String,          // "same" | "steamgriddb" | "gog" | "steam" | "igdb" | "launchbox"
+}
+
+pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> {
+    let mut routes = HashMap::new();
+    routes.insert(
+        "gog".to_string(),
+        SourceMetadataRoute {
+            primary: "gog".to_string(),
+            fallback: Some("steam".to_string()),
+            artwork: "same".to_string(),
+        },
+    );
+    routes.insert(
+        "steam".to_string(),
+        SourceMetadataRoute {
+            primary: "steam".to_string(),
+            fallback: Some("igdb".to_string()),
+            artwork: "same".to_string(),
+        },
+    );
+    for key in ["epic", "ea", "xbox", "ubisoft", "custom"] {
+        routes.insert(
+            key.to_string(),
+            SourceMetadataRoute {
+                primary: "steam".to_string(),
+                fallback: Some("launchbox".to_string()),
+                artwork: "same".to_string(),
+            },
+        );
+    }
+    routes.insert(
+        "emulator".to_string(),
+        SourceMetadataRoute {
+            primary: "launchbox".to_string(),
+            fallback: Some("igdb".to_string()),
+            artwork: "same".to_string(),
+        },
+    );
+    routes
+}
+
+fn default_nav_order() -> Vec<String> {
+    vec![
+        "home".to_string(),
+        "collections".to_string(),
+        "favorites".to_string(),
+    ]
+}
+
+fn default_sources_order() -> Vec<String> {
+    vec![
+        "gog".to_string(),
+        "steam".to_string(),
+        "epic".to_string(),
+        "ea".to_string(),
+        "xbox".to_string(),
+        "ubisoft".to_string(),
+        "emulator".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidebarLayoutSettings {
+    #[serde(default = "default_nav_order")]
+    pub nav_order: Vec<String>,
+    #[serde(default)]
+    pub hidden_nav: Vec<String>,
+    #[serde(default)]
+    pub categories_order: Vec<String>,
+    #[serde(default)]
+    pub hidden_categories: Vec<String>,
+    #[serde(default = "default_true")]
+    pub show_categories_section: bool,
+    #[serde(default = "default_sources_order")]
+    pub sources_order: Vec<String>,
+    #[serde(default)]
+    pub hidden_sources: Vec<String>,
+    #[serde(default = "default_true")]
+    pub show_sources_section: bool,
+}
+
+impl Default for SidebarLayoutSettings {
+    fn default() -> Self {
+        Self {
+            nav_order: default_nav_order(),
+            hidden_nav: Vec::new(),
+            categories_order: Vec::new(),
+            hidden_categories: Vec::new(),
+            show_categories_section: true,
+            sources_order: default_sources_order(),
+            hidden_sources: Vec::new(),
+            show_sources_section: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub installer_download_url: Option<String>,
+    pub release_notes: Option<String>,
+}
+
 fn default_library_view_mode() -> String {
     "series_merged".to_string()
 }
@@ -231,6 +629,12 @@ pub struct AppSettings {
     pub stores: HashMap<String, StoreConnectionSettings>,
     #[serde(default = "default_metadata_sources")]
     pub metadata_sources: Vec<MetadataSourceConfig>,
+    #[serde(default = "default_source_metadata_routes")]
+    pub source_metadata_routes: HashMap<String, SourceMetadataRoute>,
+    #[serde(default = "default_generations")]
+    pub generations: Vec<GenerationRule>,
+    #[serde(default)]
+    pub sidebar_layout: SidebarLayoutSettings,
     #[serde(default)]
     pub has_igdb_credentials: bool,
     #[serde(default)]
@@ -240,7 +644,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         let mut stores = HashMap::new();
-        for store in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+        for store in ["gog", "steam", "epic", "ea", "xbox", "ubisoft"] {
             stores.insert(store.to_string(), StoreConnectionSettings::default());
         }
         Self {
@@ -254,6 +658,9 @@ impl Default for AppSettings {
             poster_zoom: default_poster_zoom(),
             stores,
             metadata_sources: default_metadata_sources(),
+            source_metadata_routes: default_source_metadata_routes(),
+            generations: default_generations(),
+            sidebar_layout: SidebarLayoutSettings::default(),
             has_igdb_credentials: false,
             has_steamgriddb_key: false,
         }
@@ -263,13 +670,15 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreSyncStatus {
     pub store: String,
-    pub phase: String, // "idle" | "scanning_installed" | "syncing_owned" | "fetching_metadata" | "complete" | "error"
+    pub phase: String, // "idle" | "scanning_installed" | "syncing_owned" | "fetching_metadata" | "complete" | "error" | "cancelled"
     pub is_running: bool,
     pub progress_current: i32,
     pub progress_total: i32,
     pub last_synced_at: Option<String>,
     pub game_count: i32,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub detail_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,6 +876,10 @@ pub struct BulkUpdateGamesRequest {
     pub publisher: Option<String>,
     pub controller_support: Option<String>,
     pub completion_status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub generation_id: Option<Option<String>>,
+    #[serde(default)]
+    pub lock_generation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,4 +902,67 @@ pub struct BackupResult {
     pub backup_path: String,
     pub included_artwork: bool,
     pub size_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_date_to_ymd_formats() {
+        assert_eq!(parse_date_to_ymd("2020-11-10"), Some((2020, 11, 10)));
+        assert_eq!(parse_date_to_ymd("2020-11-10T15:30:00Z"), Some((2020, 11, 10)));
+        assert_eq!(parse_date_to_ymd("10/11/2020"), Some((2020, 11, 10)));
+        assert_eq!(parse_date_to_ymd("1995"), Some((1995, 1, 1)));
+        assert_eq!(parse_date_to_ymd("  "), None);
+        assert_eq!(parse_date_to_ymd("not-a-date"), None);
+    }
+
+    #[test]
+    fn compute_game_generation_pc_boundaries() {
+        let rules = default_generations();
+        assert_eq!(compute_game_generation(false, "PC", Some("2020-11-09"), &rules).as_deref(), Some("gen-8"));
+        assert_eq!(compute_game_generation(false, "PC", Some("2020-11-10"), &rules).as_deref(), Some("gen-9"));
+        assert_eq!(compute_game_generation(false, "PC", Some("1995-05-10"), &rules).as_deref(), Some("gen-4"));
+        assert_eq!(compute_game_generation(false, "PC", Some("1995-05-11"), &rules).as_deref(), Some("gen-5"));
+        assert_eq!(compute_game_generation(false, "PC", Some("10/11/2020"), &rules).as_deref(), Some("gen-9"));
+        assert_eq!(compute_game_generation(false, "PC", Some("1996"), &rules).as_deref(), Some("gen-5"));
+        assert_eq!(compute_game_generation(false, "PC", Some("1972-08-31"), &rules), None);
+        assert_eq!(compute_game_generation(false, "PC", Some(""), &rules), None);
+        assert_eq!(compute_game_generation(false, "PC", None, &rules), None);
+    }
+
+    #[test]
+    fn compute_game_generation_rom_platforms() {
+        let rules = default_generations();
+        assert_eq!(compute_game_generation(true, "SNES", None, &rules).as_deref(), Some("gen-4"));
+        assert_eq!(compute_game_generation(true, "snes", Some("2025-01-01"), &rules).as_deref(), Some("gen-4"));
+        assert_eq!(compute_game_generation(true, "Sony PlayStation 2", None, &rules).as_deref(), Some("gen-6"));
+        assert_eq!(compute_game_generation(true, "NES", None, &rules).as_deref(), Some("gen-3"));
+        assert_eq!(compute_game_generation(true, "PlayStation 5", None, &rules).as_deref(), Some("gen-9"));
+        assert_eq!(compute_game_generation(true, "Nintendo Switch", None, &rules).as_deref(), Some("gen-8"));
+        assert_eq!(compute_game_generation(true, "Unknown Homebrew", None, &rules), None);
+        assert_eq!(compute_game_generation(true, "ab", None, &rules), None);
+    }
+
+    #[test]
+    fn default_routes_and_sidebar_layout() {
+        let routes = default_source_metadata_routes();
+        assert_eq!(routes["gog"].primary, "gog");
+        assert_eq!(routes["gog"].fallback.as_deref(), Some("steam"));
+        assert_eq!(routes["steam"].primary, "steam");
+        assert_eq!(routes["steam"].fallback.as_deref(), Some("igdb"));
+        assert_eq!(routes["emulator"].primary, "launchbox");
+        assert_eq!(routes["emulator"].fallback.as_deref(), Some("igdb"));
+        for k in ["epic", "ea", "xbox", "ubisoft", "custom"] {
+            assert_eq!(routes[k].primary, "steam");
+            assert_eq!(routes[k].fallback.as_deref(), Some("launchbox"));
+        }
+
+        let layout = SidebarLayoutSettings::default();
+        assert_eq!(layout.nav_order, vec!["home", "collections", "favorites"]);
+        assert_eq!(layout.sources_order, vec!["gog", "steam", "epic", "ea", "xbox", "ubisoft", "emulator"]);
+        assert!(layout.show_categories_section);
+        assert!(layout.show_sources_section);
+    }
 }

@@ -1,7 +1,7 @@
 import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
 import type { Game, Series } from '../types/arcus';
 import { useArcus } from '../store/ArcusStore';
-import { resolvePlatformBannerUrl, toAssetUrl } from '../lib/artwork';
+import { resolveGameBannerUrl, toAssetUrl } from '../lib/artwork';
 
 interface SeriesCardProps {
   seriesItem: Series;
@@ -156,9 +156,9 @@ export function GamePosterCard({
 
   const platformLabel = game.sources?.[0]?.platform_label ?? 'PC';
   const bannerUrl = settings.show_platform_banners
-    ? resolvePlatformBannerUrl(
+    ? resolveGameBannerUrl(
         bannerManifest,
-        platformLabel,
+        game,
         settings.selected_platform_banners,
         settings.custom_platform_banners
       )
@@ -191,7 +191,11 @@ export function GamePosterCard({
               }`}
             />
           ) : (
-            <div className="flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300">
+            <div
+              className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${
+                installed ? '' : 'opacity-65 saturate-50'
+              }`}
+            >
               {game.title}
             </div>
           )}
@@ -202,7 +206,9 @@ export function GamePosterCard({
               src={bannerUrl}
               alt={`${platformLabel} banner`}
               loading="lazy"
-              className="pointer-events-none absolute top-0 right-0 left-0 z-10 h-6 w-full object-cover shadow"
+              className={`pointer-events-none absolute top-0 right-0 left-0 z-10 h-6 w-full object-cover shadow ${
+                installed ? '' : 'opacity-65 saturate-50'
+              }`}
             />
           )}
 
@@ -224,7 +230,7 @@ export function GamePosterCard({
           {/* Uninstalled subtle cloud icon */}
           {!installed && (
             <span
-              className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur"
+              className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur transition-opacity duration-150 group-hover:opacity-0"
               title="Uninstalled"
             >
               <CloudDownload className="h-3.5 w-3.5" />

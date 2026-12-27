@@ -1,8 +1,19 @@
-import { useState } from 'react';
-import { Grid2x2, Link2, Link2Off, Trash2, Upload, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Filter, Grid2x2, Link2, Link2Off, Tag, Trash2, Upload, X } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
-import type { SeriesDisplayMode, SeriesSortMode } from '../types/arcus';
+import {
+  CONTROLLER_LABELS,
+  evaluateSmartCategory,
+  STATUS_LABELS,
+} from '../lib/format';
+import type {
+  CompletionStatus,
+  ControllerFilterMode,
+  SeriesDisplayMode,
+  SeriesSortMode,
+  SmartCategoryRules,
+} from '../types/arcus';
 
 /**
  * Shared editor modal for Collections, Sub-Collections, and Categories.
@@ -342,19 +353,169 @@ export function EditSeriesModal({
   );
 }
 
-export function EditCategoryModal({
+function hasAnySmartRule(rules?: SmartCategoryRules | null): boolean {
+  if (!rules) return false;
+  if (rules.platforms && rules.platforms.length > 0) return true;
+  if (rules.controller_mode && rules.controller_mode !== 'both') return true;
+  if (rules.completion_statuses && rules.completion_statuses.length > 0) return true;
+  if (rules.generation_ids && rules.generation_ids.length > 0) return true;
+  return false;
+}
+
+function parseCategoryRules(json: string | null | undefined): SmartCategoryRules {
+  if (!json) return {};
+  try {
+    const parsed = JSON.parse(json) as SmartCategoryRules;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function CategoryEditorModal({
   categoryId,
+  initialRules,
   onClose,
 }: {
-  categoryId: string;
+  categoryId?: string;
+  initialRules?: SmartCategoryRules;
   onClose: () => void;
 }) {
-  const { categories, updateCategory, deleteCategory } = useArcus();
-  const target = categories.find((c) => c.id === categoryId);
-  const [name, setName] = useState(target?.name ?? '');
-  const [pinToHome, setPinToHome] = useState(target?.pin_to_home ?? false);
+  const {
+    games,
+    categories,
+    settings,
+    createCategory,
+    updateCategory,
+    deleteCategory,
+  } = useArcus();
 
-  if (!target) return null;
+  const isEditing = Boolean(categoryId);
+  const target = isEditing ? categories.find((c) => c.id === categoryId) : undefined;
+
+  const startingRules = useMemo(() => {
+    if (isEditing && target?.is_smart_filter) {
+      return parseCategoryRules(target.filter_rules_json);
+    }
+    return initialRules ?? {};
+  }, [isEditing, target, initialRules]);
+
+  const [name, setName] = useState(target?.name ?? '');
+  const [mode, setMode] = useState<'manual' | 'smart'>(
+    isEditing
+      ? target?.is_smart_filter
+        ? 'smart'
+        : 'manual'
+      : hasAnySmartRule(initialRules)
+      ? 'smart'
+      : 'manual'
+  );
+  const [pinToHome, setPinToHome] = useState(target?.pin_to_home ?? false);
+  const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(
+    startingRules.platforms ?? []
+  );
+  const [controllerMode, setControllerMode] = useState<ControllerFilterMode>(
+    startingRules.controller_mode ?? 'both'
+  );
+  const [selectedStatuses, setSelectedStatuses] = useState<CompletionStatus[]>(
+    startingRules.completion_statuses ?? []
+  );
+  const [selectedGenerations, setSelectedGenerations] = useState<string[]>(
+    startingRules.generation_ids ?? []
+  );
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const availablePlatforms = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of games) {
+      for (const s of g.sources ?? []) {
+        const label = s.platform_label?.trim();
+        if (label) set.add(label);
+      }
+    }
+    for (const p of selectedPlatforms) {
+      const label = p.trim();
+      if (label) set.add(label);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [games, selectedPlatforms]);
+
+  const serializedRules = useMemo(() => {
+    if (mode !== 'smart') return null;
+    const rules: SmartCategoryRules = {};
+    if (selectedPlatforms.length > 0) rules.platforms = selectedPlatforms;
+    if (controllerMode !== 'both') rules.controller_mode = controllerMode;
+    if (selectedStatuses.length > 0) rules.completion_statuses = selectedStatuses;
+    if (selectedGenerations.length > 0) rules.generation_ids = selectedGenerations;
+    return JSON.stringify(rules);
+  }, [mode, selectedPlatforms, controllerMode, selectedStatuses, selectedGenerations]);
+
+  const matchingCount = useMemo(() => {
+    if (mode !== 'smart') return 0;
+    let count = 0;
+    for (const g of games) {
+      if (g.is_hidden) continue;
+      if (evaluateSmartCategory(g, serializedRules, settings.generations)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [mode, games, serializedRules, settings.generations]);
+
+  if (isEditing && !target) return null;
+
+  const togglePlatform = (platform: string) => {
+    setSelectedPlatforms((prev) =>
+      prev.includes(platform) ? prev.filter((p) => p !== platform) : [...prev, platform]
+    );
+  };
+
+  const toggleStatus = (status: CompletionStatus) => {
+    setSelectedStatuses((prev) =>
+      prev.includes(status) ? prev.filter((s) => s !== status) : [...prev, status]
+    );
+  };
+
+  const toggleGeneration = (genId: string) => {
+    setSelectedGenerations((prev) =>
+      prev.includes(genId) ? prev.filter((id) => id !== genId) : [...prev, genId]
+    );
+  };
+
+  const handleSave = async () => {
+    const trimmed = name.trim();
+    if (!trimmed || saving) return;
+    setSaving(true);
+    try {
+      const isSmartFilter = mode === 'smart';
+      if (isEditing && target) {
+        await updateCategory({
+          ...target,
+          name: trimmed,
+          is_smart_filter: isSmartFilter,
+          filter_rules_json: isSmartFilter ? serializedRules : null,
+          pin_to_home: pinToHome,
+        });
+      } else {
+        await createCategory(trimmed, {
+          isSmartFilter,
+          filterRulesJson: isSmartFilter ? serializedRules : null,
+          pinToHome,
+        });
+      }
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <div
@@ -362,27 +523,200 @@ export function EditCategoryModal({
       onClick={onClose}
     >
       <div
-        className="arcus-animate-in w-full max-w-md overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-4">
-          <h2 className="text-sm font-semibold text-slate-100">Edit Category</h2>
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-4">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-slate-100">
+              {isEditing ? 'Edit Category' : 'New Category'}
+            </h2>
+            {mode === 'smart' && (
+              <span className="rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+                Matches {matchingCount} {matchingCount === 1 ? 'game' : 'games'}
+              </span>
+            )}
+          </div>
           <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-4 p-5">
+        <div className="space-y-4 overflow-y-auto p-5">
           <label className="block">
             <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
               Category Name
             </span>
             <input
+              autoFocus={!isEditing}
               value={name}
               onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && name.trim()) {
+                  e.preventDefault();
+                  void handleSave();
+                }
+              }}
+              placeholder={mode === 'smart' ? 'e.g. Controller Retro Classics' : 'e.g. Weekend Replay'}
               className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]"
             />
           </label>
+
+          {/* Category Type Segmented Toggle */}
+          <div>
+            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              Category Type
+            </span>
+            <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/[0.08] bg-[#0E1015] p-1">
+              <button
+                type="button"
+                onClick={() => setMode('manual')}
+                className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  mode === 'manual'
+                    ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Tag className="h-3.5 w-3.5" />
+                Manual
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('smart')}
+                className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  mode === 'smart'
+                    ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Filter className="h-3.5 w-3.5" />
+                Smart Filter
+              </button>
+            </div>
+          </div>
+
+          {mode === 'smart' && (
+            <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#131722] p-4">
+              {/* Platforms */}
+              <div>
+                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Platforms
+                </span>
+                {availablePlatforms.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    No platforms detected yet in your library.
+                  </p>
+                ) : (
+                  <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                    {availablePlatforms.map((platform) => {
+                      const active = selectedPlatforms.includes(platform);
+                      return (
+                        <button
+                          key={platform}
+                          type="button"
+                          onClick={() => togglePlatform(platform)}
+                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                              : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                          }`}
+                        >
+                          {platform}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Input */}
+              <div>
+                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Input
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { id: 'both', label: 'Both' },
+                      { id: 'controller', label: CONTROLLER_LABELS.controller },
+                      { id: 'km_only', label: CONTROLLER_LABELS.km_only },
+                    ] as { id: ControllerFilterMode; label: string }[]
+                  ).map((opt) => {
+                    const active = controllerMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setControllerMode(opt.id)}
+                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                            : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Status */}
+              <div>
+                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Status
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {(['unplayed', 'playing', 'completed', 'dropped'] as CompletionStatus[]).map(
+                    (st) => {
+                      const active = selectedStatuses.includes(st);
+                      return (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => toggleStatus(st)}
+                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                              : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                          }`}
+                        >
+                          {STATUS_LABELS[st]}
+                        </button>
+                      );
+                    }
+                  )}
+                </div>
+              </div>
+
+              {/* Generation */}
+              <div>
+                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Generation
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {settings.generations.map((gen) => {
+                    const active = selectedGenerations.includes(gen.id);
+                    return (
+                      <button
+                        key={gen.id}
+                        type="button"
+                        onClick={() => toggleGeneration(gen.id)}
+                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
+                            : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        {gen.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
           <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-300">
             <input
               type="checkbox"
@@ -394,45 +728,53 @@ export function EditCategoryModal({
           </label>
         </div>
 
-        <div className="flex items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-5 py-3">
-          <button
-            type="button"
-            onClick={() => {
-              void deleteCategory(target.id);
-              onClose();
-            }}
-            className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/12"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Delete
-          </button>
+        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-5 py-3">
+          <div>
+            {isEditing && target && (
+              <button
+                type="button"
+                onClick={() => {
+                  void deleteCategory(target.id);
+                  onClose();
+                }}
+                className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/12"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            )}
+          </div>
           <div className="flex gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#1A202E] px-3.5 py-1.5 text-xs text-slate-200"
+              className="rounded-lg border border-white/10 bg-[#1A202E] px-3.5 py-1.5 text-xs text-slate-200 hover:bg-[#232B3D]"
             >
               Cancel
             </button>
             <button
               type="button"
-              onClick={() => {
-                void updateCategory({
-                  ...target,
-                  name: name.trim() || target.name,
-                  pin_to_home: pinToHome,
-                });
-                onClose();
-              }}
-              className="rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214]"
+              disabled={!name.trim() || saving}
+              onClick={() => void handleSave()}
+              className="rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
             >
-              Save
+              {saving ? 'Saving...' : isEditing ? 'Save' : 'Create Category'}
             </button>
           </div>
         </div>
       </div>
     </div>
   );
+}
+
+export function EditCategoryModal({
+  categoryId,
+  onClose,
+}: {
+  categoryId: string;
+  onClose: () => void;
+}) {
+  return <CategoryEditorModal categoryId={categoryId} onClose={onClose} />;
 }
 
 export function SimpleNameModal({

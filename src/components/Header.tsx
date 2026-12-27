@@ -27,6 +27,7 @@ export function Header() {
     filters,
     settings,
     syncStatus,
+    appUpdate,
     updateFilters,
     navigateLibrary,
     navigateGameDetail,
@@ -34,6 +35,7 @@ export function Header() {
     navigateSettings,
     setActiveModal,
     triggerSync,
+    cancelSync,
     isGameInstalled,
   } = useArcus();
 
@@ -116,7 +118,47 @@ export function Header() {
     filters.search_query.trim().length > 0 &&
     (searchResults.matchedSeries.length > 0 || searchResults.matchedGames.length > 0);
 
+  const activeStoreStatus = useMemo(() => {
+    if (!syncStatus.is_syncing) return null;
+    if (syncStatus.active_store && syncStatus.active_store !== 'all') {
+      return syncStatus.stores[syncStatus.active_store] ?? null;
+    }
+    return Object.values(syncStatus.stores).find((s) => s.is_running) ?? null;
+  }, [syncStatus]);
+
+  const activeSyncTitle = (() => {
+    const store = activeStoreStatus?.store ?? syncStatus.active_store;
+    if (!store || store === 'all') return 'Syncing Library';
+    if (store === 'emulator') return 'Scanning ROMs';
+    return `Syncing ${LAUNCHER_LABELS[store] ?? store}`;
+  })();
+
+  const activePhaseLabel = (() => {
+    switch (activeStoreStatus?.phase) {
+      case 'scanning_installed':
+        return 'Scanning installed';
+      case 'syncing_owned':
+        return 'Syncing owned games';
+      case 'fetching_metadata':
+        return 'Fetching metadata';
+      case 'complete':
+        return 'Complete';
+      case 'cancelled':
+        return 'Cancelled';
+      case 'error':
+        return 'Error';
+      default:
+        return 'Working';
+    }
+  })();
+
+  const syncCurrent = activeStoreStatus?.progress_current ?? 0;
+  const syncTotal = activeStoreStatus?.progress_total ?? 0;
+  const syncPercent =
+    syncTotal > 0 ? Math.min(100, Math.round((syncCurrent / syncTotal) * 100)) : null;
+
   return (
+    <>
     <header
       data-tauri-drag-region
       onDoubleClick={handleHeaderDoubleClick}
@@ -271,8 +313,21 @@ export function Header() {
                     <RefreshCw className={`h-3.5 w-3.5 ${syncStatus.is_syncing ? 'animate-spin' : ''}`} />
                     Sync All Enabled Stores
                   </span>
-                  <span className="text-[10px] font-normal text-[#06C8C8]/80">Manual</span>
                 </button>
+
+                {syncStatus.is_syncing && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void cancelSync();
+                      setSyncOpen(false);
+                    }}
+                    className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/12 px-3 py-1.5 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 hover:text-rose-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Cancel Sync
+                  </button>
+                )}
 
                 <div className="my-1.5 h-px bg-white/6" />
 
@@ -338,18 +393,33 @@ export function Header() {
             )}
           </div>
 
+          {appUpdate?.update_available && (
+            <button
+              type="button"
+              onClick={() => navigateSettings('general')}
+              title={`Update available${appUpdate.latest_version ? `: v${appUpdate.latest_version}` : ''}`}
+              className="flex items-center gap-1.5 rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-1 text-[11px] font-semibold text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/22"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[#06C8C8] shadow-[0_0_8px_#06C8C8]" />
+              Update
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => navigateSettings()}
             aria-label="Settings"
             title="Settings"
-            className={`flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
+            className={`relative flex h-7 w-7 items-center justify-center rounded-lg border transition-colors ${
               activeView === 'settings'
                 ? 'border-[#06C8C8]/60 bg-[#06C8C8]/15 text-[#06C8C8]'
                 : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-[#06C8C8]/45 hover:text-white'
             }`}
           >
             <Settings className="h-3.5 w-3.5" />
+            {appUpdate?.update_available && (
+              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[#06C8C8] shadow-[0_0_6px_#06C8C8]" />
+            )}
           </button>
         </div>
 
@@ -389,5 +459,42 @@ export function Header() {
         </div>
       </div>
     </header>
+
+    {syncStatus.is_syncing && (
+      <div className="relative z-20 flex h-8 shrink-0 items-center gap-3 border-b border-[#06C8C8]/25 bg-[#101622] px-4 text-xs">
+        <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#06C8C8]" />
+        <span className="shrink-0 font-semibold text-[#2DD4BF]">{activeSyncTitle}</span>
+        <span className="shrink-0 text-slate-400">• {activePhaseLabel}</span>
+        {activeStoreStatus?.detail_message && (
+          <span className="min-w-0 truncate text-slate-300">
+            {activeStoreStatus.detail_message}
+          </span>
+        )}
+        <div className="flex-1" />
+        {syncTotal > 0 && (
+          <span className="shrink-0 font-mono text-[11px] text-slate-400">
+            {syncCurrent} / {syncTotal}
+          </span>
+        )}
+        <div className="h-1.5 w-32 shrink-0 overflow-hidden rounded-full bg-white/10">
+          {syncPercent !== null ? (
+            <div
+              className="h-full rounded-full bg-[#06C8C8] shadow-[0_0_8px_rgba(6,200,200,0.65)] transition-all duration-200"
+              style={{ width: `${syncPercent}%` }}
+            />
+          ) : (
+            <div className="h-full w-1/2 animate-pulse rounded-full bg-[#06C8C8]/80" />
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => void cancelSync()}
+          className="shrink-0 rounded-md border border-white/12 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-200"
+        >
+          Cancel
+        </button>
+      </div>
+    )}
+    </>
   );
 }

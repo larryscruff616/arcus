@@ -1,22 +1,14 @@
 import { useMemo } from 'react';
-import { ChevronRight, Play } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
-import { toAssetUrl } from '../lib/artwork';
-import { extractYear } from '../lib/format';
-import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
+import { extractYear, formatRelativeDate } from '../lib/format';
+import { GamePosterCard } from '../components/PosterCard';
 
 export function HomeView() {
   const {
     games,
-    series,
-    categories,
-    getCategoryGameCount,
-    getGameCategoryIds,
-    getSeriesMembers,
     isGameInstalled,
     navigateGameDetail,
-    navigateSeriesHub,
-    navigateSeriesList,
     navigateLibrary,
     updateFilters,
     launchGame,
@@ -25,11 +17,24 @@ export function HomeView() {
     setActiveModal,
   } = useArcus();
 
-  const spotlight = useMemo(
+  const continuePlaying = useMemo(
     () =>
       [...games]
-        .filter((g) => !g.is_hidden && g.hero_path)
-        .sort((a, b) => b.added_at.localeCompare(a.added_at))[0] ?? games[0],
+        .filter((g) => !g.is_hidden && g.completion_status === 'playing')
+        .sort((a, b) => {
+          const aTime = a.last_played_at ?? a.added_at;
+          const bTime = b.last_played_at ?? b.added_at;
+          return bTime.localeCompare(aTime);
+        }),
+    [games]
+  );
+
+  const recentlyPlayed = useMemo(
+    () =>
+      [...games]
+        .filter((g) => !g.is_hidden && Boolean(g.last_played_at))
+        .sort((a, b) => (b.last_played_at ?? '').localeCompare(a.last_played_at ?? ''))
+        .slice(0, 12),
     [games]
   );
 
@@ -38,32 +43,25 @@ export function HomeView() {
       [...games]
         .filter((g) => !g.is_hidden)
         .sort((a, b) => b.added_at.localeCompare(a.added_at))
-        .slice(0, 10),
+        .slice(0, 12),
     [games]
   );
 
-  const topSeries = useMemo(
-    () => series.filter((s) => s.parent_series_id === null).slice(0, 8),
-    [series]
-  );
+  const hasAnyShelf =
+    continuePlaying.length > 0 || recentlyPlayed.length > 0 || recentlyAdded.length > 0;
 
-  const pinnedCategories = useMemo(
-    () => categories.filter((c) => c.pin_to_home),
-    [categories]
-  );
-
-  if (games.length === 0) {
+  if (!hasAnyShelf) {
     return (
       <div className="flex flex-1 items-center justify-center bg-[#0E1015] p-8 text-center">
         <div className="arcus-card max-w-md p-8">
           <h2 className="text-base font-semibold text-slate-100">Nothing on Home Yet</h2>
           <p className="mt-2 text-xs text-slate-400">
-            Sync a store, add a manual game, or configure emulators to populate Recently Added and your Collections.
+            Sync a store, add a manual game, or mark a game as Playing to populate your Home shelves.
           </p>
           <button
             type="button"
             onClick={() => navigateLibrary()}
-            className="mt-4 rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214]"
+            className="mt-4 rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
           >
             Go to Library
           </button>
@@ -73,68 +71,68 @@ export function HomeView() {
   }
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#0E1015] pb-10">
-      {/* Hero Spotlight */}
-      {spotlight && (
-        <div className="relative mb-8 h-80 overflow-hidden border-b border-white/[0.06]">
-          {spotlight.hero_path && (
-            <img
-              src={toAssetUrl(spotlight.hero_path)}
-              alt=""
-              className="h-full w-full object-cover opacity-60"
-            />
-          )}
-          <div className="absolute inset-0 bg-gradient-to-r from-[#0E1015] via-[#0E1015]/75 to-transparent" />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0E1015] via-transparent to-transparent" />
-
-          <div className="absolute inset-0 flex flex-col justify-end px-8 pb-8">
-            <span className="mb-2 w-fit rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/14 px-2.5 py-0.5 text-[10px] font-semibold tracking-wider text-[#2DD4BF] uppercase">
-              Featured
-            </span>
-            {spotlight.logo_path ? (
-              <img
-                src={toAssetUrl(spotlight.logo_path)}
-                alt={spotlight.title}
-                className="mb-2 max-h-14 w-auto self-start object-contain"
-              />
-            ) : (
-              <h1 className="mb-2 text-3xl font-extrabold text-white">{spotlight.title}</h1>
-            )}
-            {spotlight.description && (
-              <p className="mb-4 max-w-lg line-clamp-2 text-xs text-slate-300">
-                {spotlight.description}
-              </p>
-            )}
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() =>
-                  void (isGameInstalled(spotlight) ? launchGame(spotlight.id) : installGame(spotlight.id))
-                }
-                className="flex items-center gap-2 rounded-lg bg-[#06C8C8] px-5 py-2 text-xs font-bold text-[#081214] shadow-[0_0_20px_rgba(6,200,200,0.35)] hover:bg-[#1ADADA]"
-              >
-                <Play className="h-3.5 w-3.5 fill-current" />
-                {isGameInstalled(spotlight) ? 'Play' : 'Install'}
-              </button>
-              <button
-                type="button"
-                onClick={() => navigateGameDetail(spotlight.id)}
-                className="rounded-lg border border-white/15 bg-[#161B26]/85 px-4 py-2 text-xs font-medium text-slate-100 backdrop-blur hover:border-white/30"
-              >
-                Details
-              </button>
-              {extractYear(spotlight.release_date) && (
-                <span className="text-xs text-slate-400">
-                  {extractYear(spotlight.release_date)}
-                </span>
-              )}
+    <div className="flex-1 overflow-y-auto bg-[#0E1015] px-8 py-7 pb-10">
+      <div className="space-y-8">
+        {/* Continue Playing */}
+        {continuePlaying.length > 0 && (
+          <section>
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-100">Continue Playing</h2>
+              <span className="text-xs text-slate-500">{continuePlaying.length}</span>
             </div>
-          </div>
-        </div>
-      )}
+            <div className="arcus-no-scrollbar flex gap-4 overflow-x-auto pb-2">
+              {continuePlaying.map((g) => (
+                <div key={g.id} className="w-40 shrink-0">
+                  <GamePosterCard
+                    game={g}
+                    installed={isGameInstalled(g)}
+                    subtitle={
+                      g.last_played_at
+                        ? formatRelativeDate(g.last_played_at)
+                        : extractYear(g.release_date)
+                    }
+                    onClick={() => navigateGameDetail(g.id)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openContextMenu(e.clientX, e.clientY, g.id);
+                    }}
+                    onPlay={() => void (isGameInstalled(g) ? launchGame(g.id) : installGame(g.id))}
+                    onEdit={() => setActiveModal({ type: 'edit_game', gameId: g.id })}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
-      <div className="space-y-8 px-8">
-        {/* Recently Added shelf */}
+        {/* Recently Played */}
+        {recentlyPlayed.length > 0 && (
+          <section>
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-100">Recently Played</h2>
+            </div>
+            <div className="arcus-no-scrollbar flex gap-4 overflow-x-auto pb-2">
+              {recentlyPlayed.map((g) => (
+                <div key={g.id} className="w-40 shrink-0">
+                  <GamePosterCard
+                    game={g}
+                    installed={isGameInstalled(g)}
+                    subtitle={formatRelativeDate(g.last_played_at)}
+                    onClick={() => navigateGameDetail(g.id)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openContextMenu(e.clientX, e.clientY, g.id);
+                    }}
+                    onPlay={() => void (isGameInstalled(g) ? launchGame(g.id) : installGame(g.id))}
+                    onEdit={() => setActiveModal({ type: 'edit_game', gameId: g.id })}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Recently Added */}
         {recentlyAdded.length > 0 && (
           <section>
             <div className="mb-3 flex items-center justify-between">
@@ -170,83 +168,6 @@ export function HomeView() {
             </div>
           </section>
         )}
-
-        {/* Your Collections shelf */}
-        {topSeries.length > 0 && (
-          <section>
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-100">Your Collections</h2>
-              <button
-                type="button"
-                onClick={navigateSeriesList}
-                className="flex items-center gap-0.5 text-xs text-[#2DD4BF] hover:text-[#5EEAD4]"
-              >
-                Browse all <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="arcus-no-scrollbar flex gap-4 overflow-x-auto pb-2">
-              {topSeries.map((s) => {
-                const members = getSeriesMembers(s.id, true);
-                return (
-                  <div key={s.id} className="w-40 shrink-0">
-                    <SeriesPosterCard
-                      seriesItem={s}
-                      posters={members.map((m) => m.poster_path).filter(Boolean) as string[]}
-                      badgeText={String(members.length)}
-                      onClick={() => navigateSeriesHub(s.id)}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        {/* Pinned Categories */}
-        {pinnedCategories.map((cat) => {
-          const catGames = games.filter((g) => getGameCategoryIds(g.id).includes(cat.id));
-          if (catGames.length === 0) return null;
-          return (
-            <section key={cat.id}>
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-100">
-                  {cat.name}{' '}
-                  <span className="ml-1 text-xs font-normal text-slate-500">
-                    ({getCategoryGameCount(cat.id)})
-                  </span>
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigateLibrary({ resetSource: true, favoritesOnly: false });
-                    updateFilters({ category_id: cat.id });
-                  }}
-                  className="flex items-center gap-0.5 text-xs text-[#2DD4BF] hover:text-[#5EEAD4]"
-                >
-                  Open <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="arcus-no-scrollbar flex gap-4 overflow-x-auto pb-2">
-                {catGames.map((g) => (
-                  <div key={g.id} className="w-40 shrink-0">
-                    <GamePosterCard
-                      game={g}
-                      installed={isGameInstalled(g)}
-                      subtitle={extractYear(g.release_date)}
-                      onClick={() => navigateGameDetail(g.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        openContextMenu(e.clientX, e.clientY, g.id);
-                      }}
-                      onPlay={() => void (isGameInstalled(g) ? launchGame(g.id) : installGame(g.id))}
-                      onEdit={() => setActiveModal({ type: 'edit_game', gameId: g.id })}
-                    />
-                  </div>
-                ))}
-              </div>
-            </section>
-          );
-        })}
       </div>
     </div>
   );

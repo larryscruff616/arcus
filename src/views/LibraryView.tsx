@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  BookmarkPlus,
   Check,
   ChevronDown,
   Cpu,
@@ -17,8 +18,13 @@ import type {
   Game,
   LibrarySortField,
   Series,
+  SmartCategoryRules,
 } from '../types/arcus';
-import { STATUS_LABELS } from '../lib/format';
+import {
+  computeGameGeneration,
+  DEFAULT_GENERATIONS,
+  STATUS_LABELS,
+} from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
 
 type GridItem =
@@ -68,9 +74,14 @@ export function LibraryView() {
   const {
     games,
     series,
+    categories,
+    categoryItems,
     filters,
     settings,
     selectedKeys,
+    activeModal,
+    removeConfirm,
+    contextMenu,
     isLoading,
     libraryScrollTopRef,
     pendingLibraryScrollRestore,
@@ -79,12 +90,13 @@ export function LibraryView() {
     updateSettings,
     resetFilters,
     isGameInstalled,
-    getGameCategoryIds,
+    getCategoryGames,
     getSeriesMembers,
     navigateGameDetail,
     navigateSeriesHub,
     navigateSettings,
     toggleSelectKey,
+    selectAllKeys,
     clearSelection,
     openContextMenu,
     launchGame,
@@ -92,7 +104,9 @@ export function LibraryView() {
     setActiveModal,
   } = useArcus();
 
-  const [openFilter, setOpenFilter] = useState<'none' | 'controller' | 'platform' | 'status' | 'sort'>('none');
+  const [openFilter, setOpenFilter] = useState<
+    'none' | 'platform' | 'controller' | 'status' | 'generation' | 'sort'
+  >('none');
   const [activeLetter, setActiveLetter] = useState<string>('A');
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
@@ -143,13 +157,24 @@ export function LibraryView() {
     return Array.from(set).sort();
   }, [games]);
 
+  const availableGenerations = useMemo(
+    () => (settings.generations && settings.generations.length > 0 ? settings.generations : DEFAULT_GENERATIONS),
+    [settings.generations]
+  );
+
+  const activeCategoryGameIds = useMemo<Set<string> | null>(() => {
+    if (!filters.category_id) return null;
+    const catGames = getCategoryGames(filters.category_id);
+    return new Set(catGames.map((g) => g.id));
+  }, [filters.category_id, getCategoryGames, categories, categoryItems, games, settings.generations]);
+
   const gameMatchesFilters = (game: Game): boolean => {
     if (!filters.show_hidden && game.is_hidden) return false;
     const installed = isGameInstalled(game);
     if (!filters.show_installed && installed) return false;
     if (!filters.show_uninstalled && !installed) return false;
     if (filters.favorites_only && !game.is_favorite) return false;
-    if (filters.category_id && !getGameCategoryIds(game.id).includes(filters.category_id)) return false;
+    if (activeCategoryGameIds && !activeCategoryGameIds.has(game.id)) return false;
     if (filters.controller_mode !== 'both' && game.controller_support !== filters.controller_mode) {
       return false;
     }
@@ -170,6 +195,13 @@ export function LibraryView() {
       !filters.completion_statuses.includes(game.completion_status)
     ) {
       return false;
+    }
+    if (filters.generation_ids.length > 0) {
+      const effectiveGen =
+        game.generation_id ?? computeGameGeneration(game, availableGenerations);
+      if (!effectiveGen || !filters.generation_ids.includes(effectiveGen)) {
+        return false;
+      }
     }
     const q = filters.search_query.trim().toLowerCase();
     if (q) {
@@ -257,14 +289,57 @@ export function LibraryView() {
     });
 
     return items;
-  }, [games, series, filters, settings.library_view_mode]);
+  }, [
+    games,
+    series,
+    filters,
+    settings.library_view_mode,
+    availableGenerations,
+    activeCategoryGameIds,
+    getCategoryGames,
+    categories,
+    categoryItems,
+  ]);
 
   const visibleKeys = useMemo(() => gridItems.map((i) => i.key), [gridItems]);
 
-  const gap = 18;
+  // Ctrl+A selects all visible games (not UI text); Escape clears selection
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeModal.type !== 'none' || removeConfirm !== null) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        selectAllKeys(visibleKeys);
+      } else if (e.key === 'Escape' && selectedKeys.length > 0 && !contextMenu) {
+        clearSelection();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeModal.type,
+    removeConfirm,
+    contextMenu,
+    selectedKeys.length,
+    visibleKeys,
+    selectAllKeys,
+    clearSelection,
+  ]);
+
+  const cardWidth = settings.poster_zoom;
+  const gap = cardWidth < 110 ? 10 : cardWidth < 150 ? 14 : 18;
   const horizontalPad = 48;
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
-  const cardWidth = settings.poster_zoom;
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
   const rowHeight = Math.round(exactCardWidth * 1.5 + 48);
@@ -283,6 +358,10 @@ export function LibraryView() {
     estimateSize: () => rowHeight,
     overscan: 3,
   });
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [rowHeight, cols, virtualizer]);
 
   const handleJumpLetter = (letter: string) => {
     setActiveLetter(letter);
@@ -308,13 +387,37 @@ export function LibraryView() {
     updateFilters({ completion_statuses: next });
   };
 
-  const hasActiveDropdownFilter =
-    filters.controller_mode !== 'both' ||
+  const toggleGeneration = (val: string) => {
+    const next = filters.generation_ids.includes(val)
+      ? filters.generation_ids.filter((id) => id !== val)
+      : [...filters.generation_ids, val];
+    updateFilters({ generation_ids: next });
+  };
+
+  const hasSaveableRuleFilter =
     filters.platforms.length > 0 ||
+    filters.controller_mode !== 'both' ||
     filters.completion_statuses.length > 0 ||
+    filters.generation_ids.length > 0;
+
+  const hasActiveDropdownFilter =
+    hasSaveableRuleFilter ||
     !filters.show_installed ||
     !filters.show_uninstalled ||
     filters.show_hidden;
+
+  const handleSaveAsCategory = () => {
+    const initialRules: SmartCategoryRules = {};
+    if (filters.platforms.length > 0) initialRules.platforms = [...filters.platforms];
+    if (filters.controller_mode !== 'both') initialRules.controller_mode = filters.controller_mode;
+    if (filters.completion_statuses.length > 0) {
+      initialRules.completion_statuses = [...filters.completion_statuses];
+    }
+    if (filters.generation_ids.length > 0) {
+      initialRules.generation_ids = [...filters.generation_ids];
+    }
+    setActiveModal({ type: 'create_category', initialRules });
+  };
 
   const currentSortLabel =
     SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
@@ -362,6 +465,45 @@ export function LibraryView() {
 
           <div className="mx-1 h-5 w-px bg-white/10" />
 
+          {/* Platform filter */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenFilter((o) => (o === 'platform' ? 'none' : 'platform'))}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                filters.platforms.length > 0
+                  ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                  : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
+              }`}
+            >
+              Platform
+              {filters.platforms.length > 0 && ` (${filters.platforms.length})`}
+              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+            </button>
+            {openFilter === 'platform' && (
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 max-h-60 w-44 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {availablePlatforms.length === 0 ? (
+                  <div className="px-2.5 py-1.5 text-[11px] text-slate-500">No platforms yet</div>
+                ) : (
+                  availablePlatforms.map((p) => {
+                    const active = filters.platforms.includes(p);
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => togglePlatform(p)}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                      >
+                        <span>{p}</span>
+                        {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Simplified Controller filter: Both / Controller Support / Keyboard & Mouse */}
           <div className="relative">
             <button
@@ -403,45 +545,6 @@ export function LibraryView() {
             )}
           </div>
 
-          {/* Platform filter */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setOpenFilter((o) => (o === 'platform' ? 'none' : 'platform'))}
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                filters.platforms.length > 0
-                  ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
-                  : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
-              }`}
-            >
-              Platform
-              {filters.platforms.length > 0 && ` (${filters.platforms.length})`}
-              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
-            </button>
-            {openFilter === 'platform' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 max-h-60 w-44 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
-                {availablePlatforms.length === 0 ? (
-                  <div className="px-2.5 py-1.5 text-[11px] text-slate-500">No platforms yet</div>
-                ) : (
-                  availablePlatforms.map((p) => {
-                    const active = filters.platforms.includes(p);
-                    return (
-                      <button
-                        key={p}
-                        type="button"
-                        onClick={() => togglePlatform(p)}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
-                      >
-                        <span>{p}</span>
-                        {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            )}
-          </div>
-
           {/* Status filter */}
           <div className="relative">
             <button
@@ -477,6 +580,45 @@ export function LibraryView() {
             )}
           </div>
 
+          {/* Generation filter */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenFilter((o) => (o === 'generation' ? 'none' : 'generation'))}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                filters.generation_ids.length > 0
+                  ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                  : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
+              }`}
+            >
+              Generation
+              {filters.generation_ids.length > 0 && ` (${filters.generation_ids.length})`}
+              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+            </button>
+            {openFilter === 'generation' && (
+              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 max-h-64 w-48 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {availableGenerations.length === 0 ? (
+                  <div className="px-2.5 py-1.5 text-[11px] text-slate-500">No generations</div>
+                ) : (
+                  availableGenerations.map((gen) => {
+                    const active = filters.generation_ids.includes(gen.id);
+                    return (
+                      <button
+                        key={gen.id}
+                        type="button"
+                        onClick={() => toggleGeneration(gen.id)}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
+                      >
+                        <span className="truncate">{gen.name}</span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Show Hidden toggle */}
           <button
             type="button"
@@ -491,6 +633,19 @@ export function LibraryView() {
             {filters.show_hidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
             Show Hidden
           </button>
+
+          {/* Save as Category (shown when Platform / Controller / Status / Generation filter is active) */}
+          {hasSaveableRuleFilter && (
+            <button
+              type="button"
+              onClick={handleSaveAsCategory}
+              className="flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/50 bg-[#06C8C8]/12 px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20"
+              title="Save active filters as a Smart Category"
+            >
+              <BookmarkPlus className="h-3.5 w-3.5" />
+              Save as Category
+            </button>
+          )}
 
           {hasActiveDropdownFilter && (
             <button
@@ -543,9 +698,9 @@ export function LibraryView() {
           <div className="flex items-center gap-2" title="Poster size">
             <input
               type="range"
-              min={130}
-              max={240}
-              step={6}
+              min={76}
+              max={300}
+              step={4}
               value={settings.poster_zoom}
               onChange={(e) => void updateSettings({ poster_zoom: Number(e.target.value) })}
               className="arcus-slider w-24"
@@ -565,7 +720,7 @@ export function LibraryView() {
           onClick={() => {
             if (selectedKeys.length > 0) clearSelection();
           }}
-          className="flex-1 overflow-y-auto px-6 py-4 pr-11"
+          className="flex-1 overflow-y-auto px-6 py-4 pr-11 select-none"
         >
           {isLoading ? (
             <div className="flex h-full items-center justify-center text-xs text-slate-500">
@@ -624,7 +779,7 @@ export function LibraryView() {
             </div>
           ) : (
             <div
-              className="relative w-full"
+              className="relative w-full select-none"
               style={{ height: `${virtualizer.getTotalSize() + 40}px` }}
             >
               {virtualizer.getVirtualItems().map((virtualRow) => {
@@ -655,14 +810,13 @@ export function LibraryView() {
                             selected={selected}
                             onClick={(e) => {
                               e.stopPropagation();
-                              if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                              if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
                                 toggleSelectKey(item.key, {
-                                  ctrl: e.ctrlKey || e.metaKey,
+                                  ctrl: true,
                                   shift: e.shiftKey,
                                   visibleKeys,
                                 });
                               } else {
-                                clearSelection();
                                 navigateSeriesHub(item.series.id);
                               }
                             }}
@@ -678,14 +832,13 @@ export function LibraryView() {
                           selected={selected}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                            if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
                               toggleSelectKey(item.key, {
-                                ctrl: e.ctrlKey || e.metaKey,
+                                ctrl: true,
                                 shift: e.shiftKey,
                                 visibleKeys,
                               });
                             } else {
-                              clearSelection();
                               navigateGameDetail(item.game.id);
                             }
                           }}

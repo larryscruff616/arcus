@@ -7,9 +7,11 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
   AppSettings,
+  AppUpdateInfo,
   BannerManifest,
   BlacklistedItem,
   BulkUpdateGamesRequest,
@@ -21,13 +23,21 @@ import type {
   LauncherType,
   LibraryFilterState,
   Series,
+  SidebarLayoutSettings,
+  SmartCategoryRules,
   StoreLauncherType,
+  StoreSyncStatus,
   SyncStatus,
 } from '../types/arcus';
 import { arcusApi, isTauriRuntime } from '../lib/api';
 import {
+  DEFAULT_GENERATIONS,
   DEFAULT_METADATA_SOURCES,
+  DEFAULT_SIDEBAR_LAYOUT,
+  DEFAULT_SOURCE_METADATA_ROUTES,
+  evaluateSmartCategory,
   LAUNCHER_LABELS,
+  METADATA_ROUTING_KEYS,
   normalizeControllerSupport,
   STORE_LAUNCHERS,
 } from '../lib/format';
@@ -45,6 +55,7 @@ export type SettingsTab =
   | 'sync'
   | 'metadata'
   | 'emulators'
+  | 'generations'
   | 'backup'
   | 'blacklist';
 
@@ -56,7 +67,7 @@ export type ActiveModal =
   | { type: 'edit_category'; categoryId: string }
   | { type: 'add_manual_game' }
   | { type: 'create_sub_series'; parentSeriesId: string }
-  | { type: 'create_category' };
+  | { type: 'create_category'; initialRules?: SmartCategoryRules };
 
 export interface ContextMenuState {
   x: number;
@@ -99,6 +110,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   custom_platform_banners: {},
   poster_zoom: 165,
   metadata_sources: DEFAULT_METADATA_SOURCES,
+  source_metadata_routes: DEFAULT_SOURCE_METADATA_ROUTES,
+  generations: DEFAULT_GENERATIONS,
+  sidebar_layout: DEFAULT_SIDEBAR_LAYOUT,
   stores: makeEmptyStores(),
   has_igdb_credentials: false,
   has_steamgriddb_key: false,
@@ -117,6 +131,7 @@ const DEFAULT_FILTERS: LibraryFilterState = {
   controller_mode: 'both',
   sources: [],
   platforms: [],
+  generation_ids: [],
   completion_statuses: [],
   favorites_only: false,
   show_hidden: false,
@@ -145,10 +160,61 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
     Array.isArray(incoming.metadata_sources) && incoming.metadata_sources.length > 0
       ? incoming.metadata_sources
       : DEFAULT_METADATA_SOURCES;
+
+  const sourceMetadataRoutes = { ...DEFAULT_SOURCE_METADATA_ROUTES };
+  if (incoming.source_metadata_routes) {
+    for (const key of METADATA_ROUTING_KEYS) {
+      if (incoming.source_metadata_routes[key]) {
+        sourceMetadataRoutes[key] = {
+          ...DEFAULT_SOURCE_METADATA_ROUTES[key],
+          ...incoming.source_metadata_routes[key],
+        };
+      }
+    }
+  }
+
+  const generations =
+    Array.isArray(incoming.generations) && incoming.generations.length > 0
+      ? incoming.generations
+      : DEFAULT_GENERATIONS;
+
+  const rawLayout = incoming.sidebar_layout;
+  const sidebarLayout: SidebarLayoutSettings = rawLayout
+    ? {
+        nav_order:
+          Array.isArray(rawLayout.nav_order) && rawLayout.nav_order.length > 0
+            ? rawLayout.nav_order
+            : [...DEFAULT_SIDEBAR_LAYOUT.nav_order],
+        hidden_nav: Array.isArray(rawLayout.hidden_nav) ? rawLayout.hidden_nav : [],
+        categories_order: Array.isArray(rawLayout.categories_order)
+          ? rawLayout.categories_order
+          : [],
+        hidden_categories: Array.isArray(rawLayout.hidden_categories)
+          ? rawLayout.hidden_categories
+          : [],
+        show_categories_section:
+          typeof rawLayout.show_categories_section === 'boolean'
+            ? rawLayout.show_categories_section
+            : true,
+        sources_order:
+          Array.isArray(rawLayout.sources_order) && rawLayout.sources_order.length > 0
+            ? rawLayout.sources_order
+            : [...DEFAULT_SIDEBAR_LAYOUT.sources_order],
+        hidden_sources: Array.isArray(rawLayout.hidden_sources) ? rawLayout.hidden_sources : [],
+        show_sources_section:
+          typeof rawLayout.show_sources_section === 'boolean'
+            ? rawLayout.show_sources_section
+            : true,
+      }
+    : DEFAULT_SIDEBAR_LAYOUT;
+
   return {
     ...DEFAULT_SETTINGS,
     ...incoming,
     metadata_sources: metadataSources,
+    source_metadata_routes: sourceMetadataRoutes,
+    generations,
+    sidebar_layout: sidebarLayout,
     stores,
     selected_platform_banners: incoming.selected_platform_banners ?? {},
     custom_platform_banners: incoming.custom_platform_banners ?? {},
@@ -201,11 +267,15 @@ interface ArcusContextValue {
   selectedKeys: string[];
   selectedGameIds: string[];
   toggleSelectKey: (key: string, opts?: { ctrl?: boolean; shift?: boolean; visibleKeys?: string[] }) => void;
+  selectAllKeys: (keys: string[]) => void;
   clearSelection: () => void;
 
-  // Modals / Context Menu / Toasts
+  // Modals / Context Menu / Remove Confirm / Toasts
   activeModal: ActiveModal;
   setActiveModal: (modal: ActiveModal) => void;
+  removeConfirm: { gameIds: string[] } | null;
+  requestRemoveGames: (gameIds: string[]) => void;
+  closeRemoveConfirm: () => void;
   contextMenu: ContextMenuState | null;
   openContextMenu: (x: number, y: number, gameId: string) => void;
   closeContextMenu: () => void;
@@ -213,10 +283,23 @@ interface ArcusContextValue {
   pushToast: (message: string, tone?: ToastMessage['tone']) => void;
   dismissToast: (id: string) => void;
 
+  // Sidebar Edit Mode
+  isEditingSidebar: boolean;
+  setIsEditingSidebar: (editing: boolean) => void;
+  updateSidebarLayout: (layout: SidebarLayoutSettings) => Promise<void>;
+
+  // App Updates
+  appUpdate: AppUpdateInfo | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  checkForUpdates: (silent?: boolean) => Promise<void>;
+  installAppUpdate: () => Promise<void>;
+
   // Derived helpers
   getSeriesMembers: (seriesId: string, includeSubSeries?: boolean) => Game[];
   getSubSeries: (parentId: string) => Series[];
   getGameCategoryIds: (gameId: string) => string[];
+  getCategoryGames: (categoryId: string) => Game[];
   getCategoryGameCount: (categoryId: string) => number;
   isGameInstalled: (game: Game) => boolean;
 
@@ -229,15 +312,20 @@ interface ArcusContextValue {
   toggleHideGame: (gameIds: string[], hidden: boolean) => Promise<void>;
   removeOrBlacklistGames: (gameIds: string[], blacklist: boolean) => Promise<void>;
   restoreBlacklistedItem: (itemId: string) => Promise<void>;
+  clearBlacklist: () => Promise<void>;
+  recomputeGenerations: () => Promise<number>;
 
-  createSeries: (name: string, parentSeriesId?: string | null) => Promise<void>;
+  createSeries: (name: string, parentSeriesId?: string | null) => Promise<Series | null>;
   updateSeries: (seriesItem: Series) => Promise<void>;
   deleteSeries: (seriesId: string) => Promise<void>;
   unmergeSubSeries: (seriesId: string) => Promise<void>;
   moveGamesToSeries: (gameIds: string[], seriesId: string | null) => Promise<void>;
   reorderGameInSeries: (seriesId: string, draggedId: string, targetId: string) => Promise<void>;
 
-  createCategory: (name: string) => Promise<void>;
+  createCategory: (
+    name: string,
+    opts?: { isSmartFilter?: boolean; filterRulesJson?: string | null; pinToHome?: boolean }
+  ) => Promise<Category | null>;
   updateCategory: (cat: Category) => Promise<void>;
   deleteCategory: (categoryId: string) => Promise<void>;
   addGamesToCategory: (gameIds: string[], categoryId: string) => Promise<void>;
@@ -247,6 +335,7 @@ interface ArcusContextValue {
   connectStore: (store: StoreLauncherType) => Promise<void>;
   disconnectStore: (store: StoreLauncherType) => Promise<void>;
   triggerSync: (target: LauncherType | 'all', includeOwned?: boolean) => Promise<void>;
+  cancelSync: () => Promise<void>;
 
   launchGame: (gameId: string, sourceId?: string) => Promise<void>;
   installGame: (gameId: string, sourceId?: string) => Promise<void>;
@@ -306,8 +395,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>({ type: 'none' });
+  const [removeConfirm, setRemoveConfirm] = useState<{ gameIds: string[] } | null>(null);
+  const [isEditingSidebar, setIsEditingSidebar] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
 
   const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'info') => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -360,6 +454,47 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const checkForUpdates = useCallback(
+    async (silent = false) => {
+      if (!isTauriRuntime()) return;
+      setCheckingUpdate(true);
+      try {
+        const info = await arcusApi.checkAppUpdate();
+        setAppUpdate(info);
+        if (!silent) {
+          if (info.update_available && info.latest_version) {
+            pushToast(`Arcus ${info.latest_version} is available!`, 'info');
+          } else {
+            pushToast(`You're up to date (v${info.current_version})`, 'success');
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          pushToast(`Update check failed: ${errMessage(err)}`, 'error');
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [pushToast]
+  );
+
+  const installAppUpdate = useCallback(async () => {
+    if (!appUpdate?.installer_download_url) {
+      pushToast('No installer download URL available for this release', 'warning');
+      return;
+    }
+    setInstallingUpdate(true);
+    try {
+      await arcusApi.installAppUpdate(appUpdate.installer_download_url);
+      pushToast('Launching Arcus updater...', 'info');
+    } catch (err) {
+      pushToast(`Update install failed: ${errMessage(err)}`, 'error');
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }, [appUpdate, pushToast]);
+
   useEffect(() => {
     void refreshLibrary();
     void refreshBannerManifest();
@@ -367,8 +502,20 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    const timer = window.setTimeout(() => {
+      void checkForUpdates(true);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [checkForUpdates]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
     let active = true;
-    let unlisten: (() => void) | undefined;
+    let unlistenAuth: (() => void) | undefined;
+    let unlistenSync: (() => void) | undefined;
+    let unlistenLibrary: (() => void) | undefined;
+    let libraryDebounce: number | undefined;
+
     void listen<{ store: string; connected: boolean }>('store-auth-changed', (event) => {
       const { store, connected } = event.payload;
       const label = LAUNCHER_LABELS[store as LauncherType] ?? store;
@@ -379,16 +526,51 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       );
     })
       .then((fn) => {
-        if (active) {
-          unlisten = fn;
-        } else {
-          fn();
-        }
+        if (active) unlistenAuth = fn;
+        else fn();
       })
       .catch(() => {});
+
+    void listen<StoreSyncStatus>('sync-progress', (event) => {
+      const payload = event.payload;
+      setSyncStatus((prev) => {
+        const nextStores = { ...prev.stores, [payload.store]: payload };
+        const runningEntry = Object.values(nextStores).find((s) => s.is_running);
+        const isSyncing = Boolean(runningEntry);
+        return {
+          is_syncing: isSyncing,
+          active_store: runningEntry ? runningEntry.store : isSyncing ? prev.active_store : null,
+          stores: nextStores,
+        };
+      });
+    })
+      .then((fn) => {
+        if (active) unlistenSync = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void listen('library-updated', () => {
+      if (libraryDebounce !== undefined) {
+        window.clearTimeout(libraryDebounce);
+      }
+      libraryDebounce = window.setTimeout(() => {
+        libraryDebounce = undefined;
+        void refreshLibrary();
+      }, 350);
+    })
+      .then((fn) => {
+        if (active) unlistenLibrary = fn;
+        else fn();
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
-      if (unlisten) unlisten();
+      if (libraryDebounce !== undefined) window.clearTimeout(libraryDebounce);
+      if (unlistenAuth) unlistenAuth();
+      if (unlistenSync) unlistenSync();
+      if (unlistenLibrary) unlistenLibrary();
     };
   }, [refreshLibrary, pushToast]);
 
@@ -613,9 +795,26 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [categoryItems]
   );
 
+  const getCategoryGames = useCallback(
+    (categoryId: string): Game[] => {
+      const cat = categories.find((c) => c.id === categoryId);
+      if (!cat) return [];
+      if (cat.is_smart_filter) {
+        return games.filter((g) =>
+          evaluateSmartCategory(g, cat.filter_rules_json, settings.generations)
+        );
+      }
+      const memberIds = new Set(
+        categoryItems.filter((ci) => ci.category_id === categoryId).map((ci) => ci.game_id)
+      );
+      return games.filter((g) => memberIds.has(g.id));
+    },
+    [categories, categoryItems, games, settings.generations]
+  );
+
   const getCategoryGameCount = useCallback(
-    (categoryId: string) => categoryItems.filter((ci) => ci.category_id === categoryId).length,
-    [categoryItems]
+    (categoryId: string) => getCategoryGames(categoryId).length,
+    [getCategoryGames]
   );
 
   // Multi-select supporting both 'game:<id>' and 'series:<id>'
@@ -633,7 +832,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           return;
         }
       }
-      if (ctrl) {
+      if (ctrl || selectedKeys.length > 0) {
         setSelectedKeys((prev) =>
           prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
         );
@@ -643,8 +842,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       setSelectedKeys([key]);
       setLastSelectedKey(key);
     },
-    [lastSelectedKey]
+    [lastSelectedKey, selectedKeys.length]
   );
+
+  const selectAllKeys = useCallback((keys: string[]) => {
+    const unique = Array.from(new Set(keys));
+    setSelectedKeys(unique);
+    setLastSelectedKey(unique[unique.length - 1] ?? null);
+  }, []);
 
   const clearSelection = useCallback(() => {
     setSelectedKeys([]);
@@ -666,6 +871,15 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     }
     return Array.from(out);
   }, [selectedKeys, getSeriesMembers]);
+
+  const requestRemoveGames = useCallback((gameIds: string[]) => {
+    if (gameIds.length === 0) return;
+    setRemoveConfirm({ gameIds });
+  }, []);
+
+  const closeRemoveConfirm = useCallback(() => {
+    setRemoveConfirm(null);
+  }, []);
 
   const openContextMenu = useCallback((x: number, y: number, gameId: string) => {
     const clampedX = Math.min(x, window.innerWidth - 230);
@@ -821,14 +1035,46 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [refreshLibrary, pushToast]
   );
 
+  const clearBlacklist = useCallback(async () => {
+    try {
+      const removed = await arcusApi.clearBlacklist();
+      await refreshLibrary();
+      pushToast(
+        removed > 0
+          ? `Cleared ${removed} blacklisted item${removed === 1 ? '' : 's'}`
+          : 'Blacklist is already empty',
+        'success'
+      );
+    } catch (err) {
+      pushToast(`Failed to clear blacklist: ${errMessage(err)}`, 'error');
+    }
+  }, [refreshLibrary, pushToast]);
+
+  const recomputeGenerations = useCallback(async () => {
+    try {
+      const updated = await arcusApi.recomputeGenerations();
+      await refreshLibrary();
+      pushToast(
+        `Recomputed generations (${updated} game${updated === 1 ? '' : 's'} updated)`,
+        'success'
+      );
+      return updated;
+    } catch (err) {
+      pushToast(`Failed to recompute generations: ${errMessage(err)}`, 'error');
+      return 0;
+    }
+  }, [refreshLibrary, pushToast]);
+
   const createSeries = useCallback(
-    async (name: string, parentSeriesId: string | null = null) => {
+    async (name: string, parentSeriesId: string | null = null): Promise<Series | null> => {
       try {
-        await arcusApi.createSeries(name.trim(), parentSeriesId);
+        const created = await arcusApi.createSeries(name.trim(), parentSeriesId);
         await refreshLibrary();
         pushToast(`Created "${name}"`, 'success');
+        return created;
       } catch (err) {
         pushToast(`Failed to create collection: ${errMessage(err)}`, 'error');
+        return null;
       }
     },
     [refreshLibrary, pushToast]
@@ -916,13 +1162,34 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const createCategory = useCallback(
-    async (name: string) => {
+    async (
+      name: string,
+      opts?: { isSmartFilter?: boolean; filterRulesJson?: string | null; pinToHome?: boolean }
+    ): Promise<Category | null> => {
       try {
-        await arcusApi.createCategory(name.trim(), false);
+        const isSmartFilter = Boolean(opts?.isSmartFilter);
+        const filterRulesJson = opts?.filterRulesJson ?? null;
+        const pinToHome = Boolean(opts?.pinToHome);
+        let created: Category;
+        if (isSmartFilter || filterRulesJson !== null) {
+          if (!isTauriRuntime()) {
+            throw new Error('Tauri desktop runtime is required for "create_category".');
+          }
+          created = await invoke<Category>('create_category', {
+            name: name.trim(),
+            isSmartFilter,
+            filterRulesJson,
+            pinToHome,
+          });
+        } else {
+          created = await arcusApi.createCategory(name.trim(), pinToHome);
+        }
         await refreshLibrary();
         pushToast(`Created category "${name}"`, 'success');
+        return created;
       } catch (err) {
         pushToast(`Failed to create category: ${errMessage(err)}`, 'error');
+        return null;
       }
     },
     [refreshLibrary, pushToast]
@@ -987,6 +1254,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [settings, pushToast]
+  );
+
+  const updateSidebarLayout = useCallback(
+    async (layout: SidebarLayoutSettings) => {
+      await updateSettings({ sidebar_layout: layout });
+    },
+    [updateSettings]
   );
 
   const toggleStoreEnabled = useCallback(
@@ -1066,6 +1340,16 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     },
     [refreshLibrary, pushToast]
   );
+
+  const cancelSync = useCallback(async () => {
+    try {
+      await arcusApi.cancelSync();
+      setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
+      pushToast('Sync cancelled', 'info');
+    } catch (err) {
+      pushToast(`Failed to cancel sync: ${errMessage(err)}`, 'error');
+    }
+  }, [pushToast]);
 
   const launchGame = useCallback(
     async (gameId: string, sourceId?: string) => {
@@ -1192,18 +1476,31 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       selectedKeys,
       selectedGameIds,
       toggleSelectKey,
+      selectAllKeys,
       clearSelection,
       activeModal,
       setActiveModal,
+      removeConfirm,
+      requestRemoveGames,
+      closeRemoveConfirm,
       contextMenu,
       openContextMenu,
       closeContextMenu,
       toasts,
       pushToast,
       dismissToast,
+      isEditingSidebar,
+      setIsEditingSidebar,
+      updateSidebarLayout,
+      appUpdate,
+      checkingUpdate,
+      installingUpdate,
+      checkForUpdates,
+      installAppUpdate,
       getSeriesMembers,
       getSubSeries,
       getGameCategoryIds,
+      getCategoryGames,
       getCategoryGameCount,
       isGameInstalled,
       addManualGame,
@@ -1214,6 +1511,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       toggleHideGame,
       removeOrBlacklistGames,
       restoreBlacklistedItem,
+      clearBlacklist,
+      recomputeGenerations,
       createSeries,
       updateSeries,
       deleteSeries,
@@ -1229,6 +1528,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       connectStore,
       disconnectStore,
       triggerSync,
+      cancelSync,
       launchGame,
       installGame,
       openInstallFolder,
@@ -1273,17 +1573,29 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       selectedKeys,
       selectedGameIds,
       toggleSelectKey,
+      selectAllKeys,
       clearSelection,
       activeModal,
+      removeConfirm,
+      requestRemoveGames,
+      closeRemoveConfirm,
       contextMenu,
       openContextMenu,
       closeContextMenu,
       toasts,
       pushToast,
       dismissToast,
+      isEditingSidebar,
+      updateSidebarLayout,
+      appUpdate,
+      checkingUpdate,
+      installingUpdate,
+      checkForUpdates,
+      installAppUpdate,
       getSeriesMembers,
       getSubSeries,
       getGameCategoryIds,
+      getCategoryGames,
       getCategoryGameCount,
       isGameInstalled,
       addManualGame,
@@ -1294,6 +1606,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       toggleHideGame,
       removeOrBlacklistGames,
       restoreBlacklistedItem,
+      clearBlacklist,
+      recomputeGenerations,
       createSeries,
       updateSeries,
       deleteSeries,
@@ -1309,6 +1623,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       connectStore,
       disconnectStore,
       triggerSync,
+      cancelSync,
       launchGame,
       installGame,
       openInstallFolder,

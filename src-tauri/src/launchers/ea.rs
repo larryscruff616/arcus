@@ -126,6 +126,9 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
     }
 
     for dir in candidate_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
         let xml_path = dir.join("__Installer").join("installerdata.xml");
         if let Ok(xml) = std::fs::read_to_string(&xml_path) {
             if let Some(game) =

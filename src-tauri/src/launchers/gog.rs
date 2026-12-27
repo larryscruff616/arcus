@@ -1,5 +1,5 @@
-//! GOG Galaxy adapter: scans Windows Registry (`HKLM\SOFTWARE\WOW6432Node\GOG.com\Games`)
-//! and optional local `galaxy-2.0.db`, plus optional GOG OAuth owned-library fetch.
+//! GOG Galaxy adapter: disk-verified Windows Registry scanner (`GOG.com\Games`
+//! and `Uninstall\<id>_is1` entries) plus paginated GOG OAuth owned-library fetch.
 
 use crate::credentials;
 use crate::models::DiscoveredGame;
@@ -13,12 +13,6 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     for game in scan_installed_registry() {
         if let Some(ref id) = game.external_app_id {
             games_by_id.insert(id.clone(), game);
-        }
-    }
-
-    for game in scan_galaxy_db() {
-        if let Some(ref id) = game.external_app_id {
-            games_by_id.entry(id.clone()).or_insert(game);
         }
     }
 
@@ -56,149 +50,338 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     Ok(out)
 }
 
+/// Inspects a `goggame-<id>.info` JSON document to determine whether it represents
+/// a playable base game rather than a DLC, expansion, or bonus pack.
+pub fn parse_gog_info_is_base_game(info_json: &str, expected_game_id: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(info_json) else {
+        return false;
+    };
+
+    // Must have a non-empty `playTasks` array.
+    let has_play_tasks = val
+        .get("playTasks")
+        .and_then(|v| v.as_array())
+        .map(|arr| !arr.is_empty())
+        .unwrap_or(false);
+    if !has_play_tasks {
+        return false;
+    }
+
+    let json_game_id = val
+        .get("gameId")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+
+    let root_game_id = val
+        .get("rootGameId")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+
+    if !root_game_id.is_empty() {
+        let compare_id = if !json_game_id.is_empty() {
+            json_game_id.as_str()
+        } else {
+            expected_game_id.trim()
+        };
+        if !compare_id.is_empty() && root_game_id != compare_id {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Returns `true` if a GOG catalog entry looks like DLC, a soundtrack, artbook,
+/// bonus pack, or other non-base-game item.
+pub fn is_gog_dlc_or_non_game(title: &str, game_type: Option<&str>) -> bool {
+    if let Some(t) = game_type {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("game") {
+            return true;
+        }
+    }
+
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+
+    let phrase_patterns = [
+        "soundtrack",
+        "original score",
+        "artbook",
+        "art book",
+        "wallpaper",
+        "season pass",
+        "expansion pass",
+        "bonus content",
+        "bonus pack",
+        "goodies",
+        "digital goodies",
+        "manual",
+        "demo",
+        "dlc pack",
+        "dlc -",
+        "- dlc",
+        " dlc",
+    ];
+    if phrase_patterns.iter().any(|p| {
+        if *p == "demo" || *p == "manual" {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == *p)
+        } else {
+            lower.contains(p)
+        }
+    }) {
+        return true;
+    }
+
+    // Token-level checks for short acronyms/words like OST, DLC, Mod.
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "ost" | "dlc" | "mod"))
+}
+
 #[cfg(target_os = "windows")]
 fn scan_installed_registry() -> Vec<DiscoveredGame> {
+    use regex::Regex;
+    use std::path::Path;
+    use std::sync::OnceLock;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
 
-    let mut results = Vec::new();
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let Ok(games_key) = hklm.open_subkey(r"SOFTWARE\WOW6432Node\GOG.com\Games") else {
-        return results;
-    };
+    static UNINSTALL_ID_RE: OnceLock<Regex> = OnceLock::new();
+    let uninstall_re = UNINSTALL_ID_RE.get_or_init(|| Regex::new(r"^(\d+)_is1$").unwrap());
 
-    for subkey_name in games_key.enum_keys().flatten() {
-        let Ok(sub) = games_key.open_subkey(&subkey_name) else {
+    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+
+    let mut consider_entry =
+        |game_id: String,
+         title: String,
+         install_dir: String,
+         exe_path: Option<String>,
+         launch_args: Option<String>| {
+            let gid = game_id.trim().to_string();
+            let title_clean = title.trim().to_string();
+            let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
+            if gid.is_empty() || title_clean.is_empty() || dir_clean.is_empty() {
+                return;
+            }
+            if games_by_id.contains_key(&gid) {
+                return;
+            }
+            let dir_path = Path::new(&dir_clean);
+            if !dir_path.is_dir() {
+                return;
+            }
+
+            let info_path = dir_path.join(format!("goggame-{gid}.info"));
+            if info_path.is_file() {
+                let Ok(info_json) = std::fs::read_to_string(&info_path) else {
+                    return;
+                };
+                if !parse_gog_info_is_base_game(&info_json, &gid) {
+                    return;
+                }
+            } else {
+                let has_real_exe = exe_path
+                    .as_deref()
+                    .map(|p| Path::new(p.trim()).is_file())
+                    .unwrap_or(false);
+                if !has_real_exe || is_gog_dlc_or_non_game(&title_clean, None) {
+                    return;
+                }
+            }
+
+            games_by_id.insert(
+                gid.clone(),
+                DiscoveredGame {
+                    title: title_clean,
+                    launcher_type: "gog".to_string(),
+                    external_app_id: Some(gid.clone()),
+                    edition_label: None,
+                    platform_label: "PC".to_string(),
+                    emulator_id: None,
+                    rom_path: None,
+                    install_dir: Some(dir_clean),
+                    executable_path: exe_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    launch_uri: Some(format!("goggalaxy://openGameView/{gid}")),
+                    install_uri: None,
+                    launch_args: launch_args.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    is_installed: true,
+                    install_size_bytes: None,
+                    release_date: None,
+                    controller_support: None,
+                },
+            );
+        };
+
+    // 1) GOG.com\Games keys (WOW6432Node and native 64-bit)
+    for sub_path in [
+        r"SOFTWARE\WOW6432Node\GOG.com\Games",
+        r"SOFTWARE\GOG.com\Games",
+    ] {
+        let Ok(games_key) = hklm.open_subkey(sub_path) else {
             continue;
         };
-        let game_id = sub
-            .get_value::<String, _>("gameID")
-            .unwrap_or_else(|_| subkey_name.clone());
-        let title = sub
-            .get_value::<String, _>("gameName")
-            .or_else(|_| sub.get_value::<String, _>("productName"))
-            .unwrap_or_default();
-        if title.trim().is_empty() {
+        for subkey_name in games_key.enum_keys().flatten() {
+            let Ok(sub) = games_key.open_subkey(&subkey_name) else {
+                continue;
+            };
+            let game_id = sub
+                .get_value::<String, _>("gameID")
+                .unwrap_or_else(|_| subkey_name.clone());
+            let title = sub
+                .get_value::<String, _>("gameName")
+                .or_else(|_| sub.get_value::<String, _>("productName"))
+                .unwrap_or_default();
+            let Ok(install_dir) = sub.get_value::<String, _>("path") else {
+                continue;
+            };
+            let exe_path = sub
+                .get_value::<String, _>("exe")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let launch_args = sub
+                .get_value::<String, _>("launchParam")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            consider_entry(game_id, title, install_dir, exe_path, launch_args);
+        }
+    }
+
+    // 2) Windows Uninstall keys matching ^(\d+)_is1 with Publisher == "GOG.com"
+    for sub_path in [
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ] {
+        let Ok(uninstall_key) = hklm.open_subkey(sub_path) else {
+            continue;
+        };
+        for subkey_name in uninstall_key.enum_keys().flatten() {
+            let Some(caps) = uninstall_re.captures(&subkey_name) else {
+                continue;
+            };
+            let game_id = caps[1].to_string();
+            let Ok(sub) = uninstall_key.open_subkey(&subkey_name) else {
+                continue;
+            };
+            let publisher = sub
+                .get_value::<String, _>("Publisher")
+                .unwrap_or_default();
+            if !publisher.trim().eq_ignore_ascii_case("GOG.com") {
+                continue;
+            }
+            let title = sub
+                .get_value::<String, _>("DisplayName")
+                .unwrap_or_default();
+            let Ok(install_dir) = sub.get_value::<String, _>("InstallLocation") else {
+                continue;
+            };
+            let exe_path = sub
+                .get_value::<String, _>("DisplayIcon")
+                .ok()
+                .map(|s| s.split(',').next().unwrap_or("").trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty());
+            consider_entry(game_id, title, install_dir, exe_path, None);
+        }
+    }
+
+    games_by_id.into_values().collect()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn scan_installed_registry() -> Vec<DiscoveredGame> {
+    Vec::new()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GogFilteredProductsResponse {
+    total_pages: Option<u32>,
+    products: Option<Vec<GogFilteredProduct>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GogFilteredProduct {
+    id: Option<serde_json::Value>,
+    title: Option<String>,
+    slug: Option<String>,
+    url: Option<String>,
+    release_date: Option<serde_json::Value>,
+    is_game: Option<bool>,
+}
+
+/// Parses a single page of GOG's `getFilteredProducts` JSON response into
+/// `(games, total_pages)`, filtering out non-game / DLC / soundtrack items.
+pub fn parse_filtered_products_page(json_str: &str) -> Result<(Vec<DiscoveredGame>, u32), String> {
+    let body: GogFilteredProductsResponse = serde_json::from_str(json_str)
+        .map_err(|e| format!("Failed to parse GOG getFilteredProducts response: {e}"))?;
+    let total_pages = body.total_pages.unwrap_or(1).max(1);
+    let mut out = Vec::new();
+
+    for p in body.products.unwrap_or_default() {
+        if p.is_game == Some(false) {
             continue;
         }
-        let install_dir = sub
-            .get_value::<String, _>("path")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let exe_path = sub
-            .get_value::<String, _>("exe")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let launch_args = sub
-            .get_value::<String, _>("launchParam")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let id_str = p
+            .id
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(|s| s.trim().to_string()))
+            })
+            .filter(|s| !s.is_empty());
+        let Some(id_str) = id_str else {
+            continue;
+        };
+        let title = p.title.unwrap_or_default().trim().to_string();
+        if is_gog_dlc_or_non_game(&title, None) {
+            continue;
+        }
+        let _ = (&p.slug, &p.url);
+        let release_date = p.release_date.and_then(|v| match v {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s),
+            serde_json::Value::Object(map) => map
+                .get("date")
+                .and_then(|d| d.as_str())
+                .map(|s| s.split(' ').next().unwrap_or(s).to_string())
+                .filter(|s| !s.trim().is_empty()),
+            _ => None,
+        });
 
-        results.push(DiscoveredGame {
-            title: title.trim().to_string(),
+        out.push(DiscoveredGame {
+            title,
             launcher_type: "gog".to_string(),
-            external_app_id: Some(game_id.clone()),
+            external_app_id: Some(id_str.clone()),
             edition_label: None,
             platform_label: "PC".to_string(),
             emulator_id: None,
             rom_path: None,
-            install_dir,
-            executable_path: exe_path,
-            launch_uri: Some(format!("goggalaxy://openGameView/{game_id}")),
+            install_dir: None,
+            executable_path: None,
+            launch_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
             install_uri: None,
-            launch_args,
-            is_installed: true,
+            launch_args: None,
+            is_installed: false,
             install_size_bytes: None,
-            release_date: None,
+            release_date,
             controller_support: None,
         });
     }
 
-    results
-}
-
-#[cfg(not(target_os = "windows"))]
-fn scan_installed_registry() -> Vec<DiscoveredGame> {
-    Vec::new()
-}
-
-#[cfg(target_os = "windows")]
-fn scan_galaxy_db() -> Vec<DiscoveredGame> {
-    use rusqlite::Connection;
-    use std::path::PathBuf;
-
-    let program_data =
-        std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-    let db_path = PathBuf::from(program_data)
-        .join("GOG.com")
-        .join("Galaxy")
-        .join("storage")
-        .join("galaxy-2.0.db");
-    if !db_path.exists() {
-        return Vec::new();
-    }
-
-    let Ok(conn) = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT ibp.productId, ibp.installationPath, gp.value
-         FROM InstalledBaseProducts ibp
-         LEFT JOIN GamePieces gp
-           ON gp.releaseKey = 'gog_' || ibp.productId AND gp.gamePieceTypeId = 1",
-    ) else {
-        return Vec::new();
-    };
-
-    let rows = stmt.query_map([], |row| {
-        let product_id: i64 = row.get(0)?;
-        let install_path: Option<String> = row.get(1)?;
-        let meta_json: Option<String> = row.get(2)?;
-        Ok((product_id.to_string(), install_path, meta_json))
-    });
-
-    if let Ok(iter) = rows {
-        for item in iter.flatten() {
-            let (id, install_dir, meta_json) = item;
-            let title = meta_json
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
-                .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(String::from))
-                .unwrap_or_default();
-            if title.trim().is_empty() {
-                continue;
-            }
-            out.push(DiscoveredGame {
-                title,
-                launcher_type: "gog".to_string(),
-                external_app_id: Some(id.clone()),
-                edition_label: None,
-                platform_label: "PC".to_string(),
-                emulator_id: None,
-                rom_path: None,
-                install_dir,
-                executable_path: None,
-                launch_uri: Some(format!("goggalaxy://openGameView/{id}")),
-                install_uri: None,
-                launch_args: None,
-                is_installed: true,
-                install_size_bytes: None,
-                release_date: None,
-                controller_support: None,
-            });
-        }
-    }
-
-    out
-}
-
-#[cfg(not(target_os = "windows"))]
-fn scan_galaxy_db() -> Vec<DiscoveredGame> {
-    Vec::new()
+    Ok((out, total_pages))
 }
 
 #[derive(Deserialize)]
@@ -210,11 +393,13 @@ struct GogOwnedResponse {
 struct GogProductDetail {
     id: Option<u64>,
     title: Option<String>,
+    game_type: Option<String>,
 }
 
 const GOG_CLIENT_ID: &str = "46899977096215655";
 const GOG_CLIENT_SECRET: &str =
     "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9";
+const MAX_GOG_PAGES: u32 = 200;
 
 #[derive(Deserialize)]
 struct GogTokenResponse {
@@ -259,23 +444,80 @@ async fn fetch_owned_games(
     refresh_token: Option<&str>,
 ) -> Result<Vec<DiscoveredGame>, String> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(25))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
+    let mut active_token = token.to_string();
+    let mut refreshed_once = false;
+
+    // 1) Primary: paginated getFilteredProducts (mediaType=1 => games only)
+    let mut collected = Vec::new();
+    let mut primary_ok = false;
+    let mut page: u32 = 1;
+    let mut total_pages: u32 = 1;
+
+    while page <= total_pages && page <= MAX_GOG_PAGES {
+        let url = format!(
+            "https://www.gog.com/account/getFilteredProducts?hiddenFlag=0&mediaType=1&page={page}&sortBy=title"
+        );
+        let resp_res = client.get(&url).bearer_auth(&active_token).send().await;
+        let mut resp = match resp_res {
+            Ok(r) => r,
+            Err(_) => break,
+        };
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
+            if let Some(rt) = refresh_token {
+                refreshed_once = true;
+                if let Ok(new_tok) = refresh_gog_token(rt).await {
+                    active_token = new_tok;
+                    if let Ok(retry) = client.get(&url).bearer_auth(&active_token).send().await {
+                        resp = retry;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(text) = resp.text().await else {
+            break;
+        };
+        let Ok((page_games, tp)) = parse_filtered_products_page(&text) else {
+            break;
+        };
+        primary_ok = true;
+        total_pages = tp.min(MAX_GOG_PAGES);
+        collected.extend(page_games);
+        page += 1;
+    }
+
+    if primary_ok && !collected.is_empty() {
+        return Ok(collected);
+    }
+
+    // 2) Fallback: embed.gog.com/user/data/games + batched api.gog.com/products?ids=...
     let mut resp = client
         .get("https://embed.gog.com/user/data/games")
-        .bearer_auth(token)
+        .bearer_auth(&active_token)
         .send()
         .await
         .map_err(|e| format!("GOG owned games request failed: {e}"))?;
 
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
         if let Some(rt) = refresh_token {
-            let new_token = refresh_gog_token(rt).await?;
+            active_token = refresh_gog_token(rt).await?;
             resp = client
                 .get("https://embed.gog.com/user/data/games")
-                .bearer_auth(&new_token)
+                .bearer_auth(&active_token)
                 .send()
                 .await
                 .map_err(|e| format!("GOG owned games retry failed: {e}"))?;
@@ -291,42 +533,151 @@ async fn fetch_owned_games(
         .await
         .map_err(|e| format!("Failed to parse GOG owned games response: {e}"))?;
 
+    let ids = body.owned.unwrap_or_default();
     let mut out = Vec::new();
-    for id in body.owned.unwrap_or_default().into_iter().take(250) {
-        let id_str = id.to_string();
-        let detail_url = format!("https://api.gog.com/products/{id}");
-        let title = match client.get(&detail_url).send().await {
-            Ok(r) if r.status().is_success() => r
-                .json::<GogProductDetail>()
-                .await
-                .ok()
-                .and_then(|d| {
-                    let _ = d.id;
-                    d.title
-                })
-                .unwrap_or_else(|| format!("GOG Game {id_str}")),
-            _ => format!("GOG Game {id_str}"),
-        };
 
-        out.push(DiscoveredGame {
-            title,
-            launcher_type: "gog".to_string(),
-            external_app_id: Some(id_str.clone()),
-            edition_label: None,
-            platform_label: "PC".to_string(),
-            emulator_id: None,
-            rom_path: None,
-            install_dir: None,
-            executable_path: None,
-            launch_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
-            install_uri: None,
-            launch_args: None,
-            is_installed: false,
-            install_size_bytes: None,
-            release_date: None,
-            controller_support: None,
-        });
+    for chunk in ids.chunks(50) {
+        let joined = chunk
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let batch_url = format!("https://api.gog.com/products?ids={joined}");
+        let Ok(batch_resp) = client.get(&batch_url).send().await else {
+            continue;
+        };
+        if !batch_resp.status().is_success() {
+            continue;
+        }
+        let Ok(details) = batch_resp.json::<Vec<GogProductDetail>>().await else {
+            continue;
+        };
+        for d in details {
+            let Some(id) = d.id else {
+                continue;
+            };
+            let title = d.title.unwrap_or_default().trim().to_string();
+            // Strictly filter game_type == "game" and reject DLC/OST/etc.
+            let is_game_type = d
+                .game_type
+                .as_deref()
+                .map(|t| t.trim().eq_ignore_ascii_case("game"))
+                .unwrap_or(false);
+            if !is_game_type || is_gog_dlc_or_non_game(&title, d.game_type.as_deref()) {
+                continue;
+            }
+            let id_str = id.to_string();
+            out.push(DiscoveredGame {
+                title,
+                launcher_type: "gog".to_string(),
+                external_app_id: Some(id_str.clone()),
+                edition_label: None,
+                platform_label: "PC".to_string(),
+                emulator_id: None,
+                rom_path: None,
+                install_dir: None,
+                executable_path: None,
+                launch_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
+                install_uri: None,
+                launch_args: None,
+                is_installed: false,
+                install_size_bytes: None,
+                release_date: None,
+                controller_support: None,
+            });
+        }
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gog_info_base_game_vs_dlc() {
+        let base_game = r#"{
+            "gameId": "1207658924",
+            "rootGameId": "1207658924",
+            "name": "Deus Ex: Human Revolution - Director's Cut",
+            "playTasks": [{ "isPrimary": true, "type": "FileTask", "path": "DXHRDC.exe" }]
+        }"#;
+        assert!(parse_gog_info_is_base_game(base_game, "1207658924"));
+
+        let no_root = r#"{
+            "gameId": "1495134320",
+            "name": "The Witcher 3: Wild Hunt",
+            "playTasks": [{ "isPrimary": true, "type": "FileTask", "path": "witcher3.exe" }]
+        }"#;
+        assert!(parse_gog_info_is_base_game(no_root, "1495134320"));
+
+        let dlc_diff_root = r#"{
+            "gameId": "1691852339",
+            "rootGameId": "1495134320",
+            "name": "Blood and Wine",
+            "playTasks": [{ "isPrimary": true, "type": "FileTask", "path": "witcher3.exe" }]
+        }"#;
+        assert!(!parse_gog_info_is_base_game(dlc_diff_root, "1691852339"));
+
+        let dlc_empty_tasks = r#"{
+            "gameId": "12345",
+            "name": "Bonus Goodies Pack",
+            "playTasks": []
+        }"#;
+        assert!(!parse_gog_info_is_base_game(dlc_empty_tasks, "12345"));
+
+        let dlc_missing_tasks = r#"{ "gameId": "12345", "name": "Artbook" }"#;
+        assert!(!parse_gog_info_is_base_game(dlc_missing_tasks, "12345"));
+    }
+
+    #[test]
+    fn filters_gog_dlc_and_non_games() {
+        assert!(!is_gog_dlc_or_non_game("The Witcher 3: Wild Hunt", Some("game")));
+        assert!(!is_gog_dlc_or_non_game("Ghost of a Tale", None));
+        assert!(!is_gog_dlc_or_non_game("Modern Warfare", None));
+        assert!(is_gog_dlc_or_non_game("The Witcher 3 - Blood and Wine", Some("dlc")));
+        assert!(is_gog_dlc_or_non_game("Cyberpunk 2077 Original Soundtrack", None));
+        assert!(is_gog_dlc_or_non_game("Hades OST", None));
+        assert!(is_gog_dlc_or_non_game("Baldur's Gate 3 Digital Artbook", None));
+        assert!(is_gog_dlc_or_non_game("Fallout 4 Season Pass", None));
+        assert!(is_gog_dlc_or_non_game("Hollow Knight Goodies Pack", None));
+        assert!(is_gog_dlc_or_non_game("Game Bonus Content", None));
+        assert!(is_gog_dlc_or_non_game("Some Game Demo", None));
+    }
+
+    #[test]
+    fn parses_get_filtered_products_page() {
+        let json = r#"{
+            "page": 1,
+            "totalPages": 4,
+            "products": [
+                {
+                    "id": 1207664663,
+                    "title": "The Witcher 3: Wild Hunt",
+                    "slug": "the_witcher_3_wild_hunt",
+                    "url": "/en/game/the_witcher_3_wild_hunt",
+                    "releaseDate": { "date": "2015-05-19 00:00:00.000000" },
+                    "isGame": true
+                },
+                {
+                    "id": 111111,
+                    "title": "The Witcher 3 - Soundtrack",
+                    "isGame": true
+                },
+                {
+                    "id": 222222,
+                    "title": "Some DLC Pack",
+                    "isGame": false
+                }
+            ]
+        }"#;
+        let (games, total_pages) = parse_filtered_products_page(json).unwrap();
+        assert_eq!(total_pages, 4);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].title, "The Witcher 3: Wild Hunt");
+        assert_eq!(games[0].external_app_id.as_deref(), Some("1207664663"));
+        assert_eq!(games[0].release_date.as_deref(), Some("2015-05-19"));
+        assert!(!games[0].is_installed);
+    }
 }

@@ -1,5 +1,22 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
-import type { BannerManifest, PlatformBannerEntry } from '../types/arcus';
+import type {
+  BannerManifest,
+  BannerVariant,
+  Game,
+  PlatformBannerEntry,
+  StoreLauncherType,
+} from '../types/arcus';
+
+export const STORE_BANNER_IDS: Record<StoreLauncherType, string> = {
+  gog: 'gog',
+  steam: 'steam',
+  epic: 'epic-games',
+  ea: 'ea-app',
+  xbox: 'xbox-pc',
+  ubisoft: 'ubisoft-connect',
+};
+
+const STORE_BANNER_ID_SET = new Set<string>(Object.values(STORE_BANNER_IDS));
 
 /**
  * Convert a local disk path into a Tauri asset URL safe for WebView2 <img> tags.
@@ -100,6 +117,33 @@ export function findBannerEntry(
 }
 
 /**
+ * For PC storefront banner entries (gog, steam, epic-games, ea-app, xbox-pc, ubisoft-connect),
+ * merge in the generic PC entry's variants (deduplicated by `file`) so Settings shows both
+ * store-specific and PC banners under every storefront.
+ */
+export function getStorefrontBannerVariants(
+  manifest: BannerManifest | null,
+  entry: PlatformBannerEntry
+): BannerVariant[] {
+  if (!STORE_BANNER_ID_SET.has(entry.id.toLowerCase())) {
+    return entry.variants;
+  }
+  const pcEntry = findBannerEntry(manifest, 'pc');
+  if (!pcEntry || pcEntry.id === entry.id) {
+    return entry.variants;
+  }
+  const seen = new Set<string>();
+  const merged: BannerVariant[] = [];
+  for (const variant of [...entry.variants, ...pcEntry.variants]) {
+    if (!seen.has(variant.file)) {
+      seen.add(variant.file);
+      merged.push(variant);
+    }
+  }
+  return merged;
+}
+
+/**
  * Resolve the active banner URL (custom upload, selected variant, or EU default) for a platform label.
  */
 export function resolvePlatformBannerUrl(
@@ -124,4 +168,51 @@ export function resolvePlatformBannerUrl(
   if (entry.resolved_default_path) return toAssetUrl(entry.resolved_default_path);
   const defVariant = entry.variants.find((v) => v.file === entry.default_banner) ?? entry.variants[0];
   return toAssetUrl(defVariant?.resolved_file_path ?? defVariant?.file);
+}
+
+/**
+ * Resolve the active banner URL for a specific game, respecting per-storefront banner selections
+ * (including PC banner variants assigned to a storefront).
+ */
+export function resolveGameBannerUrl(
+  manifest: BannerManifest | null,
+  game: Game,
+  selectedMap: Record<string, string>,
+  customMap: Record<string, string> = {}
+): string | undefined {
+  const src = game.sources?.find((s) => s.is_default) ?? game.sources?.[0];
+  if (!src || src.launcher_type === 'custom') {
+    return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);
+  }
+  if (src.launcher_type === 'emulator') {
+    return resolvePlatformBannerUrl(manifest, src.platform_label, selectedMap, customMap);
+  }
+
+  const storeBannerId = STORE_BANNER_IDS[src.launcher_type];
+  const storeEntry = findBannerEntry(manifest, storeBannerId);
+  const pcEntry = findBannerEntry(manifest, 'pc');
+
+  if (storeEntry) {
+    const customPath = customMap[storeEntry.id];
+    if (customPath) return toAssetUrl(customPath);
+
+    const selectedFile = selectedMap[storeEntry.id];
+    if (selectedFile) {
+      const storeVariant = storeEntry.variants.find((v) => v.file === selectedFile);
+      if (storeVariant?.resolved_file_path) return toAssetUrl(storeVariant.resolved_file_path);
+      const pcVariant = pcEntry?.variants.find((v) => v.file === selectedFile);
+      if (pcVariant?.resolved_file_path) return toAssetUrl(pcVariant.resolved_file_path);
+      return toAssetUrl(selectedFile);
+    }
+
+    if (storeEntry.resolved_default_path) return toAssetUrl(storeEntry.resolved_default_path);
+    const defVariant =
+      storeEntry.variants.find((v) => v.file === storeEntry.default_banner) ??
+      storeEntry.variants[0];
+    if (defVariant?.resolved_file_path ?? defVariant?.file) {
+      return toAssetUrl(defVariant?.resolved_file_path ?? defVariant?.file);
+    }
+  }
+
+  return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -76,12 +76,19 @@ export function SeriesListView() {
 export function SeriesHubView({ seriesId }: { seriesId: string }) {
   const {
     series,
+    selectedKeys,
+    activeModal,
+    removeConfirm,
+    contextMenu,
     getSeriesMembers,
     getSubSeries,
     isGameInstalled,
     navigateLibrary,
     navigateSeriesHub,
     navigateGameDetail,
+    toggleSelectKey,
+    selectAllKeys,
+    clearSelection,
     launchGame,
     installGame,
     openContextMenu,
@@ -100,20 +107,22 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
   const [draggedGameId, setDraggedGameId] = useState<string | null>(null);
   const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
 
-  if (!currentSeries) {
-    return (
-      <div className="flex flex-1 items-center justify-center bg-[#0E1015] text-sm text-slate-400">
-        Collection not found.
-      </div>
-    );
-  }
-
-  const subSeriesList = getSubSeries(currentSeries.id);
-  const allMembers = getSeriesMembers(currentSeries.id, true);
-  const directMembers = getSeriesMembers(currentSeries.id, false);
+  const subSeriesList = useMemo(
+    () => (currentSeries ? getSubSeries(currentSeries.id) : []),
+    [currentSeries, getSubSeries]
+  );
+  const allMembers = useMemo(
+    () => (currentSeries ? getSeriesMembers(currentSeries.id, true) : []),
+    [currentSeries, getSeriesMembers]
+  );
+  const directMembers = useMemo(
+    () => (currentSeries ? getSeriesMembers(currentSeries.id, false) : []),
+    [currentSeries, getSeriesMembers]
+  );
 
   const sortGames = (list: Game[]): Game[] => {
     const copy = [...list];
+    if (!currentSeries) return copy;
     if (currentSeries.sort_mode === 'custom') {
       return copy.sort((a, b) => a.series_position - b.series_position);
     }
@@ -123,7 +132,64 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
     return copy.sort((a, b) => a.sort_title.localeCompare(b.sort_title));
   };
 
-  const mainGames = sortGames(directMembers);
+  const mainGames = currentSeries ? sortGames(directMembers) : [];
+
+  const visibleGameKeys = useMemo(() => {
+    if (!currentSeries) return [];
+    const keys: string[] = [];
+    if (currentSeries.display_mode === 'sections') {
+      for (const sub of subSeriesList) {
+        if (collapsedSubs[sub.id]) continue;
+        const subGames = sortGames(getSeriesMembers(sub.id, false));
+        for (const g of subGames) keys.push(`game:${g.id}`);
+      }
+    }
+    for (const g of mainGames) keys.push(`game:${g.id}`);
+    return keys;
+  }, [currentSeries, subSeriesList, collapsedSubs, mainGames, getSeriesMembers]);
+
+  useEffect(() => {
+    if (!currentSeries) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeModal.type !== 'none' || removeConfirm !== null) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        selectAllKeys(visibleGameKeys);
+      } else if (e.key === 'Escape' && selectedKeys.length > 0 && !contextMenu) {
+        clearSelection();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    currentSeries,
+    activeModal.type,
+    removeConfirm,
+    contextMenu,
+    selectedKeys.length,
+    visibleGameKeys,
+    selectAllKeys,
+    clearSelection,
+  ]);
+
+  if (!currentSeries) {
+    return (
+      <div className="flex flex-1 items-center justify-center bg-[#0E1015] text-sm text-slate-400">
+        Collection not found.
+      </div>
+    );
+  }
+
   const installedCount = allMembers.filter((g) => isGameInstalled(g)).length;
   const completedCount = allMembers.filter((g) => g.completion_status === 'completed').length;
   const progressPct = allMembers.length > 0 ? Math.round((completedCount / allMembers.length) * 100) : 0;
@@ -137,7 +203,12 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#0E1015]">
+    <div
+      className="flex-1 overflow-y-auto bg-[#0E1015] select-none"
+      onClick={() => {
+        if (selectedKeys.length > 0) clearSelection();
+      }}
+    >
       {/* Top Action / Breadcrumb Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.05] px-7 py-3">
         <div className="flex items-center gap-2 text-sm">
@@ -363,34 +434,51 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
                 </div>
                 {!collapsed && (
                   <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                    {subGames.map((game) => (
-                      <GamePosterCard
-                        key={game.id}
-                        game={game}
-                        installed={isGameInstalled(game)}
-                        subtitle={extractYear(game.release_date)}
-                        draggable
-                        onDragStart={() => setDraggedGameId(game.id)}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={() => {
-                          if (draggedGameId) {
-                            if (draggedGameId !== game.id) {
-                              void reorderGameInSeries(sub.id, draggedGameId, game.id);
+                    {subGames.map((game) => {
+                      const key = `game:${game.id}`;
+                      const selected = selectedKeys.includes(key);
+                      return (
+                        <GamePosterCard
+                          key={game.id}
+                          game={game}
+                          installed={isGameInstalled(game)}
+                          selected={selected}
+                          subtitle={extractYear(game.release_date)}
+                          draggable
+                          onDragStart={() => setDraggedGameId(game.id)}
+                          onDragOver={(e) => e.preventDefault()}
+                          onDrop={() => {
+                            if (draggedGameId) {
+                              if (draggedGameId !== game.id) {
+                                void reorderGameInSeries(sub.id, draggedGameId, game.id);
+                              }
+                              setDraggedGameId(null);
                             }
-                            setDraggedGameId(null);
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
+                              toggleSelectKey(key, {
+                                ctrl: true,
+                                shift: e.shiftKey,
+                                visibleKeys: visibleGameKeys,
+                              });
+                            } else {
+                              navigateGameDetail(game.id);
+                            }
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openContextMenu(e.clientX, e.clientY, game.id);
+                          }}
+                          onPlay={() =>
+                            void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
                           }
-                        }}
-                        onClick={() => navigateGameDetail(game.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          openContextMenu(e.clientX, e.clientY, game.id);
-                        }}
-                        onPlay={() =>
-                          void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
-                        }
-                        onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
-                      />
-                    ))}
+                          onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
+                        />
+                      );
+                    })}
                   </div>
                 )}
               </section>
@@ -423,33 +511,50 @@ export function SeriesHubView({ seriesId }: { seriesId: string }) {
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {mainGames.map((game) => (
-                <GamePosterCard
-                  key={game.id}
-                  game={game}
-                  installed={isGameInstalled(game)}
-                  subtitle={extractYear(game.release_date)}
-                  draggable
-                  onDragStart={() => setDraggedGameId(game.id)}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.stopPropagation();
-                    if (draggedGameId && draggedGameId !== game.id) {
-                      void reorderGameInSeries(currentSeries.id, draggedGameId, game.id);
+              {mainGames.map((game) => {
+                const key = `game:${game.id}`;
+                const selected = selectedKeys.includes(key);
+                return (
+                  <GamePosterCard
+                    key={game.id}
+                    game={game}
+                    installed={isGameInstalled(game)}
+                    selected={selected}
+                    subtitle={extractYear(game.release_date)}
+                    draggable
+                    onDragStart={() => setDraggedGameId(game.id)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.stopPropagation();
+                      if (draggedGameId && draggedGameId !== game.id) {
+                        void reorderGameInSeries(currentSeries.id, draggedGameId, game.id);
+                      }
+                      setDraggedGameId(null);
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (selectedKeys.length > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
+                        toggleSelectKey(key, {
+                          ctrl: true,
+                          shift: e.shiftKey,
+                          visibleKeys: visibleGameKeys,
+                        });
+                      } else {
+                        navigateGameDetail(game.id);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openContextMenu(e.clientX, e.clientY, game.id);
+                    }}
+                    onPlay={() =>
+                      void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
                     }
-                    setDraggedGameId(null);
-                  }}
-                  onClick={() => navigateGameDetail(game.id)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    openContextMenu(e.clientX, e.clientY, game.id);
-                  }}
-                  onPlay={() =>
-                    void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
-                  }
-                  onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
-                />
-              ))}
+                    onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
+                  />
+                );
+              })}
             </div>
           )}
         </section>

@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   FolderOpen,
   Image as ImageIcon,
   Layers,
   Link2,
   Loader2,
   Lock,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
@@ -25,6 +27,7 @@ import type {
   MetadataSourceId,
 } from '../types/arcus';
 import {
+  computeGameGeneration,
   CONTROLLER_LABELS,
   LAUNCHER_LABELS,
   STATUS_LABELS,
@@ -52,11 +55,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     games,
     series,
     categories,
+    settings,
     getGameCategoryIds,
+    createSeries,
+    createCategory,
     updateGame,
     bulkUpdateGames,
     refreshLibrary,
-    removeOrBlacklistGames,
+    requestRemoveGames,
     pushToast,
     clearSelection,
   } = useArcus();
@@ -91,6 +97,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const pubInit = useMemo(() => sharedString((g) => g.publisher), [targetGames]);
   const ctrlInit = useMemo(() => sharedString((g) => g.controller_support), [targetGames]);
   const statusInit = useMemo(() => sharedString((g) => g.completion_status), [targetGames]);
+  const genInit = useMemo(() => sharedString((g) => g.generation_id), [targetGames]);
 
   // Single-game fields
   const [title, setTitle] = useState(singleGame?.title ?? '');
@@ -110,12 +117,22 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [completionStatus, setCompletionStatus] = useState<string>(
     isBulk ? (statusInit.mixed ? '__mixed__' : statusInit.value) : singleGame?.completion_status ?? 'unplayed'
   );
+  const [generationId, setGenerationId] = useState<string>(
+    isBulk
+      ? genInit.mixed
+        ? '__mixed__'
+        : genInit.value
+      : singleGame?.is_generation_manual_override
+      ? singleGame.generation_id ?? ''
+      : ''
+  );
 
   // Track which bulk fields were touched so untouched fields are never overwritten
   const [touchedDev, setTouchedDev] = useState(false);
   const [touchedPub, setTouchedPub] = useState(false);
   const [touchedCtrl, setTouchedCtrl] = useState(false);
   const [touchedStatus, setTouchedStatus] = useState(false);
+  const [touchedGen, setTouchedGen] = useState(false);
   const [touchedSeries, setTouchedSeries] = useState(false);
   const [touchedCategories, setTouchedCategories] = useState(false);
 
@@ -134,6 +151,22 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     singleGame ? getGameCategoryIds(singleGame.id) : []
   );
 
+  // Inline collection creation state
+  const [showNewMain, setShowNewMain] = useState(false);
+  const [newMainName, setNewMainName] = useState('');
+  const [creatingMain, setCreatingMain] = useState(false);
+  const [showNewSub, setShowNewSub] = useState(false);
+  const [newSubName, setNewSubName] = useState('');
+  const [creatingSub, setCreatingSub] = useState(false);
+
+  // Category dropdown popover state
+  const [catDropdownOpen, setCatDropdownOpen] = useState(false);
+  const [catFlipUp, setCatFlipUp] = useState(false);
+  const [newCatName, setNewCatName] = useState('');
+  const [creatingCat, setCreatingCat] = useState(false);
+  const catDropdownRef = useRef<HTMLDivElement | null>(null);
+  const catTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   // Artwork picker state
   const [artSource, setArtSource] = useState<MetadataSourceId>('steamgriddb');
   const [searchingArt, setSearchingArt] = useState(false);
@@ -143,13 +176,60 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [urlInput, setUrlInput] = useState('');
   const [refetchingMeta, setRefetchingMeta] = useState(false);
 
+  const autoDetectedGenId = useMemo(() => {
+    if (!singleGame) return null;
+    return computeGameGeneration(
+      {
+        ...singleGame,
+        release_date: releaseDate.trim() || null,
+        generation_id: null,
+        is_generation_manual_override: false,
+      },
+      settings.generations
+    );
+  }, [singleGame, releaseDate, settings.generations]);
+
+  const autoDetectedGenLabel = useMemo(() => {
+    if (!autoDetectedGenId) return 'None';
+    return settings.generations.find((r) => r.id === autoDetectedGenId)?.name ?? autoDetectedGenId;
+  }, [autoDetectedGenId, settings.generations]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      if (catDropdownOpen) {
+        e.stopPropagation();
+        setCatDropdownOpen(false);
+        return;
+      }
+      if (showNewMain) {
+        e.stopPropagation();
+        setShowNewMain(false);
+        setNewMainName('');
+        return;
+      }
+      if (showNewSub) {
+        e.stopPropagation();
+        setShowNewSub(false);
+        setNewSubName('');
+        return;
+      }
+      onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, catDropdownOpen, showNewMain, showNewSub]);
+
+  useEffect(() => {
+    if (!catDropdownOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (catDropdownRef.current && !catDropdownRef.current.contains(e.target as Node)) {
+        setCatDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [catDropdownOpen]);
 
   if (targetGames.length === 0) return null;
 
@@ -163,6 +243,65 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     setSelectedCategories((prev) =>
       prev.includes(catId) ? prev.filter((id) => id !== catId) : [...prev, catId]
     );
+  };
+
+  const handleToggleCatDropdown = () => {
+    if (!catDropdownOpen && catTriggerRef.current) {
+      const rect = catTriggerRef.current.getBoundingClientRect();
+      setCatFlipUp(window.innerHeight - rect.bottom < 280 && rect.top > 240);
+    }
+    setCatDropdownOpen((open) => !open);
+  };
+
+  const handleCreateMainSeries = async () => {
+    const trimmed = newMainName.trim();
+    if (!trimmed || creatingMain) return;
+    setCreatingMain(true);
+    try {
+      const created = await createSeries(trimmed, null);
+      if (created) {
+        setMainSeriesId(created.id);
+        setSubSeriesId('');
+        setTouchedSeries(true);
+        setNewMainName('');
+        setShowNewMain(false);
+      }
+    } finally {
+      setCreatingMain(false);
+    }
+  };
+
+  const handleCreateSubSeries = async () => {
+    const trimmed = newSubName.trim();
+    if (!trimmed || creatingSub || !mainSeriesId || mainSeriesId === '__unchanged__') return;
+    setCreatingSub(true);
+    try {
+      const created = await createSeries(trimmed, mainSeriesId);
+      if (created) {
+        setSubSeriesId(created.id);
+        setTouchedSeries(true);
+        setNewSubName('');
+        setShowNewSub(false);
+      }
+    } finally {
+      setCreatingSub(false);
+    }
+  };
+
+  const handleQuickCreateCategory = async () => {
+    const trimmed = newCatName.trim();
+    if (!trimmed || creatingCat) return;
+    setCreatingCat(true);
+    try {
+      const created = await createCategory(trimmed);
+      if (created) {
+        setTouchedCategories(true);
+        setSelectedCategories((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+        setNewCatName('');
+      }
+    } finally {
+      setCreatingCat(false);
+    }
   };
 
   const handleSave = async () => {
@@ -180,6 +319,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         if (touchedStatus && completionStatus !== '__mixed__') {
           req.completion_status = completionStatus as CompletionStatus;
         }
+        if (touchedGen && generationId !== '__mixed__') {
+          req.generation_id = generationId || null;
+          req.lock_generation = Boolean(generationId);
+        }
         if (touchedSeries && mainSeriesId !== '__unchanged__') {
           req.series_id = subSeriesId || mainSeriesId || null;
           req.lock_series = lockCollection;
@@ -195,6 +338,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
       if (!singleGame) return;
       const finalSeriesId = subSeriesId || mainSeriesId || null;
+      const isManualGen = generationId !== '';
+      const finalGenId = isManualGen ? generationId : autoDetectedGenId;
       await updateGame(
         {
           ...singleGame,
@@ -206,6 +351,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           description: description.trim() || null,
           controller_support: controllerSupport as ControllerSupport,
           completion_status: completionStatus as CompletionStatus,
+          generation_id: finalGenId,
+          is_generation_manual_override: isManualGen,
           series_id: finalSeriesId,
           poster_path: posterPath,
           hero_path: heroPath,
@@ -546,6 +693,32 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
                 <label className="block">
                   <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    Generation
+                  </span>
+                  <select
+                    value={generationId}
+                    onChange={(e) => {
+                      setGenerationId(e.target.value);
+                      setTouchedGen(true);
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                  >
+                    {isBulk && genInit.mixed && (
+                      <option value="__mixed__">— Mixed —</option>
+                    )}
+                    <option value="">
+                      {isBulk ? 'Auto (re-detect)' : `Auto (${autoDetectedGenLabel})`}
+                    </option>
+                    {settings.generations.map((rule) => (
+                      <option key={rule.id} value={rule.id}>
+                        {rule.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="block">
+                  <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
                     Synopsis
                   </span>
                   <textarea
@@ -569,10 +742,23 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                    <label className="block">
-                      <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                        Main Collection
-                      </span>
+                    <div className="block">
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                          Main Collection
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowNewMain((v) => !v);
+                            setNewMainName('');
+                          }}
+                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/12"
+                        >
+                          <Plus className="h-3 w-3" />
+                          New
+                        </button>
+                      </div>
                       <select
                         value={mainSeriesId}
                         onChange={(e) => {
@@ -590,12 +776,51 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           </option>
                         ))}
                       </select>
-                    </label>
+                      {showNewMain && (
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <input
+                            autoFocus
+                            value={newMainName}
+                            onChange={(e) => setNewMainName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleCreateMainSeries();
+                              }
+                            }}
+                            placeholder="New collection name..."
+                            className="min-w-0 flex-1 rounded-lg border border-[#06C8C8]/50 bg-[#0E1015] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
+                          />
+                          <button
+                            type="button"
+                            disabled={!newMainName.trim() || creatingMain}
+                            onClick={() => void handleCreateMainSeries()}
+                            className="shrink-0 rounded-lg bg-[#06C8C8] px-2.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                          >
+                            {creatingMain ? '...' : 'Add'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
-                    <label className="block">
-                      <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-                        Sub-Collection (Optional)
-                      </span>
+                    <div className="block">
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                          Sub-Collection (Optional)
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!mainSeriesId || mainSeriesId === '__unchanged__'}
+                          onClick={() => {
+                            setShowNewSub((v) => !v);
+                            setNewSubName('');
+                          }}
+                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/12 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <Plus className="h-3 w-3" />
+                          New
+                        </button>
+                      </div>
                       <select
                         value={subSeriesId}
                         disabled={!mainSeriesId || mainSeriesId === '__unchanged__' || subOptions.length === 0}
@@ -612,7 +837,32 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           </option>
                         ))}
                       </select>
-                    </label>
+                      {showNewSub && mainSeriesId && mainSeriesId !== '__unchanged__' && (
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <input
+                            autoFocus
+                            value={newSubName}
+                            onChange={(e) => setNewSubName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleCreateSubSeries();
+                              }
+                            }}
+                            placeholder="New sub-collection name..."
+                            className="min-w-0 flex-1 rounded-lg border border-[#06C8C8]/50 bg-[#0E1015] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
+                          />
+                          <button
+                            type="button"
+                            disabled={!newSubName.trim() || creatingSub}
+                            onClick={() => void handleCreateSubSeries()}
+                            className="shrink-0 rounded-lg bg-[#06C8C8] px-2.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                          >
+                            {creatingSub ? '...' : 'Add'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <label className="mt-4 flex items-center gap-2 text-xs text-slate-300">
@@ -631,32 +881,131 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   <div className="mb-3 text-xs font-semibold text-slate-200">
                     {isBulk ? 'Add Selected Games to Categories' : 'Categories (User Sidebar Playlists)'}
                   </div>
-                  {categories.length === 0 ? (
-                    <p className="text-xs text-slate-500">
-                      No categories created yet. Use the + button next to Categories in the sidebar.
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-2">
-                      {categories.map((cat) => {
-                        const checked = selectedCategories.includes(cat.id);
+
+                  {selectedCategories.length > 0 && (
+                    <div className="mb-2.5 flex flex-wrap gap-1.5">
+                      {selectedCategories.map((catId) => {
+                        const cat = categories.find((c) => c.id === catId);
+                        if (!cat) return null;
                         return (
-                          <button
+                          <span
                             key={cat.id}
-                            type="button"
-                            onClick={() => handleToggleCategory(cat.id)}
-                            className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-                              checked
-                                ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
-                                : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/20'
-                            }`}
+                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2.5 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
                           >
-                            <span className="truncate">{cat.name}</span>
-                            {checked && <Check className="h-3.5 w-3.5 shrink-0" />}
-                          </button>
+                            <span className="max-w-[180px] truncate">{cat.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCategory(cat.id)}
+                              className="rounded-full p-0.5 hover:bg-[#06C8C8]/25 hover:text-white"
+                              aria-label={`Remove ${cat.name}`}
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
                         );
                       })}
                     </div>
                   )}
+
+                  <div className="relative" ref={catDropdownRef}>
+                    <button
+                      ref={catTriggerRef}
+                      type="button"
+                      onClick={handleToggleCatDropdown}
+                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-xs text-slate-200 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
+                    >
+                      <span className={selectedCategories.length === 0 ? 'text-slate-400' : 'text-slate-100'}>
+                        {selectedCategories.length === 0
+                          ? 'Select categories...'
+                          : `${selectedCategories.length} ${selectedCategories.length === 1 ? 'category' : 'categories'} selected`}
+                      </span>
+                      <ChevronDown
+                        className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                          catDropdownOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {catDropdownOpen && (
+                      <div
+                        className={`absolute right-0 left-0 z-30 overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl ${
+                          catFlipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                        }`}
+                      >
+                        <div className="max-h-56 overflow-y-auto p-1.5">
+                          {categories.length === 0 ? (
+                            <p className="px-2.5 py-3 text-center text-xs text-slate-500">
+                              No categories yet. Add one below.
+                            </p>
+                          ) : (
+                            categories.map((cat) => {
+                              const checked = selectedCategories.includes(cat.id);
+                              const isSmart = Boolean(cat.is_smart_filter);
+                              return (
+                                <button
+                                  key={cat.id}
+                                  type="button"
+                                  disabled={isSmart}
+                                  onClick={() => !isSmart && handleToggleCategory(cat.id)}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                                    isSmart
+                                      ? 'cursor-not-allowed text-slate-500'
+                                      : checked
+                                      ? 'bg-[#06C8C8]/12 text-[#2DD4BF]'
+                                      : 'text-slate-200 hover:bg-white/6'
+                                  }`}
+                                >
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <span
+                                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                        isSmart
+                                          ? 'border-white/10 bg-white/[0.03]'
+                                          : checked
+                                          ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]'
+                                          : 'border-white/20 bg-[#0E1015]'
+                                      }`}
+                                    >
+                                      {checked && !isSmart && <Check className="h-3 w-3 stroke-[3]" />}
+                                    </span>
+                                    <span className="truncate">{cat.name}</span>
+                                  </span>
+                                  {isSmart && (
+                                    <span className="shrink-0 rounded border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]/80">
+                                      Smart
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 border-t border-white/[0.07] bg-[#131722] p-2">
+                          <Plus className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                          <input
+                            value={newCatName}
+                            onChange={(e) => setNewCatName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleQuickCreateCategory();
+                              }
+                            }}
+                            placeholder="New category..."
+                            className="min-w-0 flex-1 rounded-md border border-white/10 bg-[#0E1015] px-2 py-1 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
+                          />
+                          <button
+                            type="button"
+                            disabled={!newCatName.trim() || creatingCat}
+                            onClick={() => void handleQuickCreateCategory()}
+                            className="shrink-0 rounded-md bg-[#06C8C8] px-2.5 py-1 text-[11px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                          >
+                            {creatingCat ? '...' : 'Add'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -971,16 +1320,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           <button
             type="button"
             onClick={() => {
-              void removeOrBlacklistGames(
-                targetGames.map((g) => g.id),
-                true
-              );
               onClose();
+              requestRemoveGames(targetGames.map((g) => g.id));
             }}
             className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            Remove / Blacklist
+            Remove
           </button>
 
           <div className="flex items-center gap-2.5">

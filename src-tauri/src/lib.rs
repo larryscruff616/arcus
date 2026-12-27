@@ -7,6 +7,8 @@ pub mod artwork;
 pub mod credentials;
 pub mod metadata;
 pub mod launchers;
+pub mod jump_list;
+pub mod updater;
 #[cfg(feature = "gui")]
 pub mod commands;
 #[cfg(feature = "gui")]
@@ -315,14 +317,56 @@ Profiles:
 }
 
 #[cfg(feature = "gui")]
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let menu = Menu::new(app)?;
+    let open_item = MenuItem::with_id(app, "open", "Open Arcus", true, None::<&str>)?;
+    menu.append(&open_item)?;
+
+    if let Ok(conn) = db::open_db(&db::default_db_path()) {
+        if let Ok(recent) = db::list_recently_played_games(&conn, 5) {
+            if !recent.is_empty() {
+                let sep = PredefinedMenuItem::separator(app)?;
+                menu.append(&sep)?;
+                for game in recent {
+                    let id = format!("recent:{}", game.id);
+                    let item = MenuItem::with_id(app, id, &game.title, true, None::<&str>)?;
+                    menu.append(&item)?;
+                }
+            }
+        }
+    }
+
+    let sep_bottom = PredefinedMenuItem::separator(app)?;
+    menu.append(&sep_bottom)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Arcus", true, None::<&str>)?;
+    menu.append(&quit_item)?;
+    Ok(menu)
+}
+
+#[cfg(feature = "gui")]
+pub fn rebuild_tray_menu(app: &tauri::AppHandle) {
+    if let Some(tray) = app.tray_by_id("arcus-tray") {
+        if let Ok(menu) = build_tray_menu(app) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use tauri::Manager;
 
-    // Ensure local SQLite schema is initialized quickly without blocking on any network/store scans
-    let _ = db::open_db(&db::default_db_path());
+    // Ensure local SQLite schema is initialized, clear stale sync states, and refresh Jump List
+    if let Ok(conn) = db::open_db(&db::default_db_path()) {
+        let _ = db::reset_stale_sync_states(&conn);
+        let _ = jump_list::update_jump_list(&conn);
+    }
 
     tauri::Builder::default()
         .setup(|app| {
@@ -337,26 +381,42 @@ pub fn run() {
                 let _ = main_win.maximize();
             }
 
-            let open_item = MenuItem::with_id(app, "open", "Open Arcus", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit Arcus", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+            let menu = build_tray_menu(app.handle())?;
 
             let mut tray_builder = TrayIconBuilder::with_id("arcus-tray")
                 .tooltip("Arcus")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "open" => {
+                .on_menu_event(|app, event| {
+                    let id = event.id().as_ref();
+                    if id == "open" {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
-                    }
-                    "quit" => {
+                    } else if id == "quit" {
+                        commands::request_shutdown_cleanup(app);
                         app.exit(0);
+                    } else if let Some(game_id) = id.strip_prefix("recent:") {
+                        if let Ok(conn) = db::open_db(&db::default_db_path()) {
+                            if let Ok(sources) = db::list_sources_for_game(&conn, game_id) {
+                                if let Some(source) =
+                                    sources.iter().find(|s| s.is_default).or(sources.first())
+                                {
+                                    let emulator = source
+                                        .emulator_id
+                                        .as_deref()
+                                        .and_then(|eid| db::get_emulator(&conn, eid).ok().flatten());
+                                    if launchers::launch_source(source, emulator.as_ref()).is_ok() {
+                                        let _ = db::record_game_launched(&conn, game_id);
+                                        let _ = jump_list::update_jump_list(&conn);
+                                        rebuild_tray_menu(app);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -392,6 +452,8 @@ pub fn run() {
                     if close_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        commands::request_shutdown_cleanup(window.app_handle());
                     }
                 }
             }
@@ -442,6 +504,7 @@ pub fn run() {
             commands::get_sync_status,
             commands::sync_store,
             commands::sync_all_stores,
+            commands::cancel_sync,
             commands::run_smart_match,
             commands::import_artwork_local,
             commands::import_artwork_url,
@@ -461,8 +524,12 @@ pub fn run() {
             commands::list_blacklisted_items,
             commands::blacklist_game,
             commands::remove_blacklisted_item,
+            commands::clear_blacklist,
             commands::get_app_settings,
             commands::save_app_settings,
+            commands::recompute_generations,
+            commands::check_app_update,
+            commands::install_app_update,
             commands::backup_library,
             commands::restore_library,
         ])
