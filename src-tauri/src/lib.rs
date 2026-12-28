@@ -109,8 +109,42 @@ pub mod playnite_yaml {
         out
     }
 
+    struct ProfileEntry {
+        name: String,
+        startup_args: Option<String>,
+    }
+
+    fn profile_rank(profile: &ProfileEntry) -> i32 {
+        let name = profile.name.to_ascii_lowercase();
+        let args = profile
+            .startup_args
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut score = 0;
+
+        if name.contains("qt") || name.contains("avalonia") {
+            score += 100;
+        }
+        if name.contains("default") {
+            score += 30;
+        }
+        if name.contains("64bit") || name.contains("64-bit") || name.contains("x64") {
+            score += 20;
+        }
+        if name.contains("32bit") || name.contains("32-bit") || name.contains("x86") {
+            score -= 50;
+        }
+        if args.contains("--nogui") {
+            score -= 100;
+        }
+
+        score
+    }
+
     /// Parses a Playnite `Emulators/<id>/emulator.yaml` preserving profiles, executable patterns,
-    /// normalized launch args, mapped platform names, normalized file extensions, and `update_repo`.
+    /// normalized launch args (ranked to prefer modern Qt/64bit/non-`--nogui` profiles over legacy
+    /// 32bit/`--nogui` ones), mapped platform names, normalized file extensions, and `update_repo`.
     pub fn parse_emulator_yaml(
         id: &str,
         yaml_text: &str,
@@ -121,6 +155,7 @@ pub mod playnite_yaml {
         let mut website: Option<String> = None;
         let mut in_profiles = false;
         let mut active_list: Option<&'static str> = None; // "platforms" | "extensions"
+        let mut profile_indent: Option<usize> = None;
 
         let mut exe_patterns: Vec<String> = Vec::new();
         let mut exe_seen: HashSet<String> = HashSet::new();
@@ -128,7 +163,9 @@ pub mod playnite_yaml {
         let mut plat_seen: HashSet<String> = HashSet::new();
         let mut extensions: Vec<String> = Vec::new();
         let mut ext_seen: HashSet<String> = HashSet::new();
-        let mut default_args: Option<String> = None;
+
+        let mut profiles: Vec<ProfileEntry> = Vec::new();
+        let mut current_profile: Option<ProfileEntry> = None;
 
         for line in yaml_text.lines() {
             let trimmed = line.trim();
@@ -139,8 +176,14 @@ pub mod playnite_yaml {
 
             if indent == 0 {
                 active_list = None;
+                if in_profiles {
+                    if let Some(p) = current_profile.take() {
+                        profiles.push(p);
+                    }
+                }
                 if trimmed == "Profiles:" {
                     in_profiles = true;
+                    profile_indent = None;
                     continue;
                 } else if trimmed.starts_with("Name:") && name.is_empty() {
                     in_profiles = false;
@@ -161,6 +204,26 @@ pub mod playnite_yaml {
 
             if !in_profiles {
                 continue;
+            }
+
+            let is_new_profile = trimmed.starts_with("- ")
+                && match profile_indent {
+                    None => active_list.is_none(),
+                    Some(pi) => indent <= pi,
+                };
+
+            if is_new_profile {
+                active_list = None;
+                if profile_indent.is_none() {
+                    profile_indent = Some(indent);
+                }
+                if let Some(p) = current_profile.take() {
+                    profiles.push(p);
+                }
+                current_profile = Some(ProfileEntry {
+                    name: String::new(),
+                    startup_args: None,
+                });
             }
 
             if let Some(list_kind) = active_list {
@@ -194,16 +257,20 @@ pub mod playnite_yaml {
             }
 
             let key_val = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-            if let Some(v) = key_val.strip_prefix("StartupExecutable:") {
+            if let Some(v) = key_val.strip_prefix("Name:") {
+                if let Some(ref mut p) = current_profile {
+                    p.name = unquote_yaml(v);
+                }
+            } else if let Some(v) = key_val.strip_prefix("StartupExecutable:") {
                 let pat = unquote_yaml(v);
                 if !pat.is_empty() && exe_seen.insert(pat.clone()) {
                     exe_patterns.push(pat);
                 }
             } else if let Some(v) = key_val.strip_prefix("StartupArguments:") {
-                if default_args.is_none() {
-                    let args = normalize_playnite_args(&unquote_yaml(v));
-                    if !args.is_empty() {
-                        default_args = Some(args);
+                let args = normalize_playnite_args(&unquote_yaml(v));
+                if !args.is_empty() {
+                    if let Some(ref mut p) = current_profile {
+                        p.startup_args = Some(args);
                     }
                 }
             } else if key_val.starts_with("Platforms:") {
@@ -237,9 +304,25 @@ pub mod playnite_yaml {
             }
         }
 
+        if let Some(p) = current_profile.take() {
+            profiles.push(p);
+        }
+
         if name.is_empty() {
             return None;
         }
+
+        let default_args = profiles
+            .iter()
+            .filter(|p| p.startup_args.is_some())
+            .enumerate()
+            .max_by(|(idx_a, a), (idx_b, b)| {
+                profile_rank(a)
+                    .cmp(&profile_rank(b))
+                    .then_with(|| idx_b.cmp(idx_a))
+            })
+            .and_then(|(_, p)| p.startup_args.clone())
+            .unwrap_or_else(|| "\"{rom_path}\"".to_string());
 
         let update_repo = known_update_repos.get(id).cloned();
 
@@ -249,7 +332,7 @@ pub mod playnite_yaml {
             "website": website,
             "exe_patterns": exe_patterns,
             "product_name_hints": [name],
-            "default_args": default_args.unwrap_or_else(|| "\"{rom_path}\"".to_string()),
+            "default_args": default_args,
             "platforms": platforms,
             "file_extensions": extensions,
             "update_repo": update_repo,
@@ -312,6 +395,90 @@ Profiles:
             assert_eq!(parsed["file_extensions"][0], ".iso");
             assert_eq!(parsed["file_extensions"][1], ".rvz");
             assert_eq!(parsed["file_extensions"][2], ".wbfs");
+        }
+
+        #[test]
+        fn prefers_modern_pcsx2_qt_profile_over_legacy_32bit_nogui_and_merges_patterns() {
+            let platforms_yaml = r#"
+- Id: sony_playstation2
+  Name: Sony PlayStation 2
+"#;
+            let plat_map = parse_platforms_yaml(platforms_yaml);
+
+            let emulator_yaml = r#"
+Id: pcsx2
+Name: PCSX2
+Website: 'https://pcsx2.net/'
+Profiles:
+  - Name: Default 32bit
+    StartupArguments: '"{ImagePath}" --nogui --fullboot --fullscreen'
+    Platforms: [sony_playstation2]
+    ImageExtensions: [iso, bin, mdf]
+    StartupExecutable: ^pcsx2\.exe$
+  - Name: Default 64bit
+    StartupArguments: '"{ImagePath}" --nogui --fullboot --fullscreen'
+    Platforms: [sony_playstation2]
+    ImageExtensions: [iso, chd]
+    StartupExecutable: ^pcsx2x64\.exe$
+  - Name: Default QT
+    StartupArguments: '-batch -fullscreen -- "{ImagePath}"'
+    Platforms: [sony_playstation2]
+    ImageExtensions:
+      - iso
+      - cso
+      - m3u
+    StartupExecutable: ^pcsx2-qt\.exe$
+  - Name: 64bit AVX2
+    StartupArguments: '"{ImagePath}" --nogui --fullboot --fullscreen'
+    Platforms: [sony_playstation2]
+    ImageExtensions: [iso]
+    StartupExecutable: ^pcsx2x64-avx2\.exe$
+  - Name: 64bit AVX2 QT
+    StartupArguments: '-fullscreen -slowboot -- "{ImagePath}"'
+    Platforms: [sony_playstation2]
+    ImageExtensions: [iso]
+    StartupExecutable: ^pcsx2-qtx64-avx2\.exe$
+"#;
+            let mut repos = HashMap::new();
+            repos.insert("pcsx2".to_string(), "PCSX2/pcsx2".to_string());
+
+            let parsed = parse_emulator_yaml("pcsx2", emulator_yaml, &plat_map, &repos)
+                .expect("should parse pcsx2 yaml");
+
+            assert_eq!(parsed["default_args"], "-batch -fullscreen -- \"{rom_path}\"");
+            let exe_patterns = parsed["exe_patterns"].as_array().unwrap();
+            assert_eq!(exe_patterns.len(), 5);
+            assert!(exe_patterns.iter().any(|v| v == r"^pcsx2\.exe$"));
+            assert!(exe_patterns.iter().any(|v| v == r"^pcsx2-qt\.exe$"));
+            assert!(exe_patterns.iter().any(|v| v == r"^pcsx2-qtx64-avx2\.exe$"));
+
+            let exts = parsed["file_extensions"].as_array().unwrap();
+            assert!(exts.iter().any(|v| v == ".iso"));
+            assert!(exts.iter().any(|v| v == ".bin"));
+            assert!(exts.iter().any(|v| v == ".mdf"));
+            assert!(exts.iter().any(|v| v == ".chd"));
+            assert!(exts.iter().any(|v| v == ".cso"));
+            assert!(exts.iter().any(|v| v == ".m3u"));
+        }
+
+        #[test]
+        fn prefers_64bit_over_32bit_when_no_qt_profile_present() {
+            let plat_map = HashMap::new();
+            let repos = HashMap::new();
+            let emulator_yaml = r#"
+Id: example
+Name: Example
+Profiles:
+  - Name: Default 32bit
+    StartupArguments: '"{ImagePath}" --windowed'
+    StartupExecutable: ^ex32\.exe$
+  - Name: Default 64bit
+    StartupArguments: '"{ImagePath}" --fullscreen'
+    StartupExecutable: ^ex64\.exe$
+"#;
+            let parsed = parse_emulator_yaml("example", emulator_yaml, &plat_map, &repos)
+                .expect("should parse example yaml");
+            assert_eq!(parsed["default_args"], "\"{rom_path}\" --fullscreen");
         }
     }
 }
@@ -545,6 +712,7 @@ pub fn run() {
             commands::upload_custom_banner,
             commands::refetch_game_metadata,
             commands::search_metadata_by_source,
+            commands::fetch_steamgriddb_game_artwork,
             commands::enrich_metadata_search_result,
             commands::apply_metadata_search_result,
             commands::save_credential,

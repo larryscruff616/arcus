@@ -524,13 +524,14 @@ pub fn filter_and_group_roms_with_profile(
             let title = clean_rom_title(raw_stem);
             let rom_path_str = path.to_string_lossy().to_string();
             let install_size_bytes = std::fs::metadata(path).ok().map(|m| m.len() as i64);
+            let inferred_platform = infer_platform_from_rom_path(path, platform_name);
 
             out.push(DiscoveredGame {
                 title,
                 launcher_type: "emulator".to_string(),
                 external_app_id: Some(rom_path_str.clone()),
                 edition_label,
-                platform_label: platform_name.to_string(),
+                platform_label: inferred_platform,
                 emulator_id: Some(emulator_id.to_string()),
                 emulator_profile_id: emulator_profile_id.map(String::from),
                 rom_path: Some(rom_path_str),
@@ -1242,7 +1243,7 @@ const RETROARCH_CORES: &[RetroArchCoreDef] = &[
 ];
 
 fn retroarch_core_args(core_file: &str) -> String {
-    format!(r#"-L ".\cores\{core_file}" "{{rom_path}}""#)
+    format!(r#"-f -L ".\cores\{core_file}" "{{rom_path}}""#)
 }
 
 fn clean_core_display_name(stem: &str) -> String {
@@ -1503,6 +1504,231 @@ fn normalize_ext(ext: &str) -> String {
     } else {
         format!(".{e}")
     }
+}
+
+/// Maps an unambiguous lowercase ROM file extension (with leading dot) to Arcus's
+/// canonical platform name. Ambiguous extensions (`.bin`, `.iso`, `.chd`, `.cue`,
+/// `.img`, `.7z`, `.rar`, `.rom`, `.cso`, `.rvz`, `.m3u`, etc.) return `None`.
+fn unambiguous_platform_for_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        ".gb" | ".sgb" => Some("Nintendo Game Boy"),
+        ".gbc" | ".cgb" => Some("Nintendo Game Boy Color"),
+        ".gba" | ".agb" => Some("Nintendo Game Boy Advance"),
+        ".sfc" | ".smc" | ".bs" | ".fig" => Some("Nintendo SNES"),
+        ".nes" | ".unf" | ".unif" => Some("Nintendo Entertainment System"),
+        ".fds" => Some("Nintendo Family Computer Disk System"),
+        ".md" | ".gen" | ".smd" => Some("Sega Genesis"),
+        ".sms" => Some("Sega Master System"),
+        ".gg" => Some("Sega Game Gear"),
+        ".sg" => Some("Sega SG-1000"),
+        ".32x" => Some("Sega 32X"),
+        ".pce" => Some("NEC TurboGrafx-16"),
+        ".sgx" => Some("NEC SuperGrafx"),
+        ".ngp" => Some("SNK Neo Geo Pocket"),
+        ".ngc" => Some("SNK Neo Geo Pocket Color"),
+        ".ws" => Some("Bandai WonderSwan"),
+        ".wsc" => Some("Bandai WonderSwan Color"),
+        ".gcm" | ".gcz" => Some("Nintendo GameCube"),
+        ".wbfs" | ".wad" => Some("Nintendo Wii"),
+        ".a52" => Some("Atari 5200"),
+        ".mx1" => Some("Microsoft MSX"),
+        ".mx2" => Some("Microsoft MSX2"),
+        _ => None,
+    }
+}
+
+fn push_entry_ext(out: &mut Vec<String>, name_bytes: &[u8]) {
+    let name = String::from_utf8_lossy(name_bytes);
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return;
+    }
+    if let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) {
+        let lower = normalize_ext(ext);
+        if lower.len() > 1 {
+            out.push(lower);
+        }
+    }
+}
+
+/// Peeks inside a ZIP archive (without external crates) and returns lowercased
+/// `.ext` strings for up to 64 file entries, ignoring directories.
+/// Reads the End of Central Directory (last up to 65,557 bytes) and parses
+/// Central Directory File Headers (`PK\x01\x02`), falling back to a bounded
+/// scan of Local File Headers (`PK\x03\x04`). Never panics or OOMs on corrupt,
+/// truncated, huge, or missing files.
+pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_ENTRIES: usize = 64;
+    const MAX_EOCD_SCAN: u64 = 65_557; // 22-byte EOCD + max 65,535-byte comment
+    const MAX_CD_BYTES: usize = 512 * 1024;
+    const MAX_LOCAL_SCAN_BYTES: usize = 64 * 1024;
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    const LFH_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if file_len < 22 {
+        return Vec::new();
+    }
+
+    let mut exts = Vec::new();
+
+    // 1. Try End of Central Directory + Central Directory File Headers.
+    let tail_len = file_len.min(MAX_EOCD_SCAN);
+    let tail_start = file_len - tail_len;
+    if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+        let mut tail = vec![0u8; tail_len as usize];
+        if file.read_exact(&mut tail).is_ok() && tail.len() >= 22 {
+            let mut eocd_pos: Option<usize> = None;
+            let mut idx = tail.len() - 22;
+            loop {
+                if tail[idx..idx + 4] == EOCD_SIG {
+                    let comment_len = u16::from_le_bytes([tail[idx + 20], tail[idx + 21]]) as usize;
+                    if idx.checked_add(22).and_then(|v| v.checked_add(comment_len))
+                        == Some(tail.len())
+                    {
+                        eocd_pos = Some(idx);
+                        break;
+                    }
+                }
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
+            }
+
+            if let Some(pos) = eocd_pos {
+                let cd_size = u32::from_le_bytes([
+                    tail[pos + 12],
+                    tail[pos + 13],
+                    tail[pos + 14],
+                    tail[pos + 15],
+                ]) as u64;
+                let cd_offset = u32::from_le_bytes([
+                    tail[pos + 16],
+                    tail[pos + 17],
+                    tail[pos + 18],
+                    tail[pos + 19],
+                ]) as u64;
+
+                if cd_size > 0
+                    && cd_offset < file_len
+                    && file.seek(SeekFrom::Start(cd_offset)).is_ok()
+                {
+                    let read_len = cd_size.min(file_len - cd_offset).min(MAX_CD_BYTES as u64) as usize;
+                    let mut cd_buf = vec![0u8; read_len];
+                    if file.read_exact(&mut cd_buf).is_ok() {
+                        let mut cur = 0usize;
+                        while exts.len() < MAX_ENTRIES {
+                            let Some(header_end) = cur.checked_add(46) else {
+                                break;
+                            };
+                            if header_end > cd_buf.len() || cd_buf[cur..cur + 4] != CD_SIG {
+                                break;
+                            }
+                            let name_len =
+                                u16::from_le_bytes([cd_buf[cur + 28], cd_buf[cur + 29]]) as usize;
+                            let extra_len =
+                                u16::from_le_bytes([cd_buf[cur + 30], cd_buf[cur + 31]]) as usize;
+                            let comment_len =
+                                u16::from_le_bytes([cd_buf[cur + 32], cd_buf[cur + 33]]) as usize;
+                            let Some(name_end) = header_end.checked_add(name_len) else {
+                                break;
+                            };
+                            if name_end > cd_buf.len() {
+                                break;
+                            }
+                            push_entry_ext(&mut exts, &cd_buf[header_end..name_end]);
+                            let Some(next) = name_end
+                                .checked_add(extra_len)
+                                .and_then(|v| v.checked_add(comment_len))
+                            else {
+                                break;
+                            };
+                            cur = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !exts.is_empty() {
+        return exts;
+    }
+
+    // 2. Fallback: bounded scan of Local File Headers from start of file.
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let scan_len = file_len.min(MAX_LOCAL_SCAN_BYTES as u64) as usize;
+        let mut buf = vec![0u8; scan_len];
+        if file.read_exact(&mut buf).is_ok() {
+            let mut cur = 0usize;
+            while exts.len() < MAX_ENTRIES {
+                let Some(header_end) = cur.checked_add(30) else {
+                    break;
+                };
+                if header_end > buf.len() || buf[cur..cur + 4] != LFH_SIG {
+                    break;
+                }
+                let comp_size = u32::from_le_bytes([
+                    buf[cur + 18],
+                    buf[cur + 19],
+                    buf[cur + 20],
+                    buf[cur + 21],
+                ]) as usize;
+                let name_len = u16::from_le_bytes([buf[cur + 26], buf[cur + 27]]) as usize;
+                let extra_len = u16::from_le_bytes([buf[cur + 28], buf[cur + 29]]) as usize;
+                let Some(name_end) = header_end.checked_add(name_len) else {
+                    break;
+                };
+                if name_end > buf.len() {
+                    break;
+                }
+                push_entry_ext(&mut exts, &buf[header_end..name_end]);
+                let Some(next) = name_end
+                    .checked_add(extra_len)
+                    .and_then(|v| v.checked_add(comp_size))
+                else {
+                    break;
+                };
+                cur = next;
+            }
+        }
+    }
+
+    exts
+}
+
+/// Infers the canonical Arcus platform name for a ROM path based on its extension
+/// (or the first matching entry extension inside a `.zip` archive).
+/// Falls back to `fallback_platform` for ambiguous or unknown extensions.
+pub fn infer_platform_from_rom_path(path: &Path, fallback_platform: &str) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(normalize_ext)
+        .unwrap_or_default();
+
+    if let Some(platform) = unambiguous_platform_for_ext(&ext) {
+        return platform.to_string();
+    }
+
+    if ext == ".zip" {
+        for inner_ext in peek_zip_entry_extensions(path) {
+            if let Some(platform) = unambiguous_platform_for_ext(&inner_ext) {
+                return platform.to_string();
+            }
+        }
+    }
+
+    fallback_platform.to_string()
 }
 
 fn normalize_path_key(path: &Path) -> PathBuf {
@@ -1958,5 +2184,163 @@ mod tests {
         assert!(cores[0].installed);
         assert!(cores[1].installed);
         assert!(!cores[2].installed);
+
+        // Both curated and custom cores must launch in fullscreen (-f).
+        assert_eq!(mgba.default_args, r#"-f -L ".\cores\mgba_libretro.dll" "{rom_path}""#);
+        assert_eq!(
+            custom.default_args,
+            r#"-f -L ".\cores\custom_test_libretro.so" "{rom_path}""#
+        );
+    }
+
+    fn build_uncompressed_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut cd = Vec::new();
+
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let lfh_offset = buf.len() as u32;
+            let size = data.len() as u32;
+
+            // Local File Header
+            buf.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+            buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            buf.extend_from_slice(&0u16.to_le_bytes()); // method (store)
+            buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            buf.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            buf.extend_from_slice(&size.to_le_bytes()); // compressed size
+            buf.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(data);
+
+            // Central Directory File Header
+            cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&0u16.to_le_bytes()); // method
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            cd.extend_from_slice(&size.to_le_bytes()); // compressed size
+            cd.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = buf.len() as u32;
+        let cd_size = cd.len() as u32;
+        buf.extend_from_slice(&cd);
+
+        // End of Central Directory
+        buf.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        buf.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        buf
+    }
+
+    #[test]
+    fn peek_zip_entry_extensions_handles_valid_truncated_corrupt_and_missing() {
+        let tmp = std::env::temp_dir().join(format!("arcus_zip_peek_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let valid_zip = tmp.join("game.zip");
+        std::fs::write(
+            &valid_zip,
+            build_uncompressed_zip(&[
+                ("roms/", b""),
+                ("roms/readme.TXT", b"info"),
+                ("roms/Pokemon Crystal.GBC", b"romdata"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(peek_zip_entry_extensions(&valid_zip), vec![".txt", ".gbc"]);
+
+        // Truncated (no EOCD) -> falls back to Local File Headers
+        let full = std::fs::read(&valid_zip).unwrap();
+        let trunc_zip = tmp.join("trunc.zip");
+        std::fs::write(&trunc_zip, &full[..full.len() - 40]).unwrap();
+        let trunc_exts = peek_zip_entry_extensions(&trunc_zip);
+        assert!(trunc_exts.contains(&".gbc".to_string()));
+
+        // Corrupt bytes -> returns empty safely
+        let corrupt = tmp.join("corrupt.zip");
+        std::fs::write(&corrupt, b"not a zip file at all 1234567890").unwrap();
+        assert!(peek_zip_entry_extensions(&corrupt).is_empty());
+
+        // Missing file -> returns empty safely
+        assert!(peek_zip_entry_extensions(&tmp.join("missing.zip")).is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn infer_platform_from_rom_path_maps_unambiguous_and_zip_and_keeps_ambiguous_fallback() {
+        let fallback = "Nintendo Game Boy Advance";
+        let cases = [
+            ("Tetris.gb", "Nintendo Game Boy"),
+            ("Pokemon Yellow.gbc", "Nintendo Game Boy Color"),
+            ("Metroid Fusion.gba", "Nintendo Game Boy Advance"),
+            ("Chrono Trigger.sfc", "Nintendo SNES"),
+            ("Super Mario Bros.nes", "Nintendo Entertainment System"),
+            ("Sonic 2.md", "Sega Genesis"),
+            ("Alex Kidd.sms", "Sega Master System"),
+            ("Sonic Triple Trouble.gg", "Sega Game Gear"),
+            ("Knuckles Chaotix.32x", "Sega 32X"),
+            ("Bonk.pce", "NEC TurboGrafx-16"),
+            ("Samurai Shodown.ngp", "SNK Neo Geo Pocket"),
+            ("SNK vs Capcom.ngc", "SNK Neo Geo Pocket Color"),
+            ("Final Fantasy.ws", "Bandai WonderSwan"),
+            ("Final Fantasy II.wsc", "Bandai WonderSwan Color"),
+            ("Melee.gcm", "Nintendo GameCube"),
+            ("Mario Kart Wii.wbfs", "Nintendo Wii"),
+            ("Missile Command.a52", "Atari 5200"),
+            ("Metal Gear.mx1", "Microsoft MSX"),
+            ("Metal Gear 2.mx2", "Microsoft MSX2"),
+        ];
+        for (file, expected) in cases {
+            assert_eq!(
+                infer_platform_from_rom_path(Path::new(file), fallback),
+                expected,
+                "failed for {file}"
+            );
+        }
+
+        for ambiguous in ["game.chd", "game.bin", "game.iso", "game.7z", "game.rvz", "game.rom"] {
+            assert_eq!(
+                infer_platform_from_rom_path(Path::new(ambiguous), fallback),
+                fallback,
+                "ambiguous ext {ambiguous} should keep fallback"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!("arcus_zip_infer_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("Link.zip");
+        std::fs::write(
+            &zip_path,
+            build_uncompressed_zip(&[("Legend of Zelda.gb", b"rom")]),
+        )
+        .unwrap();
+        assert_eq!(
+            infer_platform_from_rom_path(&zip_path, fallback),
+            "Nintendo Game Boy"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

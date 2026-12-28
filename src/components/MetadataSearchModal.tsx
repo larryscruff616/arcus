@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type {
   ArtworkCandidate,
+  ArtworkCandidates,
   ArtworkKind,
   ArtworkPaths,
   Game,
@@ -43,6 +44,20 @@ const ARTWORK_KIND_LABELS: Record<ArtworkKind, string> = {
   hero: 'Hero',
   logo: 'Logo',
 };
+
+const SGDB_TABS: { key: ArtworkKind; label: string; emptyLabel: string }[] = [
+  { key: 'poster', label: 'Covers', emptyLabel: 'covers' },
+  { key: 'hero', label: 'Heroes', emptyLabel: 'heroes' },
+  { key: 'logo', label: 'Logos', emptyLabel: 'logos' },
+  { key: 'icon', label: 'Icons', emptyLabel: 'icons' },
+];
+
+function getArtworkListByKind(art: ArtworkCandidates, kind: ArtworkKind): ArtworkCandidate[] {
+  if (kind === 'poster') return art.posters ?? [];
+  if (kind === 'hero') return art.heroes ?? [];
+  if (kind === 'logo') return art.logos ?? [];
+  return art.icons ?? [];
+}
 
 type CompareFieldKey =
   | 'release_date'
@@ -211,8 +226,8 @@ const IMAGE_FIELDS: {
   {
     key: 'poster',
     label: 'Cover Art',
-    frameClass: 'aspect-[2/3] w-24',
-    fitClass: 'object-cover',
+    frameClass: 'aspect-[264/374] w-28',
+    fitClass: 'object-contain',
   },
   {
     key: 'hero',
@@ -268,7 +283,7 @@ export function MetadataSearchModal({
     return items.sort(compareNamesAZ);
   }, [games, series]);
 
-  const [step, setStep] = useState<'search' | 'compare'>('search');
+  const [step, setStep] = useState<'search' | 'compare' | 'sgdb_artwork'>('search');
   const [query, setQuery] = useState(() => stripTrademarkSymbols(initialTitle));
   const [source, setSource] = useState<MetadataSourceId>(initialSource);
   const [results, setResults] = useState<MetadataSearchResult[]>([]);
@@ -281,6 +296,11 @@ export function MetadataSearchModal({
   const [newControllerValue, setNewControllerValue] = useState<'' | 'controller' | 'km_only'>('');
   const [newFranchiseValue, setNewFranchiseValue] = useState('');
   const [customFranchiseMode, setCustomFranchiseMode] = useState(false);
+  const [sgdbGame, setSgdbGame] = useState<MetadataSearchResult | null>(null);
+  const [sgdbArtwork, setSgdbArtwork] = useState<ArtworkCandidates | null>(null);
+  const [sgdbTab, setSgdbTab] = useState<ArtworkKind>('poster');
+  const [sgdbSelected, setSgdbSelected] = useState<Partial<Record<ArtworkKind, string>>>({});
+  const [sgdbError, setSgdbError] = useState<string | null>(null);
   const [choices, setChoices] = useState<Record<CompareFieldKey, 'old' | 'new'>>(() => {
     const init = {} as Record<CompareFieldKey, 'old' | 'new'>;
     for (const f of ALL_COMPARE_FIELDS) init[f] = 'old';
@@ -325,11 +345,18 @@ export function MetadataSearchModal({
   );
 
   const reqIdRef = useRef(0);
+  const sgdbReqIdRef = useRef(0);
   const queryRef = useRef(query);
   queryRef.current = query;
 
   const runSearch = useCallback(async (searchQuery: string, searchSource: MetadataSourceId) => {
     const trimmed = searchQuery.trim();
+    sgdbReqIdRef.current += 1;
+    setEnriching(false);
+    setSgdbGame(null);
+    setSgdbArtwork(null);
+    setSgdbSelected({});
+    setSgdbError(null);
     if (!trimmed) {
       setResults([]);
       setSelectedIdx(null);
@@ -366,6 +393,31 @@ export function MetadataSearchModal({
   const handleProceedToCompare = useCallback(
     async (item: MetadataSearchResult | undefined) => {
       if (!item || enriching) return;
+      if (item.source === 'steamgriddb') {
+        const sgdbReqId = ++sgdbReqIdRef.current;
+        setEnriching(true);
+        setSgdbError(null);
+        try {
+          const art = await arcusApi.fetchSteamGridDbGameArtwork(item.external_id);
+          if (sgdbReqId !== sgdbReqIdRef.current) return;
+          setSgdbGame(item);
+          setSgdbArtwork(art);
+          setSgdbTab('poster');
+          setSgdbSelected({});
+          setStep('sgdb_artwork');
+        } catch (err) {
+          if (sgdbReqId !== sgdbReqIdRef.current) return;
+          const msg = errMessage(err);
+          setSgdbError(msg);
+          pushToast(`Failed to load SteamGridDB artwork: ${msg}`, 'error');
+        } finally {
+          if (sgdbReqId === sgdbReqIdRef.current) {
+            setEnriching(false);
+          }
+        }
+        return;
+      }
+
       setEnriching(true);
       try {
         const enriched = await arcusApi.enrichMetadataSearchResult(item);
@@ -386,6 +438,46 @@ export function MetadataSearchModal({
       }
     },
     [enriching, game, pushToast]
+  );
+
+  const handleApplySgdbArtwork = useCallback(
+    async (overrideSelection?: Partial<Record<ArtworkKind, string>>) => {
+      if (!sgdbGame || applying) return;
+      const chosen = overrideSelection ?? sgdbSelected;
+      const chosenKinds = (Object.keys(chosen) as ArtworkKind[]).filter((k) =>
+        Boolean(chosen[k]?.trim())
+      );
+      if (chosenKinds.length === 0) return;
+
+      setApplying(true);
+      try {
+        const updatedGame = await arcusApi.applyMetadataSearchResult(
+          gameId,
+          {
+            ...sgdbGame,
+            cover_url: chosen.poster ?? null,
+            hero_url: chosen.hero ?? null,
+            logo_url: chosen.logo ?? null,
+            icon_url: chosen.icon ?? null,
+          },
+          false,
+          false,
+          chosenKinds
+        );
+        await refreshLibrary();
+        onApplied?.(updatedGame);
+        pushToast(
+          `Applied ${chosenKinds.length} artwork item${chosenKinds.length === 1 ? '' : 's'} from SteamGridDB`,
+          'success'
+        );
+        onClose();
+      } catch (err) {
+        pushToast(`Failed to apply artwork: ${errMessage(err)}`, 'error');
+      } finally {
+        setApplying(false);
+      }
+    },
+    [applying, gameId, onApplied, onClose, pushToast, refreshLibrary, sgdbGame, sgdbSelected]
   );
 
   const handleApplySelected = useCallback(async () => {
@@ -493,6 +585,12 @@ export function MetadataSearchModal({
       ).length
     : 0;
 
+  const sgdbSelectedKinds = (Object.keys(sgdbSelected) as ArtworkKind[]).filter((k) =>
+    Boolean(sgdbSelected[k]?.trim())
+  );
+  const sgdbActiveTabMeta = SGDB_TABS.find((t) => t.key === sgdbTab) ?? SGDB_TABS[0];
+  const sgdbActiveCandidates = sgdbArtwork ? getArtworkListByKind(sgdbArtwork, sgdbTab) : [];
+
   return (
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
@@ -501,20 +599,31 @@ export function MetadataSearchModal({
     >
       <div
         className={`arcus-animate-in flex w-full flex-col overflow-hidden rounded-xl border border-white/12 bg-[#0E1015] shadow-2xl ${
-          step === 'compare' ? 'max-h-[88vh] max-w-4xl' : 'max-h-[88vh] max-w-3xl'
+          step === 'compare' || step === 'sgdb_artwork'
+            ? 'max-h-[88vh] max-w-4xl'
+            : 'max-h-[88vh] max-w-3xl'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/8 bg-[#131722] px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <Search className="h-3.5 w-3.5 text-[#06C8C8]" />
-            <h2 className="text-[13px] font-semibold text-slate-100">
-              {step === 'search' ? 'Search Metadata' : 'Compare & Apply Metadata'}
+          <div className="flex min-w-0 items-center gap-2">
+            <Search className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+            <h2 className="truncate text-[13px] font-semibold text-slate-100">
+              {step === 'search'
+                ? 'Search Metadata'
+                : step === 'sgdb_artwork'
+                ? `Choose Artwork — ${sgdbGame?.title ?? ''}`
+                : 'Compare & Apply Metadata'}
             </h2>
             {step === 'compare' && enrichedCandidate && (
-              <span className="rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+              <span className="shrink-0 rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
                 {formatSourceLabel(enrichedCandidate.source)}
+              </span>
+            )}
+            {step === 'sgdb_artwork' && (
+              <span className="shrink-0 rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+                SteamGridDB
               </span>
             )}
           </div>
@@ -608,14 +717,14 @@ export function MetadataSearchModal({
                             : 'border-white/8 bg-[#161B26] hover:border-white/18 hover:bg-[#1A202E]'
                         }`}
                       >
-                        <div className="aspect-[2/3] w-14 shrink-0 overflow-hidden rounded-lg bg-[#0E1015]">
+                        <div className="aspect-[264/374] w-16 shrink-0 overflow-hidden bg-[#0E1015]">
                           {thumbSrc ? (
                             <img
                               src={thumbSrc}
                               alt={item.title}
                               loading="lazy"
                               decoding="async"
-                              className="h-full w-full object-cover"
+                              className="h-full w-full object-contain"
                             />
                           ) : (
                             <div className="flex h-full w-full items-center justify-center text-slate-600">
@@ -668,12 +777,16 @@ export function MetadataSearchModal({
 
             {/* Step 1 Footer */}
             <div className="flex shrink-0 items-center justify-between gap-2 border-t border-white/8 bg-[#131722] px-4 py-2.5">
-              <span className="text-[11px] text-slate-400">
-                {!loading && !error && results.length > 0
-                  ? `${results.length} result${results.length === 1 ? '' : 's'}`
-                  : ''}
+              <span className="truncate text-[11px] text-slate-400">
+                {sgdbError ? (
+                  <span className="text-rose-400">{sgdbError}</span>
+                ) : !loading && !error && results.length > 0 ? (
+                  `${results.length} result${results.length === 1 ? '' : 's'}`
+                ) : (
+                  ''
+                )}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
                   onClick={onClose}
@@ -691,10 +804,178 @@ export function MetadataSearchModal({
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <>
-                      Next
+                      {selectedItem?.source === 'steamgriddb' ? 'Browse Artwork' : 'Next'}
                       <ArrowRight className="h-3.5 w-3.5" />
                     </>
                   )}
+                </button>
+              </div>
+            </div>
+          </>
+        ) : step === 'sgdb_artwork' && sgdbGame && sgdbArtwork ? (
+          <>
+            {/* Tab bar */}
+            <div className="flex shrink-0 items-center gap-1 border-b border-white/8 bg-[#131722]/70 px-4 py-2">
+              {SGDB_TABS.map((tab) => {
+                const count = getArtworkListByKind(sgdbArtwork, tab.key).length;
+                const isActive = sgdbTab === tab.key;
+                const hasSelection = Boolean(sgdbSelected[tab.key]?.trim());
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setSgdbTab(tab.key)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                      isActive
+                        ? 'bg-[#06C8C8]/15 text-[#2DD4BF] ring-1 ring-[#06C8C8]/40'
+                        : 'text-slate-400 hover:bg-white/6 hover:text-slate-200'
+                    }`}
+                  >
+                    <span>
+                      {tab.label} ({count})
+                    </span>
+                    {hasSelection && (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-[#06C8C8]"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Artwork gallery grid */}
+            <div className="max-h-[60vh] min-h-[240px] overflow-y-auto p-4">
+              {sgdbActiveCandidates.length === 0 ? (
+                <div className="flex h-48 flex-col items-center justify-center gap-1 text-[12px] text-slate-400">
+                  No {sgdbActiveTabMeta.emptyLabel} found for this game on SteamGridDB.
+                </div>
+              ) : (
+                <div
+                  className={`grid gap-3 ${
+                    sgdbTab === 'poster'
+                      ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
+                      : sgdbTab === 'icon'
+                      ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-6'
+                      : 'grid-cols-1 sm:grid-cols-2'
+                  }`}
+                >
+                  {sgdbActiveCandidates.map((cand, idx) => {
+                    const isSelected = sgdbSelected[sgdbTab] === cand.url;
+                    const resolution =
+                      cand.width && cand.height ? `${cand.width}×${cand.height}` : null;
+                    const frameClass =
+                      sgdbTab === 'poster'
+                        ? 'aspect-[264/374] rounded-none'
+                        : sgdbTab === 'icon'
+                        ? 'aspect-square p-2 rounded-lg'
+                        : sgdbTab === 'hero'
+                        ? 'aspect-video rounded-lg'
+                        : 'aspect-[3/1] p-2 rounded-lg';
+
+                    return (
+                      <button
+                        key={`${sgdbTab}-${cand.url}-${idx}`}
+                        type="button"
+                        onClick={() =>
+                          setSgdbSelected((prev) => ({
+                            ...prev,
+                            [sgdbTab]: prev[sgdbTab] === cand.url ? undefined : cand.url,
+                          }))
+                        }
+                        onDoubleClick={() => {
+                          const nextSelection = {
+                            ...sgdbSelected,
+                            [sgdbTab]: cand.url,
+                          };
+                          setSgdbSelected(nextSelection);
+                          void handleApplySgdbArtwork(nextSelection);
+                        }}
+                        className={`group flex flex-col text-left transition-colors ${
+                          sgdbTab === 'poster'
+                            ? 'gap-1'
+                            : `overflow-hidden rounded-xl border p-1.5 ${
+                                isSelected
+                                  ? 'border-[#06C8C8] bg-[#06C8C8]/10'
+                                  : 'border-white/10 bg-[#161B26] hover:border-white/25'
+                              }`
+                        }`}
+                      >
+                        <div
+                          className={`relative flex w-full items-center justify-center overflow-hidden bg-[#161B26] ${frameClass} ${
+                            sgdbTab === 'poster'
+                              ? isSelected
+                                ? 'border-2 border-[#06C8C8]'
+                                : 'border border-white/10 group-hover:border-white/30'
+                              : ''
+                          }`}
+                        >
+                          <img
+                            src={cand.thumb_url || cand.url}
+                            alt={`${sgdbGame.title} ${sgdbTab}`}
+                            loading="lazy"
+                            decoding="async"
+                            className={
+                              sgdbTab === 'hero'
+                                ? 'h-full w-full object-cover'
+                                : 'h-full w-full object-contain'
+                            }
+                          />
+                          {isSelected && (
+                            <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow">
+                              <Check className="h-3 w-3 stroke-[3]" />
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 px-0.5 text-[10px] text-slate-400">
+                          <span className="truncate">{resolution ?? 'SteamGridDB'}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* sgdb_artwork Footer */}
+            <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/8 bg-[#131722] px-4 py-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  sgdbReqIdRef.current += 1;
+                  setStep('search');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back
+              </button>
+
+              <span className="min-w-0 truncate text-[11px] text-slate-400">
+                {sgdbSelectedKinds.length > 0
+                  ? `${sgdbActiveCandidates.length} ${sgdbActiveTabMeta.emptyLabel} · Selected: ${sgdbSelectedKinds
+                      .map((k) => ARTWORK_KIND_LABELS[k])
+                      .join(', ')}`
+                  : `Click a ${ARTWORK_KIND_LABELS[sgdbTab].toLowerCase()} to select (double-click to apply)`}
+              </span>
+
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={sgdbSelectedKinds.length === 0 || applying}
+                  onClick={() => void handleApplySgdbArtwork()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+                >
+                  {applying && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Apply Artwork
                 </button>
               </div>
             </div>
@@ -990,7 +1271,7 @@ export function MetadataSearchModal({
                           )}
                           {oldRaw ? (
                             <div
-                              className={`flex items-center justify-center overflow-hidden rounded-lg bg-[#0E1015] ${frameClass}`}
+                              className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-lg'} bg-[#0E1015] ${frameClass}`}
                             >
                               <img
                                 src={oldRaw}
@@ -1025,7 +1306,7 @@ export function MetadataSearchModal({
                           )}
                           {newRaw ? (
                             <div
-                              className={`flex items-center justify-center overflow-hidden rounded-lg bg-[#0E1015] ${frameClass}`}
+                              className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-lg'} bg-[#0E1015] ${frameClass}`}
                             >
                               <img
                                 src={newRaw}
@@ -1111,6 +1392,10 @@ export function MediaSearchModal({
   const [loading, setLoading] = useState(false);
   const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [sgdbPhase, setSgdbPhase] = useState<'games' | 'artwork'>('games');
+  const [sgdbGames, setSgdbGames] = useState<MetadataSearchResult[]>([]);
+  const [sgdbSelectedGame, setSgdbSelectedGame] = useState<MetadataSearchResult | null>(null);
+  const [sgdbLoadingGame, setSgdbLoadingGame] = useState(false);
 
   const reqIdRef = useRef(0);
   const queryRef = useRef(query);
@@ -1121,6 +1406,10 @@ export function MediaSearchModal({
       const trimmed = searchQuery.trim();
       if (!trimmed) {
         setCandidates([]);
+        setSgdbGames([]);
+        setSgdbSelectedGame(null);
+        setSgdbPhase('games');
+        setSgdbLoadingGame(false);
         setError(null);
         setLoading(false);
         return;
@@ -1129,6 +1418,31 @@ export function MediaSearchModal({
       const reqId = ++reqIdRef.current;
       setLoading(true);
       setError(null);
+      setSgdbLoadingGame(false);
+
+      if (searchSource === 'steamgriddb') {
+        setSgdbPhase('games');
+        setSgdbSelectedGame(null);
+        setCandidates([]);
+        try {
+          const games = await arcusApi.searchMetadataBySource(trimmed, 'steamgriddb');
+          if (reqId !== reqIdRef.current) return;
+          setSgdbGames(games);
+        } catch (err) {
+          if (reqId !== reqIdRef.current) return;
+          setSgdbGames([]);
+          setError(errMessage(err));
+        } finally {
+          if (reqId === reqIdRef.current) {
+            setLoading(false);
+          }
+        }
+        return;
+      }
+
+      setSgdbGames([]);
+      setSgdbSelectedGame(null);
+      setSgdbPhase('artwork');
 
       try {
         const queryMatchesOriginal =
@@ -1140,15 +1454,7 @@ export function MediaSearchModal({
         );
         if (reqId !== reqIdRef.current) return;
 
-        const list =
-          kind === 'poster'
-            ? res.posters
-            : kind === 'icon'
-            ? res.icons ?? []
-            : kind === 'hero'
-            ? res.heroes
-            : res.logos;
-        setCandidates(list ?? []);
+        setCandidates(getArtworkListByKind(res, kind));
       } catch (err) {
         if (reqId !== reqIdRef.current) return;
         setCandidates([]);
@@ -1160,6 +1466,30 @@ export function MediaSearchModal({
       }
     },
     [gameTitle, kind, steamAppId]
+  );
+
+  const handleSelectSgdbGame = useCallback(
+    async (selectedGame: MetadataSearchResult) => {
+      const reqId = ++reqIdRef.current;
+      setSgdbLoadingGame(true);
+      setError(null);
+      try {
+        const res = await arcusApi.fetchSteamGridDbGameArtwork(selectedGame.external_id);
+        if (reqId !== reqIdRef.current) return;
+        setCandidates(getArtworkListByKind(res, kind));
+        setSgdbSelectedGame(selectedGame);
+        setSgdbPhase('artwork');
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
+        setCandidates([]);
+        setError(errMessage(err));
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setSgdbLoadingGame(false);
+        }
+      }
+    },
+    [kind]
   );
 
   useEffect(() => {
@@ -1198,19 +1528,22 @@ export function MediaSearchModal({
 
   const gridClass =
     kind === 'poster'
-      ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4'
+      ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
       : kind === 'icon'
       ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-6'
       : 'grid-cols-1 sm:grid-cols-2';
 
   const frameClass =
     kind === 'poster'
-      ? 'aspect-[2/3]'
+      ? 'aspect-[264/374] rounded-none'
       : kind === 'icon'
       ? 'aspect-square p-3'
       : kind === 'hero'
       ? 'aspect-video'
       : 'aspect-[3/1] p-3';
+
+  const showingSgdbGames = source === 'steamgriddb' && sgdbPhase === 'games';
+  const showingSgdbBack = source === 'steamgriddb' && sgdbPhase === 'artwork';
 
   return (
     <div
@@ -1224,10 +1557,12 @@ export function MediaSearchModal({
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/8 bg-[#131722] px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <ImageIcon className="h-3.5 w-3.5 text-[#06C8C8]" />
-            <h2 className="text-[13px] font-semibold text-slate-100">
-              Search {ARTWORK_KIND_LABELS[kind]}
+          <div className="flex min-w-0 items-center gap-2">
+            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+            <h2 className="truncate text-[13px] font-semibold text-slate-100">
+              {showingSgdbBack && sgdbSelectedGame
+                ? `Search ${ARTWORK_KIND_LABELS[kind]} — ${sgdbSelectedGame.title}`
+                : `Search ${ARTWORK_KIND_LABELS[kind]}`}
             </h2>
           </div>
           <button
@@ -1269,7 +1604,7 @@ export function MediaSearchModal({
           </select>
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || sgdbLoadingGame}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
           >
             {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
@@ -1279,16 +1614,70 @@ export function MediaSearchModal({
 
         {/* Results grid */}
         <div className="max-h-[60vh] min-h-[240px] overflow-y-auto p-4">
-          {loading ? (
+          {loading || sgdbLoadingGame ? (
             <div className="flex h-48 flex-col items-center justify-center gap-2 text-[12px] text-slate-400">
               <Loader2 className="h-6 w-6 animate-spin text-[#06C8C8]" />
-              Searching {METADATA_SOURCE_OPTIONS.find((o) => o.id === source)?.label ?? source}...
+              {sgdbLoadingGame
+                ? 'Loading SteamGridDB artwork...'
+                : `Searching ${METADATA_SOURCE_OPTIONS.find((o) => o.id === source)?.label ?? source}...`}
             </div>
           ) : error ? (
             <div className="flex h-48 flex-col items-center justify-center gap-2 px-4 text-center">
               <p className="text-[12px] font-medium text-rose-400">Artwork search failed</p>
               <p className="text-[11px] text-slate-400">{error}</p>
             </div>
+          ) : showingSgdbGames ? (
+            sgdbGames.length === 0 ? (
+              <div className="flex h-48 flex-col items-center justify-center gap-1 text-[12px] text-slate-400">
+                No games found on SteamGridDB. Try another title or source.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {sgdbGames.map((item, idx) => {
+                  const thumbSrc = item.cover_thumb_url || item.cover_url;
+                  return (
+                    <button
+                      key={`${item.source}-${item.external_id}-${idx}`}
+                      type="button"
+                      onClick={() => void handleSelectSgdbGame(item)}
+                      className="flex w-full items-center gap-3 rounded-xl border border-white/8 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E]"
+                    >
+                      <div className="aspect-[264/374] w-16 shrink-0 overflow-hidden bg-[#0E1015]">
+                        {thumbSrc ? (
+                          <img
+                            src={thumbSrc}
+                            alt={item.title}
+                            loading="lazy"
+                            decoding="async"
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-slate-600">
+                            <ImageIcon className="h-4 w-4" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-[13px] font-semibold text-slate-100">
+                            {item.title}
+                          </span>
+                          {item.release_year && (
+                            <span className="rounded-full border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                              {item.release_year}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-slate-400">
+                          Click to browse {ARTWORK_KIND_LABELS[kind].toLowerCase()}s on SteamGridDB
+                        </p>
+                      </div>
+                      <ArrowRight className="h-4 w-4 shrink-0 text-slate-500" />
+                    </button>
+                  );
+                })}
+              </div>
+            )
           ) : candidates.length === 0 ? (
             <div className="flex h-48 flex-col items-center justify-center gap-1 text-[12px] text-slate-400">
               No {ARTWORK_KIND_LABELS[kind].toLowerCase()} images found. Try another title or source.
@@ -1305,20 +1694,28 @@ export function MediaSearchModal({
                     type="button"
                     disabled={Boolean(downloadingUrl)}
                     onClick={() => void handleSelectCandidate(cand)}
-                    className="group relative flex flex-col overflow-hidden rounded-xl border border-white/10 bg-[#161B26] text-left transition-colors hover:border-[#06C8C8] disabled:opacity-60"
+                    className={`group relative flex flex-col text-left transition-colors disabled:opacity-60 ${
+                      kind === 'poster'
+                        ? 'gap-1'
+                        : 'overflow-hidden rounded-xl border border-white/10 bg-[#161B26] hover:border-[#06C8C8]'
+                    }`}
                   >
                     <div
-                      className={`relative flex w-full items-center justify-center overflow-hidden bg-[#0E1015] ${frameClass}`}
+                      className={`relative flex w-full items-center justify-center overflow-hidden bg-[#0E1015] ${frameClass} ${
+                        kind === 'poster'
+                          ? 'border border-white/10 group-hover:border-[#06C8C8]'
+                          : ''
+                      }`}
                     >
                       <img
                         src={cand.thumb_url || cand.url}
                         alt={`${gameTitle} ${kind}`}
-                        loading="eager"
+                        loading="lazy"
                         decoding="async"
                         className={
-                          kind === 'icon' || kind === 'logo'
-                            ? 'h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]'
-                            : 'h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]'
+                          kind === 'hero'
+                            ? 'h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]'
+                            : 'h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]'
                         }
                       />
                       {isBusy && (
@@ -1327,7 +1724,11 @@ export function MediaSearchModal({
                         </div>
                       )}
                     </div>
-                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[10px] text-slate-400">
+                    <div
+                      className={`flex items-center justify-between gap-2 text-[10px] text-slate-400 ${
+                        kind === 'poster' ? 'px-0.5' : 'px-2.5 py-1.5'
+                      }`}
+                    >
                       <span className="truncate font-medium text-slate-300">
                         {cand.source}
                       </span>
@@ -1341,7 +1742,27 @@ export function MediaSearchModal({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end border-t border-white/8 bg-[#131722] px-4 py-2.5">
+        <div
+          className={`flex items-center border-t border-white/8 bg-[#131722] px-4 py-2.5 ${
+            showingSgdbBack ? 'justify-between' : 'justify-end'
+          }`}
+        >
+          {showingSgdbBack && (
+            <button
+              type="button"
+              onClick={() => {
+                reqIdRef.current += 1;
+                setSgdbPhase('games');
+                setSgdbSelectedGame(null);
+                setCandidates([]);
+                setError(null);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Games
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}

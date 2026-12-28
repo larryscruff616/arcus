@@ -418,7 +418,10 @@ export function LibraryView() {
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
   const aspectMultiplier = getCoverHeightMultiplier(settings.cover_aspect_ratio);
   const bannerExtra = settings.show_platform_banners ? exactCardWidth / 6 : 0;
-  const rowHeight = Math.round(exactCardWidth * aspectMultiplier + bannerExtra + 58);
+  const collectionSubtitleExtra = settings.show_collection_game_count !== false ? 16 : 0;
+  const rowHeight = Math.round(
+    exactCardWidth * aspectMultiplier + bannerExtra + 58 + collectionSubtitleExtra
+  );
 
   const rows = useMemo(() => {
     const out: GridItem[][] = [];
@@ -1104,6 +1107,7 @@ export function LibraryView() {
                             subSeries={getSubSeries(item.series.id)}
                             posters={item.posters}
                             badgeText={String(item.totalGames)}
+                            subtitle={`${item.totalGames} game${item.totalGames === 1 ? '' : 's'}`}
                             installed={item.hasInstalled}
                             selected={selected}
                             isHidden={item.matchingGames.every((g) => g.is_hidden)}

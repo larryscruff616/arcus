@@ -98,7 +98,7 @@ function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: Thum
 interface SeriesCardProps {
   seriesItem: Series;
   posters: string[];
-  badgeText: string;
+  badgeText?: string;
   subtitle?: string;
   installed?: boolean;
   selected?: boolean;
@@ -122,7 +122,7 @@ interface SeriesCardProps {
 export const SeriesPosterCard = memo(function SeriesPosterCard({
   seriesItem,
   posters,
-  badgeText,
+  badgeText: _badgeText,
   subtitle,
   installed = true,
   selected = false,
@@ -150,6 +150,8 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     coverAspectRatio,
     coverFitMode,
     dimUninstalledGames,
+    showCollectionStackEdge,
+    showCollectionGameCount,
   } = useArcusBannerSettings();
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -206,7 +208,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     if (mainBucket.length > 0) {
       sections.push({
         id: '__main__',
-        label: 'Main Collection',
+        label: null,
         games: sortGamesByReleaseDate(mainBucket),
       });
     }
@@ -311,7 +313,13 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
       onDrop={onDrop}
       onDragEnd={onDragEnd}
     >
-      <div className="pt-2">
+      <div className="relative pt-2">
+        {showCollectionStackEdge && (
+          <>
+            <div className="pointer-events-none absolute top-0 right-[11px] left-[11px] h-[3px] border-x border-t border-x-white/8 border-t-[#06C8C8]/30 bg-[#141A24]" />
+            <div className="pointer-events-none absolute top-[4px] right-[5px] left-[5px] h-[3px] border-x border-t border-x-white/12 border-t-[#06C8C8]/45 bg-[#1F2937]" />
+          </>
+        )}
         <div
           className={`arcus-card relative flex w-full flex-col overflow-hidden ${
             selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
@@ -386,11 +394,6 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               </span>
             )}
 
-            {/* Glowing turquoise count badge */}
-            <span className="absolute top-2.5 right-2.5 z-10 rounded-full bg-[#06C8C8] px-2 py-0.5 text-[11px] font-bold text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.6)]">
-              {badgeText}
-            </span>
-
             {/* Hover Play button bottom-center gradient strip for collections */}
             {hasPlayMenu && (
               <div
@@ -444,7 +447,9 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
         >
           {seriesItem.name}
         </p>
-        {subtitle && <p className="truncate text-[11px] text-slate-500">{subtitle}</p>}
+        {showCollectionGameCount && subtitle && (
+          <p className="truncate text-[11px] leading-4 text-slate-400">{subtitle}</p>
+        )}
       </div>
 
       {menuOpen &&
@@ -458,11 +463,11 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                 ? { left: `${menuPos.left}px`, top: `${menuPos.top}px` }
                 : { left: '-9999px', top: '-9999px' }
             }
-            className="fixed z-[65] max-h-80 w-60 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+            className="fixed z-[65] max-h-80 w-max min-w-[240px] max-w-[min(420px,calc(100vw-16px))] overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
-            <div className="truncate border-b border-white/6 px-2.5 py-1 text-[11px] font-semibold text-slate-400">
+            <div className="break-words border-b border-white/6 px-2.5 py-1 text-[11px] font-semibold leading-snug text-slate-400">
               {seriesItem.name}
             </div>
             <div className="mt-1 flex flex-col gap-0.5">
@@ -476,7 +481,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                   }
                 >
                   {section.label && (
-                    <div className="truncate px-2.5 py-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <div className="break-words px-2.5 py-1 text-[11px] font-semibold leading-snug text-slate-400">
                       {section.label}
                     </div>
                   )}
@@ -488,6 +493,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                           key={g.id}
                           type="button"
                           role="menuitem"
+                          title={g.title}
                           onClick={(e) => {
                             e.stopPropagation();
                             setMenuOpen(false);
@@ -497,22 +503,22 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                               onInstallGame?.(g.id);
                             }
                           }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                          className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
                         >
                           {gameInstalled ? (
-                            <Play className="h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
+                            <Play className="mt-[2px] h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
                           ) : (
-                            <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            <CloudDownload className="mt-[2px] h-3.5 w-3.5 shrink-0 text-slate-400" />
                           )}
                           <span
-                            className={`min-w-0 flex-1 truncate ${
+                            className={`min-w-0 flex-1 whitespace-normal break-words leading-snug ${
                               gameInstalled ? 'text-slate-100' : 'text-slate-400'
                             }`}
                           >
                             {g.title}
                           </span>
                           {g.is_hidden && (
-                            <EyeOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                            <EyeOff className="mt-[2px] h-3.5 w-3.5 shrink-0 text-slate-500" />
                           )}
                         </button>
                       );
@@ -795,11 +801,11 @@ export const GamePosterCard = memo(function GamePosterCard({
                 ? { left: `${gamePlayMenuPos.left}px`, top: `${gamePlayMenuPos.top}px` }
                 : { left: '-9999px', top: '-9999px' }
             }
-            className="fixed z-[65] max-h-72 w-60 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+            className="fixed z-[65] max-h-72 w-max min-w-[240px] max-w-[min(420px,calc(100vw-16px))] overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
-            <div className="truncate border-b border-white/6 px-2.5 py-1 text-[11px] font-semibold text-slate-400">
+            <div className="break-words border-b border-white/6 px-2.5 py-1 text-[11px] font-semibold leading-snug text-slate-400">
               {game.title}
             </div>
             <div className="mt-1 flex flex-col gap-0.5">
@@ -812,6 +818,7 @@ export const GamePosterCard = memo(function GamePosterCard({
                     key={src.id}
                     type="button"
                     role="menuitem"
+                    title={label}
                     onClick={(e) => {
                       e.stopPropagation();
                       setGamePlayMenuOpen(false);
@@ -821,15 +828,15 @@ export const GamePosterCard = memo(function GamePosterCard({
                         onInstallSource?.(src.id);
                       }
                     }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                    className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
                   >
                     {src.is_installed ? (
-                      <Play className="h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
+                      <Play className="mt-[2px] h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
                     ) : (
-                      <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      <CloudDownload className="mt-[2px] h-3.5 w-3.5 shrink-0 text-slate-400" />
                     )}
                     <span
-                      className={`min-w-0 flex-1 truncate ${
+                      className={`min-w-0 flex-1 whitespace-normal break-words leading-snug ${
                         src.is_installed ? 'text-slate-100' : 'text-slate-400'
                       }`}
                     >

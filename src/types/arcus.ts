@@ -329,6 +329,9 @@ export interface AppSettings {
   generations: GenerationRule[];
   sidebar_layout: SidebarLayoutSettings;
   collection_visibility?: CollectionVisibilitySettings;
+  show_collection_stack_edge?: boolean;
+  show_collection_game_count?: boolean;
+  restore_after_game_exit?: boolean;
   stores: Record<StoreLauncherType, StoreConnectionSettings>;
   has_igdb_credentials: boolean;
   has_steamgriddb_key: boolean;

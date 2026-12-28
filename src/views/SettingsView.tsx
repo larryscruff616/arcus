@@ -1898,6 +1898,40 @@ export function SettingsView() {
                     className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
                   />
                 </label>
+
+                <label className="flex cursor-pointer items-center justify-between border-t border-white/[0.06] pt-2.5 text-[12px] text-slate-200">
+                  <div>
+                    <span>Show stacked card edge on collections</span>
+                    <p className="text-[11px] text-slate-400">
+                      Displays a subtle stacked-edge indicator above collection cover art.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.show_collection_stack_edge ?? true}
+                    onChange={(e) =>
+                      void updateSettings({ show_collection_stack_edge: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between border-t border-white/[0.06] pt-2.5 text-[12px] text-slate-200">
+                  <div>
+                    <span>Show game count under collections</span>
+                    <p className="text-[11px] text-slate-400">
+                      Shows the number of games beneath collection titles instead of on the cover.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.show_collection_game_count ?? true}
+                    onChange={(e) =>
+                      void updateSettings({ show_collection_game_count: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
               </section>
 
               <section className="space-y-2 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
@@ -1964,6 +1998,22 @@ export function SettingsView() {
                     <option value="minimize">Minimize window</option>
                     <option value="stay_open">Stay open</option>
                   </select>
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-white/[0.06] pt-2 text-[12px] text-slate-200">
+                  <div>
+                    <span>Restore Arcus when a game or emulator closes</span>
+                    <p className="text-[11px] text-slate-400">
+                      Automatically brings Arcus back to focus after the launched game or emulator exits.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.restore_after_game_exit ?? true}
+                    onChange={(e) =>
+                      void updateSettings({ restore_after_game_exit: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
                 </label>
               </section>
 

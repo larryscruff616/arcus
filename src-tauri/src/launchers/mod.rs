@@ -5,6 +5,7 @@ pub mod ea;
 pub mod emulators;
 pub mod epic;
 pub mod gog;
+pub mod process_monitor;
 pub mod steam;
 pub mod sublauncher;
 pub mod ubisoft;

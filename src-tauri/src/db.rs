@@ -260,6 +260,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_11_repair_corrupted_rom_titles(conn)?;
     migrate_v0_12_cover_defaults(conn)?;
     migrate_v0_12_strip_trademarks(conn)?;
+    migrate_v0_13_emulator_args(conn)?;
+    migrate_v0_13_repair_multi_platform_rom_labels(conn)?;
     Ok(())
 }
 
@@ -924,6 +926,334 @@ fn migrate_v0_11_repair_corrupted_rom_titles(conn: &Connection) -> Result<(), St
 
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_11_repair_corrupted_rom_titles', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+fn has_table(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// One-time v0.13.0 migration upgrading unmodified legacy emulator launch args to
+/// fullscreen defaults (plus xbased `.chd`/`.cci` extensions) and prepending `-f `
+/// to RetroArch core profile args that start with `-L `. Custom user-edited args
+/// are preserved untouched.
+fn migrate_v0_13_emulator_args(conn: &Connection) -> Result<(), String> {
+    if !has_table(conn, "app_settings") {
+        return Ok(());
+    }
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_13_emulator_args'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    if has_table(conn, "emulators") {
+        let emulators: Vec<(String, String, Option<String>, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, preset_id, launch_args_template, file_extensions_json FROM emulators",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut retroarch_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        for (id, name, preset_id, raw_args, raw_exts) in emulators {
+            let id_lower = id.trim().to_ascii_lowercase();
+            let preset_lower = preset_id
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let name_lower = name.trim().to_ascii_lowercase();
+            let key = if !preset_lower.is_empty() {
+                preset_lower.as_str()
+            } else {
+                id_lower.as_str()
+            };
+
+            if key == "retroarch"
+                || id_lower == "retroarch"
+                || name_lower.contains("retroarch")
+            {
+                retroarch_ids.insert(id.clone());
+            }
+
+            let trimmed = raw_args.trim();
+            let new_args: Option<&str> = match key {
+                "pcsx2" => match trimmed {
+                    r#""{rom_path}" --nogui --fullboot --fullscreen"#
+                    | r#"--nogui --fullscreen "{rom_path}""#
+                    | r#""{rom_path}""# => Some(r#"-batch -fullscreen -- "{rom_path}""#),
+                    _ => None,
+                },
+                "xbased" => match trimmed {
+                    r#""{rom_path}""# => Some(r#""{rom_path}" fullscreen=1"#),
+                    _ => None,
+                },
+                "dolphin" => match trimmed {
+                    r#"--exec="{rom_path}" --batch"# | r#"-b -e "{rom_path}""# => {
+                        Some(r#"--exec="{rom_path}" --batch -C Dolphin.Display.Fullscreen=True"#)
+                    }
+                    _ => None,
+                },
+                "flycast" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"-config window:fullscreen=yes "{rom_path}""#),
+                    _ => None,
+                },
+                "rpcs3" => match trimmed {
+                    r#"--no-gui "{rom_path}""# => Some(r#"--no-gui --fullscreen "{rom_path}""#),
+                    _ => None,
+                },
+                "xenia" | "xenia_edge" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"--fullscreen=true "{rom_path}""#),
+                    _ => None,
+                },
+                "yuzu" | "suyu" | "sudachi" | "citron" | "eden" => match trimmed {
+                    r#"-g "{rom_path}""# | r#""{rom_path}""# => Some(r#"-f -g "{rom_path}""#),
+                    _ => None,
+                },
+                "mgba" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"-f "{rom_path}""#),
+                    _ => None,
+                },
+                "dosbox" | "dosbox_x" => match trimmed {
+                    r#"-conf "{rom_path}" -noconsole"# => {
+                        Some(r#"-conf "{rom_path}" -noconsole -fullscreen"#)
+                    }
+                    _ => None,
+                },
+                "dosbox_staging" => match trimmed {
+                    r#"--conf "{rom_path}""# => Some(r#"--conf "{rom_path}" -fullscreen"#),
+                    _ => None,
+                },
+                "fs-uae" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"--fullscreen "{rom_path}""#),
+                    _ => None,
+                },
+                "mednafen" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"-video.fs 1 "{rom_path}""#),
+                    _ => None,
+                },
+                "mesen-s" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"/fullscreen "{rom_path}""#),
+                    _ => None,
+                },
+                "altirra" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"/f "{rom_path}""#),
+                    _ => None,
+                },
+                "atari800" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"-fullscreen "{rom_path}""#),
+                    _ => None,
+                },
+                "redream" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"--fullscreen "{rom_path}""#),
+                    _ => None,
+                },
+                "azahar" | "lime3ds" | "borked3ds" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"-f "{rom_path}""#),
+                    _ => None,
+                },
+                "shadps4" => match trimmed {
+                    r#""{rom_path}""# | r#"-g "{rom_path}""# => {
+                        Some(r#"-d -g "{rom_path}" --fullscreen true"#)
+                    }
+                    _ => None,
+                },
+                "vita3k" | "ruffle" | "sameboy" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"--fullscreen "{rom_path}""#),
+                    _ => None,
+                },
+                "desmume" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"--windowed-fullscreen "{rom_path}""#),
+                    _ => None,
+                },
+                "visualboyadvance-m" => match trimmed {
+                    r#""{rom_path}""# => Some(r#"-f "{rom_path}""#),
+                    _ => None,
+                },
+                "retroarch" if trimmed.to_ascii_lowercase().contains("4do_libretro.dll") => {
+                    Some(r#"-f "{rom_path}""#)
+                }
+                _ => None,
+            };
+
+            if let Some(updated_args) = new_args {
+                conn.execute(
+                    "UPDATE emulators SET launch_args_template = ?2 WHERE id = ?1",
+                    params![id, updated_args],
+                )
+                .map_err(|e| format!("Failed to update emulator args for {id}: {e}"))?;
+            }
+
+            if key == "xbased" {
+                if let Ok(exts) = serde_json::from_str::<Vec<String>>(&raw_exts) {
+                    let norm: Vec<String> = exts
+                        .into_iter()
+                        .map(|e| e.trim().to_ascii_lowercase())
+                        .collect();
+                    if norm == vec![".iso".to_string(), ".xiso".to_string()] {
+                        conn.execute(
+                            "UPDATE emulators SET file_extensions_json = ?2 WHERE id = ?1",
+                            params![id, r#"[".iso",".xiso",".chd",".cci"]"#],
+                        )
+                        .map_err(|e| format!("Failed to update xbased extensions for {id}: {e}"))?;
+                    }
+                }
+            }
+        }
+
+        if has_table(conn, "emulator_platforms") && !retroarch_ids.is_empty() {
+            let platforms: Vec<(String, String, Option<String>)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, emulator_id, launch_args_template FROM emulator_platforms")
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| e.to_string())?;
+                mapped.filter_map(|r| r.ok()).collect()
+            };
+
+            for (plat_id, emu_id, tmpl_opt) in platforms {
+                if !retroarch_ids.contains(&emu_id) {
+                    continue;
+                }
+                let Some(tmpl) = tmpl_opt else {
+                    continue;
+                };
+                let trimmed = tmpl.trim();
+                if trimmed.starts_with("-L ")
+                    && !trimmed.starts_with("-f ")
+                    && !trimmed.contains("--fullscreen")
+                {
+                    let updated = format!("-f {trimmed}");
+                    conn.execute(
+                        "UPDATE emulator_platforms SET launch_args_template = ?2 WHERE id = ?1",
+                        params![plat_id, updated],
+                    )
+                    .map_err(|e| format!("Failed to update RetroArch platform args for {plat_id}: {e}"))?;
+                }
+            }
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_13_emulator_args', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    let found = rows
+        .filter_map(|r| r.ok())
+        .any(|c| c.eq_ignore_ascii_case(column));
+    found
+}
+
+/// One-time v0.13.0 migration repairing `platform_label` (and recomputing
+/// `generation_id` when not manually overridden) for emulator ROMs whose
+/// extension (or ZIP inner entry extension) uniquely identifies their platform.
+fn migrate_v0_13_repair_multi_platform_rom_labels(conn: &Connection) -> Result<(), String> {
+    if !has_table(conn, "app_settings") {
+        return Ok(());
+    }
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_13_repair_multi_platform_rom_labels'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    if has_table(conn, "game_sources")
+        && has_table(conn, "games")
+        && has_column(conn, "game_sources", "platform_label")
+        && has_column(conn, "game_sources", "rom_path")
+        && has_column(conn, "games", "generation_id")
+        && has_column(conn, "games", "is_generation_manual_override")
+    {
+        let generation_rules = get_app_settings(conn)
+            .map(|s| s.generations)
+            .unwrap_or_else(|_| crate::models::default_generations());
+
+        let rows: Vec<(String, String, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, game_id, platform_label, rom_path
+                     FROM game_sources
+                     WHERE launcher_type = 'emulator'
+                       AND rom_path IS NOT NULL
+                       AND rom_path != ''",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?;
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+
+        for (source_id, game_id, current_platform, rom_path) in rows {
+            let inferred = crate::launchers::emulators::infer_platform_from_rom_path(
+                Path::new(&rom_path),
+                &current_platform,
+            );
+            if inferred != current_platform {
+                conn.execute(
+                    "UPDATE game_sources SET platform_label = ?2 WHERE id = ?1",
+                    params![source_id, inferred],
+                )
+                .map_err(|e| format!("Failed to update platform_label for {source_id}: {e}"))?;
+
+                let gen_id = compute_game_generation(true, &inferred, None, &generation_rules);
+                conn.execute(
+                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                    params![game_id, gen_id],
+                )
+                .map_err(|e| format!("Failed to update generation_id for {game_id}: {e}"))?;
+            }
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_13_repair_multi_platform_rom_labels', 'true')",
         [],
     )
     .map_err(|e| e.to_string())?;
@@ -2866,19 +3196,19 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
     }
 
     // 1. Check exact existing source match
-    let existing_source_game: Option<(String, String)> = if let Some(ext_id) = &discovered.external_app_id {
+    let existing_source_game: Option<(String, String, String)> = if let Some(ext_id) = &discovered.external_app_id {
         conn.query_row(
-            "SELECT id, game_id FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
+            "SELECT id, game_id, platform_label FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
             params![discovered.launcher_type, ext_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?
     } else if let Some(rom) = &discovered.rom_path {
         conn.query_row(
-            "SELECT id, game_id FROM game_sources WHERE rom_path = ?1 LIMIT 1",
+            "SELECT id, game_id, platform_label FROM game_sources WHERE rom_path = ?1 LIMIT 1",
             params![rom],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?
@@ -2888,7 +3218,14 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
 
     let effective_installed = discovered.is_installed || discovered.launcher_type == "emulator";
 
-    if let Some((source_id, game_id)) = existing_source_game {
+    if let Some((source_id, game_id, existing_platform)) = existing_source_game {
+        let is_emulator = discovered.launcher_type == "emulator";
+        let platform_changed = is_emulator && existing_platform != discovered.platform_label;
+        let next_platform = if platform_changed {
+            discovered.platform_label.as_str()
+        } else {
+            existing_platform.as_str()
+        };
         conn.execute(
             "UPDATE game_sources SET
                 is_installed = ?2,
@@ -2898,7 +3235,8 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
                 install_uri = COALESCE(?6, install_uri),
                 install_size_bytes = COALESCE(?7, install_size_bytes),
                 emulator_profile_id = COALESCE(?8, emulator_profile_id),
-                edition_label = COALESCE(edition_label, ?9)
+                edition_label = COALESCE(edition_label, ?9),
+                platform_label = ?10
              WHERE id = ?1",
             params![
                 source_id,
@@ -2910,9 +3248,28 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
                 discovered.install_size_bytes,
                 discovered.emulator_profile_id,
                 discovered.edition_label,
+                next_platform,
             ],
         )
         .map_err(|e| e.to_string())?;
+
+        if platform_changed {
+            let generation_rules = get_app_settings(conn)
+                .map(|s| s.generations)
+                .unwrap_or_else(|_| crate::models::default_generations());
+            if let Some(gen_id) = compute_game_generation(
+                true,
+                &discovered.platform_label,
+                discovered.release_date.as_deref(),
+                &generation_rules,
+            ) {
+                conn.execute(
+                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                    params![game_id, gen_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         return Ok(Some(game_id));
     }
 
@@ -3063,19 +3420,19 @@ pub fn upsert_discovered_games_batch(
         }
 
         // 1. Check exact existing source match
-        let existing_source_game: Option<(String, String)> = if let Some(ext_id) = &d.external_app_id {
+        let existing_source_game: Option<(String, String, String)> = if let Some(ext_id) = &d.external_app_id {
             tx.query_row(
-                "SELECT id, game_id FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
+                "SELECT id, game_id, platform_label FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
                 params![d.launcher_type, ext_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?
         } else if let Some(rom) = &d.rom_path {
             tx.query_row(
-                "SELECT id, game_id FROM game_sources WHERE rom_path = ?1 LIMIT 1",
+                "SELECT id, game_id, platform_label FROM game_sources WHERE rom_path = ?1 LIMIT 1",
                 params![rom],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?
@@ -3085,10 +3442,17 @@ pub fn upsert_discovered_games_batch(
 
         let effective_installed = d.is_installed || d.launcher_type == "emulator";
 
-        if let Some((source_id, game_id)) = existing_source_game {
+        if let Some((source_id, game_id, existing_platform)) = existing_source_game {
             if let Some(ref gk) = d.multi_disc_group_key {
                 batch_multi_disc_games.insert(gk.clone(), game_id.clone());
             }
+            let is_rom = d.launcher_type == "emulator";
+            let platform_changed = is_rom && existing_platform != d.platform_label;
+            let next_platform = if platform_changed {
+                d.platform_label.as_str()
+            } else {
+                existing_platform.as_str()
+            };
             tx.execute(
                 "UPDATE game_sources SET
                     is_installed = ?2,
@@ -3098,7 +3462,8 @@ pub fn upsert_discovered_games_batch(
                     install_uri = COALESCE(?6, install_uri),
                     install_size_bytes = COALESCE(?7, install_size_bytes),
                     emulator_profile_id = COALESCE(?8, emulator_profile_id),
-                    edition_label = COALESCE(edition_label, ?9)
+                    edition_label = COALESCE(edition_label, ?9),
+                    platform_label = ?10
                  WHERE id = ?1",
                 params![
                     source_id,
@@ -3110,23 +3475,31 @@ pub fn upsert_discovered_games_batch(
                     d.install_size_bytes,
                     d.emulator_profile_id,
                     d.edition_label,
+                    next_platform,
                 ],
             )
             .map_err(|e| e.to_string())?;
 
-            // Backfill generation_id only when missing and not manually locked
-            let is_rom = d.launcher_type == "emulator";
+            // Recompute generation_id when an emulator ROM's platform changed, or backfill when missing.
             if let Some(gen_id) = compute_game_generation(
                 is_rom,
                 &d.platform_label,
                 d.release_date.as_deref(),
                 generation_rules,
             ) {
-                tx.execute(
-                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
-                    params![game_id, gen_id],
-                )
-                .map_err(|e| e.to_string())?;
+                if platform_changed {
+                    tx.execute(
+                        "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                        params![game_id, gen_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    tx.execute(
+                        "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
+                        params![game_id, gen_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
 
             upserted_count += 1;
@@ -6719,5 +7092,254 @@ mod tests {
         assert!(mgs_sources[0].is_default);
         assert_eq!(mgs_sources[1].edition_label.as_deref(), Some("Disc 2"));
         assert!(!mgs_sources[1].is_default);
+    }
+
+    #[test]
+    fn migrate_v0_13_emulator_args_upgrades_defaults_and_preserves_custom() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        // Insert legacy emulators and RetroArch platform profile
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('pcsx2-1', 'PCSX2', 'C:\\pcsx2.exe', '\"{rom_path}\" --nogui --fullboot --fullscreen', '[\".iso\"]', 'pcsx2', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('xbased-1', 'xbased', 'C:\\xbased.exe', '\"{rom_path}\"', '[\".iso\", \".xiso\"]', 'xbased', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('dolphin-custom', 'Dolphin', 'C:\\dolphin.exe', '-b -e \"{rom_path}\" --my-custom-flag', '[\".rvz\"]', 'dolphin', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('ra-1', 'RetroArch', 'C:\\retroarch.exe', '-L \".\\cores\\4do_libretro.dll\" \"{rom_path}\"', '[\".zip\"]', 'retroarch', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('shadps4-1', 'shadPS4', 'C:\\shadps4.exe', '-g \"{rom_path}\"', '[\".bin\"]', 'shadps4', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('azahar-1', 'Azahar', 'C:\\azahar.exe', '\"{rom_path}\"', '[\".3ds\"]', 'azahar', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emulator_platforms (id, emulator_id, platform_name, rom_folders_json, scan_subfolders, group_multi_disc, exclude_patterns_json, launch_args_template)
+             VALUES ('prof-mgba', 'ra-1', 'Nintendo Game Boy Advance', '[]', 1, 0, '[]', '-L \".\\cores\\mgba_libretro.dll\" \"{rom_path}\"')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO emulator_platforms (id, emulator_id, platform_name, rom_folders_json, scan_subfolders, group_multi_disc, exclude_patterns_json, launch_args_template)
+             VALUES ('prof-custom', 'ra-1', 'Nintendo SNES', '[]', 1, 0, '[]', '-f -L \".\\cores\\snes9x_libretro.dll\" \"{rom_path}\"')",
+            [],
+        )
+        .unwrap();
+
+        // Clear guard key and re-run migration
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_13_emulator_args'",
+            [],
+        )
+        .unwrap();
+        migrate_v0_13_emulator_args(&conn).unwrap();
+
+        let pcsx2_args: String = conn
+            .query_row("SELECT launch_args_template FROM emulators WHERE id = 'pcsx2-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pcsx2_args, r#"-batch -fullscreen -- "{rom_path}""#);
+
+        let (xbased_args, xbased_exts): (String, String) = conn
+            .query_row(
+                "SELECT launch_args_template, file_extensions_json FROM emulators WHERE id = 'xbased-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(xbased_args, r#""{rom_path}" fullscreen=1"#);
+        assert_eq!(xbased_exts, r#"[".iso",".xiso",".chd",".cci"]"#);
+
+        let dolphin_args: String = conn
+            .query_row("SELECT launch_args_template FROM emulators WHERE id = 'dolphin-custom'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dolphin_args, r#"-b -e "{rom_path}" --my-custom-flag"#);
+
+        let ra_args: String = conn
+            .query_row("SELECT launch_args_template FROM emulators WHERE id = 'ra-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ra_args, r#"-f "{rom_path}""#);
+
+        let shadps4_args: String = conn
+            .query_row("SELECT launch_args_template FROM emulators WHERE id = 'shadps4-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(shadps4_args, r#"-d -g "{rom_path}" --fullscreen true"#);
+
+        let azahar_args: String = conn
+            .query_row("SELECT launch_args_template FROM emulators WHERE id = 'azahar-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(azahar_args, r#"-f "{rom_path}""#);
+
+        let mgba_plat_args: String = conn
+            .query_row("SELECT launch_args_template FROM emulator_platforms WHERE id = 'prof-mgba'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mgba_plat_args, r#"-f -L ".\cores\mgba_libretro.dll" "{rom_path}""#);
+
+        let snes_plat_args: String = conn
+            .query_row("SELECT launch_args_template FROM emulator_platforms WHERE id = 'prof-custom'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(snes_plat_args, r#"-f -L ".\cores\snes9x_libretro.dll" "{rom_path}""#);
+    }
+
+    #[test]
+    fn migrate_v0_13_repair_multi_platform_rom_labels_updates_platform_and_respects_manual_override() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let emu = Emulator {
+            id: "ra".to_string(),
+            name: "RetroArch".to_string(),
+            executable_path: "C:\\retroarch.exe".to_string(),
+            working_dir: None,
+            launch_args_template: r#"-f "{rom_path}""#.to_string(),
+            file_extensions_json: r#"[".gb",".gbc",".gba"]"#.to_string(),
+            preset_id: Some("retroarch".to_string()),
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: None,
+        };
+        save_emulator(&conn, &emu).unwrap();
+
+        let gb = DiscoveredGame {
+            title: "Tetris".to_string(),
+            launcher_type: "emulator".to_string(),
+            external_app_id: Some("/roms/Tetris.gb".to_string()),
+            edition_label: None,
+            platform_label: "Nintendo Game Boy Advance".to_string(),
+            emulator_id: Some("ra".to_string()),
+            emulator_profile_id: None,
+            rom_path: Some("/roms/Tetris.gb".to_string()),
+            install_dir: Some("/roms".to_string()),
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("controller".to_string()),
+            multi_disc_group_key: None,
+        };
+        let gbc_locked = DiscoveredGame {
+            title: "Pokemon Crystal".to_string(),
+            external_app_id: Some("/roms/Pokemon Crystal.gbc".to_string()),
+            rom_path: Some("/roms/Pokemon Crystal.gbc".to_string()),
+            ..gb.clone()
+        };
+
+        let gb_id = upsert_discovered_game(&conn, &gb).unwrap().unwrap();
+        let gbc_id = upsert_discovered_game(&conn, &gbc_locked).unwrap().unwrap();
+        conn.execute(
+            "UPDATE games SET generation_id = 'gen-custom', is_generation_manual_override = 1 WHERE id = ?1",
+            params![gbc_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_13_repair_multi_platform_rom_labels'",
+            [],
+        )
+        .unwrap();
+        migrate_v0_13_repair_multi_platform_rom_labels(&conn).unwrap();
+
+        let gb_platform: String = conn
+            .query_row("SELECT platform_label FROM game_sources WHERE game_id = ?1", params![gb_id], |r| r.get(0))
+            .unwrap();
+        let gb_gen: Option<String> = conn
+            .query_row("SELECT generation_id FROM games WHERE id = ?1", params![gb_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gb_platform, "Nintendo Game Boy");
+        assert_eq!(gb_gen.as_deref(), Some("gen-4"));
+
+        let gbc_platform: String = conn
+            .query_row("SELECT platform_label FROM game_sources WHERE game_id = ?1", params![gbc_id], |r| r.get(0))
+            .unwrap();
+        let gbc_gen: Option<String> = conn
+            .query_row("SELECT generation_id FROM games WHERE id = ?1", params![gbc_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gbc_platform, "Nintendo Game Boy Color");
+        assert_eq!(gbc_gen.as_deref(), Some("gen-custom"));
+    }
+
+    #[test]
+    fn upsert_discovered_games_batch_updates_emulator_platform_and_generation_on_rescan() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let rules = crate::models::default_generations();
+
+        let emu = Emulator {
+            id: "ra".to_string(),
+            name: "RetroArch".to_string(),
+            executable_path: "C:\\retroarch.exe".to_string(),
+            working_dir: None,
+            launch_args_template: r#"-f "{rom_path}""#.to_string(),
+            file_extensions_json: r#"[".gb",".gbc",".gba"]"#.to_string(),
+            preset_id: Some("retroarch".to_string()),
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: None,
+        };
+        save_emulator(&conn, &emu).unwrap();
+
+        let initial = DiscoveredGame {
+            title: "Pokemon Yellow".to_string(),
+            launcher_type: "emulator".to_string(),
+            external_app_id: Some("/roms/Pokemon Yellow.gbc".to_string()),
+            edition_label: None,
+            platform_label: "Nintendo Game Boy Advance".to_string(),
+            emulator_id: Some("ra".to_string()),
+            emulator_profile_id: None,
+            rom_path: Some("/roms/Pokemon Yellow.gbc".to_string()),
+            install_dir: Some("/roms".to_string()),
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("controller".to_string()),
+            multi_disc_group_key: None,
+        };
+
+        let (_, created) = upsert_discovered_games_batch(&conn, &[initial.clone()], &rules).unwrap();
+        let gid = created[0].clone();
+
+        let rescanned = DiscoveredGame {
+            platform_label: "Nintendo Game Boy Color".to_string(),
+            ..initial
+        };
+        upsert_discovered_games_batch(&conn, &[rescanned], &rules).unwrap();
+
+        let plat: String = conn
+            .query_row("SELECT platform_label FROM game_sources WHERE game_id = ?1", params![gid], |r| r.get(0))
+            .unwrap();
+        let gen: Option<String> = conn
+            .query_row("SELECT generation_id FROM games WHERE id = ?1", params![gid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(plat, "Nintendo Game Boy Color");
+        assert_eq!(gen.as_deref(), Some("gen-5"));
     }
 }

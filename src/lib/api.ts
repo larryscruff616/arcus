@@ -226,6 +226,8 @@ export const arcusApi = {
     callIpc<FetchedMetadata>('refetch_game_metadata', { gameId }),
   searchMetadataBySource: (query: string, source: string) =>
     callIpc<MetadataSearchResult[]>('search_metadata_by_source', { query, source }),
+  fetchSteamGridDbGameArtwork: (steamgriddbGameId: string) =>
+    callIpc<ArtworkCandidates>('fetch_steamgriddb_game_artwork', { steamgriddbGameId }),
   enrichMetadataSearchResult: (result: MetadataSearchResult) =>
     callIpc<MetadataSearchResult>('enrich_metadata_search_result', { result }),
   applyMetadataSearchResult: (

@@ -34,7 +34,7 @@
       "product_name_hints": [
         "Altirra"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "/f \"{rom_path}\"",
       "platforms": [
         "Atari 8-bit",
         "Atari 5200"
@@ -161,7 +161,7 @@
       "product_name_hints": [
         "Atari800"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-fullscreen \"{rom_path}\"",
       "platforms": [
         "Atari 8-bit",
         "Atari 5200"
@@ -187,7 +187,7 @@
       "product_name_hints": [
         "Azahar"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f \"{rom_path}\"",
       "platforms": [
         "Nintendo 3DS"
       ],
@@ -436,7 +436,7 @@
       "product_name_hints": [
         "Borked3DS"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f \"{rom_path}\"",
       "platforms": [
         "Nintendo 3DS"
       ],
@@ -571,7 +571,7 @@
       "product_name_hints": [
         "Citron"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f -g \"{rom_path}\"",
       "platforms": [
         "Nintendo Switch"
       ],
@@ -633,7 +633,7 @@
       "product_name_hints": [
         "DeSmuME"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--windowed-fullscreen \"{rom_path}\"",
       "platforms": [
         "Nintendo DS"
       ],
@@ -656,7 +656,7 @@
       "product_name_hints": [
         "Dolphin"
       ],
-      "default_args": "--exec=\"{rom_path}\" --batch",
+      "default_args": "--exec=\"{rom_path}\" --batch -C Dolphin.Display.Fullscreen=True",
       "platforms": [
         "Nintendo GameCube",
         "Nintendo Wii"
@@ -688,7 +688,7 @@
       "product_name_hints": [
         "DOSBox"
       ],
-      "default_args": "-conf \"{rom_path}\" -noconsole",
+      "default_args": "-conf \"{rom_path}\" -noconsole -fullscreen",
       "platforms": [
         "PC (DOS)"
       ],
@@ -707,7 +707,7 @@
       "product_name_hints": [
         "DOSBox-X"
       ],
-      "default_args": "-conf \"{rom_path}\" -noconsole",
+      "default_args": "-conf \"{rom_path}\" -noconsole -fullscreen",
       "platforms": [
         "PC (DOS)"
       ],
@@ -726,7 +726,7 @@
       "product_name_hints": [
         "DOSBox Staging"
       ],
-      "default_args": "--conf \"{rom_path}\"",
+      "default_args": "--conf \"{rom_path}\" -fullscreen",
       "platforms": [
         "PC (DOS)"
       ],
@@ -906,7 +906,7 @@
       "product_name_hints": [
         "Flycast"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-config window:fullscreen=yes \"{rom_path}\"",
       "platforms": [
         "Sega Dreamcast",
         "Arcade"
@@ -933,7 +933,7 @@
       "product_name_hints": [
         "FS-UAE"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--fullscreen \"{rom_path}\"",
       "platforms": [
         "Commodore Amiga",
         "Commodore Amiga CD32"
@@ -1237,7 +1237,7 @@
       "product_name_hints": [
         "Lime3DS"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f \"{rom_path}\"",
       "platforms": [
         "Nintendo 3DS"
       ],
@@ -1331,7 +1331,7 @@
       "product_name_hints": [
         "MAME"
       ],
-      "default_args": "{rom_name}",
+      "default_args": "-nowindow {rom_name}",
       "platforms": [
         "Arcade"
       ],
@@ -1350,7 +1350,7 @@
       "product_name_hints": [
         "Mednafen"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-video.fs 1 \"{rom_path}\"",
       "platforms": [
         "Apple II",
         "Atari Lynx",
@@ -1487,7 +1487,7 @@
       "product_name_hints": [
         "Mesen-S"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "/fullscreen \"{rom_path}\"",
       "platforms": [
         "Nintendo SNES"
       ],
@@ -1509,7 +1509,7 @@
       "product_name_hints": [
         "mGBA"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f \"{rom_path}\"",
       "platforms": [
         "Nintendo Game Boy",
         "Nintendo Game Boy Color",
@@ -1658,7 +1658,7 @@
       "product_name_hints": [
         "PCSX2"
       ],
-      "default_args": "\"{rom_path}\" --nogui --fullboot --fullscreen",
+      "default_args": "-batch -fullscreen -- \"{rom_path}\"",
       "platforms": [
         "Sony PlayStation 2"
       ],
@@ -2087,7 +2087,7 @@
       "product_name_hints": [
         "redream"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--fullscreen \"{rom_path}\"",
       "platforms": [
         "Sega Dreamcast"
       ],
@@ -2130,7 +2130,7 @@
       "product_name_hints": [
         "RetroArch"
       ],
-      "default_args": "-L \".\\cores\\4do_libretro.dll\" \"{rom_path}\"",
+      "default_args": "-f \"{rom_path}\"",
       "platforms": [
         "3DO Interactive Multiplayer",
         "Atari 5200",
@@ -2474,7 +2474,7 @@
       "product_name_hints": [
         "RPCS3"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--no-gui --fullscreen \"{rom_path}\"",
       "platforms": [
         "Sony PlayStation 3"
       ],
@@ -2491,7 +2491,7 @@
       "product_name_hints": [
         "Ruffle"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--fullscreen \"{rom_path}\"",
       "platforms": [
         "Adobe Flash"
       ],
@@ -2531,7 +2531,7 @@
       "product_name_hints": [
         "SameBoy"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--fullscreen \"{rom_path}\"",
       "platforms": [
         "Nintendo Game Boy",
         "Nintendo Game Boy Color"
@@ -2571,7 +2571,7 @@
       "product_name_hints": [
         "shadPS4"
       ],
-      "default_args": "-d -g \"{rom_path}\"",
+      "default_args": "-d -g \"{rom_path}\" --fullscreen true",
       "platforms": [
         "Sony PlayStation 4"
       ],
@@ -2656,7 +2656,7 @@
       "product_name_hints": [
         "Sudachi"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f -g \"{rom_path}\"",
       "platforms": [
         "Nintendo Switch"
       ],
@@ -2721,7 +2721,7 @@
       "product_name_hints": [
         "Suyu"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f -g \"{rom_path}\"",
       "platforms": [
         "Nintendo Switch"
       ],
@@ -2823,7 +2823,7 @@
       "product_name_hints": [
         "VisualBoyAdvance-M"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f \"{rom_path}\"",
       "platforms": [
         "Nintendo Game Boy",
         "Nintendo Game Boy Color",
@@ -2876,7 +2876,7 @@
       "product_name_hints": [
         "Vita3K"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--fullscreen \"{rom_path}\"",
       "platforms": [
         "Sony PlayStation Vita"
       ],
@@ -2979,15 +2979,17 @@
       "product_name_hints": [
         "xbased"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "\"{rom_path}\" fullscreen=1",
       "platforms": [
         "Microsoft Xbox"
       ],
       "file_extensions": [
         ".iso",
-        ".xiso"
+        ".xiso",
+        ".chd",
+        ".cci"
       ],
-      "update_repo": null
+      "update_repo": "crazyriddler/xbased"
     },
     {
       "id": "xemu",
@@ -3021,7 +3023,7 @@
       "product_name_hints": [
         "Xenia"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--fullscreen=true \"{rom_path}\"",
       "platforms": [
         "Microsoft Xbox 360"
       ],
@@ -3045,7 +3047,7 @@
       "product_name_hints": [
         "Xenia Edge"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "--fullscreen=true \"{rom_path}\"",
       "platforms": [
         "Microsoft Xbox 360"
       ],
@@ -3114,7 +3116,7 @@
       "product_name_hints": [
         "yuzu"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f -g \"{rom_path}\"",
       "platforms": [
         "Nintendo Switch"
       ],

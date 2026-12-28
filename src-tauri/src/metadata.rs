@@ -1111,7 +1111,7 @@ async fn fetch_from_igdb(
     let mut cover_url = None;
     if let Some(img_id) = g.cover.as_ref().and_then(|c| c.image_id.as_deref()) {
         let full = format!("https://images.igdb.com/igdb/image/upload/t_cover_big_2x/{img_id}.jpg");
-        let thumb = format!("https://images.igdb.com/igdb/image/upload/t_cover_small/{img_id}.jpg");
+        let thumb = format!("https://images.igdb.com/igdb/image/upload/t_cover_big/{img_id}.jpg");
         cover_url = Some(full.clone());
         art.posters.push(ArtworkCandidate {
             url: full,
@@ -2274,6 +2274,8 @@ struct SgdbSearchResponse {
 struct SgdbGame {
     id: u64,
     name: Option<String>,
+    #[serde(default)]
+    release_date: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -2287,6 +2289,106 @@ struct SgdbAsset {
     thumb: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+}
+
+async fn fetch_sgdb_endpoint_assets(
+    client: &reqwest::Client,
+    api_key: &str,
+    endpoint: String,
+    limit: usize,
+) -> Vec<ArtworkCandidate> {
+    let resp = client.get(endpoint).bearer_auth(api_key).send().await;
+    match resp {
+        Ok(r) if r.status().is_success() => r
+            .json::<SgdbAssetResponse>()
+            .await
+            .ok()
+            .and_then(|b| b.data)
+            .unwrap_or_default()
+            .into_iter()
+            .take(limit)
+            .map(|a| ArtworkCandidate {
+                url: a.url,
+                thumb_url: a.thumb,
+                width: a.width,
+                height: a.height,
+                source: "steamgriddb".to_string(),
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    }
+}
+
+async fn fetch_sgdb_assets_for_game_id(
+    client: &reqwest::Client,
+    api_key: &str,
+    game_id: &str,
+) -> ArtworkCandidates {
+    let fetch_posters = async {
+        let primary = fetch_sgdb_endpoint_assets(
+            client,
+            api_key,
+            format!(
+                "https://www.steamgriddb.com/api/v2/grids/game/{game_id}?dimensions=600x900,342x482,660x930&limit=50"
+            ),
+            50,
+        )
+        .await;
+        if primary.is_empty() {
+            fetch_sgdb_endpoint_assets(
+                client,
+                api_key,
+                format!("https://www.steamgriddb.com/api/v2/grids/game/{game_id}?limit=50"),
+                50,
+            )
+            .await
+        } else {
+            primary
+        }
+    };
+
+    let (posters, heroes, logos, icons) = tokio::join!(
+        fetch_posters,
+        fetch_sgdb_endpoint_assets(
+            client,
+            api_key,
+            format!("https://www.steamgriddb.com/api/v2/heroes/game/{game_id}?limit=30"),
+            30,
+        ),
+        fetch_sgdb_endpoint_assets(
+            client,
+            api_key,
+            format!("https://www.steamgriddb.com/api/v2/logos/game/{game_id}?limit=30"),
+            30,
+        ),
+        fetch_sgdb_endpoint_assets(
+            client,
+            api_key,
+            format!("https://www.steamgriddb.com/api/v2/icons/game/{game_id}?limit=30"),
+            30,
+        ),
+    );
+
+    ArtworkCandidates {
+        posters,
+        heroes,
+        logos,
+        icons,
+    }
+}
+
+pub async fn fetch_steamgriddb_artwork_by_game_id(
+    game_id: &str,
+) -> Result<ArtworkCandidates, String> {
+    let trimmed = game_id.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid SteamGridDB game ID '{game_id}'"));
+    }
+    let api_key = credentials::get_secret("steamgriddb_api_key")?
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| "SteamGridDB API key not configured in Settings -> Metadata".to_string())?;
+    let client = http_client()?;
+    Ok(fetch_sgdb_assets_for_game_id(&client, api_key.trim(), trimmed).await)
 }
 
 async fn fetch_sgdb_with_key(
@@ -2349,52 +2451,7 @@ async fn fetch_sgdb_with_key(
         }
     };
 
-    let fetch_assets = |endpoint: String| async {
-        let resp = client.get(endpoint).bearer_auth(api_key).send().await;
-        match resp {
-            Ok(r) if r.status().is_success() => r
-                .json::<SgdbAssetResponse>()
-                .await
-                .ok()
-                .and_then(|b| b.data)
-                .unwrap_or_default()
-                .into_iter()
-                .take(8)
-                .map(|a| ArtworkCandidate {
-                    url: a.url,
-                    thumb_url: a.thumb,
-                    width: a.width,
-                    height: a.height,
-                    source: "steamgriddb".to_string(),
-                })
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }
-    };
-
-    let posters = fetch_assets(format!(
-        "https://www.steamgriddb.com/api/v2/grids/game/{game_id}?dimensions=600x900"
-    ))
-    .await;
-    let heroes = fetch_assets(format!(
-        "https://www.steamgriddb.com/api/v2/heroes/game/{game_id}"
-    ))
-    .await;
-    let logos = fetch_assets(format!(
-        "https://www.steamgriddb.com/api/v2/logos/game/{game_id}"
-    ))
-    .await;
-    let icons = fetch_assets(format!(
-        "https://www.steamgriddb.com/api/v2/icons/game/{game_id}"
-    ))
-    .await;
-
-    Ok(ArtworkCandidates {
-        posters,
-        heroes,
-        logos,
-        icons,
-    })
+    Ok(fetch_sgdb_assets_for_game_id(&client, api_key, &game_id.to_string()).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -2730,7 +2787,7 @@ async fn search_metadata_by_source_once(
                                     "https://images.igdb.com/igdb/image/upload/t_cover_big_2x/{img_id}.jpg"
                                 )),
                                 Some(format!(
-                                    "https://images.igdb.com/igdb/image/upload/t_cover_small/{img_id}.jpg"
+                                    "https://images.igdb.com/igdb/image/upload/t_cover_big/{img_id}.jpg"
                                 )),
                             )
                         })
@@ -2909,11 +2966,10 @@ async fn search_metadata_by_source_once(
                         cover_url: Some(format!(
                             "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900_2x.jpg"
                         )),
-                        cover_thumb_url: tiny_image.or_else(|| {
-                            Some(format!(
-                                "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900.jpg"
-                            ))
-                        }),
+                        cover_thumb_url: Some(format!(
+                            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900.jpg"
+                        ))
+                        .or(tiny_image),
                         hero_url: Some(format!(
                             "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
                         )),
@@ -3040,25 +3096,36 @@ async fn search_metadata_by_source_once(
                     };
                     let mut cover_url = None;
                     let mut cover_thumb_url = None;
-                    if let Ok(gr) = client_clone
-                        .get(format!(
-                            "https://www.steamgriddb.com/api/v2/grids/game/{}?dimensions=600x900",
+                    let preview_urls = [
+                        format!(
+                            "https://www.steamgriddb.com/api/v2/grids/game/{}?dimensions=600x900,342x482,660x930&limit=1",
                             g.id
-                        ))
-                        .bearer_auth(&key)
-                        .send()
-                        .await
-                    {
-                        if gr.status().is_success() {
-                            if let Ok(assets) = gr.json::<SgdbAssetResponse>().await {
-                                if let Some(first) = assets.data.and_then(|d| d.into_iter().next())
-                                {
-                                    cover_thumb_url = first.thumb.or_else(|| Some(first.url.clone()));
-                                    cover_url = Some(first.url);
+                        ),
+                        format!(
+                            "https://www.steamgriddb.com/api/v2/grids/game/{}?limit=1",
+                            g.id
+                        ),
+                    ];
+                    for url in preview_urls {
+                        if let Ok(gr) = client_clone.get(url).bearer_auth(&key).send().await {
+                            if gr.status().is_success() {
+                                if let Ok(assets) = gr.json::<SgdbAssetResponse>().await {
+                                    if let Some(first) =
+                                        assets.data.and_then(|d| d.into_iter().next())
+                                    {
+                                        cover_thumb_url =
+                                            first.thumb.or_else(|| Some(first.url.clone()));
+                                        cover_url = Some(first.url);
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                    let release_year = g
+                        .release_date
+                        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                        .map(|dt| dt.year());
                     Some((
                         idx,
                         MetadataSearchResult {
@@ -3066,7 +3133,7 @@ async fn search_metadata_by_source_once(
                             external_id: g.id.to_string(),
                             title: g.name.unwrap_or_default(),
                             release_date: None,
-                            release_year: None,
+                            release_year,
                             developer: None,
                             publisher: None,
                             description: None,
@@ -3994,5 +4061,36 @@ mod tests {
         rank_search_results("pokemon", &mut results, &std::collections::HashSet::new());
         let ids: Vec<&str> = results.iter().map(|r| r.external_id.as_str()).collect();
         assert_eq!(ids, vec!["exact", "spinoff", "other"]);
+    }
+
+    #[test]
+    fn sgdb_game_deserializes_with_and_without_release_date() {
+        let with_date: SgdbGame = serde_json::from_str(
+            r#"{"id": 12345, "name": "Resident Evil 2", "release_date": 1548374400}"#,
+        )
+        .expect("deserialize with release_date");
+        assert_eq!(with_date.id, 12345);
+        assert_eq!(with_date.name.as_deref(), Some("Resident Evil 2"));
+        assert_eq!(with_date.release_date, Some(1548374400));
+        let year = with_date
+            .release_date
+            .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+            .map(|dt| dt.year());
+        assert_eq!(year, Some(2019));
+
+        let without_date: SgdbGame =
+            serde_json::from_str(r#"{"id": 67890, "name": "Resident Evil 2"}"#)
+                .expect("deserialize without release_date");
+        assert_eq!(without_date.id, 67890);
+        assert_eq!(without_date.release_date, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_steamgriddb_artwork_rejects_invalid_game_ids() {
+        assert!(fetch_steamgriddb_artwork_by_game_id("").await.is_err());
+        assert!(fetch_steamgriddb_artwork_by_game_id("   ").await.is_err());
+        assert!(fetch_steamgriddb_artwork_by_game_id("abc").await.is_err());
+        assert!(fetch_steamgriddb_artwork_by_game_id("123abc").await.is_err());
+        assert!(fetch_steamgriddb_artwork_by_game_id("-42").await.is_err());
     }
 }

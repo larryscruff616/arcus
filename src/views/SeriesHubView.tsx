@@ -359,6 +359,8 @@ export function SeriesHubView({
     requestRemoveGames,
     canGoBack,
     goBack,
+    seriesHubShowHidden,
+    setSeriesHubShowHidden,
     navigateLibrary,
     navigateSeriesHub,
     clearSeriesHubCategory,
@@ -376,11 +378,9 @@ export function SeriesHubView({
     setActiveModal,
   } = useArcusCore();
   const { contextMenu, openContextMenu } = useArcusContextMenu();
-  const [showHidden, setShowHidden] = useState(() => Boolean(libraryFilters?.show_hidden));
-
-  useEffect(() => {
-    setShowHidden(Boolean(libraryFilters?.show_hidden));
-  }, [seriesId, libraryFilters?.show_hidden]);
+  const showHidden = seriesHubShowHidden;
+  const setShowHidden = (val: boolean | ((prev: boolean) => boolean)) =>
+    setSeriesHubShowHidden(typeof val === 'function' ? val(seriesHubShowHidden) : val);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const prevSeriesIdRef = useRef<string | null>(null);
@@ -944,7 +944,7 @@ export function SeriesHubView({
             }}
           >
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-[11px] font-semibold tracking-[0.14em] text-slate-400 uppercase">
+              <h2 className="text-[12px] font-semibold text-slate-300">
                 {parentSeries ? currentSeries.name : 'Main Collection'} — {mainGames.length} game
                 {mainGames.length === 1 ? '' : 's'}
               </h2>
@@ -1056,14 +1056,14 @@ export function SeriesHubView({
                     onClick={() =>
                       setCollapsedSubs((prev) => ({ ...prev, [sub.id]: !collapsed }))
                     }
-                    className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.14em] text-slate-300 uppercase hover:text-white"
+                    className="flex items-center gap-2 text-[12px] font-semibold text-slate-200 hover:text-white"
                   >
                     {collapsed ? (
                       <ChevronRight className="h-4 w-4 text-[#06C8C8]" />
                     ) : (
                       <ChevronDown className="h-4 w-4 text-[#06C8C8]" />
                     )}
-                    {sub.name} — {subGames.length} games
+                    {sub.name} — {subGames.length} game{subGames.length === 1 ? '' : 's'}
                   </button>
                   <div className="flex items-center gap-1">
                     {visibleSubSeriesEntries.length > 1 && (

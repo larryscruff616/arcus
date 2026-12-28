@@ -420,12 +420,63 @@ pub fn launch_game(
     let _ = crate::jump_list::update_jump_list(&conn);
     crate::rebuild_tray_menu(&app);
 
+    let was_maximized = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_maximized().ok())
+        .unwrap_or(true);
+
     if let Some(win) = app.get_webview_window("main") {
         match settings.on_game_launch.as_str() {
             "minimize" | "minimize_to_tray" => {
                 let _ = win.minimize();
             }
             _ => {}
+        }
+    }
+
+    if settings.restore_after_game_exit {
+        let watcher_key = format!("exit:{}", source.id);
+        if try_register_watcher(watcher_key.clone()) {
+            let app_handle = app.clone();
+            let launcher_type = source.launcher_type.clone();
+            let ext_app_id = source.external_app_id.clone();
+            let install_dir = source.install_dir.clone();
+            std::thread::spawn(move || {
+                struct WatcherGuard(String);
+                impl Drop for WatcherGuard {
+                    fn drop(&mut self) {
+                        remove_watcher(&self.0);
+                    }
+                }
+                let _guard = WatcherGuard(watcher_key);
+
+                let exited = launchers::process_monitor::wait_for_game_exit(
+                    &launcher_type,
+                    pid,
+                    ext_app_id.as_deref(),
+                    install_dir.as_deref(),
+                );
+                if !exited {
+                    return;
+                }
+
+                let still_enabled = open_default_db()
+                    .and_then(|c| db::get_app_settings(&c))
+                    .map(|s| s.restore_after_game_exit)
+                    .unwrap_or(false);
+                if !still_enabled {
+                    return;
+                }
+
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    if was_maximized {
+                        let _ = win.maximize();
+                    }
+                    let _ = win.set_focus();
+                }
+            });
         }
     }
 
@@ -2999,6 +3050,13 @@ pub async fn search_metadata_by_source(
     source: String,
 ) -> Result<Vec<MetadataSearchResult>, String> {
     metadata::search_metadata_by_source(&query, &source).await
+}
+
+#[tauri::command]
+pub async fn fetch_steamgriddb_game_artwork(
+    steamgriddb_game_id: String,
+) -> Result<ArtworkCandidates, String> {
+    metadata::fetch_steamgriddb_artwork_by_game_id(&steamgriddb_game_id).await
 }
 
 #[tauri::command]

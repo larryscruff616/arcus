@@ -36,6 +36,9 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     getGameCategoryIds,
     getSeriesMembers,
     isGameInstalled,
+    canGoBack,
+    goBack,
+    isPreviousViewSeriesHub,
     navigateLibrary,
     navigateSeriesHub,
     navigateGameDetail,
@@ -168,9 +171,19 @@ export function GameDetailView({ gameId }: { gameId: string }) {
           <div className="mb-6 flex items-center gap-2 text-xs">
             <button
               type="button"
-              onClick={() =>
-                parentSeries ? navigateSeriesHub(parentSeries.id) : navigateLibrary()
-              }
+              onClick={() => {
+                if (
+                  parentSeries &&
+                  canGoBack &&
+                  isPreviousViewSeriesHub(parentSeries.id, parentSeries.parent_series_id)
+                ) {
+                  goBack();
+                } else if (parentSeries) {
+                  navigateSeriesHub(parentSeries.id);
+                } else {
+                  navigateLibrary();
+                }
+              }}
               className="flex items-center gap-1.5 text-[#2DD4BF] hover:text-[#5EEAD4]"
             >
               <ArrowLeft className="h-4 w-4" />

@@ -330,6 +330,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
                 "3DO".to_string(),
                 "Atari Jaguar".to_string(),
                 "Game Boy Color".to_string(),
+                "Nintendo Game Boy Color".to_string(),
                 "GBC".to_string(),
                 "Virtual Boy".to_string(),
                 "Neo Geo Pocket".to_string(),
@@ -351,6 +352,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
                 "Dreamcast".to_string(),
                 "Sega Dreamcast".to_string(),
                 "Game Boy Advance".to_string(),
+                "Nintendo Game Boy Advance".to_string(),
                 "GBA".to_string(),
                 "N-Gage".to_string(),
                 "WonderSwan".to_string(),
@@ -739,6 +741,12 @@ pub struct AppSettings {
     pub sidebar_layout: SidebarLayoutSettings,
     #[serde(default)]
     pub collection_visibility: CollectionVisibilitySettings,
+    #[serde(default = "default_true")]
+    pub show_collection_stack_edge: bool,
+    #[serde(default = "default_true")]
+    pub show_collection_game_count: bool,
+    #[serde(default = "default_true")]
+    pub restore_after_game_exit: bool,
     #[serde(default)]
     pub has_igdb_credentials: bool,
     #[serde(default)]
@@ -773,6 +781,9 @@ impl Default for AppSettings {
             generations: default_generations(),
             sidebar_layout: SidebarLayoutSettings::default(),
             collection_visibility: CollectionVisibilitySettings::default(),
+            show_collection_stack_edge: true,
+            show_collection_game_count: true,
+            restore_after_game_exit: true,
             has_igdb_credentials: false,
             has_steamgriddb_key: false,
         }

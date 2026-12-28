@@ -106,6 +106,7 @@ interface NavEntry {
   selectedSeriesId: string | null;
   seriesHubCategoryId?: string | null;
   seriesHubFilters?: LibraryFilterState | null;
+  seriesHubShowHidden?: boolean;
   activeSettingsTab: SettingsTab;
   libraryScrollTop: number;
   scrollTop?: number;
@@ -127,11 +128,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   close_to_tray: true,
   start_with_windows: false,
   on_game_launch: 'minimize_to_tray',
+  restore_after_game_exit: true,
   gog_launch_via_galaxy: false,
   skip_game_launchers: true,
   cover_aspect_ratio: 'igdb',
   cover_fit_mode: 'auto',
   dim_uninstalled_games: true,
+  show_collection_stack_edge: true,
+  show_collection_game_count: true,
   show_platform_banners: true,
   enabled_banner_platforms: [],
   sidebar_collapsed: false,
@@ -264,6 +268,10 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
     gog_launch_via_galaxy: Boolean(incoming.gog_launch_via_galaxy),
     skip_game_launchers:
       typeof incoming.skip_game_launchers === 'boolean' ? incoming.skip_game_launchers : true,
+    restore_after_game_exit:
+      typeof incoming.restore_after_game_exit === 'boolean'
+        ? incoming.restore_after_game_exit
+        : true,
     cover_aspect_ratio:
       incoming.cover_aspect_ratio === 'igdb' ||
       incoming.cover_aspect_ratio === '3:4' ||
@@ -281,6 +289,14 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
     dim_uninstalled_games:
       typeof incoming.dim_uninstalled_games === 'boolean'
         ? incoming.dim_uninstalled_games
+        : true,
+    show_collection_stack_edge:
+      typeof incoming.show_collection_stack_edge === 'boolean'
+        ? incoming.show_collection_stack_edge
+        : true,
+    show_collection_game_count:
+      typeof incoming.show_collection_game_count === 'boolean'
+        ? incoming.show_collection_game_count
         : true,
     sidebar_collapsed: Boolean(incoming.sidebar_collapsed),
     selected_platform_banners: incoming.selected_platform_banners ?? {},
@@ -374,6 +390,8 @@ interface BannerSettingsContextValue {
   coverAspectRatio: CoverAspectRatio;
   coverFitMode: CoverFitMode;
   dimUninstalledGames: boolean;
+  showCollectionStackEdge: boolean;
+  showCollectionGameCount: boolean;
 }
 
 interface ToastsContextValue {
@@ -393,6 +411,9 @@ interface ArcusCoreContextValue {
   selectedSeriesId: string | null;
   seriesHubCategoryId: string | null;
   seriesHubFilters: LibraryFilterState | null;
+  seriesHubShowHidden: boolean;
+  setSeriesHubShowHidden: (show: boolean) => void;
+  isPreviousViewSeriesHub: (seriesId: string, parentSeriesId?: string | null) => boolean;
   activeSettingsTab: SettingsTab;
   setActiveSettingsTab: (tab: SettingsTab) => void;
   canGoBack: boolean;
@@ -581,6 +602,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const selectedSeriesId = currentNav.selectedSeriesId;
   const seriesHubCategoryId = currentNav.seriesHubCategoryId ?? null;
   const seriesHubFilters = currentNav.seriesHubFilters ?? null;
+  const seriesHubShowHidden = Boolean(currentNav.seriesHubShowHidden);
   const activeSettingsTab = currentNav.activeSettingsTab;
 
   // Real SQLite-backed state (seeded synchronously from startup cache when available)
@@ -1109,6 +1131,47 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       categoryId?: string | null,
       filterSnapshot?: LibraryFilterState | null
     ) => {
+      if (
+        activeView === 'game_detail' &&
+        categoryId === undefined &&
+        filterSnapshot === undefined
+      ) {
+        let prev: NavEntry | undefined;
+        for (let i = historyIndex - 1; i >= 0; i -= 1) {
+          const entry = history[i];
+          if (entry && entry.view !== 'game_detail') {
+            prev = entry;
+            break;
+          }
+        }
+        const parentId = seriesRef.current.find((s) => s.id === seriesId)?.parent_series_id;
+        const matchesPrevHub =
+          prev?.view === 'series_hub' &&
+          (prev.selectedSeriesId === seriesId ||
+            Boolean(parentId && prev.selectedSeriesId === parentId));
+        if (matchesPrevHub && prev) {
+          if (prev.selectedSeriesId === seriesId) {
+            setPendingViewScrollRestore({
+              view: 'series_hub',
+              seriesId,
+              scrollTop: prev.scrollTop ?? 0,
+            });
+          } else {
+            setPendingViewScrollRestore(null);
+          }
+          pushNav({
+            view: 'series_hub',
+            selectedGameId: null,
+            selectedSeriesId: seriesId,
+            seriesHubCategoryId: prev.seriesHubCategoryId ?? null,
+            seriesHubFilters: prev.seriesHubFilters ?? null,
+            seriesHubShowHidden: Boolean(prev.seriesHubShowHidden),
+            activeSettingsTab,
+          });
+          return;
+        }
+      }
+
       setPendingViewScrollRestore(null);
       pushNav({
         view: 'series_hub',
@@ -1116,10 +1179,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         selectedSeriesId: seriesId,
         seriesHubCategoryId: categoryId ?? null,
         seriesHubFilters: filterSnapshot ?? null,
+        seriesHubShowHidden: Boolean(filterSnapshot?.show_hidden),
         activeSettingsTab,
       });
     },
-    [activeSettingsTab, pushNav]
+    [activeView, activeSettingsTab, history, historyIndex, pushNav]
   );
 
   const clearSeriesHubCategory = useCallback(() => {
@@ -1131,6 +1195,30 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       )
     );
   }, [historyIndex]);
+
+  const setSeriesHubShowHidden = useCallback(
+    (show: boolean) => {
+      setHistory((prev) =>
+        prev.map((entry, idx) =>
+          idx === historyIndex ? { ...entry, seriesHubShowHidden: show } : entry
+        )
+      );
+    },
+    [historyIndex]
+  );
+
+  const isPreviousViewSeriesHub = useCallback(
+    (seriesId: string, parentSeriesId?: string | null) => {
+      if (historyIndex <= 0) return false;
+      const prev = history[historyIndex - 1];
+      if (!prev || prev.view !== 'series_hub') return false;
+      return (
+        prev.selectedSeriesId === seriesId ||
+        Boolean(parentSeriesId && prev.selectedSeriesId === parentSeriesId)
+      );
+    },
+    [history, historyIndex]
+  );
 
   const navigateGameDetail = useCallback(
     (gameId: string) => {
@@ -2136,6 +2224,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       coverAspectRatio: settings.cover_aspect_ratio,
       coverFitMode: settings.cover_fit_mode,
       dimUninstalledGames: settings.dim_uninstalled_games,
+      showCollectionStackEdge: settings.show_collection_stack_edge !== false,
+      showCollectionGameCount: settings.show_collection_game_count !== false,
     }),
     [
       settings.show_platform_banners,
@@ -2145,6 +2235,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       settings.cover_aspect_ratio,
       settings.cover_fit_mode,
       settings.dim_uninstalled_games,
+      settings.show_collection_stack_edge,
+      settings.show_collection_game_count,
     ]
   );
 
@@ -2166,6 +2258,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       selectedSeriesId,
       seriesHubCategoryId,
       seriesHubFilters,
+      seriesHubShowHidden,
+      setSeriesHubShowHidden,
+      isPreviousViewSeriesHub,
       activeSettingsTab,
       setActiveSettingsTab,
       canGoBack,
@@ -2271,6 +2366,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       selectedSeriesId,
       seriesHubCategoryId,
       seriesHubFilters,
+      seriesHubShowHidden,
+      setSeriesHubShowHidden,
+      isPreviousViewSeriesHub,
       activeSettingsTab,
       setActiveSettingsTab,
       canGoBack,
