@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { useArcus } from '../store/ArcusStore';
 import { extractYear, formatRelativeDate } from '../lib/format';
@@ -8,6 +8,9 @@ export function HomeView() {
   const {
     games,
     isGameInstalled,
+    viewScrollTopRef,
+    pendingViewScrollRestore,
+    clearPendingViewScrollRestore,
     navigateGameDetail,
     navigateLibrary,
     updateFilters,
@@ -16,6 +19,26 @@ export function HomeView() {
     openContextMenu,
     setActiveModal,
   } = useArcus();
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (pendingViewScrollRestore?.view === 'home') {
+      const target = Math.max(0, pendingViewScrollRestore.scrollTop);
+      el.scrollTop = target;
+      viewScrollTopRef.current = target;
+      clearPendingViewScrollRestore();
+      requestAnimationFrame(() => {
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = target;
+          viewScrollTopRef.current = target;
+        }
+      });
+      return;
+    }
+    viewScrollTopRef.current = el.scrollTop;
+  }, [pendingViewScrollRestore, clearPendingViewScrollRestore, viewScrollTopRef]);
 
   const continuePlaying = useMemo(
     () =>
@@ -71,7 +94,13 @@ export function HomeView() {
   }
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#0E1015] px-8 py-7 pb-10">
+    <div
+      ref={scrollContainerRef}
+      onScroll={(e) => {
+        viewScrollTopRef.current = e.currentTarget.scrollTop;
+      }}
+      className="flex-1 overflow-y-auto bg-[#0E1015] px-8 py-7 pb-10"
+    >
       <div className="space-y-8">
         {/* Continue Playing */}
         {continuePlaying.length > 0 && (

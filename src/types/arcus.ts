@@ -44,6 +44,10 @@ export type LibraryViewMode = 'series_merged' | 'flat';
 
 export type OnGameLaunchBehavior = 'minimize_to_tray' | 'minimize' | 'stay_open';
 
+export type CoverAspectRatio = '3:4' | '2:3' | '1:1';
+
+export type CoverFitMode = 'cover' | 'contain' | 'fill';
+
 export type LibrarySortField =
   | 'title'
   | 'release_date_desc'
@@ -173,6 +177,7 @@ export interface GameSource {
   is_installed: boolean;
   is_default: boolean;
   install_size_bytes: number | null;
+  skip_launcher_override?: boolean | null;
 }
 
 export interface Emulator {
@@ -279,6 +284,11 @@ export interface AppSettings {
   close_to_tray: boolean;
   start_with_windows: boolean;
   on_game_launch: OnGameLaunchBehavior;
+  gog_launch_via_galaxy: boolean;
+  skip_game_launchers: boolean;
+  cover_aspect_ratio: CoverAspectRatio;
+  cover_fit_mode: CoverFitMode;
+  dim_uninstalled_games: boolean;
   show_platform_banners: boolean;
   enabled_banner_platforms: string[];
   sidebar_collapsed: boolean;
@@ -418,6 +428,27 @@ export interface MetadataSearchResult {
   hero_url: string | null;
   logo_url: string | null;
   icon_url: string | null;
+  franchise_options?: string[];
+}
+
+export type BulkSelectedMetadataField =
+  | 'title'
+  | 'release_date'
+  | 'developer'
+  | 'publisher'
+  | 'franchise'
+  | 'controller_support'
+  | 'description'
+  | 'poster'
+  | 'hero'
+  | 'logo'
+  | 'icon';
+
+export interface BulkSelectedMetadataRequest {
+  game_ids: string[];
+  source: 'default' | MetadataSourceId;
+  fields: BulkSelectedMetadataField[];
+  overwrite_existing: boolean;
 }
 
 export interface BulkUpdateGamesRequest {

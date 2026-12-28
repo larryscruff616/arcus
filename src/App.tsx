@@ -7,6 +7,7 @@ import { BulkActionBar } from './components/BulkActionBar';
 import { RemoveConfirmModal } from './components/RemoveConfirmModal';
 import { EditGameModal } from './components/EditGameModal';
 import { MetadataSearchModal } from './components/MetadataSearchModal';
+import { BulkMetadataModal } from './components/BulkMetadataModal';
 import {
   CategoryEditorModal,
   EditSeriesModal,
@@ -29,11 +30,14 @@ function ArcusShell() {
     seriesHubCategoryId,
     activeModal,
     setActiveModal,
+    removeConfirm,
     isEditingSidebar,
     setIsEditingSidebar,
     sidebarCollapsed,
     createSeries,
   } = useArcus();
+
+  const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null;
 
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
@@ -47,36 +51,42 @@ function ArcusShell() {
 
   return (
     <div className="flex h-full w-full flex-col bg-[#0E1015] text-slate-100 select-none">
-      <Header />
+      <div
+        className={`flex min-h-0 flex-1 flex-col overflow-hidden ${hasOpenModal ? 'pointer-events-none' : ''}`}
+        inert={hasOpenModal ? true : undefined}
+      >
+        <Header />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {activeView !== 'settings' && !sidebarCollapsed && <Sidebar />}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {activeView !== 'settings' && !sidebarCollapsed && <Sidebar />}
 
-        <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-          {activeView === 'library' && <LibraryView />}
-          {activeView === 'home' && <HomeView />}
-          {activeView === 'series' && <SeriesListView />}
-          {activeView === 'series_hub' && selectedSeriesId && (
-            <SeriesHubView seriesId={selectedSeriesId} categoryId={seriesHubCategoryId} />
-          )}
-          {activeView === 'game_detail' && selectedGameId && (
-            <GameDetailView gameId={selectedGameId} />
-          )}
-          {activeView === 'settings' && <SettingsView />}
+          <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            {activeView === 'library' && <LibraryView />}
+            {activeView === 'home' && <HomeView />}
+            {activeView === 'series' && <SeriesListView />}
+            {activeView === 'series_hub' && selectedSeriesId && (
+              <SeriesHubView seriesId={selectedSeriesId} categoryId={seriesHubCategoryId} />
+            )}
+            {activeView === 'game_detail' && selectedGameId && (
+              <GameDetailView gameId={selectedGameId} />
+            )}
+            {activeView === 'settings' && <SettingsView />}
 
-          {isEditingSidebar && activeView !== 'settings' && (
-            <div
-              className="absolute inset-0 z-20 cursor-pointer bg-black/35 transition-opacity"
-              onClick={() => setIsEditingSidebar(false)}
-              aria-label="Exit sidebar edit mode"
-            />
-          )}
+            {isEditingSidebar && activeView !== 'settings' && (
+              <div
+                className="absolute inset-0 z-20 cursor-pointer bg-black/35 transition-opacity"
+                onClick={() => setIsEditingSidebar(false)}
+                aria-label="Exit sidebar edit mode"
+              />
+            )}
+          </div>
         </div>
+
+        <BulkActionBar />
       </div>
 
       {/* Interactive overlays */}
       <ContextMenu />
-      <BulkActionBar />
       <RemoveConfirmModal />
       <ToastContainer />
 
@@ -90,6 +100,13 @@ function ArcusShell() {
 
       {activeModal.type === 'bulk_edit_games' && (
         <EditGameModal
+          gameIds={activeModal.gameIds}
+          onClose={() => setActiveModal({ type: 'none' })}
+        />
+      )}
+
+      {activeModal.type === 'bulk_search_metadata' && (
+        <BulkMetadataModal
           gameIds={activeModal.gameIds}
           onClose={() => setActiveModal({ type: 'none' })}
         />

@@ -77,15 +77,16 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={onClose}
+      onContextMenu={(e) => e.preventDefault()}
+      onWheel={(e) => e.stopPropagation()}
     >
       <form
         onSubmit={handleSubmit}
-        className="arcus-animate-in w-full max-w-lg overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in w-full max-w-lg overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/[0.07] px-6 py-4">
-          <h2 className="text-base font-semibold text-slate-100">Add Manual Game</h2>
+        <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
+          <h2 className="text-[13px] font-semibold text-slate-100">Add Manual Game</h2>
           <button
             type="button"
             onClick={onClose}
@@ -95,9 +96,9 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
           </button>
         </div>
 
-        <div className="space-y-4 p-6">
+        <div className="space-y-3 p-4">
           <label className="block">
-            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+            <span className="mb-1 block text-[11px] font-medium text-slate-400">
               Executable (.exe)
             </span>
             <div className="flex gap-2">
@@ -106,12 +107,12 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
                 value={executablePath}
                 onChange={(e) => setExecutablePath(e.target.value)}
                 placeholder="C:\Games\MyGame\MyGame.exe"
-                className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 font-mono text-xs text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
               />
               <button
                 type="button"
                 onClick={() => void handleBrowse()}
-                className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-2 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" />
                 Browse
@@ -120,7 +121,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
           </label>
 
           <label className="block">
-            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+            <span className="mb-1 block text-[11px] font-medium text-slate-400">
               Game Title
             </span>
             <input
@@ -129,48 +130,48 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
               onChange={(e) => setTitle(e.target.value)}
               onBlur={() => setTitle((prev) => toSmartTitleCase(prev))}
               placeholder="Enter game title"
-              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
             />
           </label>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-3">
             <label className="block">
-              <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              <span className="mb-1 block text-[11px] font-medium text-slate-400">
                 Platform
               </span>
               <input
                 value={platform}
                 onChange={(e) => setPlatform(e.target.value)}
                 onBlur={() => setPlatform((prev) => toSmartTitleCase(prev))}
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
               />
             </label>
             <label className="block">
-              <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              <span className="mb-1 block text-[11px] font-medium text-slate-400">
                 Launch Args (Optional)
               </span>
               <input
                 value={launchArgs}
                 onChange={(e) => setLaunchArgs(e.target.value)}
                 placeholder="-fullscreen"
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 font-mono text-xs text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
               />
             </label>
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 border-t border-white/[0.07] bg-[#131722]/70 px-6 py-3.5">
+        <div className="flex items-center justify-end gap-2 border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-white/10 bg-[#1A202E] px-4 py-2 text-xs font-medium text-slate-200"
+            className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
             {saving ? 'Adding...' : 'Add to Library'}

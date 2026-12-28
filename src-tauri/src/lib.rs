@@ -410,7 +410,18 @@ pub fn run() {
                                         .emulator_id
                                         .as_deref()
                                         .and_then(|eid| db::get_emulator(&conn, eid).ok().flatten());
-                                    if launchers::launch_source(source, emulator.as_ref()).is_ok() {
+                                    let settings = db::get_app_settings(&conn).ok().unwrap_or_default();
+                                    let launch_opts = launchers::LaunchOptions {
+                                        gog_launch_via_galaxy: settings.gog_launch_via_galaxy,
+                                        skip_game_launchers: settings.skip_game_launchers,
+                                    };
+                                    if launchers::launch_source(
+                                        source,
+                                        emulator.as_ref(),
+                                        &launch_opts,
+                                    )
+                                    .is_ok()
+                                    {
                                         let _ = db::record_game_launched(&conn, game_id);
                                         let _ = jump_list::update_jump_list(&conn);
                                         rebuild_tray_menu(app);
@@ -480,6 +491,7 @@ pub fn run() {
             commands::move_game_to_series,
             commands::move_games_to_series_batch,
             commands::reorder_games_in_series,
+            commands::reorder_sub_series,
             commands::set_games_hidden,
             commands::set_games_completion_status,
             commands::set_default_game_source,
@@ -488,6 +500,7 @@ pub fn run() {
             commands::launch_game,
             commands::install_game,
             commands::uninstall_game,
+            commands::reconcile_store_installs,
             commands::open_install_folder,
             commands::create_series,
             commands::update_series,
@@ -517,6 +530,7 @@ pub fn run() {
             commands::sync_all_stores,
             commands::cancel_sync,
             commands::bulk_update_metadata,
+            commands::bulk_update_selected_metadata,
             commands::import_artwork_local,
             commands::import_artwork_url,
             commands::generate_series_collage,

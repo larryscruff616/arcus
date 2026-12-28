@@ -33,6 +33,8 @@ import { arcusApi } from '../lib/api';
 import { getStorefrontBannerVariants, toAssetUrl } from '../lib/artwork';
 import type {
   ArtworkProviderId,
+  CoverAspectRatio,
+  CoverFitMode,
   PlatformBannerEntry,
   DetectedEmulator,
   Emulator,
@@ -61,14 +63,14 @@ import {
 import { StoreIcon } from '../components/StoreIcons';
 
 const NAV_TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
-  { id: 'general', label: 'General', icon: <HardDrive className="h-4 w-4" /> },
-  { id: 'sync', label: 'Library Sync', icon: <RefreshCw className="h-4 w-4" /> },
-  { id: 'metadata', label: 'Metadata & Sources', icon: <Sparkles className="h-4 w-4" /> },
-  { id: 'emulators', label: 'Emulators', icon: <Cpu className="h-4 w-4" /> },
-  { id: 'generations', label: 'Generations', icon: <CalendarRange className="h-4 w-4" /> },
-  { id: 'collections', label: 'Collections & Categories', icon: <Layers className="h-4 w-4" /> },
-  { id: 'backup', label: 'Backup', icon: <Database className="h-4 w-4" /> },
-  { id: 'blacklist', label: 'Blacklist', icon: <Ban className="h-4 w-4" /> },
+  { id: 'general', label: 'General', icon: <HardDrive className="h-3.5 w-3.5" /> },
+  { id: 'sync', label: 'Library Sync', icon: <RefreshCw className="h-3.5 w-3.5" /> },
+  { id: 'metadata', label: 'Metadata & Sources', icon: <Sparkles className="h-3.5 w-3.5" /> },
+  { id: 'emulators', label: 'Emulators', icon: <Cpu className="h-3.5 w-3.5" /> },
+  { id: 'generations', label: 'Generations', icon: <CalendarRange className="h-3.5 w-3.5" /> },
+  { id: 'collections', label: 'Collections & Categories', icon: <Layers className="h-3.5 w-3.5" /> },
+  { id: 'backup', label: 'Backup', icon: <Database className="h-3.5 w-3.5" /> },
+  { id: 'blacklist', label: 'Blacklist', icon: <Ban className="h-3.5 w-3.5" /> },
 ];
 
 const ROUTING_SOURCE_LABELS: Record<MetadataRoutingKey, string> = {
@@ -876,17 +878,17 @@ export function SettingsView() {
   return (
     <div className="flex min-h-0 flex-1 bg-[#0E1015]">
       {/* Left Settings Nav */}
-      <aside className="flex w-60 shrink-0 flex-col border-r border-white/[0.06] bg-[#131722] p-3">
+      <aside className="flex w-48 shrink-0 flex-col border-r border-white/[0.06] bg-[#131722] p-2.5">
         <button
           type="button"
           onClick={() => navigateLibrary()}
-          className="mb-4 flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/10"
+          className="mb-3 flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/10"
         >
-          <ArrowLeft className="h-4 w-4" />
+          <ArrowLeft className="h-3.5 w-3.5" />
           Back to Library
         </button>
 
-        <div className="mb-2 px-3 text-[10px] font-semibold tracking-[0.14em] text-slate-500 uppercase">
+        <div className="mb-1.5 px-2.5 text-[10px] font-semibold tracking-[0.14em] text-slate-500 uppercase">
           Settings
         </div>
 
@@ -898,7 +900,7 @@ export function SettingsView() {
                 key={t.id}
                 type="button"
                 onClick={() => setActiveSettingsTab(t.id)}
-                className={`relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+                className={`relative flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
                   active
                     ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
                     : 'text-slate-300 hover:bg-white/[0.04] hover:text-white'
@@ -908,7 +910,7 @@ export function SettingsView() {
                   <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
                 )}
                 {t.icon}
-                <span className="flex-1 text-left">{t.label}</span>
+                <span className="flex-1 truncate text-left">{t.label}</span>
                 {t.id === 'blacklist' && blacklist.length > 0 && (
                   <span className="rounded-full border border-white/10 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
                     {blacklist.length}
@@ -919,29 +921,29 @@ export function SettingsView() {
           })}
         </nav>
 
-        <div className="mt-auto px-3 pt-4 text-[10px] text-slate-600">
+        <div className="mt-auto px-2.5 pt-3 text-[10px] text-slate-600">
           Arcus v{appUpdate?.current_version ?? '0.4.0'} • Local SQLite
         </div>
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto px-8 py-7">
-        <div className="mx-auto max-w-4xl space-y-6">
+      <main className="flex-1 overflow-y-auto p-4">
+        <div className="mx-auto max-w-4xl space-y-3">
           {/* ─── GENERAL ─────────────────────────────────────────────── */}
           {activeSettingsTab === 'general' && (
             <>
               <div>
-                <h1 className="text-xl font-bold text-slate-100">General</h1>
-                <p className="mt-1 text-xs text-slate-400">
+                <h1 className="text-[15px] font-bold text-slate-100">General</h1>
+                <p className="mt-0.5 text-[11px] text-slate-400">
                   Arcus updates, library layout, desktop startup behavior, and real Banner Depot platform overlays.
                 </p>
               </div>
 
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+              <section className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h2 className="text-sm font-semibold text-slate-100">Arcus Updates</h2>
+                      <h2 className="text-[13px] font-semibold text-slate-100">Arcus Updates</h2>
                       <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
                         v{appUpdate?.current_version ?? '0.4.0'}
                       </span>
@@ -955,7 +957,7 @@ export function SettingsView() {
                         </span>
                       ) : null}
                     </div>
-                    <p className="mt-1 text-[11px] text-slate-400">
+                    <p className="mt-0.5 text-[11px] text-slate-400">
                       {appUpdate?.update_available
                         ? `Version v${appUpdate.latest_version} is ready to download and install.`
                         : appUpdate
@@ -969,7 +971,7 @@ export function SettingsView() {
                       type="button"
                       disabled={checkingUpdate || installingUpdate}
                       onClick={() => void checkForUpdates(false)}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                      className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
                       {checkingUpdate ? 'Checking…' : 'Check for Updates'}
@@ -979,7 +981,7 @@ export function SettingsView() {
                         type="button"
                         disabled={installingUpdate}
                         onClick={() => void installAppUpdate()}
-                        className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                        className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                       >
                         {installingUpdate ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -993,15 +995,15 @@ export function SettingsView() {
                 </div>
 
                 {appUpdate?.update_available && appUpdate.release_notes && (
-                  <div className="max-h-40 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0E1015] p-3 text-[11px] leading-relaxed text-slate-300 whitespace-pre-line">
+                  <div className="max-h-36 overflow-y-auto rounded-lg border border-white/[0.06] bg-[#0E1015] p-2.5 text-[11px] leading-relaxed text-slate-300 whitespace-pre-line">
                     {appUpdate.release_notes}
                   </div>
                 )}
               </section>
 
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
-                <h2 className="text-sm font-semibold text-slate-100">Library Organization</h2>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <section className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
+                <h2 className="text-[13px] font-semibold text-slate-100">Library Organization</h2>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {(
                     [
                       {
@@ -1022,44 +1024,130 @@ export function SettingsView() {
                         key={opt.mode}
                         type="button"
                         onClick={() => void updateSettings({ library_view_mode: opt.mode })}
-                        className={`rounded-xl border p-4 text-left transition-colors ${
+                        className={`rounded-lg border p-2.5 text-left transition-colors ${
                           active
                             ? 'border-[#06C8C8] bg-[#06C8C8]/12'
                             : 'border-white/10 bg-[#0E1015] hover:border-white/20'
                         }`}
                       >
                         <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-slate-100">{opt.title}</span>
-                          {active && <Check className="h-4 w-4 text-[#06C8C8]" />}
+                          <span className="text-[12px] font-semibold text-slate-100">{opt.title}</span>
+                          {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
                         </div>
-                        <p className="mt-1 text-[11px] text-slate-400">{opt.desc}</p>
+                        <p className="mt-0.5 text-[11px] text-slate-400">{opt.desc}</p>
                       </button>
                     );
                   })}
                 </div>
+
+                <div className="border-t border-white/[0.06] pt-2.5">
+                  <div className="mb-1.5 text-[11px] font-semibold text-slate-300">
+                    Cover Display (Playnite Style)
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-400">Cover Aspect Ratio</span>
+                      <select
+                        value={settings.cover_aspect_ratio}
+                        onChange={(e) =>
+                          void updateSettings({
+                            cover_aspect_ratio: e.target.value as CoverAspectRatio,
+                          })
+                        }
+                        className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      >
+                        <option value="3:4">3:4 (Playnite / IGDB Default)</option>
+                        <option value="2:3">2:3 (Steam / DVD)</option>
+                        <option value="1:1">1:1 (Square)</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-400">Cover Fit Mode</span>
+                      <select
+                        value={settings.cover_fit_mode}
+                        onChange={(e) =>
+                          void updateSettings({
+                            cover_fit_mode: e.target.value as CoverFitMode,
+                          })
+                        }
+                        className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      >
+                        <option value="cover">Crop to Fill (UniformToFill)</option>
+                        <option value="contain">Fit Inside (Uniform)</option>
+                        <option value="fill">Stretch to Fill (Fill)</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between border-t border-white/[0.06] pt-2.5 text-[12px] text-slate-200">
+                  <div>
+                    <span>Dim uninstalled games</span>
+                    <p className="text-[11px] text-slate-400">
+                      Uncheck to display uninstalled games at full brightness.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.dim_uninstalled_games}
+                    onChange={(e) =>
+                      void updateSettings({ dim_uninstalled_games: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
               </section>
 
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-3">
-                <h2 className="text-sm font-semibold text-slate-100">Window & Startup</h2>
-                <label className="flex cursor-pointer items-center justify-between py-1 text-xs text-slate-200">
+              <section className="space-y-2 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
+                <h2 className="text-[13px] font-semibold text-slate-100">
+                  Window, Startup &amp; Launching
+                </h2>
+                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
                   <span>Close to system tray</span>
                   <input
                     type="checkbox"
                     checked={settings.close_to_tray}
                     onChange={(e) => void updateSettings({ close_to_tray: e.target.checked })}
-                    className="h-4 w-4 accent-[#06C8C8]"
+                    className="h-3.5 w-3.5 accent-[#06C8C8]"
                   />
                 </label>
-                <label className="flex cursor-pointer items-center justify-between py-1 text-xs text-slate-200">
+                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
                   <span>Start Arcus with Windows</span>
                   <input
                     type="checkbox"
                     checked={settings.start_with_windows}
                     onChange={(e) => void updateSettings({ start_with_windows: e.target.checked })}
-                    className="h-4 w-4 accent-[#06C8C8]"
+                    className="h-3.5 w-3.5 accent-[#06C8C8]"
                   />
                 </label>
-                <label className="flex items-center justify-between py-1 text-xs text-slate-200">
+                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
+                  <span>Auto-skip in-game sub-launchers (REDlauncher, Larian, Paradox, 2K, etc.)</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.skip_game_launchers}
+                    onChange={(e) =>
+                      void updateSettings({ skip_game_launchers: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-start justify-between gap-3 py-0.5 text-[12px] text-slate-200">
+                  <div>
+                    <div>Launch GOG games through GOG Galaxy</div>
+                    <p className="text-[11px] text-slate-400">
+                      Off by default — GOG games launch directly without opening Galaxy.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.gog_launch_via_galaxy}
+                    onChange={(e) =>
+                      void updateSettings({ gog_launch_via_galaxy: e.target.checked })
+                    }
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
+                <label className="flex items-center justify-between py-0.5 text-[12px] text-slate-200">
                   <span>When launching a game</span>
                   <select
                     value={settings.on_game_launch}
@@ -1068,7 +1156,7 @@ export function SettingsView() {
                         on_game_launch: e.target.value as OnGameLaunchBehavior,
                       })
                     }
-                    className="rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5 text-xs text-slate-100 outline-none"
+                    className="rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   >
                     <option value="minimize_to_tray">Minimize to tray</option>
                     <option value="minimize">Minimize window</option>
@@ -1078,10 +1166,10 @@ export function SettingsView() {
               </section>
 
               {/* Curated Opt-In Platform Banners (Banner Depot WebP) */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+              <section className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div>
-                    <h2 className="text-sm font-semibold text-slate-100">
+                    <h2 className="text-[13px] font-semibold text-slate-100">
                       Platform Banners{' '}
                       {bannerManifest && (
                         <span className="ml-1.5 text-[11px] font-normal text-slate-400">
@@ -1093,24 +1181,24 @@ export function SettingsView() {
                       Bundled Banner Depot WebP overlays displayed across the top edge of game posters.
                     </p>
                   </div>
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2.5">
                     <button
                       type="button"
                       disabled={checkingBanners}
                       onClick={() => void handleCheckBannerUpdates()}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${checkingBanners ? 'animate-spin' : ''}`} />
                       Check Updates
                     </button>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                    <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-slate-200">
                       <input
                         type="checkbox"
                         checked={settings.show_platform_banners}
                         onChange={(e) =>
                           void updateSettings({ show_platform_banners: e.target.checked })
                         }
-                        className="h-4 w-4 accent-[#06C8C8]"
+                        className="h-3.5 w-3.5 accent-[#06C8C8]"
                       />
                       Enabled
                     </label>
@@ -1118,13 +1206,13 @@ export function SettingsView() {
                 </div>
 
                 {!bannerManifest ? (
-                  <p className="py-8 text-center text-xs text-slate-500">
+                  <p className="py-6 text-center text-[12px] text-slate-500">
                     Banner Depot manifest is available inside the Arcus desktop runtime.
                   </p>
                 ) : (
-                  <div className="space-y-5">
+                  <div className="space-y-3">
                     {/* Step 1 — Choose Platforms (Opt-In Enable Grid) */}
-                    <div className="rounded-xl border border-white/[0.06] bg-[#0E1015]/70 p-4 space-y-3">
+                    <div className="space-y-2.5 rounded-lg border border-white/[0.06] bg-[#0E1015]/70 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] font-semibold tracking-wider text-slate-200 uppercase">
@@ -1154,13 +1242,13 @@ export function SettingsView() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5">
+                      <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1">
                         <Search className="h-3.5 w-3.5 text-slate-400" />
                         <input
                           value={bannerSearch}
                           onChange={(e) => setBannerSearch(e.target.value)}
                           placeholder="Search platforms (e.g. GOG, Steam, PS2, GameCube)..."
-                          className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                          className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
                         />
                       </div>
 
@@ -1216,11 +1304,11 @@ export function SettingsView() {
                       </div>
 
                       {enabledGroupedBannerPlatforms.length === 0 ? (
-                        <div className="rounded-xl border border-dashed border-white/10 bg-[#0E1015]/50 px-4 py-8 text-center text-xs text-slate-400">
+                        <div className="rounded-xl border border-dashed border-white/10 bg-[#0E1015]/50 px-3 py-5 text-center text-[12px] text-slate-400">
                           Select platforms above to customize their poster banners.
                         </div>
                       ) : (
-                        <div className="max-h-[540px] space-y-5 overflow-y-auto pr-1">
+                        <div className="max-h-[540px] space-y-3 overflow-y-auto pr-1">
                           {enabledGroupedBannerPlatforms.map(({ group, platforms }) => (
                             <div key={group} className="space-y-2.5">
                               <div className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
@@ -1239,7 +1327,7 @@ export function SettingsView() {
                                   >
                                     <div className="mb-2 flex items-center justify-between gap-2">
                                       <div className="min-w-0">
-                                        <span className="text-xs font-semibold text-slate-100">
+                                        <span className="text-[12px] font-semibold text-slate-100">
                                           {plat.name}
                                         </span>
                                         <span className="ml-2 text-[10px] text-slate-500">
@@ -1341,8 +1429,8 @@ export function SettingsView() {
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-xl font-bold text-slate-100">Library Sync</h1>
-                  <p className="mt-1 text-xs text-slate-400">
+                  <h1 className="text-[15px] font-bold text-slate-100">Library Sync</h1>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
                     All stores start disabled until you connect them. Sync pulls installed & owned games directly into SQLite.
                   </p>
                 </div>
@@ -1351,7 +1439,7 @@ export function SettingsView() {
                     <button
                       type="button"
                       onClick={() => void cancelSync()}
-                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-3.5 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
                     >
                       <X className="h-3.5 w-3.5" />
                       Cancel Sync
@@ -1361,7 +1449,7 @@ export function SettingsView() {
                     type="button"
                     disabled={syncStatus.is_syncing}
                     onClick={() => void triggerSync('all', true)}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${syncStatus.is_syncing ? 'animate-spin' : ''}`} />
                     Sync All Enabled Stores
@@ -1382,8 +1470,8 @@ export function SettingsView() {
                 const tot = activeStoreEntry?.progress_total ?? 0;
                 const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0;
                 return (
-                  <div className="rounded-xl border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-4 py-3 space-y-2">
-                    <div className="flex items-center justify-between gap-3 text-xs">
+                  <div className="rounded-xl border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2.5 py-1 space-y-2">
+                    <div className="flex items-center justify-between gap-3 text-[12px]">
                       <span className="flex items-center gap-2 font-medium text-[#2DD4BF]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                         <span className="truncate">{msg}</span>
@@ -1414,16 +1502,16 @@ export function SettingsView() {
                   return (
                     <div
                       key={store}
-                      className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-4"
+                      className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="flex items-center gap-3">
-                          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#0E1015]">
-                            <StoreIcon store={store} className="h-5 w-5 text-[#06C8C8]" />
+                          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0E1015]">
+                            <StoreIcon store={store} className="h-4 w-4 text-[#06C8C8]" />
                           </div>
                           <div>
                             <div className="flex items-center gap-2">
-                              <h3 className="text-sm font-semibold text-slate-100">
+                              <h3 className="text-[13px] font-semibold text-slate-100">
                                 {LAUNCHER_LABELS[store]}
                               </h3>
                               <span
@@ -1444,12 +1532,12 @@ export function SettingsView() {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300 mr-1">
+                          <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-slate-300 mr-1">
                             <input
                               type="checkbox"
                               checked={cfg.enabled}
                               onChange={(e) => void toggleStoreEnabled(store, e.target.checked)}
-                              className="h-4 w-4 accent-[#06C8C8]"
+                              className="h-3.5 w-3.5 accent-[#06C8C8]"
                             />
                             Enable
                           </label>
@@ -1458,7 +1546,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               onClick={() => void connectStore(store)}
-                              className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                              className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
                               Sign In
@@ -1467,7 +1555,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               onClick={() => void disconnectStore(store)}
-                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20"
+                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20"
                             >
                               Sign Out
                             </button>
@@ -1477,7 +1565,7 @@ export function SettingsView() {
                             type="button"
                             disabled={running}
                             onClick={() => void triggerSync(store, true)}
-                            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                           >
                             <RefreshCw className={`h-3.5 w-3.5 ${running ? 'animate-spin' : ''}`} />
                             Sync Now
@@ -1486,7 +1574,7 @@ export function SettingsView() {
                       </div>
 
                       {running && (storeStatus?.detail_message || storeStatus.progress_total > 0) && (
-                        <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-[#06C8C8]/20 bg-[#0E1015] px-3 py-1.5 text-[11px]">
+                        <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-[#06C8C8]/20 bg-[#0E1015] px-2.5 py-1 text-[11px]">
                           <span className="truncate text-[#2DD4BF]">
                             {storeStatus.detail_message || 'Syncing…'}
                           </span>
@@ -1514,17 +1602,17 @@ export function SettingsView() {
           {activeSettingsTab === 'metadata' && (
             <>
               <div>
-                <h1 className="text-xl font-bold text-slate-100">Metadata & Sources</h1>
-                <p className="mt-1 text-xs text-slate-400">
+                <h1 className="text-[15px] font-bold text-slate-100">Metadata & Sources</h1>
+                <p className="mt-0.5 text-[11px] text-slate-400">
                   Choose primary metadata, fallback, and artwork providers for each game source, then configure optional API keys.
                 </p>
               </div>
 
               {/* Section 1 — Per-Source Metadata Routing */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-3">
+              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="text-sm font-semibold text-slate-100">
+                    <h2 className="text-[13px] font-semibold text-slate-100">
                       Per-Source Metadata Routing
                     </h2>
                     <p className="mt-0.5 text-[11px] text-slate-400">
@@ -1534,7 +1622,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={handleResetMetadataRoutes}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     Reset Defaults
@@ -1564,12 +1652,12 @@ export function SettingsView() {
                     return (
                       <div
                         key={key}
-                        className="rounded-xl border border-white/[0.06] bg-[#0E1015] px-3 py-2.5"
+                        className="rounded-xl border border-white/[0.06] bg-[#0E1015] px-2.5 py-1"
                       >
                         <div className="grid grid-cols-1 items-center gap-2.5 md:grid-cols-[minmax(120px,1.15fr)_1fr_1fr_1.1fr_auto]">
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-semibold text-slate-100">
+                              <span className="text-[12px] font-semibold text-slate-100">
                                 {ROUTING_SOURCE_LABELS[key]}
                               </span>
                             </div>
@@ -1602,7 +1690,7 @@ export function SettingsView() {
                                   primary: e.target.value as MetadataProviderId,
                                 })
                               }
-                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                             >
                               {METADATA_PROVIDER_OPTIONS.map((opt) => (
                                 <option key={opt.value} value={opt.value}>
@@ -1625,7 +1713,7 @@ export function SettingsView() {
                                     : null,
                                 })
                               }
-                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                             >
                               <option value="">None</option>
                               {METADATA_PROVIDER_OPTIONS.map((opt) => (
@@ -1647,7 +1735,7 @@ export function SettingsView() {
                                   artwork: e.target.value as ArtworkProviderId,
                                 })
                               }
-                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                             >
                               {ARTWORK_PROVIDER_OPTIONS.map((opt) => (
                                 <option key={opt.value} value={opt.value}>
@@ -1661,7 +1749,7 @@ export function SettingsView() {
                             type="button"
                             disabled={isAnySyncRunning}
                             onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork)}
-                            className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                            className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <RefreshCw className="h-3 w-3 text-[#06C8C8]" />
                             Update Metadata
@@ -1674,9 +1762,9 @@ export function SettingsView() {
               </section>
 
               {/* Bulk Metadata Update */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
+              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-100">Bulk Metadata Update</h2>
+                  <h2 className="text-[13px] font-semibold text-slate-100">Bulk Metadata Update</h2>
                   <p className="mt-0.5 text-[11px] text-slate-400">
                     Refresh metadata for an entire storefront or platform using the routing rules above. Live progress and a Cancel bar appear at the top, and Franchise Lock, Collection Lock, and manual Generation overrides are respected.
                   </p>
@@ -1691,7 +1779,7 @@ export function SettingsView() {
                       <select
                         value={selectedBulkStore}
                         onChange={(e) => setSelectedBulkStore(e.target.value as MetadataRoutingKey)}
-                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                       >
                         {METADATA_ROUTING_KEYS.map((key) => (
                           <option key={key} value={key}>
@@ -1705,7 +1793,7 @@ export function SettingsView() {
                         onClick={() =>
                           void bulkUpdateMetadata('store', selectedBulkStore, overwriteArtwork)
                         }
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                         Update Store
@@ -1722,7 +1810,7 @@ export function SettingsView() {
                         value={activeBulkPlatform}
                         disabled={availablePlatforms.length === 0}
                         onChange={(e) => setSelectedBulkPlatform(e.target.value)}
-                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
+                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
                       >
                         {availablePlatforms.length === 0 ? (
                           <option value="">No platforms in library</option>
@@ -1740,7 +1828,7 @@ export function SettingsView() {
                         onClick={() =>
                           void bulkUpdateMetadata('platform', activeBulkPlatform, overwriteArtwork)
                         }
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                         Update Platform
@@ -1749,12 +1837,12 @@ export function SettingsView() {
                   </div>
                 </div>
 
-                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-200">
+                <label className="flex cursor-pointer items-center gap-2.5 text-[12px] text-slate-200">
                   <input
                     type="checkbox"
                     checked={overwriteArtwork}
                     onChange={(e) => setOverwriteArtwork(e.target.checked)}
-                    className="h-4 w-4 accent-[#06C8C8]"
+                    className="h-3.5 w-3.5 accent-[#06C8C8]"
                   />
                   <span>Overwrite existing artwork</span>
                   <span className="text-[11px] text-slate-500">
@@ -1766,7 +1854,7 @@ export function SettingsView() {
               {/* Section 2 — Metadata Providers & API Keys */}
               <div className="space-y-3 pt-1">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-100">
+                  <h2 className="text-[13px] font-semibold text-slate-100">
                     Metadata Providers & API Keys
                   </h2>
                   <p className="mt-0.5 text-[11px] text-slate-400">
@@ -1788,11 +1876,11 @@ export function SettingsView() {
               </div>
 
               {/* IGDB Credentials */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-3">
+              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <KeyRound className="h-4 w-4 text-[#06C8C8]" />
-                    <h2 className="text-sm font-semibold text-slate-100">IGDB (Twitch OAuth)</h2>
+                    <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
+                    <h2 className="text-[13px] font-semibold text-slate-100">IGDB (Twitch OAuth)</h2>
                   </div>
                   {settings.has_igdb_credentials && (
                     <span className="rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
@@ -1805,21 +1893,21 @@ export function SettingsView() {
                     value={igdbClientId}
                     onChange={(e) => setIgdbClientId(e.target.value)}
                     placeholder="Twitch Client ID"
-                    className="rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    className="rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                   <input
                     type="password"
                     value={igdbSecret}
                     onChange={(e) => setIgdbSecret(e.target.value)}
                     placeholder="Twitch Client Secret"
-                    className="rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    className="rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                 </div>
                 <button
                   type="button"
                   disabled={testingKey === 'igdb'}
                   onClick={() => void handleTestIgdb()}
-                  className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214] disabled:opacity-50"
+                  className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
                 >
                   {testingKey === 'igdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   Save & Test IGDB
@@ -1827,11 +1915,11 @@ export function SettingsView() {
               </section>
 
               {/* SteamGridDB Credentials */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-3">
+              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <KeyRound className="h-4 w-4 text-[#06C8C8]" />
-                    <h2 className="text-sm font-semibold text-slate-100">SteamGridDB</h2>
+                    <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
+                    <h2 className="text-[13px] font-semibold text-slate-100">SteamGridDB</h2>
                   </div>
                   {settings.has_steamgriddb_key && (
                     <span className="rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
@@ -1845,13 +1933,13 @@ export function SettingsView() {
                     value={sgdbKey}
                     onChange={(e) => setSgdbKey(e.target.value)}
                     placeholder="SteamGridDB API Key"
-                    className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                   <button
                     type="button"
                     disabled={testingKey === 'sgdb'}
                     onClick={() => void handleTestSgdb()}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
                   >
                     {testingKey === 'sgdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     Save & Test Key
@@ -1866,8 +1954,8 @@ export function SettingsView() {
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-xl font-bold text-slate-100">Emulators</h1>
-                  <p className="mt-1 text-xs text-slate-400">
+                  <h1 className="text-[15px] font-bold text-slate-100">Emulators</h1>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
                     Powered by Playnite&apos;s emulator database ({presets.length || '100+'} presets). Scan real folders — no fake auto-detections.
                   </p>
                 </div>
@@ -1876,7 +1964,7 @@ export function SettingsView() {
                     type="button"
                     disabled={refreshingDefs}
                     onClick={() => void handleRefreshEmulatorDefs()}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${refreshingDefs ? 'animate-spin' : ''}`} />
                     Refresh Emulator Database
@@ -1885,7 +1973,7 @@ export function SettingsView() {
                     type="button"
                     disabled={detectingEmus}
                     onClick={() => void handleAutoDetectEmulators(true)}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                   >
                     <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" />
                     Scan Folder
@@ -1894,7 +1982,7 @@ export function SettingsView() {
                     type="button"
                     disabled={detectingEmus}
                     onClick={() => void handleAutoDetectEmulators(false)}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     {detectingEmus ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1908,9 +1996,9 @@ export function SettingsView() {
 
               {/* Real detected emulators banner */}
               {detectedResults && detectedResults.length > 0 && (
-                <section className="rounded-2xl border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-4 space-y-2.5">
+                <section className="rounded-xl border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-3 space-y-2">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-semibold text-[#2DD4BF]">
+                    <h3 className="text-[12px] font-semibold text-[#2DD4BF]">
                       Detected Emulators ({detectedResults.length})
                     </h3>
                     <button
@@ -1924,10 +2012,10 @@ export function SettingsView() {
                   {detectedResults.map((det) => (
                     <div
                       key={det.executable_path}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2"
+                      className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1"
                     >
                       <div className="min-w-0">
-                        <p className="text-xs font-semibold text-slate-100">
+                        <p className="text-[12px] font-semibold text-slate-100">
                           {det.name}{' '}
                           {det.installed_version && (
                             <span className="text-[10px] font-normal text-slate-400">
@@ -1942,7 +2030,7 @@ export function SettingsView() {
                       <button
                         type="button"
                         onClick={() => void handleAddDetectedEmulator(det)}
-                        className="shrink-0 rounded-lg bg-[#06C8C8] px-3 py-1 text-xs font-semibold text-[#081214]"
+                        className="shrink-0 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
                       >
                         Add
                       </button>
@@ -1956,7 +2044,7 @@ export function SettingsView() {
                 <button
                   type="button"
                   onClick={() => setPresetDropdownOpen((o) => !o)}
-                  className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#161B26] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                  className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                 >
                   <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
                   Add Emulator from Playnite Presets ({presets.length})
@@ -1973,7 +2061,7 @@ export function SettingsView() {
                       value={presetSearch}
                       onChange={(e) => setPresetSearch(e.target.value)}
                       placeholder="Search emulators or platforms (e.g. PCSX2, Dolphin, SNES, RetroArch)..."
-                      className="mb-2.5 w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="mb-2.5 w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                     <div className="max-h-64 space-y-1 overflow-y-auto">
                       {filteredPresets.map((p) => (
@@ -1981,7 +2069,7 @@ export function SettingsView() {
                           key={p.id}
                           type="button"
                           onClick={() => void handleAddPresetEmulator(p)}
-                          className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs text-slate-200 hover:bg-white/6"
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[12px] text-slate-200 hover:bg-white/6"
                         >
                           <span className="font-medium">{p.name}</span>
                           <span className="truncate pl-4 text-[10px] text-slate-500">
@@ -1990,7 +2078,7 @@ export function SettingsView() {
                         </button>
                       ))}
                       {filteredPresets.length === 0 && (
-                        <p className="py-4 text-center text-xs text-slate-500">
+                        <p className="py-4 text-center text-[12px] text-slate-500">
                           No matching presets found.
                         </p>
                       )}
@@ -2002,19 +2090,19 @@ export function SettingsView() {
               {/* Configured emulators */}
               <div className="space-y-3">
                 {emulators.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 p-10 text-center text-xs text-slate-500">
+                  <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
                     No emulators configured yet. Use Auto-Detect Emulators or add one from Playnite presets above.
                   </div>
                 ) : (
                   emulators.map((emu) => (
                     <div
                       key={emu.id}
-                      className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-4 space-y-3"
+                      className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3 space-y-2.5"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2.5">
-                          <Cpu className="h-4 w-4 text-[#06C8C8]" />
-                          <span className="text-sm font-semibold text-slate-100">{emu.name}</span>
+                          <Cpu className="h-3.5 w-3.5 text-[#06C8C8]" />
+                          <span className="text-[13px] font-semibold text-slate-100">{emu.name}</span>
                           {emu.installed_version && (
                             <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] text-slate-400">
                               v{emu.installed_version}
@@ -2026,7 +2114,7 @@ export function SettingsView() {
                             type="button"
                             disabled={scanningEmuId === emu.id}
                             onClick={() => void handleScanEmu(emu)}
-                            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] disabled:opacity-50"
+                            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
                           >
                             <RefreshCw
                               className={`h-3.5 w-3.5 ${
@@ -2056,12 +2144,12 @@ export function SettingsView() {
                               readOnly
                               value={emu.executable_path}
                               placeholder="Select executable..."
-                              className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1.5 font-mono text-[11px] text-slate-300"
+                              className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-300"
                             />
                             <button
                               type="button"
                               onClick={() => void handlePickEmuExe(emu)}
-                              className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                              className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                             >
                               Browse
                             </button>
@@ -2076,12 +2164,12 @@ export function SettingsView() {
                               readOnly
                               value={emuRomFolders[emu.id] ?? ''}
                               placeholder="Select ROM folder..."
-                              className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1.5 font-mono text-[11px] text-slate-300"
+                              className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-300"
                             />
                             <button
                               type="button"
                               onClick={() => void handlePickRomFolder(emu)}
-                              className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                              className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                             >
                               Browse
                             </button>
@@ -2100,8 +2188,8 @@ export function SettingsView() {
             <>
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h1 className="text-xl font-bold text-slate-100">Generations</h1>
-                  <p className="mt-1 text-xs text-slate-400">
+                  <h1 className="text-[15px] font-bold text-slate-100">Generations</h1>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
                     PC games map automatically by release date; emulated ROMs map by console platform. Manual overrides in Edit Game are preserved.
                   </p>
                 </div>
@@ -2109,7 +2197,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={handleToggleAllGens}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     {allGensExpanded ? (
                       <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
@@ -2121,7 +2209,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={handleResetGenerations}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     Reset Defaults
@@ -2129,7 +2217,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={handleAddCustomGeneration}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
                     Add Generation
@@ -2138,7 +2226,7 @@ export function SettingsView() {
                     type="button"
                     disabled={savingGenerations}
                     onClick={() => void handleSaveGenerations()}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     {savingGenerations ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2161,11 +2249,11 @@ export function SettingsView() {
                   return (
                     <section
                       key={g.id}
-                      className={`overflow-hidden rounded-2xl border bg-[#161B26] transition-colors ${
+                      className={`overflow-hidden rounded-xl border bg-[#161B26] transition-colors ${
                         dateError ? 'border-rose-500/50' : 'border-white/[0.08]'
                       }`}
                     >
-                      <div className="flex items-center gap-2 px-4 py-3">
+                      <div className="flex items-center gap-2 px-2.5 py-1">
                         <button
                           type="button"
                           onClick={() =>
@@ -2178,11 +2266,11 @@ export function SettingsView() {
                           className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5 text-left"
                         >
                           {isExpanded ? (
-                            <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                           ) : (
-                            <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                           )}
-                          <span className="truncate text-xs font-semibold text-slate-100">
+                          <span className="truncate text-[12px] font-semibold text-slate-100">
                             {g.name || g.id}
                           </span>
                           <span className="inline-flex items-center rounded-md border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
@@ -2226,7 +2314,7 @@ export function SettingsView() {
                                 onChange={(e) => handleGenNameChange(g.id, e.target.value)}
                                 onBlur={() => handleGenNameBlur(g.id)}
                                 placeholder="e.g. Generation 1"
-                                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
                               />
                             </div>
 
@@ -2238,7 +2326,7 @@ export function SettingsView() {
                                 value={rawDate}
                                 onChange={(e) => handleGenDateChange(g.id, e.target.value)}
                                 placeholder="DD/MM/YYYY"
-                                className={`w-full rounded-lg border bg-[#0E1015] px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none ${
+                                className={`w-full rounded-lg border bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-100 outline-none ${
                                   dateError
                                     ? 'border-rose-500 ring-1 ring-rose-500/40'
                                     : 'border-white/10 focus:border-[#06C8C8]/60'
@@ -2253,7 +2341,7 @@ export function SettingsView() {
                               <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                                 PC Date Range
                               </span>
-                              <span className="inline-flex items-center rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2.5 py-1.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
+                              <span className="inline-flex items-center rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2.5 py-1 font-mono text-[11px] font-medium text-[#2DD4BF]">
                                 {rangeLabel}
                               </span>
                             </div>
@@ -2323,18 +2411,18 @@ export function SettingsView() {
           {activeSettingsTab === 'collections' && (
             <>
               <div>
-                <h1 className="text-xl font-bold text-slate-100">Collections & Categories</h1>
-                <p className="mt-1 text-xs text-slate-400">
+                <h1 className="text-[15px] font-bold text-slate-100">Collections & Categories</h1>
+                <p className="mt-0.5 text-[11px] text-slate-400">
                   Manage manual and smart filter categories, plus franchise collections and nested sub-collections across your library.
                 </p>
               </div>
 
               {/* Categories Card */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
+              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h2 className="text-sm font-semibold text-slate-100">Categories</h2>
+                      <h2 className="text-[13px] font-semibold text-slate-100">Categories</h2>
                       <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
                         {categorySearch.trim()
                           ? `${sortedCategories.length} / ${categories.length}`
@@ -2348,20 +2436,20 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={() => setActiveModal({ type: 'create_category' })}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     New Category
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5">
+                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1">
                   <Search className="h-3.5 w-3.5 text-slate-400" />
                   <input
                     value={categorySearch}
                     onChange={(e) => setCategorySearch(e.target.value)}
                     placeholder="Search categories..."
-                    className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                    className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
                   />
                   {categorySearch && (
                     <button
@@ -2375,11 +2463,11 @@ export function SettingsView() {
                 </div>
 
                 {categories.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
                     No categories yet. Click &ldquo;New Category&rdquo; to create one.
                   </div>
                 ) : sortedCategories.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
                     No categories match &ldquo;{categorySearch}&rdquo;.
                   </div>
                 ) : (
@@ -2390,10 +2478,10 @@ export function SettingsView() {
                       return (
                         <div
                           key={cat.id}
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-3.5 py-2.5"
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-2.5 py-1"
                         >
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <span className="truncate text-xs font-semibold text-slate-100">
+                            <span className="truncate text-[12px] font-semibold text-slate-100">
                               {cat.name}
                             </span>
                             <span
@@ -2462,11 +2550,11 @@ export function SettingsView() {
               </section>
 
               {/* Collections Card */}
-              <section className="rounded-2xl border border-white/[0.08] bg-[#161B26] p-5 space-y-4">
+              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h2 className="text-sm font-semibold text-slate-100">Collections</h2>
+                      <h2 className="text-[13px] font-semibold text-slate-100">Collections</h2>
                       <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
                         {seriesSearch.trim()
                           ? `${filteredSeriesRows.length} / ${series.length}`
@@ -2482,7 +2570,7 @@ export function SettingsView() {
                       type="button"
                       disabled={unusedSeriesCount === 0 || deletingUnused}
                       onClick={() => setConfirmDeleteUnused((prev) => !prev)}
-                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       Delete Unused ({unusedSeriesCount})
@@ -2490,7 +2578,7 @@ export function SettingsView() {
                     <button
                       type="button"
                       onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })}
-                      className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                      className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       New Collection
@@ -2499,8 +2587,8 @@ export function SettingsView() {
                 </div>
 
                 {confirmDeleteUnused && unusedSeriesCount > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5">
-                    <p className="text-xs text-rose-100">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 py-1">
+                    <p className="text-[12px] text-rose-100">
                       Delete {unusedSeriesCount} unused collection(s) (0–1 games)? All games and their Franchise fields stay in your library.
                     </p>
                     <div className="flex shrink-0 items-center gap-2">
@@ -2516,7 +2604,7 @@ export function SettingsView() {
                             setDeletingUnused(false);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-100 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {deletingUnused && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                         Confirm Delete
@@ -2525,7 +2613,7 @@ export function SettingsView() {
                         type="button"
                         disabled={deletingUnused}
                         onClick={() => setConfirmDeleteUnused(false)}
-                        className="rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-300 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                        className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         Cancel
                       </button>
@@ -2533,13 +2621,13 @@ export function SettingsView() {
                   </div>
                 )}
 
-                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5">
+                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1">
                   <Search className="h-3.5 w-3.5 text-slate-400" />
                   <input
                     value={seriesSearch}
                     onChange={(e) => setSeriesSearch(e.target.value)}
                     placeholder="Search collections..."
-                    className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                    className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
                   />
                   {seriesSearch && (
                     <button
@@ -2553,11 +2641,11 @@ export function SettingsView() {
                 </div>
 
                 {series.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
                     No collections yet. Click &ldquo;New Collection&rdquo; to create one.
                   </div>
                 ) : filteredSeriesRows.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-xs text-slate-500">
+                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
                     No collections match &ldquo;{seriesSearch}&rdquo;.
                   </div>
                 ) : (
@@ -2569,12 +2657,12 @@ export function SettingsView() {
                       return (
                         <div
                           key={s.id}
-                          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-3.5 py-2.5 ${
+                          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-2.5 py-1 ${
                             isSub ? 'ml-6 border-l-2 border-l-[#06C8C8]/40' : ''
                           }`}
                         >
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <span className="truncate text-xs font-semibold text-slate-100">
+                            <span className="truncate text-[12px] font-semibold text-slate-100">
                               {s.name}
                             </span>
                             {isSub && (
@@ -2670,26 +2758,26 @@ export function SettingsView() {
           {activeSettingsTab === 'backup' && (
             <>
               <div>
-                <h1 className="text-xl font-bold text-slate-100">Backup & Restore</h1>
-                <p className="mt-1 text-xs text-slate-400">
+                <h1 className="text-[15px] font-bold text-slate-100">Backup & Restore</h1>
+                <p className="mt-0.5 text-[11px] text-slate-400">
                   Export or restore your complete SQLite library (games, collections, categories, settings).
                 </p>
               </div>
-              <section className="flex flex-wrap gap-3 rounded-2xl border border-white/[0.08] bg-[#161B26] p-5">
+              <section className="flex flex-wrap gap-3 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
                 <button
                   type="button"
                   onClick={() => void handleBackup()}
-                  className="flex items-center gap-2 rounded-lg bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214]"
+                  className="flex items-center gap-2 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
                 >
-                  <Database className="h-4 w-4" />
+                  <Database className="h-3.5 w-3.5" />
                   Export Backup (.sqlite)
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleRestore()}
-                  className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#1A202E] px-4 py-2 text-xs font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                  className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                 >
-                  <RotateCcw className="h-4 w-4 text-[#06C8C8]" />
+                  <RotateCcw className="h-3.5 w-3.5 text-[#06C8C8]" />
                   Restore from Backup
                 </button>
               </section>
@@ -2702,14 +2790,14 @@ export function SettingsView() {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <div className="flex items-center gap-2">
-                    <h1 className="text-xl font-bold text-slate-100">Blacklist</h1>
+                    <h1 className="text-[15px] font-bold text-slate-100">Blacklist</h1>
                     <span className="rounded-full border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[11px] font-semibold text-slate-300 tabular-nums">
                       {blacklistSearch.trim()
                         ? `${filteredBlacklist.length} / ${blacklist.length}`
                         : blacklist.length}
                     </span>
                   </div>
-                  <p className="mt-1 text-xs text-slate-400">
+                  <p className="mt-0.5 text-[11px] text-slate-400">
                     Games removed & blacklisted from Arcus will be skipped during future syncs. Removing from blacklist never touches disk files.
                   </p>
                 </div>
@@ -2724,14 +2812,14 @@ export function SettingsView() {
                             await clearBlacklist();
                             setConfirmClearBlacklist(false);
                           }}
-                          className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/30"
+                          className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30"
                         >
                           Confirm Clear All
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmClearBlacklist(false)}
-                          className="rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1.5 text-xs text-slate-300 hover:text-white"
+                          className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white"
                         >
                           Cancel
                         </button>
@@ -2740,7 +2828,7 @@ export function SettingsView() {
                       <button
                         type="button"
                         onClick={() => setConfirmClearBlacklist(true)}
-                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         Clear All
@@ -2751,13 +2839,13 @@ export function SettingsView() {
               </div>
 
               {blacklist.length > 0 && (
-                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26] px-3 py-2">
+                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1">
                   <Search className="h-3.5 w-3.5 text-slate-400" />
                   <input
                     value={blacklistSearch}
                     onChange={(e) => setBlacklistSearch(e.target.value)}
                     placeholder="Search blacklisted titles or sources..."
-                    className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                    className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
                   />
                   {blacklistSearch && (
                     <button
@@ -2773,21 +2861,21 @@ export function SettingsView() {
 
               <div className="space-y-2">
                 {blacklist.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 p-10 text-center text-xs text-slate-500">
+                  <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
                     Blacklist is empty.
                   </div>
                 ) : filteredBlacklist.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 p-10 text-center text-xs text-slate-500">
+                  <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
                     No blacklisted items match &ldquo;{blacklistSearch}&rdquo;.
                   </div>
                 ) : (
                   filteredBlacklist.map((item) => (
                     <div
                       key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161B26] px-4 py-3"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161B26] px-2.5 py-1"
                     >
                       <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-slate-100">
+                        <p className="truncate text-[12px] font-semibold text-slate-100">
                           {item.title}
                         </p>
                         <p className="truncate text-[10px] text-slate-500">
@@ -2797,7 +2885,7 @@ export function SettingsView() {
                       <button
                         type="button"
                         onClick={() => void restoreBlacklistedItem(item.id)}
-                        className="shrink-0 rounded-lg border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1.5 text-xs font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20"
+                        className="shrink-0 rounded-lg border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20"
                       >
                         Remove from Blacklist
                       </button>

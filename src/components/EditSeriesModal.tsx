@@ -154,47 +154,48 @@ export function EditSeriesModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={onClose}
+      onContextMenu={(e) => e.preventDefault()}
+      onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-6 py-4">
-          <h2 className="text-base font-semibold text-slate-100">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
+          <h2 className="text-[13px] font-semibold text-slate-100">
             Edit {isSubCollection ? 'Sub-Collection' : 'Collection'}: {target.name}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/6 hover:text-white"
+            className="rounded-lg p-1 text-slate-400 hover:bg-white/6 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-5 overflow-y-auto p-6">
-          <div className="grid grid-cols-2 gap-4">
+        <div className="space-y-3 overflow-y-auto p-4">
+          <div className="grid grid-cols-2 gap-3">
             <label className="col-span-2 block">
-              <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              <span className="mb-1 block text-[11px] font-medium text-slate-400">
                 Name
               </span>
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 onBlur={() => setName((prev) => toSmartTitleCase(prev))}
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
               />
             </label>
 
             <label className="block">
-              <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              <span className="mb-1 block text-[11px] font-medium text-slate-400">
                 Sub-Collection Display Mode
               </span>
               <select
                 value={displayMode}
                 onChange={(e) => setDisplayMode(e.target.value as SeriesDisplayMode)}
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
               >
                 <option value="cards">Cards (Nested Posters)</option>
                 <option value="sections">Sections (Inline Collapsible)</option>
@@ -202,13 +203,13 @@ export function EditSeriesModal({
             </label>
 
             <label className="block">
-              <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              <span className="mb-1 block text-[11px] font-medium text-slate-400">
                 Default Sort Mode
               </span>
               <select
                 value={sortMode}
                 onChange={(e) => setSortMode(e.target.value as SeriesSortMode)}
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
               >
                 <option value="release_date">Release Date</option>
                 <option value="chronological">Numbered / Chronological</option>
@@ -218,25 +219,25 @@ export function EditSeriesModal({
           </div>
 
           <label className="block">
-            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+            <span className="mb-1 block text-[11px] font-medium text-slate-400">
               Overview
             </span>
             <textarea
               rows={2}
               value={overview}
               onChange={(e) => setOverview(e.target.value)}
-              className="w-full resize-none rounded-lg border border-white/10 bg-[#0E1015] p-2.5 text-sm text-slate-200 outline-none focus:border-[#06C8C8]/60"
+              className="w-full resize-none rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
             />
           </label>
 
           {/* Artwork — strictly 2x2 Collage / Image URL / Local File (NO SteamGridDB) */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#0E1015]/70 p-4">
-            <span className="mb-3 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+          <div className="rounded-xl border border-white/[0.08] bg-[#0E1015]/70 p-3">
+            <span className="mb-2 block text-[11px] font-medium text-slate-400">
               Collection Artwork
             </span>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <p className="mb-2 text-xs text-slate-300">
+                <p className="mb-1.5 text-[11px] text-slate-300">
                   Poster: {posterPath ? 'Custom Image' : '2×2 Collage (Default)'}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
@@ -244,7 +245,7 @@ export function EditSeriesModal({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleCollage()}
-                    className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs ${
+                    className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] ${
                       !posterPath
                         ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
                         : 'border border-white/10 bg-[#161B26] text-slate-300'
@@ -259,7 +260,7 @@ export function EditSeriesModal({
                       setUrlTarget('poster');
                       setUrlInput('');
                     }}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
+                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
                   >
                     <Link2 className="h-3.5 w-3.5" /> Image URL
                   </button>
@@ -267,7 +268,7 @@ export function EditSeriesModal({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleLocalFile('poster')}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
+                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
                   >
                     <Upload className="h-3.5 w-3.5" /> Local File
                   </button>
@@ -275,7 +276,7 @@ export function EditSeriesModal({
               </div>
 
               <div>
-                <p className="mb-2 text-xs text-slate-300">
+                <p className="mb-1.5 text-[11px] text-slate-300">
                   Hero Backdrop: {heroPath ? 'Custom Image' : 'Dark Gradient (Default)'}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
@@ -283,7 +284,7 @@ export function EditSeriesModal({
                     type="button"
                     disabled={busy}
                     onClick={() => setHeroPath(null)}
-                    className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
+                    className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
                   >
                     Reset
                   </button>
@@ -294,7 +295,7 @@ export function EditSeriesModal({
                       setUrlTarget('hero');
                       setUrlInput('');
                     }}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
+                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
                   >
                     <Link2 className="h-3.5 w-3.5" /> Image URL
                   </button>
@@ -302,7 +303,7 @@ export function EditSeriesModal({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleLocalFile('hero')}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-xs text-slate-300 hover:border-white/25"
+                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
                   >
                     <Upload className="h-3.5 w-3.5" /> Local File
                   </button>
@@ -311,18 +312,18 @@ export function EditSeriesModal({
             </div>
 
             {urlTarget && (
-              <div className="mt-3 flex gap-2">
+              <div className="mt-2.5 flex gap-2">
                 <input
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
                   placeholder={`Paste ${urlTarget} image URL...`}
-                  className="flex-1 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]"
+                  className="flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
                 />
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => void handleApplyUrl()}
-                  className="rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] disabled:opacity-50"
+                  className="rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
                 >
                   Apply
                 </button>
@@ -331,7 +332,7 @@ export function EditSeriesModal({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-6 py-3.5">
+        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
           <div className="flex items-center gap-2">
             {isSubCollection && (
               <button
@@ -340,7 +341,7 @@ export function EditSeriesModal({
                   void unmergeSubSeries(target.id);
                   onClose();
                 }}
-                className="flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+                className="flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1 text-[12px] font-medium text-amber-300 hover:bg-amber-500/20"
               >
                 <Link2Off className="h-3.5 w-3.5" />
                 Unmerge to Top-Level
@@ -352,7 +353,7 @@ export function EditSeriesModal({
                 void deleteSeries(target.id);
                 onClose();
               }}
-              className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+              className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Delete
@@ -363,7 +364,7 @@ export function EditSeriesModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#1A202E] px-4 py-2 text-xs font-medium text-slate-200"
+              className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200"
             >
               Cancel
             </button>
@@ -371,7 +372,7 @@ export function EditSeriesModal({
               type="button"
               disabled={busy}
               onClick={() => void handleSave()}
-              className="rounded-lg bg-[#06C8C8] px-5 py-2 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+              className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
             >
               Save Changes
             </button>
@@ -583,15 +584,16 @@ export function CategoryEditorModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={onClose}
+      onContextMenu={(e) => e.preventDefault()}
+      onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-4">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-slate-100">
+            <h2 className="text-[13px] font-semibold text-slate-100">
               {isEditing ? 'Edit Category' : 'New Category'}
             </h2>
             {mode === 'smart' && (
@@ -605,9 +607,9 @@ export function CategoryEditorModal({
           </button>
         </div>
 
-        <div className="space-y-4 overflow-y-auto p-5">
+        <div className="space-y-3 overflow-y-auto p-4">
           <label className="block">
-            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+            <span className="mb-1 block text-[11px] font-medium text-slate-400">
               Category Name
             </span>
             <input
@@ -616,20 +618,20 @@ export function CategoryEditorModal({
               onChange={(e) => setName(e.target.value)}
               onBlur={() => setName((prev) => toSmartTitleCase(prev))}
               placeholder={mode === 'smart' ? 'e.g. Controller Retro Classics' : 'e.g. Weekend Replay'}
-              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]"
+              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
             />
           </label>
 
           {/* Category Type Segmented Toggle */}
           <div>
-            <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+            <span className="mb-1 block text-[11px] font-medium text-slate-400">
               Category Type
             </span>
-            <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/[0.08] bg-[#0E1015] p-1">
+            <div className="grid grid-cols-2 gap-1 rounded-lg border border-white/[0.08] bg-[#0E1015] p-1">
               <button
                 type="button"
                 onClick={() => setMode('manual')}
-                className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
                   mode === 'manual'
                     ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
                     : 'text-slate-400 hover:text-slate-200'
@@ -641,7 +643,7 @@ export function CategoryEditorModal({
               <button
                 type="button"
                 onClick={() => setMode('smart')}
-                className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
                   mode === 'smart'
                     ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
                     : 'text-slate-400 hover:text-slate-200'
@@ -654,10 +656,10 @@ export function CategoryEditorModal({
           </div>
 
           {mode === 'smart' && (
-            <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#131722] p-4">
+            <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#131722] p-3">
               {/* Platforms */}
               <div>
-                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
                   Platforms
                 </span>
                 {availablePlatforms.length === 0 ? (
@@ -700,7 +702,7 @@ export function CategoryEditorModal({
 
               {/* Input */}
               <div>
-                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
                   Input
                 </span>
                 <div className="flex flex-wrap gap-1.5">
@@ -732,7 +734,7 @@ export function CategoryEditorModal({
 
               {/* Status */}
               <div>
-                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
                   Status
                 </span>
                 <div className="flex flex-wrap gap-1.5">
@@ -771,7 +773,7 @@ export function CategoryEditorModal({
 
               {/* Generation */}
               <div>
-                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
                   Generation
                 </span>
                 <div className="flex flex-wrap gap-1.5">
@@ -808,7 +810,7 @@ export function CategoryEditorModal({
 
               {/* Release Type */}
               <div>
-                <span className="mb-2 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
                   Release Type
                 </span>
                 <div className="flex flex-wrap gap-1.5">
@@ -845,18 +847,18 @@ export function CategoryEditorModal({
             </div>
           )}
 
-          <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-300">
+          <label className="flex cursor-pointer items-center gap-2 text-[12px] text-slate-300">
             <input
               type="checkbox"
               checked={pinToHome}
               onChange={(e) => setPinToHome(e.target.checked)}
-              className="h-4 w-4 accent-[#06C8C8]"
+              className="h-3.5 w-3.5 accent-[#06C8C8]"
             />
             Pin this category as a shelf on Home view
           </label>
         </div>
 
-        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-5 py-3">
+        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
           <div className="flex items-center gap-2">
             {isEditing && target && (
               confirmDelete ? (
@@ -867,7 +869,7 @@ export function CategoryEditorModal({
                       void deleteCategory(target.id);
                       onClose();
                     }}
-                    className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/30"
+                    className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     Confirm Delete
@@ -875,7 +877,7 @@ export function CategoryEditorModal({
                   <button
                     type="button"
                     onClick={() => setConfirmDelete(false)}
-                    className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#232B3D]"
+                    className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:bg-[#232B3D]"
                   >
                     Cancel
                   </button>
@@ -884,7 +886,7 @@ export function CategoryEditorModal({
                 <button
                   type="button"
                   onClick={() => setConfirmDelete(true)}
-                  className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/12"
+                  className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] text-rose-400 hover:bg-rose-500/12"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Delete
@@ -896,7 +898,7 @@ export function CategoryEditorModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#1A202E] px-3.5 py-1.5 text-xs text-slate-200 hover:bg-[#232B3D]"
+              className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] text-slate-200 hover:bg-[#232B3D]"
             >
               Cancel
             </button>
@@ -904,7 +906,7 @@ export function CategoryEditorModal({
               type="button"
               disabled={!name.trim() || saving}
               onClick={() => void handleSave()}
-              className="rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+              className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
             >
               {saving ? 'Saving...' : isEditing ? 'Save' : 'Create Category'}
             </button>
@@ -971,14 +973,15 @@ export function SimpleNameModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={onClose}
+      onContextMenu={(e) => e.preventDefault()}
+      onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in w-full max-w-sm overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] p-5 shadow-2xl"
+        className="arcus-animate-in w-full max-w-sm overflow-hidden rounded-xl border border-white/12 bg-[#161B26] p-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+        <div className="mb-2.5 flex items-center justify-between">
+          <h3 className="text-[13px] font-semibold text-slate-100">{title}</h3>
           <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
@@ -988,20 +991,20 @@ export function SimpleNameModal({
           value={value}
           onChange={(e) => setValue(e.target.value)}
           placeholder={placeholder}
-          className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]"
+          className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
         />
-        <div className="mt-4 flex justify-end gap-2">
+        <div className="mt-3 flex justify-end gap-2">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-white/10 bg-[#1A202E] px-3.5 py-1.5 text-xs text-slate-200"
+            className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] text-slate-200"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={submit}
-            className="rounded-lg bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214]"
+            className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
           >
             {confirmLabel}
           </button>

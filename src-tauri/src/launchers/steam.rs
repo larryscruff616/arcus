@@ -2,7 +2,7 @@
 //! local library scanning, and optional Steam Web API owned-library sync.
 
 use crate::credentials;
-use crate::models::DiscoveredGame;
+use crate::models::{DiscoveredGame, GameSource};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -307,11 +307,16 @@ pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<Dis
         None
     };
 
-    let state_flags: u64 = state
-        .get_str_ci("StateFlags")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4);
-    let is_installed = (state_flags & 4) != 0;
+    let is_installed = match state.get_str_ci("StateFlags") {
+        Some(raw) => {
+            let flags: u64 = raw.trim().parse().ok()?;
+            if (flags & 4) == 0 {
+                return None;
+            }
+            true
+        }
+        None => true,
+    };
 
     let size_bytes: Option<i64> = state
         .get_str_ci("SizeOnDisk")
@@ -338,8 +343,8 @@ pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<Dis
     })
 }
 
-/// Scans local Steam libraries and optionally merges owned games from the Steam Web API.
-pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
+/// Scans local Steam libraries without any network requests.
+pub fn scan_installed_local() -> Vec<DiscoveredGame> {
     let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
 
     for steam_root in detect_steam_roots() {
@@ -384,6 +389,128 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                     }
                 }
             }
+        }
+    }
+
+    games_by_id.into_values().collect()
+}
+
+/// Checks whether a specific Steam app ID is currently installed locally.
+pub fn check_installed_game(app_id: &str) -> Option<DiscoveredGame> {
+    let target = app_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    scan_installed_local()
+        .into_iter()
+        .find(|g| g.external_app_id.as_deref() == Some(target))
+}
+
+/// Detects the Steam executable path on Windows.
+#[cfg(target_os = "windows")]
+pub fn detect_steam_exe() -> Option<PathBuf> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey(r"SOFTWARE\Valve\Steam") {
+        if let Ok(steam_exe) = key.get_value::<String, _>("SteamExe") {
+            let p = PathBuf::from(steam_exe.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for root in detect_steam_roots() {
+        let candidate = root.join("steam.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns `None` on non-Windows hosts.
+#[cfg(not(target_os = "windows"))]
+pub fn detect_steam_exe() -> Option<PathBuf> {
+    None
+}
+
+/// Builds the command-line arguments passed to `steam.exe` for launching a game.
+pub fn build_steam_launch_args(
+    app_id: &str,
+    install_dir: Option<&Path>,
+    user_args: Option<&str>,
+    skip_launchers: bool,
+) -> Vec<String> {
+    let mut extra = user_args
+        .map(crate::launchers::split_args)
+        .unwrap_or_default();
+    if skip_launchers {
+        extra.extend(crate::launchers::sublauncher::steam_skip_args(
+            app_id,
+            install_dir,
+            &extra,
+        ));
+    }
+    if extra.is_empty() {
+        vec!["-silent".to_string(), format!("steam://rungameid/{app_id}")]
+    } else {
+        let mut args = vec![
+            "-silent".to_string(),
+            "-applaunch".to_string(),
+            app_id.to_string(),
+        ];
+        args.extend(extra);
+        args
+    }
+}
+
+/// Launches a Steam game via `steam.exe -silent` when available, falling back to protocol URI.
+pub fn launch_game(source: &GameSource, skip_launchers: bool) -> Result<Option<u32>, String> {
+    let app_id = source
+        .external_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let (Some(steam_exe), Some(app_id)) = (detect_steam_exe(), app_id) {
+        let args = build_steam_launch_args(
+            app_id,
+            source.install_dir.as_deref().map(Path::new),
+            source.launch_args.as_deref(),
+            skip_launchers,
+        );
+        let child = std::process::Command::new(&steam_exe)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("Failed to launch Steam '{}': {e}", steam_exe.display()))?;
+        return Ok(Some(child.id()));
+    }
+
+    if let Some(uri) = source
+        .launch_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::launchers::open_uri(uri)?;
+        return Ok(None);
+    }
+    if let Some(app_id) = app_id {
+        crate::launchers::open_uri(&format!("steam://rungameid/{app_id}"))?;
+        return Ok(None);
+    }
+    crate::launchers::custom::launch(source, skip_launchers)
+}
+
+/// Scans local Steam libraries and optionally merges owned games from the Steam Web API.
+pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
+    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
+
+    for game in scan_installed_local() {
+        if let Some(ref id) = game.external_app_id {
+            games_by_id.insert(id.clone(), game);
         }
     }
 
@@ -878,5 +1005,64 @@ mod tests {
         assert_eq!(games2.len(), 2);
         assert_eq!(games2[0].title, "ELDEN RING");
         assert_eq!(games2[1].title, "Cyberpunk 2077");
+    }
+
+    #[test]
+    fn builds_steam_launch_args() {
+        assert_eq!(
+            build_steam_launch_args("1145360", None, None, true),
+            vec!["-silent", "steam://rungameid/1145360"]
+        );
+        assert_eq!(
+            build_steam_launch_args("1091500", None, None, true),
+            vec!["-silent", "-applaunch", "1091500", "--launcher-skip"]
+        );
+        assert_eq!(
+            build_steam_launch_args("1086940", None, None, true),
+            vec!["-silent", "-applaunch", "1086940", "--skip-launcher"]
+        );
+        assert_eq!(
+            build_steam_launch_args("1091500", None, None, false),
+            vec!["-silent", "steam://rungameid/1091500"]
+        );
+        assert_eq!(
+            build_steam_launch_args("1091500", None, Some("-windowed"), false),
+            vec!["-silent", "-applaunch", "1091500", "-windowed"]
+        );
+    }
+
+    #[test]
+    fn rejects_uninstalled_state_flags() {
+        let downloading_acf = r#"
+        "AppState"
+        {
+            "appid"       "1145360"
+            "name"        "Hades"
+            "StateFlags"  "1026"
+            "installdir"  "Hades"
+        }
+        "#;
+        assert!(parse_app_manifest(downloading_acf, Path::new("D:\\Steam\\steamapps")).is_none());
+
+        let installed_acf = r#"
+        "AppState"
+        {
+            "appid"       "1145360"
+            "name"        "Hades"
+            "StateFlags"  "4"
+            "installdir"  "Hades"
+        }
+        "#;
+        assert!(parse_app_manifest(installed_acf, Path::new("D:\\Steam\\steamapps")).is_some());
+
+        let minimal_acf = r#"
+        "AppState"
+        {
+            "appid"       "1145360"
+            "name"        "Hades"
+            "installdir"  "Hades"
+        }
+        "#;
+        assert!(parse_app_manifest(minimal_acf, Path::new("D:\\Steam\\steamapps")).is_some());
     }
 }

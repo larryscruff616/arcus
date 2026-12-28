@@ -10,6 +10,7 @@ import type {
   BannerUpdateStatus,
   BlacklistedItem,
   BlacklistGameEntry,
+  BulkSelectedMetadataRequest,
   BulkUpdateGamesRequest,
   Category,
   DetectedEmulator,
@@ -18,6 +19,7 @@ import type {
   EmulatorUpdateInfo,
   FetchedMetadata,
   Game,
+  GameSource,
   LauncherType,
   LibraryPayload,
   MetadataSearchResult,
@@ -69,6 +71,8 @@ export const arcusApi = {
     }),
   updateGame: (game: Game) =>
     callIpc<void>('update_game', { game }),
+  updateGameSource: (source: GameSource) =>
+    callIpc<void>('update_game_source', { source }),
   bulkUpdateGames: (request: BulkUpdateGamesRequest) =>
     callIpc<void>('bulk_update_games', { request }),
   setGameCategories: (gameId: string, categoryIds: string[]) =>
@@ -143,6 +147,8 @@ export const arcusApi = {
     }),
   reorderGamesInSeries: (orderedGameIds: string[]) =>
     callIpc<void>('reorder_games_in_series', { orderedGameIds }),
+  reorderSubSeries: (orderedSeriesIds: string[]) =>
+    callIpc<void>('reorder_sub_series', { orderedSeriesIds }),
 
   // Categories
   listCategories: () => callIpc<Category[]>('list_categories'),
@@ -233,6 +239,10 @@ export const arcusApi = {
       targetValue,
       overwriteArtwork,
     }),
+  bulkUpdateSelectedMetadata: (request: BulkSelectedMetadataRequest) =>
+    callIpc<StoreSyncStatus>('bulk_update_selected_metadata', { request }),
+  reconcileStoreInstalls: () =>
+    callIpc<number>('reconcile_store_installs'),
   uploadCustomBanner: (platformId: string, sourcePath: string) =>
     callIpc<ArtworkPaths>('upload_custom_banner', { platformId, sourcePath }),
   checkBannerUpdates: () =>

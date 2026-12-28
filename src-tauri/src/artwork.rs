@@ -53,7 +53,21 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
     let thumb_path = thumb_dir.join(format!("{}-{}.webp", kind, stem));
 
     match kind {
-        "poster" | "collage" => {
+        "poster" => {
+            let full_img = if img.width() > POSTER_FULL_H || img.height() > POSTER_FULL_H {
+                img.resize(POSTER_FULL_H, POSTER_FULL_H, FilterType::Lanczos3)
+            } else {
+                img
+            };
+            let thumb_img = if full_img.width() > POSTER_THUMB_H || full_img.height() > POSTER_THUMB_H {
+                full_img.resize(POSTER_THUMB_H, POSTER_THUMB_H, FilterType::Lanczos3)
+            } else {
+                full_img.clone()
+            };
+            encode_webp(&full_img, &full_path)?;
+            encode_webp(&thumb_img, &thumb_path)?;
+        }
+        "collage" => {
             let full_img = img.resize_to_fill(POSTER_FULL_W, POSTER_FULL_H, FilterType::Lanczos3);
             let thumb_img = full_img.resize_exact(POSTER_THUMB_W, POSTER_THUMB_H, FilterType::Lanczos3);
             encode_webp(&full_img, &full_path)?;
@@ -613,5 +627,32 @@ mod tests {
         assert!(!is_likely_circular_icon_file(&tmp.join("missing.png")));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn saves_two_tier_poster_preserving_native_aspect_ratio() {
+        // 3:4 IGDB cover (528x704) -> full 528x704, thumb 338x450
+        let rgba_3_4 = RgbaImage::from_pixel(528, 704, image::Rgba([40, 80, 160, 255]));
+        let stem_3_4 = format!("test-3x4-{}", &Uuid::new_v4().to_string()[..8]);
+        let paths_3_4 = save_two_tier(DynamicImage::ImageRgba8(rgba_3_4), "poster", &stem_3_4)
+            .expect("3:4 poster two-tier save should succeed");
+        let full_3_4 = image::open(&paths_3_4.full_path).expect("full 3:4 poster should decode");
+        let thumb_3_4 = image::open(&paths_3_4.thumb_path).expect("thumb 3:4 poster should decode");
+        assert_eq!((full_3_4.width(), full_3_4.height()), (528, 704));
+        assert_eq!((thumb_3_4.width(), thumb_3_4.height()), (338, 450));
+        let _ = std::fs::remove_file(&paths_3_4.full_path);
+        let _ = std::fs::remove_file(&paths_3_4.thumb_path);
+
+        // 2:3 Steam poster (600x900) -> full 600x900, thumb 300x450
+        let rgba_2_3 = RgbaImage::from_pixel(600, 900, image::Rgba([160, 80, 40, 255]));
+        let stem_2_3 = format!("test-2x3-{}", &Uuid::new_v4().to_string()[..8]);
+        let paths_2_3 = save_two_tier(DynamicImage::ImageRgba8(rgba_2_3), "poster", &stem_2_3)
+            .expect("2:3 poster two-tier save should succeed");
+        let full_2_3 = image::open(&paths_2_3.full_path).expect("full 2:3 poster should decode");
+        let thumb_2_3 = image::open(&paths_2_3.thumb_path).expect("thumb 2:3 poster should decode");
+        assert_eq!((full_2_3.width(), full_2_3.height()), (600, 900));
+        assert_eq!((thumb_2_3.width(), thumb_2_3.height()), (300, 450));
+        let _ = std::fs::remove_file(&paths_2_3.full_path);
+        let _ = std::fs::remove_file(&paths_2_3.thumb_path);
     }
 }

@@ -835,16 +835,17 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     <>
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={onClose}
+      onContextMenu={(e) => e.preventDefault()}
+      onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in flex h-[min(720px,88vh)] w-[min(920px,92vw)] flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex h-[min(720px,88vh)] w-[min(920px,92vw)] flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-6 py-4">
-          <div className="flex items-center gap-2.5 truncate">
-            <h2 className="truncate text-base font-semibold text-slate-100">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
+          <div className="flex items-center gap-2 truncate">
+            <h2 className="truncate text-[13px] font-semibold text-slate-100">
               {isBulk ? `Edit ${targetGames.length} Games` : `Edit Game — ${singleGame?.title}`}
             </h2>
             {isBulk && (
@@ -866,7 +867,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         {/* Body */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Tab Rail */}
-          <nav className="w-48 shrink-0 space-y-1 border-r border-white/[0.06] bg-[#131722] p-3">
+          <nav className="w-44 shrink-0 space-y-0.5 border-r border-white/[0.06] bg-[#131722] p-2">
             {(
               [
                 { id: 'general', label: 'General', disabled: false },
@@ -881,7 +882,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 disabled={item.disabled}
                 onClick={() => !item.disabled && setTab(item.id)}
                 title={item.disabled ? 'Unavailable in multi-game edit' : undefined}
-                className={`relative flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors ${
+                className={`relative flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
                   item.disabled
                     ? 'cursor-not-allowed text-slate-600'
                     : tab === item.id
@@ -900,22 +901,22 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             ))}
 
             {isBulk && (
-              <p className="mt-3 px-2 text-[10px] leading-relaxed text-slate-500">
+              <p className="mt-2.5 px-2 text-[10px] leading-relaxed text-slate-500">
                 Metadata & Sources are locked during multi-game edit so individual posters and paths are never overwritten.
               </p>
             )}
           </nav>
 
-          {/* Right Form Content (independently scrollable with generous bottom padding) */}
-          <div className="flex-1 overflow-y-auto p-6 pb-8">
+          {/* Right Form Content (independently scrollable) */}
+          <div className="flex-1 overflow-y-auto p-4">
             {tab === 'general' && (
-              <div className="space-y-4">
+              <div className="space-y-3">
                 {!isBulk && singleGame && (
                   <div className="flex justify-end">
                     <button
                       type="button"
                       onClick={() => setShowMetaSearch(true)}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-xs font-medium text-[#2DD4BF] hover:border-[#06C8C8]/50"
+                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/50"
                     >
                       <Search className="h-3.5 w-3.5" />
                       Search Metadata
@@ -924,7 +925,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 )}
 
                 <label className="block">
-                  <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  <span className="mb-1 block text-[11px] font-medium text-slate-400">
                     Title
                   </span>
                   <input
@@ -940,13 +941,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setTitle(toSmartTitleCase(title));
                       }
                     }}
-                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 </label>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-2 gap-3">
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Sort Title
                     </span>
                     <input
@@ -966,11 +967,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setSortTitle(toSmartTitleCase(sortTitle));
                         }
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Release Date
                     </span>
                     <input
@@ -979,14 +980,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       value={isBulk ? '' : releaseDate}
                       placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
                       onChange={(e) => setReleaseDate(e.target.value)}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-2 gap-3">
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Developer
                     </span>
                     <input
@@ -1001,11 +1002,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setDeveloper(toSmartTitleCase(developer));
                         }
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                   </label>
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Publisher
                     </span>
                     <input
@@ -1020,15 +1021,15 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setPublisher(toSmartTitleCase(publisher));
                         }
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                   </label>
                 </div>
 
                 {/* Franchise picker + compact Lock checkbox (Issue #11) */}
                 <div className="block">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-400">
                       Franchise
                     </span>
                     <label
@@ -1053,7 +1054,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       ref={franchiseTriggerRef}
                       type="button"
                       onClick={handleToggleFranchiseDropdown}
-                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
+                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
                     >
                       <span
                         className={`truncate ${
@@ -1065,7 +1066,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         {selectedFranchiseLabel}
                       </span>
                       <ChevronDown
-                        className={`ml-2 h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                        className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
                           franchiseDropdownOpen ? 'rotate-180' : ''
                         }`}
                       />
@@ -1105,9 +1106,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-2 gap-3">
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Controller Support
                     </span>
                     <select
@@ -1116,7 +1117,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setControllerSupport(e.target.value);
                         setTouchedCtrl(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && ctrlInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
@@ -1130,7 +1131,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </label>
 
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Status
                     </span>
                     <select
@@ -1139,7 +1140,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setCompletionStatus(e.target.value);
                         setTouchedStatus(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && statusInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
@@ -1153,9 +1154,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </label>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-2 gap-3">
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Generation
                     </span>
                     <select
@@ -1164,7 +1165,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setGenerationId(e.target.value);
                         setTouchedGen(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && genInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
@@ -1181,7 +1182,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </label>
 
                   <label className="block">
-                    <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Release Type
                     </span>
                     <select
@@ -1190,7 +1191,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setEditionTag(e.target.value);
                         setTouchedEdition(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && editionInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
@@ -1206,9 +1207,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 </div>
 
                 {/* Additional Generations (Issue #14) */}
-                <div className="rounded-lg border border-white/[0.06] bg-[#131722] px-3 py-2.5">
+                <div className="rounded-lg border border-white/[0.06] bg-[#131722] px-3 py-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <span className="text-[11px] font-medium text-slate-400">
                       Additional Generations
                     </span>
                     <select
@@ -1218,7 +1219,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         handleAddExtraGeneration(e.target.value);
                         e.target.value = '';
                       }}
-                      className="rounded-md border border-white/10 bg-[#0E1015] px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
+                      className="rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <option value="">+ Add Generation</option>
                       {availableExtraGenerations.map((rule) => (
@@ -1237,7 +1238,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         return (
                           <span
                             key={genId}
-                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2.5 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
+                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
                           >
                             <span className="max-w-[180px] truncate">{label}</span>
                             <button
@@ -1262,7 +1263,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 </div>
 
                 <label className="block">
-                  <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  <span className="mb-1 block text-[11px] font-medium text-slate-400">
                     Synopsis
                   </span>
                   <textarea
@@ -1271,18 +1272,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     value={isBulk ? '' : description}
                     placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
                     onChange={(e) => setDescription(e.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 </label>
               </div>
             )}
 
             {tab === 'collection' && (
-              <div className="space-y-5">
-                <div className="rounded-xl border border-white/[0.08] bg-[#131722] p-4">
-                  <div className="mb-3 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                      <Layers className="h-4 w-4 text-[#06C8C8]" />
+              <div className="space-y-3">
+                <div className="rounded-xl border border-white/[0.08] bg-[#131722] p-3">
+                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-[12px] font-semibold text-slate-200">
+                      <Layers className="h-3.5 w-3.5 text-[#06C8C8]" />
                       Collection Assignment
                     </div>
                     <label
@@ -1303,10 +1304,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     </label>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                     {/* Main Collection custom obsidian dropdown */}
                     <div className="block">
-                      <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      <span className="mb-1 block text-[11px] font-medium text-slate-400">
                         Main Collection
                       </span>
                       <div className="relative">
@@ -1314,7 +1315,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           ref={mainTriggerRef}
                           type="button"
                           onClick={handleToggleMainDropdown}
-                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
+                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
                         >
                           <span
                             className={`truncate ${
@@ -1326,7 +1327,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                             {selectedMainLabel}
                           </span>
                           <ChevronDown
-                            className={`ml-2 h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                            className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
                               mainDropdownOpen ? 'rotate-180' : ''
                             }`}
                           />
@@ -1385,7 +1386,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
                     {/* Sub-Collection custom obsidian dropdown */}
                     <div className="block">
-                      <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      <span className="mb-1 block text-[11px] font-medium text-slate-400">
                         Sub-Collection (Optional)
                       </span>
                       <div className="relative">
@@ -1394,7 +1395,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           type="button"
                           disabled={!canPickSub}
                           onClick={handleToggleSubDropdown}
-                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-sm text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
+                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <span
                             className={`truncate ${
@@ -1404,7 +1405,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                             {selectedSubLabel}
                           </span>
                           <ChevronDown
-                            className={`ml-2 h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                            className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
                               subDropdownOpen ? 'rotate-180' : ''
                             }`}
                           />
@@ -1449,20 +1450,20 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 </div>
 
                 {/* User Categories */}
-                <div className="rounded-xl border border-white/[0.08] bg-[#131722] p-4">
-                  <div className="mb-3 text-xs font-semibold text-slate-200">
+                <div className="rounded-xl border border-white/[0.08] bg-[#131722] p-3">
+                  <div className="mb-2 text-[12px] font-semibold text-slate-200">
                     {isBulk ? 'Add Selected Games to Categories' : 'Categories (User Sidebar Playlists)'}
                   </div>
 
                   {selectedCategories.length > 0 && (
-                    <div className="mb-2.5 flex flex-wrap gap-1.5">
+                    <div className="mb-2 flex flex-wrap gap-1.5">
                       {selectedCategories.map((catId) => {
                         const cat = categories.find((c) => c.id === catId);
                         if (!cat) return null;
                         return (
                           <span
                             key={cat.id}
-                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2.5 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
+                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
                           >
                             <span className="max-w-[180px] truncate">{cat.name}</span>
                             <button
@@ -1484,7 +1485,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       ref={catTriggerRef}
                       type="button"
                       onClick={handleToggleCatDropdown}
-                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-3 py-2 text-xs text-slate-200 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
+                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-200 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
                     >
                       <span className={selectedCategories.length === 0 ? 'text-slate-400' : 'text-slate-100'}>
                         {selectedCategories.length === 0
@@ -1492,7 +1493,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           : `${selectedCategories.length} ${selectedCategories.length === 1 ? 'category' : 'categories'} selected`}
                       </span>
                       <ChevronDown
-                        className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${
+                        className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
                           catDropdownOpen ? 'rotate-180' : ''
                         }`}
                       />
@@ -1522,10 +1523,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             )}
 
             {tab === 'artwork' && !isBulk && singleGame && (
-              <div className="space-y-5">
+              <div className="space-y-3">
                 {/* Inline URL input prompt */}
                 {urlPromptKind && (
-                  <div className="flex items-center gap-2 rounded-xl border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-3">
+                  <div className="flex items-center gap-2 rounded-xl border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-2.5">
                     <Link2 className="h-4 w-4 shrink-0 text-[#2DD4BF]" />
                     <input
                       value={urlInput}
@@ -1539,12 +1540,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           ? 'clear logo'
                           : 'icon'
                       }...`}
-                      className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                     <button
                       type="button"
                       onClick={() => void handleApplyUrl()}
-                      className="rounded-lg bg-[#06C8C8] px-3 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                      className="rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
                     >
                       Download
                     </button>
@@ -1554,7 +1555,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setUrlPromptKind(null);
                         setUrlInput('');
                       }}
-                      className="rounded-lg p-1.5 text-slate-400 hover:text-white"
+                      className="rounded-lg p-1 text-slate-400 hover:text-white"
                       aria-label="Close URL prompt"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1562,11 +1563,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 gap-5 md:grid-cols-[220px_1fr]">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-[220px_1fr]">
                   {/* Left column: Cover Art (2:3) + Icon */}
-                  <div className="space-y-5">
-                    <div className="space-y-2.5">
-                      <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  <div className="space-y-3">
+                    <div className="space-y-2">
+                      <span className="block text-[11px] font-medium text-slate-400">
                         Cover Art (2:3)
                       </span>
                       <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0E1015]">
@@ -1617,7 +1618,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     </div>
 
                     <div className="space-y-2.5">
-                      <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      <span className="block text-[11px] font-medium text-slate-400">
                         Icon
                       </span>
                       <div className="flex items-center justify-center rounded-xl border border-white/10 bg-[#0E1015] p-4">
@@ -1671,7 +1672,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   {/* Right column: Background Image (16:9) + Clear Logo */}
                   <div className="space-y-5">
                     <div className="space-y-2.5">
-                      <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      <span className="block text-[11px] font-medium text-slate-400">
                         Background Image (16:9)
                       </span>
                       <div className="aspect-video overflow-hidden rounded-xl border border-white/10 bg-[#0E1015]">
@@ -1722,7 +1723,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     </div>
 
                     <div className="space-y-2.5">
-                      <span className="block text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                      <span className="block text-[11px] font-medium text-slate-400">
                         Clear Logo
                       </span>
                       <div className="flex h-20 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#0E1015] px-4">
@@ -1775,24 +1776,24 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             )}
 
             {tab === 'sources' && !isBulk && singleGame && (
-              <div className="space-y-3">
-                <p className="text-xs text-slate-400">
+              <div className="space-y-2.5">
+                <p className="text-[12px] text-slate-400">
                   Linked launcher editions and ROM paths for this game.
                 </p>
                 {(singleGame.sources ?? []).length === 0 ? (
-                  <p className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-slate-500">
+                  <p className="rounded-xl border border-dashed border-white/10 p-4 text-center text-[12px] text-slate-500">
                     No sources linked to this game.
                   </p>
                 ) : (
                   (singleGame.sources ?? []).map((src) => (
                     <div
                       key={src.id}
-                      className="rounded-xl border border-white/[0.08] bg-[#131722] p-4"
+                      className="rounded-xl border border-white/[0.08] bg-[#131722] p-3"
                     >
                       <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-2">
                           <StoreIcon store={src.launcher_type} className="h-4 w-4 text-[#06C8C8]" />
-                          <span className="text-sm font-semibold text-slate-100">
+                          <span className="text-[13px] font-semibold text-slate-100">
                             {LAUNCHER_LABELS[src.launcher_type]}
                           </span>
                           <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
@@ -1809,12 +1810,50 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           {src.is_installed ? 'Installed' : 'Uninstalled'}
                         </span>
                       </div>
-                      <div className="mt-2.5 space-y-1 font-mono text-[11px] text-slate-400">
+                      <div className="mt-2 space-y-1 font-mono text-[11px] text-slate-400">
                         {src.executable_path && <div>EXE: {src.executable_path}</div>}
                         {src.rom_path && <div>ROM: {src.rom_path}</div>}
                         {src.install_dir && <div>DIR: {src.install_dir}</div>}
                         {src.launch_uri && <div>URI: {src.launch_uri}</div>}
                       </div>
+                      {src.launcher_type !== 'emulator' && (
+                        <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2">
+                          <span className="text-[11px] font-medium text-slate-400">
+                            Sub-Launcher Skip
+                          </span>
+                          <select
+                            value={
+                              src.skip_launcher_override === true
+                                ? 'skip'
+                                : src.skip_launcher_override === false
+                                ? 'keep'
+                                : ''
+                            }
+                            onChange={async (e) => {
+                              const raw = e.target.value;
+                              const nextVal = raw === 'skip' ? true : raw === 'keep' ? false : null;
+                              try {
+                                await arcusApi.updateGameSource({
+                                  ...src,
+                                  skip_launcher_override: nextVal,
+                                });
+                                await refreshLibrary();
+                                pushToast('Updated launcher skip setting', 'success');
+                              } catch (err) {
+                                pushToast(
+                                  `Failed to update launcher skip setting: ${String(err)}`,
+                                  'error'
+                                );
+                              }
+                            }}
+                            className="rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                          >
+                            <option value="">Auto (Global)</option>
+                            <option value="skip">Always Skip</option>
+                            <option value="keep">Never Skip</option>
+                          </select>
+                        </div>
+                      )}
                     </div>
                   ))
                 )}
@@ -1824,24 +1863,24 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         </div>
 
         {/* Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-6 py-3.5">
+        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
           <button
             type="button"
             onClick={() => {
               onClose();
               requestRemoveGames(targetGames.map((g) => g.id));
             }}
-            className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+            className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Remove
           </button>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#1A202E] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-[#232B3D]"
+              className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D]"
             >
               Cancel
             </button>
@@ -1849,7 +1888,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               type="button"
               disabled={saving}
               onClick={() => void handleSave()}
-              className="rounded-lg bg-[#06C8C8] px-5 py-2 text-xs font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:opacity-50"
+              className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:opacity-50"
             >
               {saving
                 ? 'Saving...'

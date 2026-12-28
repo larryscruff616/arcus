@@ -16,10 +16,13 @@ import type {
   BlacklistedItem,
   BlacklistGameEntry,
   BlacklistSourceType,
+  BulkSelectedMetadataRequest,
   BulkUpdateGamesRequest,
   Category,
   CategoryItem,
   CompletionStatus,
+  CoverAspectRatio,
+  CoverFitMode,
   Emulator,
   Game,
   LauncherType,
@@ -70,6 +73,7 @@ export type ActiveModal =
   | { type: 'none' }
   | { type: 'edit_game'; gameId: string }
   | { type: 'bulk_edit_games'; gameIds: string[] }
+  | { type: 'bulk_search_metadata'; gameIds: string[] }
   | { type: 'edit_series'; seriesId: string }
   | { type: 'edit_category'; categoryId: string }
   | { type: 'add_manual_game' }
@@ -88,6 +92,12 @@ export interface ToastMessage {
   tone: 'info' | 'success' | 'warning' | 'error';
 }
 
+export interface PendingViewScrollRestore {
+  view: ActiveView;
+  seriesId: string | null;
+  scrollTop: number;
+}
+
 interface NavEntry {
   view: ActiveView;
   selectedGameId: string | null;
@@ -95,6 +105,7 @@ interface NavEntry {
   seriesHubCategoryId?: string | null;
   activeSettingsTab: SettingsTab;
   libraryScrollTop: number;
+  scrollTop?: number;
 }
 
 function makeEmptyStores(): AppSettings['stores'] {
@@ -113,6 +124,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   close_to_tray: true,
   start_with_windows: false,
   on_game_launch: 'minimize_to_tray',
+  gog_launch_via_galaxy: false,
+  skip_game_launchers: true,
+  cover_aspect_ratio: '3:4',
+  cover_fit_mode: 'cover',
+  dim_uninstalled_games: true,
   show_platform_banners: true,
   enabled_banner_platforms: [],
   sidebar_collapsed: false,
@@ -230,6 +246,21 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
     enabled_banner_platforms: Array.isArray(incoming.enabled_banner_platforms)
       ? incoming.enabled_banner_platforms
       : [],
+    gog_launch_via_galaxy: Boolean(incoming.gog_launch_via_galaxy),
+    skip_game_launchers:
+      typeof incoming.skip_game_launchers === 'boolean' ? incoming.skip_game_launchers : true,
+    cover_aspect_ratio:
+      incoming.cover_aspect_ratio === '2:3' || incoming.cover_aspect_ratio === '1:1'
+        ? incoming.cover_aspect_ratio
+        : '3:4',
+    cover_fit_mode:
+      incoming.cover_fit_mode === 'contain' || incoming.cover_fit_mode === 'fill'
+        ? incoming.cover_fit_mode
+        : 'cover',
+    dim_uninstalled_games:
+      typeof incoming.dim_uninstalled_games === 'boolean'
+        ? incoming.dim_uninstalled_games
+        : true,
     sidebar_collapsed: Boolean(incoming.sidebar_collapsed),
     selected_platform_banners: incoming.selected_platform_banners ?? {},
     custom_platform_banners: incoming.custom_platform_banners ?? {},
@@ -319,6 +350,9 @@ interface BannerSettingsContextValue {
   bannerManifest: BannerManifest | null;
   selectedPlatformBanners: Record<string, string>;
   customPlatformBanners: Record<string, string>;
+  coverAspectRatio: CoverAspectRatio;
+  coverFitMode: CoverFitMode;
+  dimUninstalledGames: boolean;
 }
 
 interface ToastsContextValue {
@@ -346,6 +380,9 @@ interface ArcusCoreContextValue {
   libraryScrollTopRef: React.MutableRefObject<number>;
   pendingLibraryScrollRestore: number | null;
   clearPendingLibraryScrollRestore: () => void;
+  viewScrollTopRef: React.MutableRefObject<number>;
+  pendingViewScrollRestore: PendingViewScrollRestore | null;
+  clearPendingViewScrollRestore: () => void;
 
   navigateLibrary: (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => void;
   navigateHome: () => void;
@@ -415,6 +452,9 @@ interface ArcusCoreContextValue {
     targetValue: string,
     overwriteArtwork: boolean
   ) => Promise<void>;
+  bulkUpdateSelectedMetadata: (
+    request: BulkSelectedMetadataRequest
+  ) => Promise<StoreSyncStatus | null>;
   setGameStatus: (gameId: string, status: CompletionStatus) => Promise<void>;
   toggleFavorite: (gameId: string) => Promise<void>;
   toggleHideGame: (gameIds: string[], hidden: boolean) => Promise<void>;
@@ -431,6 +471,7 @@ interface ArcusCoreContextValue {
   unmergeSubSeries: (seriesId: string) => Promise<void>;
   moveGamesToSeries: (gameIds: string[], seriesId: string | null) => Promise<void>;
   reorderGameInSeries: (seriesId: string, draggedId: string, targetId: string) => Promise<void>;
+  reorderSubSeries: (parentSeriesId: string, orderedSubIds: string[]) => Promise<void>;
 
   createCategory: (
     name: string,
@@ -498,6 +539,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const [historyIndex, setHistoryIndex] = useState(0);
   const libraryScrollTopRef = useRef(0);
   const [pendingLibraryScrollRestore, setPendingLibraryScrollRestore] = useState<number | null>(null);
+  const viewScrollTopRef = useRef(0);
+  const [pendingViewScrollRestore, setPendingViewScrollRestore] =
+    useState<PendingViewScrollRestore | null>(null);
 
   const currentNav = history[historyIndex] ?? history[0];
   const activeView = currentNav.view;
@@ -565,9 +609,19 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   filtersRef.current = filters;
   const isEditingSidebarRef = useRef<boolean>(isEditingSidebar);
   isEditingSidebarRef.current = isEditingSidebar;
+  const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null;
+  const hasOpenModalRef = useRef<boolean>(hasOpenModal);
+  hasOpenModalRef.current = hasOpenModal;
+  const lastReconcileRef = useRef<number>(0);
 
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshQueuedRef = useRef(false);
+
+  useEffect(() => {
+    if (hasOpenModal) {
+      setContextMenu(null);
+    }
+  }, [hasOpenModal]);
 
   const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'info') => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -771,21 +825,34 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshLibrary, pushToast]);
 
-  // Helper to push a new history entry while capturing current Library scroll position
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastReconcileRef.current < 15_000) return;
+      lastReconcileRef.current = now;
+      void arcusApi.reconcileStoreInstalls().catch(() => {});
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
+
+  // Helper to push a new history entry while capturing current scroll position
   const pushNav = useCallback(
-    (next: Omit<NavEntry, 'libraryScrollTop'>) => {
+    (next: Omit<NavEntry, 'libraryScrollTop' | 'scrollTop'>) => {
       setHistory((prev) => {
         const sliced = prev.slice(0, historyIndex + 1);
         const current = sliced[sliced.length - 1];
-        if (current && current.view === 'library') {
-          sliced[sliced.length - 1] = {
-            ...current,
-            libraryScrollTop: libraryScrollTopRef.current,
-          };
+        if (current) {
+          sliced[sliced.length - 1] =
+            current.view === 'library'
+              ? { ...current, libraryScrollTop: libraryScrollTopRef.current }
+              : { ...current, scrollTop: viewScrollTopRef.current };
         }
         const entry: NavEntry = {
           ...next,
           libraryScrollTop: next.view === 'library' ? 0 : libraryScrollTopRef.current,
+          scrollTop: 0,
         };
         return [...sliced.slice(-49), entry];
       });
@@ -805,9 +872,31 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     if (historyIndex <= 0) return;
     const targetIdx = historyIndex - 1;
     const target = history[targetIdx];
+    const outgoing = history[historyIndex];
+    if (outgoing) {
+      setHistory((prev) =>
+        prev.map((entry, idx) =>
+          idx === historyIndex
+            ? outgoing.view === 'library'
+              ? { ...entry, libraryScrollTop: libraryScrollTopRef.current }
+              : { ...entry, scrollTop: viewScrollTopRef.current }
+            : entry
+        )
+      );
+    }
     setHistoryIndex(targetIdx);
     if (target?.view === 'library') {
       setPendingLibraryScrollRestore(target.libraryScrollTop ?? 0);
+    } else if (
+      target?.view === 'series' ||
+      target?.view === 'series_hub' ||
+      target?.view === 'home'
+    ) {
+      setPendingViewScrollRestore({
+        view: target.view,
+        seriesId: target.selectedSeriesId,
+        scrollTop: target.scrollTop ?? 0,
+      });
     }
   }, [history, historyIndex]);
 
@@ -815,9 +904,31 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     if (historyIndex >= history.length - 1) return;
     const targetIdx = historyIndex + 1;
     const target = history[targetIdx];
+    const outgoing = history[historyIndex];
+    if (outgoing) {
+      setHistory((prev) =>
+        prev.map((entry, idx) =>
+          idx === historyIndex
+            ? outgoing.view === 'library'
+              ? { ...entry, libraryScrollTop: libraryScrollTopRef.current }
+              : { ...entry, scrollTop: viewScrollTopRef.current }
+            : entry
+        )
+      );
+    }
     setHistoryIndex(targetIdx);
     if (target?.view === 'library') {
       setPendingLibraryScrollRestore(target.libraryScrollTop ?? 0);
+    } else if (
+      target?.view === 'series' ||
+      target?.view === 'series_hub' ||
+      target?.view === 'home'
+    ) {
+      setPendingViewScrollRestore({
+        view: target.view,
+        seriesId: target.selectedSeriesId,
+        scrollTop: target.scrollTop ?? 0,
+      });
     }
   }, [history, historyIndex]);
 
@@ -825,9 +936,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     setPendingLibraryScrollRestore(null);
   }, []);
 
+  const clearPendingViewScrollRestore = useCallback(() => {
+    setPendingViewScrollRestore(null);
+  }, []);
+
   // Global mouse Back/Forward buttons + Alt+ArrowLeft/Right
   useEffect(() => {
     const onMouseUp = (e: MouseEvent) => {
+      if (hasOpenModalRef.current) return;
       if (e.button === 3) {
         e.preventDefault();
         goBack();
@@ -842,6 +958,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hasOpenModalRef.current) return;
       if (e.altKey && e.key === 'ArrowLeft') {
         e.preventDefault();
         goBack();
@@ -919,15 +1036,42 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const navigateHome = useCallback(() => {
+    if (activeView !== 'home') {
+      const lastHome = [...history]
+        .slice(0, historyIndex + 1)
+        .reverse()
+        .find((h) => h.view === 'home');
+      if (lastHome && (lastHome.scrollTop ?? 0) > 0) {
+        setPendingViewScrollRestore({
+          view: 'home',
+          seriesId: null,
+          scrollTop: lastHome.scrollTop ?? 0,
+        });
+      }
+    }
     pushNav({ view: 'home', selectedGameId: null, selectedSeriesId: null, activeSettingsTab });
-  }, [activeSettingsTab, pushNav]);
+  }, [activeView, activeSettingsTab, history, historyIndex, pushNav]);
 
   const navigateSeriesList = useCallback(() => {
+    if (activeView !== 'series') {
+      const lastSeries = [...history]
+        .slice(0, historyIndex + 1)
+        .reverse()
+        .find((h) => h.view === 'series');
+      if (lastSeries && (lastSeries.scrollTop ?? 0) > 0) {
+        setPendingViewScrollRestore({
+          view: 'series',
+          seriesId: null,
+          scrollTop: lastSeries.scrollTop ?? 0,
+        });
+      }
+    }
     pushNav({ view: 'series', selectedGameId: null, selectedSeriesId: null, activeSettingsTab });
-  }, [activeSettingsTab, pushNav]);
+  }, [activeView, activeSettingsTab, history, historyIndex, pushNav]);
 
   const navigateSeriesHub = useCallback(
     (seriesId: string, categoryId?: string | null) => {
+      setPendingViewScrollRestore(null);
       pushNav({
         view: 'series_hub',
         selectedGameId: null,
@@ -1200,6 +1344,33 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         );
       } catch (err) {
         pushToast(`Metadata update failed: ${errMessage(err)}`, 'error');
+        throw err;
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const bulkUpdateSelectedMetadata = useCallback(
+    async (request: BulkSelectedMetadataRequest): Promise<StoreSyncStatus | null> => {
+      try {
+        const status = await arcusApi.bulkUpdateSelectedMetadata(request);
+        await refreshLibrary();
+        if (status.phase === 'cancelled') {
+          pushToast('Bulk metadata update cancelled', 'info');
+        } else if (status.phase === 'error') {
+          pushToast(
+            `Bulk metadata update failed: ${status.error_message ?? 'Unknown error'}`,
+            'error'
+          );
+        } else {
+          pushToast(
+            `Updated metadata for ${status.game_count} game${status.game_count === 1 ? '' : 's'}`,
+            'success'
+          );
+        }
+        return status;
+      } catch (err) {
+        pushToast(`Bulk metadata update failed: ${errMessage(err)}`, 'error');
         throw err;
       }
     },
@@ -1517,6 +1688,38 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         await refreshLibrary();
       } catch (err) {
         pushToast(`Failed to reorder: ${errMessage(err)}`, 'error');
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const reorderSubSeries = useCallback(
+    async (parentSeriesId: string, orderedSubIds: string[]) => {
+      if (orderedSubIds.length === 0) return;
+      const posMap = new Map<string, number>();
+      orderedSubIds.forEach((id, idx) => posMap.set(id, idx));
+      setSeries((prev) =>
+        prev.map((s) => {
+          const nextPos = posMap.get(s.id);
+          if (nextPos !== undefined) {
+            return { ...s, sort_position: nextPos };
+          }
+          if (s.id === parentSeriesId && s.sort_mode !== 'custom') {
+            return { ...s, sort_mode: 'custom' };
+          }
+          return s;
+        })
+      );
+      try {
+        await arcusApi.reorderSubSeries(orderedSubIds);
+        const parent = seriesRef.current.find((s) => s.id === parentSeriesId);
+        if (parent && parent.sort_mode !== 'custom') {
+          await arcusApi.updateSeries({ ...parent, sort_mode: 'custom' });
+        }
+        await refreshLibrary();
+      } catch (err) {
+        pushToast(`Failed to reorder sub-collections: ${errMessage(err)}`, 'error');
+        await refreshLibrary();
       }
     },
     [refreshLibrary, pushToast]
@@ -1859,12 +2062,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       bannerManifest,
       selectedPlatformBanners: settings.selected_platform_banners,
       customPlatformBanners: settings.custom_platform_banners ?? EMPTY_BANNER_MAP,
+      coverAspectRatio: settings.cover_aspect_ratio,
+      coverFitMode: settings.cover_fit_mode,
+      dimUninstalledGames: settings.dim_uninstalled_games,
     }),
     [
       settings.show_platform_banners,
       bannerManifest,
       settings.selected_platform_banners,
       settings.custom_platform_banners,
+      settings.cover_aspect_ratio,
+      settings.cover_fit_mode,
+      settings.dim_uninstalled_games,
     ]
   );
 
@@ -1894,6 +2103,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       libraryScrollTopRef,
       pendingLibraryScrollRestore,
       clearPendingLibraryScrollRestore,
+      viewScrollTopRef,
+      pendingViewScrollRestore,
+      clearPendingViewScrollRestore,
       navigateLibrary,
       navigateHome,
       navigateSeriesList,
@@ -1944,6 +2156,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       updateGame,
       bulkUpdateGames,
       bulkUpdateMetadata,
+      bulkUpdateSelectedMetadata,
       setGameStatus,
       toggleFavorite,
       toggleHideGame,
@@ -1959,6 +2172,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       unmergeSubSeries,
       moveGamesToSeries,
       reorderGameInSeries,
+      reorderSubSeries,
       createCategory,
       updateCategory,
       deleteCategory,
@@ -1990,6 +2204,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       goForward,
       pendingLibraryScrollRestore,
       clearPendingLibraryScrollRestore,
+      pendingViewScrollRestore,
+      clearPendingViewScrollRestore,
       navigateLibrary,
       navigateHome,
       navigateSeriesList,
@@ -2038,6 +2254,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       updateGame,
       bulkUpdateGames,
       bulkUpdateMetadata,
+      bulkUpdateSelectedMetadata,
       setGameStatus,
       toggleFavorite,
       toggleHideGame,
@@ -2053,6 +2270,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       unmergeSubSeries,
       moveGamesToSeries,
       reorderGameInSeries,
+      reorderSubSeries,
       createCategory,
       updateCategory,
       deleteCategory,

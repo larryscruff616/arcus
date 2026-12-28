@@ -13,7 +13,18 @@ fn main() {
                         let emulator = source.emulator_id.as_deref().and_then(|eid| {
                             arcus_lib::db::get_emulator(&conn, eid).ok().flatten()
                         });
-                        if arcus_lib::launchers::launch_source(source, emulator.as_ref()).is_ok() {
+                        let settings = arcus_lib::db::get_app_settings(&conn).unwrap_or_default();
+                        let launch_opts = arcus_lib::launchers::LaunchOptions {
+                            gog_launch_via_galaxy: settings.gog_launch_via_galaxy,
+                            skip_game_launchers: settings.skip_game_launchers,
+                        };
+                        if arcus_lib::launchers::launch_source(
+                            source,
+                            emulator.as_ref(),
+                            &launch_opts,
+                        )
+                        .is_ok()
+                        {
                             let _ = arcus_lib::db::record_game_launched(&conn, game_id);
                             let _ = arcus_lib::jump_list::update_jump_list(&conn);
                         }

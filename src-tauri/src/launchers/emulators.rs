@@ -253,10 +253,14 @@ fn read_pe_version_info(exe_path: &Path) -> PeVersionInfo {
            OriginalFilename = $vi.OriginalFilename \
          }} | ConvertTo-Json -Compress"
     );
-    let Ok(output) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-    else {
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let Ok(output) = cmd.output() else {
         return PeVersionInfo::default();
     };
     if !output.status.success() {

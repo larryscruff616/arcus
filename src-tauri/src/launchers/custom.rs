@@ -7,7 +7,7 @@ use std::process::Command;
 
 /// Spawns a custom executable directly with optional `install_dir` working
 /// directory and `launch_args`. Returns the spawned child PID.
-pub fn launch(source: &GameSource) -> Result<Option<u32>, String> {
+pub fn launch(source: &GameSource, skip_launchers: bool) -> Result<Option<u32>, String> {
     let exe = source
         .executable_path
         .as_deref()
@@ -15,33 +15,53 @@ pub fn launch(source: &GameSource) -> Result<Option<u32>, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Custom game source has no executable_path".to_string())?;
 
-    let mut cmd = Command::new(exe);
-
-    if let Some(dir) = source
+    let install_dir = source
         .install_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        cmd.current_dir(dir);
-    } else if let Some(parent) = Path::new(exe).parent() {
-        if !parent.as_os_str().is_empty() && parent.exists() {
-            cmd.current_dir(parent);
-        }
-    }
+        .map(Path::new);
 
-    if let Some(args) = source
+    let working_dir = install_dir
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            Path::new(exe)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                .map(Path::to_path_buf)
+        });
+
+    let args = source
         .launch_args
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        cmd.args(split_args(args));
+        .map(split_args)
+        .unwrap_or_default();
+
+    let (target_exe, target_dir, target_args) = if skip_launchers {
+        let plan = crate::launchers::sublauncher::apply_direct_skip(
+            Path::new(exe),
+            working_dir.as_deref(),
+            install_dir,
+            args,
+        );
+        (plan.exe, plan.working_dir, plan.args)
+    } else {
+        (Path::new(exe).to_path_buf(), working_dir, args)
+    };
+
+    let mut cmd = Command::new(&target_exe);
+    if let Some(dir) = &target_dir {
+        cmd.current_dir(dir);
+    }
+    if !target_args.is_empty() {
+        cmd.args(&target_args);
     }
 
     let child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to launch executable '{exe}': {e}"))?;
+        .map_err(|e| format!("Failed to launch executable '{}': {e}", target_exe.display()))?;
 
     Ok(Some(child.id()))
 }

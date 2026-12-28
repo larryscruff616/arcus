@@ -29,23 +29,24 @@ export function RemoveConfirmModal() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={closeRemoveConfirm}
+      onContextMenu={(e) => e.preventDefault()}
+      onWheel={(e) => e.stopPropagation()}
       role="dialog"
       aria-modal="true"
       aria-labelledby="remove-confirm-title"
     >
       <div
-        className="arcus-animate-in w-full max-w-md rounded-2xl border border-white/12 bg-[#131722] p-6 shadow-2xl"
+        className="arcus-animate-in w-full max-w-md rounded-xl border border-white/12 bg-[#131722] p-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
-              <Trash2 className="h-5 w-5" />
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-400">
+              <Trash2 className="h-4 w-4" />
             </div>
             <h2
               id="remove-confirm-title"
-              className="text-base font-bold leading-snug text-slate-100"
+              className="text-[13px] font-semibold leading-snug text-slate-100"
             >
               {heading}
             </h2>
@@ -60,8 +61,8 @@ export function RemoveConfirmModal() {
           </button>
         </div>
 
-        <div className="mt-4 space-y-2.5 text-xs leading-relaxed text-slate-300">
-          <p className="rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/8 px-3 py-2 font-medium text-[#5EEAD4]">
+        <div className="mt-3 space-y-2.5 text-[12px] leading-relaxed text-slate-300">
+          <p className="rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/8 px-3 py-1.5 font-medium text-[#5EEAD4]">
             Arcus will never delete game files or ROMs from your disk.
           </p>
           <p>
@@ -77,11 +78,11 @@ export function RemoveConfirmModal() {
           </p>
         </div>
 
-        <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
+        <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             onClick={closeRemoveConfirm}
-            className="rounded-lg border border-white/10 bg-[#1A202E] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white"
+            className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white"
           >
             Cancel
           </button>
@@ -91,7 +92,7 @@ export function RemoveConfirmModal() {
               void removeOrBlacklistGames(ids, false);
               closeRemoveConfirm();
             }}
-            className="rounded-lg border border-white/12 bg-[#1F2738] px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:bg-[#283248]"
+            className="rounded-lg border border-white/12 bg-[#1F2738] px-3 py-1 text-[12px] font-semibold text-slate-100 transition-colors hover:bg-[#283248]"
           >
             Remove
           </button>
@@ -101,7 +102,7 @@ export function RemoveConfirmModal() {
               void removeOrBlacklistGames(ids, true);
               closeRemoveConfirm();
             }}
-            className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-3.5 py-2 text-xs font-semibold text-rose-200 transition-colors hover:bg-rose-500/30"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-3 py-1 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/30"
           >
             Blacklist
           </button>

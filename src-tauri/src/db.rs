@@ -14,7 +14,6 @@ use crate::models::{
     Emulator, EmulatorPlatform, Game, GameSource, GenerationRule, LibraryPayload, Series,
     StoreSyncStatus, SyncStatus,
 };
-use crate::smart_match;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -151,7 +150,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             launch_args TEXT NULL,
             is_installed INTEGER NOT NULL DEFAULT 0,
             is_default INTEGER NOT NULL DEFAULT 0,
-            install_size_bytes INTEGER NULL
+            install_size_bytes INTEGER NULL,
+            skip_launcher_override INTEGER NULL
         );
 
         CREATE TABLE IF NOT EXISTS categories (
@@ -233,6 +233,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
 
     migrate_game_columns(conn)?;
+    migrate_game_source_columns(conn)?;
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_games_last_played ON games(last_played_at);
@@ -247,6 +248,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_6_updates(conn)?;
     migrate_v0_7_updates(conn)?;
     migrate_v0_8_updates(conn)?;
+    migrate_split_cross_source_games_v1(conn)?;
     Ok(())
 }
 
@@ -294,6 +296,243 @@ fn migrate_game_columns(conn: &Connection) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Idempotently adds new columns to `game_sources` for existing databases.
+fn migrate_game_source_columns(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(game_sources)")
+        .map_err(|e| format!("Failed to inspect game_sources columns: {}", e))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    if cols.is_empty() {
+        return Ok(());
+    }
+
+    if !cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("skip_launcher_override"))
+    {
+        conn.execute_batch("ALTER TABLE game_sources ADD COLUMN skip_launcher_override INTEGER NULL")
+            .map_err(|e| format!("Failed to add column skip_launcher_override: {e}"))?;
+    }
+    Ok(())
+}
+
+/// One-time migration splitting any previously merged multi-source `games` rows
+/// into standalone entries so each store/source owns its own metadata and artwork.
+fn migrate_split_cross_source_games_v1(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_split_cross_source_games_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    // Guard minimal legacy test schemas that may omit columns
+    let gs_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(game_sources)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let has_gs_cols = [
+        "id",
+        "game_id",
+        "launcher_type",
+        "platform_label",
+        "is_installed",
+        "is_default",
+    ]
+    .iter()
+    .all(|req| gs_cols.iter().any(|c| c.eq_ignore_ascii_case(req)));
+
+    let game_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(games)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let has_game_cols = [
+        "id",
+        "title",
+        "sort_title",
+        "is_hidden",
+        "series_id",
+        "franchise",
+        "generation_id",
+        "is_generation_manual_override",
+        "is_series_manual_override",
+        "is_franchise_locked",
+        "controller_support",
+        "completion_status",
+        "is_favorite",
+        "added_at",
+    ]
+    .iter()
+    .all(|req| game_cols.iter().any(|c| c.eq_ignore_ascii_case(req)));
+
+    if !has_gs_cols || !has_game_cols {
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_split_cross_source_games_v1', '1')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    let generation_rules = get_app_settings(conn)
+        .map(|s| s.generations)
+        .unwrap_or_else(|_| crate::models::default_generations());
+
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin split cross-source migration: {e}"))?;
+
+    let result: Result<(), String> = (|| {
+        let merged_game_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT game_id FROM game_sources GROUP BY game_id HAVING COUNT(*) > 1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            let mut ids = Vec::new();
+            for r in rows {
+                ids.push(r.map_err(|e| e.to_string())?);
+            }
+            ids
+        };
+
+        let now = now_iso();
+        for game_id in merged_game_ids {
+            let parent: Option<(String, String, i32, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT title, sort_title, is_hidden, series_id, franchise FROM games WHERE id = ?1",
+                    params![game_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            let Some((title, sort_title, is_hidden, series_id, franchise)) = parent else {
+                continue;
+            };
+
+            let sources: Vec<(String, String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, launcher_type, platform_label
+                         FROM game_sources
+                         WHERE game_id = ?1
+                         ORDER BY is_default DESC, is_installed DESC, id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![game_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| e.to_string())?;
+                let mut list = Vec::new();
+                for r in rows {
+                    list.push(r.map_err(|e| e.to_string())?);
+                }
+                list
+            };
+
+            if sources.len() <= 1 {
+                continue;
+            }
+
+            // Keep the first source attached to the original game_id and ensure is_default = 1.
+            conn.execute(
+                "UPDATE game_sources SET is_default = 1 WHERE id = ?1",
+                params![sources[0].0],
+            )
+            .map_err(|e| e.to_string())?;
+
+            for (source_id, launcher_type, platform_label) in &sources[1..] {
+                let new_game_id = Uuid::new_v4().to_string();
+                let is_rom = launcher_type == "emulator";
+                let controller = if is_rom { "controller" } else { "km_only" };
+                let gen_id = compute_game_generation(
+                    is_rom,
+                    platform_label,
+                    None,
+                    &generation_rules,
+                );
+
+                conn.execute(
+                    "INSERT INTO games (
+                        id, title, sort_title, description, release_date,
+                        controller_support, completion_status, is_favorite, is_hidden,
+                        poster_path, hero_path, logo_path, icon_path,
+                        added_at, series_id, is_series_manual_override,
+                        franchise, is_franchise_locked,
+                        generation_id, is_generation_manual_override
+                     ) VALUES (
+                        ?1, ?2, ?3, NULL, NULL,
+                        ?4, 'unplayed', 0, ?5,
+                        NULL, NULL, NULL, NULL,
+                        ?6, ?7, 0,
+                        ?8, 0,
+                        ?9, 0
+                     )",
+                    params![
+                        new_game_id,
+                        title,
+                        sort_title,
+                        controller,
+                        is_hidden,
+                        now,
+                        series_id,
+                        franchise,
+                        gen_id,
+                    ],
+                )
+                .map_err(|e| format!("Failed to insert split game row: {e}"))?;
+
+                conn.execute(
+                    "UPDATE game_sources SET game_id = ?1, is_default = 1 WHERE id = ?2",
+                    params![new_game_id, source_id],
+                )
+                .map_err(|e| format!("Failed to reassign split game source: {e}"))?;
+            }
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_split_cross_source_games_v1', '1')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit split cross-source migration: {e}"))?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 /// One-time v0.4.0 cleanup removing stray `Xbox360BackwardCompat` entries.
@@ -2035,6 +2274,17 @@ pub fn reorder_games_in_series(conn: &Connection, ordered_game_ids: &[String]) -
     Ok(())
 }
 
+pub fn reorder_sub_series(conn: &Connection, ordered_series_ids: &[String]) -> Result<(), String> {
+    for (idx, sid) in ordered_series_ids.iter().enumerate() {
+        conn.execute(
+            "UPDATE series SET sort_position = ?1 WHERE id = ?2",
+            params![idx as i32, sid],
+        )
+        .map_err(|e| format!("Failed to reorder sub-collections: {}", e))?;
+    }
+    Ok(())
+}
+
 pub fn set_games_hidden(conn: &Connection, game_ids: &[String], is_hidden: bool) -> Result<(), String> {
     if game_ids.is_empty() {
         return Ok(());
@@ -2077,7 +2327,7 @@ pub fn set_games_completion_status(
 }
 
 /// Inserts or merges a discovered game from a store or emulator scan.
-/// Skips blacklisted items and uses release-date-aware duplicate merging.
+/// Skips blacklisted items and matches only exact `(launcher_type, external_app_id)` or `rom_path`.
 pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) -> Result<Option<String>, String> {
     let blacklist_type = if discovered.launcher_type == "emulator" {
         "rom"
@@ -2141,25 +2391,9 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
         return Ok(Some(game_id));
     }
 
-    // 2. Check release-date-aware duplicate merge across different launchers
-    let mut target_game_id: Option<String> = None;
-    if discovered.launcher_type != "emulator" {
-        let existing_games = list_games(conn, true)?;
-        for g in existing_games {
-            if smart_match::should_merge_as_duplicate(
-                &g.title,
-                g.release_date.as_deref(),
-                &discovered.title,
-                discovered.release_date.as_deref(),
-            ) {
-                target_game_id = Some(g.id);
-                break;
-            }
-        }
-    }
-
-    let is_new_game = target_game_id.is_none();
-    let game_id = target_game_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    // No exact source match: always create a new standalone game entry
+    let is_new_game = true;
+    let game_id = Uuid::new_v4().to_string();
 
     if is_new_game {
         let sort_title = make_sort_title(&discovered.title);
@@ -2229,9 +2463,9 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
 }
 
 /// Fast O(N) transactional batch upsert for store/emulator sync.
-/// Loads existing game titles once into an in-memory map keyed by normalized title,
-/// skips blacklisted items, updates exact `game_sources` matches, merges cross-store
-/// duplicates inside the normalized-title bucket, and returns `(upserted_count, newly_created_game_ids)`.
+/// Skips blacklisted items, updates exact `(launcher_type, external_app_id)` or `rom_path`
+/// matches, creates standalone `games` rows for all other items, and returns
+/// `(upserted_count, newly_created_game_ids)`.
 pub fn upsert_discovered_games_batch(
     conn: &Connection,
     discovered: &[DiscoveredGame],
@@ -2244,33 +2478,6 @@ pub fn upsert_discovered_games_batch(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to start batch upsert transaction: {}", e))?;
-
-    // Load existing games once: normalized_title -> Vec<(game_id, title, release_date)>
-    let mut title_buckets: HashMap<String, Vec<(String, String, Option<String>)>> = HashMap::new();
-    {
-        let mut stmt = tx
-            .prepare("SELECT id, title, release_date FROM games")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (id, title, release_date) = row.map_err(|e| e.to_string())?;
-            let key = smart_match::normalize_title_for_comparison(&title);
-            if !key.is_empty() {
-                title_buckets
-                    .entry(key)
-                    .or_default()
-                    .push((id, title, release_date));
-            }
-        }
-    }
 
     // Load blacklist once into a HashSet
     let mut blacklist: std::collections::HashSet<(String, String)> =
@@ -2371,27 +2578,9 @@ pub fn upsert_discovered_games_batch(
             continue;
         }
 
-        // 2. Cross-store duplicate merge using ONLY the normalized title bucket
-        let norm_key = smart_match::normalize_title_for_comparison(&d.title);
-        let mut target_game_id: Option<String> = None;
-        if d.launcher_type != "emulator" && !norm_key.is_empty() {
-            if let Some(bucket) = title_buckets.get(&norm_key) {
-                for (gid, gtitle, grelease) in bucket {
-                    if smart_match::should_merge_as_duplicate(
-                        gtitle,
-                        grelease.as_deref(),
-                        &d.title,
-                        d.release_date.as_deref(),
-                    ) {
-                        target_game_id = Some(gid.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        let is_new_game = target_game_id.is_none();
-        let game_id = target_game_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        // No exact source match: always create a new standalone game entry
+        let is_new_game = true;
+        let game_id = Uuid::new_v4().to_string();
 
         if is_new_game {
             let sort_title = make_sort_title(&d.title);
@@ -2425,13 +2614,6 @@ pub fn upsert_discovered_games_batch(
             )
             .map_err(|e| format!("Failed to insert discovered game: {}", e))?;
 
-            if !norm_key.is_empty() {
-                title_buckets.entry(norm_key).or_default().push((
-                    game_id.clone(),
-                    d.title.clone(),
-                    d.release_date.clone(),
-                ));
-            }
             created_ids.push(game_id.clone());
         }
 
@@ -2623,7 +2805,7 @@ pub fn list_all_sources(conn: &Connection) -> Result<Vec<GameSource>, String> {
         .prepare(
             "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
                     emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                    launch_args, is_installed, is_default, install_size_bytes
+                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override
              FROM game_sources ORDER BY is_default DESC, is_installed DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -2642,7 +2824,7 @@ pub fn list_sources_for_game(conn: &Connection, game_id: &str) -> Result<Vec<Gam
         .prepare(
             "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
                     emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                    launch_args, is_installed, is_default, install_size_bytes
+                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override
              FROM game_sources WHERE game_id = ?1 ORDER BY is_default DESC, is_installed DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -2660,7 +2842,7 @@ pub fn get_game_source(conn: &Connection, source_id: &str) -> Result<Option<Game
     conn.query_row(
         "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
                 emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                launch_args, is_installed, is_default, install_size_bytes
+                launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override
          FROM game_sources WHERE id = ?1",
         params![source_id],
         map_source_row,
@@ -2687,6 +2869,7 @@ fn map_source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GameSource> {
         is_installed: row.get::<_, i32>(13)? != 0,
         is_default: row.get::<_, i32>(14)? != 0,
         install_size_bytes: row.get(15)?,
+        skip_launcher_override: row.get::<_, Option<i32>>(16)?.map(|v| v != 0),
     })
 }
 
@@ -2708,6 +2891,7 @@ pub fn unlink_game_source(conn: &Connection, source_id: &str) -> Result<(), Stri
 }
 
 pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), String> {
+    let skip_override: Option<i32> = source.skip_launcher_override.map(|v| if v { 1 } else { 0 });
     conn.execute(
         "UPDATE game_sources SET
             edition_label = ?2,
@@ -2716,7 +2900,8 @@ pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), 
             install_uri = ?5,
             launch_args = ?6,
             executable_path = ?7,
-            is_default = ?8
+            is_default = ?8,
+            skip_launcher_override = ?9
          WHERE id = ?1",
         params![
             source.id,
@@ -2727,10 +2912,73 @@ pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), 
             source.launch_args,
             source.executable_path,
             if source.is_default { 1 } else { 0 },
+            skip_override,
         ],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Updates installation state and local paths for a single `game_sources` row.
+/// Returns `Ok(true)` if the row actually changed, `Ok(false)` if unchanged or not found.
+pub fn update_source_install_state(
+    conn: &Connection,
+    source_id: &str,
+    is_installed: bool,
+    install_dir: Option<&str>,
+    executable_path: Option<&str>,
+    launch_args: Option<&str>,
+) -> Result<bool, String> {
+    let current: Option<(i32, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT is_installed, install_dir, executable_path, launch_args
+             FROM game_sources WHERE id = ?1",
+            params![source_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((cur_installed_int, cur_dir, cur_exe, cur_args)) = current else {
+        return Ok(false);
+    };
+    let cur_installed = cur_installed_int != 0;
+
+    if is_installed {
+        let next_dir = install_dir.or(cur_dir.as_deref());
+        let next_exe = executable_path.or(cur_exe.as_deref());
+        let next_args = launch_args.or(cur_args.as_deref());
+
+        if cur_installed
+            && next_dir == cur_dir.as_deref()
+            && next_exe == cur_exe.as_deref()
+            && next_args == cur_args.as_deref()
+        {
+            return Ok(false);
+        }
+
+        conn.execute(
+            "UPDATE game_sources
+             SET is_installed = 1, install_dir = ?2, executable_path = ?3, launch_args = ?4
+             WHERE id = ?1",
+            params![source_id, next_dir, next_exe, next_args],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    } else {
+        if !cur_installed && cur_dir.is_none() && cur_exe.is_none() {
+            return Ok(false);
+        }
+
+        conn.execute(
+            "UPDATE game_sources
+             SET is_installed = 0, install_dir = NULL, executable_path = NULL
+             WHERE id = ?1",
+            params![source_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3687,7 +3935,7 @@ mod tests {
                 release_date: Some("2010-10-19".into()),
                 controller_support: Some("full".into()),
             },
-            // Same game from GOG without release date should merge into the Steam game!
+            // Same game from GOG must remain a separate standalone game (no cross-store merge)
             DiscoveredGame {
                 title: "Fallout: New Vegas".into(),
                 launcher_type: "gog".into(),
@@ -3729,14 +3977,18 @@ mod tests {
 
         let (upserted, created) = upsert_discovered_games_batch(&conn, &items, &rules).unwrap();
         assert_eq!(upserted, 2);
-        assert_eq!(created.len(), 1);
+        assert_eq!(created.len(), 2);
+        assert_ne!(created[0], created[1]);
 
         let games = list_games(&conn, true).unwrap();
-        assert_eq!(games.len(), 1);
-        assert_eq!(games[0].generation_id.as_deref(), Some("gen-7")); // 2010-10-19 -> Gen 7
+        assert_eq!(games.len(), 2);
 
-        let sources = list_sources_for_game(&conn, &games[0].id).unwrap();
-        assert_eq!(sources.len(), 2);
+        let steam_game = get_game(&conn, &created[0]).unwrap().unwrap();
+        assert_eq!(steam_game.generation_id.as_deref(), Some("gen-7")); // 2010-10-19 -> Gen 7
+        assert_eq!(list_sources_for_game(&conn, &steam_game.id).unwrap().len(), 1);
+
+        let gog_game = get_game(&conn, &created[1]).unwrap().unwrap();
+        assert_eq!(list_sources_for_game(&conn, &gog_game.id).unwrap().len(), 1);
 
         // Clear blacklist
         assert_eq!(clear_blacklist(&conn).unwrap(), 1);
@@ -4647,5 +4899,272 @@ mod tests {
         let s_sub = all.iter().find(|s| s.id == "s-sub").unwrap();
         assert_eq!(s_sub.name, "A Sub Shelf");
         assert_eq!(s_sub.sort_title, "A Sub Shelf");
+    }
+
+    #[test]
+    fn re2_original_and_remake_stay_separate_single_and_batch() {
+        let re2_gog = DiscoveredGame {
+            title: "Resident Evil 2".into(),
+            launcher_type: "gog".into(),
+            external_app_id: Some("1859238923".into()),
+            edition_label: Some("Original 1998".into()),
+            platform_label: "PC".into(),
+            emulator_id: None,
+            rom_path: None,
+            install_dir: None,
+            executable_path: None,
+            launch_uri: Some("goggalaxy://openGameView/1859238923".into()),
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: Some("1998-01-21".into()),
+            controller_support: None,
+        };
+        let re2_steam = DiscoveredGame {
+            title: "Resident Evil 2".into(),
+            launcher_type: "steam".into(),
+            external_app_id: Some("883710".into()),
+            edition_label: None,
+            platform_label: "PC".into(),
+            emulator_id: None,
+            rom_path: None,
+            install_dir: None,
+            executable_path: None,
+            launch_uri: Some("steam://rungameid/883710".into()),
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: Some("2019-01-25".into()),
+            controller_support: Some("full".into()),
+        };
+
+        // Single upsert path
+        let conn_single = open_in_memory().unwrap();
+        let id_gog = upsert_discovered_game(&conn_single, &re2_gog)
+            .unwrap()
+            .unwrap();
+        let id_steam = upsert_discovered_game(&conn_single, &re2_steam)
+            .unwrap()
+            .unwrap();
+        assert_ne!(id_gog, id_steam);
+        assert_eq!(list_games(&conn_single, true).unwrap().len(), 2);
+
+        // Batch upsert path
+        let conn_batch = open_in_memory().unwrap();
+        let rules = crate::models::default_generations();
+        let (upserted, created) =
+            upsert_discovered_games_batch(&conn_batch, &[re2_gog, re2_steam], &rules).unwrap();
+        assert_eq!(upserted, 2);
+        assert_eq!(created.len(), 2);
+        assert_ne!(created[0], created[1]);
+        assert_eq!(list_games(&conn_batch, true).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn migrate_split_cross_source_games_v1_splits_idempotently() {
+        let conn = open_in_memory().unwrap();
+        // Reset flag so we can test the migration on a pre-merged multi-source game
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_split_cross_source_games_v1'",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO games (
+                id, title, sort_title, description, release_date,
+                controller_support, completion_status, is_favorite, is_hidden,
+                poster_path, hero_path, logo_path, icon_path,
+                added_at, is_series_manual_override, is_generation_manual_override
+             ) VALUES (
+                'g-merged', 'Resident Evil 2', 'Resident Evil 2', 'Classic 1998 RE2', '1998-01-21',
+                'full', 'completed', 1, 0,
+                '/posters/re2_1998.png', '/heroes/re2_1998.png', '/logos/re2_1998.png', '/icons/re2_1998.png',
+                '2026-01-01T00:00:00Z', 0, 0
+             )",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO game_sources (
+                id, game_id, launcher_type, external_app_id, platform_label, is_installed, is_default
+             ) VALUES
+                ('src-gog', 'g-merged', 'gog', '1859238923', 'PC', 1, 1),
+                ('src-steam', 'g-merged', 'steam', '883710', 'PC', 1, 0)",
+            [],
+        )
+        .unwrap();
+
+        migrate_split_cross_source_games_v1(&conn).unwrap();
+        // Idempotent second call must not split further
+        migrate_split_cross_source_games_v1(&conn).unwrap();
+
+        let games = list_games(&conn, true).unwrap();
+        assert_eq!(games.len(), 2);
+
+        let orig = get_game(&conn, "g-merged").unwrap().unwrap();
+        assert_eq!(orig.poster_path.as_deref(), Some("/posters/re2_1998.png"));
+        assert_eq!(orig.release_date.as_deref(), Some("1998-01-21"));
+        let orig_sources = list_sources_for_game(&conn, "g-merged").unwrap();
+        assert_eq!(orig_sources.len(), 1);
+        assert_eq!(orig_sources[0].id, "src-gog");
+        assert!(orig_sources[0].is_default);
+
+        let split_src = get_game_source(&conn, "src-steam").unwrap().unwrap();
+        assert_ne!(split_src.game_id, "g-merged");
+        assert!(split_src.is_default);
+
+        let split_game = get_game(&conn, &split_src.game_id).unwrap().unwrap();
+        assert_eq!(split_game.title, "Resident Evil 2");
+        assert!(split_game.poster_path.is_none());
+        assert!(split_game.hero_path.is_none());
+        assert!(split_game.logo_path.is_none());
+        assert!(split_game.icon_path.is_none());
+        assert!(split_game.release_date.is_none());
+        assert!(split_game.description.is_none());
+    }
+
+    #[test]
+    fn skip_launcher_override_round_trip() {
+        let conn = open_in_memory().unwrap();
+        let game = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Test Game".into(),
+                executable_path: "/games/test.exe".into(),
+                working_dir: None,
+                launch_args: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+            },
+        )
+        .unwrap();
+
+        let mut src = list_sources_for_game(&conn, &game.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(src.skip_launcher_override, None);
+
+        src.skip_launcher_override = Some(true);
+        update_game_source(&conn, &src).unwrap();
+        assert_eq!(
+            get_game_source(&conn, &src.id)
+                .unwrap()
+                .unwrap()
+                .skip_launcher_override,
+            Some(true)
+        );
+
+        src.skip_launcher_override = Some(false);
+        update_game_source(&conn, &src).unwrap();
+        assert_eq!(
+            get_game_source(&conn, &src.id)
+                .unwrap()
+                .unwrap()
+                .skip_launcher_override,
+            Some(false)
+        );
+
+        src.skip_launcher_override = None;
+        update_game_source(&conn, &src).unwrap();
+        assert_eq!(
+            get_game_source(&conn, &src.id)
+                .unwrap()
+                .unwrap()
+                .skip_launcher_override,
+            None
+        );
+    }
+
+    #[test]
+    fn update_source_install_state_detects_changes() {
+        let conn = open_in_memory().unwrap();
+        let d = DiscoveredGame {
+            title: "State Test".into(),
+            launcher_type: "gog".into(),
+            external_app_id: Some("999".into()),
+            edition_label: None,
+            platform_label: "PC".into(),
+            emulator_id: None,
+            rom_path: None,
+            install_dir: None,
+            executable_path: None,
+            launch_uri: Some("goggalaxy://openGameView/999".into()),
+            install_uri: None,
+            launch_args: None,
+            is_installed: false,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: None,
+        };
+        let gid = upsert_discovered_game(&conn, &d).unwrap().unwrap();
+        let sid = list_sources_for_game(&conn, &gid).unwrap()[0].id.clone();
+
+        // Unknown source returns false
+        assert!(!update_source_install_state(&conn, "missing", true, None, None, None).unwrap());
+
+        // Already uninstalled with NULL paths -> false
+        assert!(!update_source_install_state(&conn, &sid, false, None, None, None).unwrap());
+
+        // Transition to installed -> true
+        assert!(update_source_install_state(
+            &conn,
+            &sid,
+            true,
+            Some("/games/state"),
+            Some("/games/state/game.exe"),
+            Some("-windowed"),
+        )
+        .unwrap());
+
+        // Identical installed state -> false
+        assert!(!update_source_install_state(
+            &conn,
+            &sid,
+            true,
+            Some("/games/state"),
+            Some("/games/state/game.exe"),
+            Some("-windowed"),
+        )
+        .unwrap());
+
+        // Passing None preserves existing paths -> false
+        assert!(!update_source_install_state(&conn, &sid, true, None, None, None).unwrap());
+
+        // Transition to uninstalled clears paths -> true
+        assert!(update_source_install_state(&conn, &sid, false, None, None, None).unwrap());
+        let after = get_game_source(&conn, &sid).unwrap().unwrap();
+        assert!(!after.is_installed);
+        assert!(after.install_dir.is_none());
+        assert!(after.executable_path.is_none());
+
+        // Calling uninstall again -> false
+        assert!(!update_source_install_state(&conn, &sid, false, None, None, None).unwrap());
+    }
+
+    #[test]
+    fn reorder_sub_series_persists_sort_position() {
+        let conn = open_in_memory().unwrap();
+        let parent = create_series(&conn, "Resident Evil", None, None, None, true).unwrap();
+        let sub_a = create_series(&conn, "Revelations", Some(&parent.id), None, None, true).unwrap();
+        let sub_b = create_series(&conn, "Outbreak", Some(&parent.id), None, None, true).unwrap();
+        let sub_c = create_series(&conn, "Chronicles", Some(&parent.id), None, None, true).unwrap();
+
+        reorder_sub_series(
+            &conn,
+            &[sub_b.id.clone(), sub_c.id.clone(), sub_a.id.clone()],
+        )
+        .unwrap();
+
+        let all = list_series(&conn).unwrap();
+        let pos_of = |id: &str| all.iter().find(|s| s.id == id).unwrap().sort_position;
+        assert_eq!(pos_of(&sub_b.id), 0);
+        assert_eq!(pos_of(&sub_c.id), 1);
+        assert_eq!(pos_of(&sub_a.id), 2);
     }
 }

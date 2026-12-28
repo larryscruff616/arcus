@@ -8,24 +8,39 @@ use crate::metadata;
 use crate::models::{
     compute_game_generation, default_source_metadata_routes, normalize_controller_support,
     AppSettings, AppUpdateInfo, ArtworkCandidates, ArtworkPaths, BackupResult, BannerManifest,
-    BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem, BulkUpdateGamesRequest, Category,
-    CreateManualGameRequest, DetectedEmulator, Emulator, EmulatorUpdateInfo, FetchedMetadata, Game,
-    GameSource, GenerationRule, LibraryPayload, MetadataSearchResult, Series,
-    SourceMetadataRoute, StoreConnectionSettings, StoreSyncStatus, SyncStatus,
+    BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem, BulkSelectedMetadataRequest,
+    BulkUpdateGamesRequest, Category, CreateManualGameRequest, DetectedEmulator, Emulator,
+    EmulatorUpdateInfo, FetchedMetadata, Game, GameSource, GenerationRule, LibraryPayload,
+    MetadataSearchResult, Series, SourceMetadataRoute, StoreConnectionSettings, StoreSyncStatus,
+    SyncStatus,
 };
 use crate::smart_match;
 use crate::updater;
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Emitter, Manager};
 
 const PLAYNITE_EMULATORS_RAW_BASE: &str =
     "https://raw.githubusercontent.com/JosefNemec/Playnite/master/source/Playnite/Emulation/Emulators";
 
 static SYNC_CANCEL: AtomicBool = AtomicBool::new(false);
+static ACTIVE_INSTALL_WATCHERS: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+
+fn try_register_watcher(key: String) -> bool {
+    let set = ACTIVE_INSTALL_WATCHERS.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    set.lock().map(|mut g| g.insert(key)).unwrap_or(false)
+}
+
+fn remove_watcher(key: &str) {
+    if let Some(set) = ACTIVE_INSTALL_WATCHERS.get() {
+        if let Ok(mut g) = set.lock() {
+            g.remove(key);
+        }
+    }
+}
 
 fn emit_sync_progress(app: &AppHandle, status: &StoreSyncStatus) {
     let _ = app.emit("sync-progress", status);
@@ -305,6 +320,12 @@ pub fn reorder_games_in_series(ordered_game_ids: Vec<String>) -> Result<(), Stri
 }
 
 #[tauri::command]
+pub fn reorder_sub_series(ordered_series_ids: Vec<String>) -> Result<(), String> {
+    let conn = open_default_db()?;
+    db::reorder_sub_series(&conn, &ordered_series_ids)
+}
+
+#[tauri::command]
 pub fn set_games_hidden(game_ids: Vec<String>, is_hidden: bool) -> Result<(), String> {
     let conn = open_default_db()?;
     db::set_games_hidden(&conn, &game_ids, is_hidden)
@@ -361,20 +382,24 @@ pub fn launch_game(
         None
     };
 
-    let pid = launchers::launch_source(&source, emulator.as_ref())?;
+    let settings = db::get_app_settings(&conn).ok().unwrap_or_default();
+    let launch_opts = launchers::LaunchOptions {
+        gog_launch_via_galaxy: settings.gog_launch_via_galaxy,
+        skip_game_launchers: settings.skip_game_launchers,
+    };
+
+    let pid = launchers::launch_source(&source, emulator.as_ref(), &launch_opts)?;
 
     let _ = db::record_game_launched(&conn, &game_id);
     let _ = crate::jump_list::update_jump_list(&conn);
     crate::rebuild_tray_menu(&app);
 
-    if let Ok(settings) = db::get_app_settings(&conn) {
-        if let Some(win) = app.get_webview_window("main") {
-            match settings.on_game_launch.as_str() {
-                "minimize" | "minimize_to_tray" => {
-                    let _ = win.minimize();
-                }
-                _ => {}
+    if let Some(win) = app.get_webview_window("main") {
+        match settings.on_game_launch.as_str() {
+            "minimize" | "minimize_to_tray" => {
+                let _ = win.minimize();
             }
+            _ => {}
         }
     }
 
@@ -382,7 +407,11 @@ pub fn launch_game(
 }
 
 #[tauri::command]
-pub fn install_game(game_id: String, source_id: Option<String>) -> Result<(), String> {
+pub fn install_game(
+    app: AppHandle,
+    game_id: String,
+    source_id: Option<String>,
+) -> Result<(), String> {
     let conn = open_default_db()?;
     let source = if let Some(sid) = source_id {
         db::get_game_source(&conn, &sid)?
@@ -394,11 +423,66 @@ pub fn install_game(game_id: String, source_id: Option<String>) -> Result<(), St
             .ok_or_else(|| "No source found for this game".to_string())?
     };
 
-    launchers::install_source(&source)
+    launchers::install_source(&source)?;
+
+    if source.launcher_type == "gog" || source.launcher_type == "steam" {
+        if let Some(ext_id) = source
+            .external_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let key = format!("install:{}", source.id);
+            if try_register_watcher(key.clone()) {
+                let src_id = source.id.clone();
+                let launcher_type = source.launcher_type.clone();
+                let ext_id = ext_id.to_string();
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    for _ in 0..720 {
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        let lt = launcher_type.clone();
+                        let eid = ext_id.clone();
+                        let found = tokio::task::spawn_blocking(move || match lt.as_str() {
+                            "gog" => launchers::gog::check_installed_game(&eid),
+                            "steam" => launchers::steam::check_installed_game(&eid),
+                            _ => None,
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if let Some(found) = found {
+                            if let Ok(conn) = open_default_db() {
+                                if let Ok(true) = db::update_source_install_state(
+                                    &conn,
+                                    &src_id,
+                                    true,
+                                    found.install_dir.as_deref(),
+                                    found.executable_path.as_deref(),
+                                    found.launch_args.as_deref(),
+                                ) {
+                                    emit_library_updated(&app_handle);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    remove_watcher(&key);
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
-pub fn uninstall_game(game_id: String, source_id: Option<String>) -> Result<(), String> {
+pub fn uninstall_game(
+    app: AppHandle,
+    game_id: String,
+    source_id: Option<String>,
+) -> Result<(), String> {
     let conn = open_default_db()?;
     let source = if let Some(sid) = source_id {
         db::get_game_source(&conn, &sid)?
@@ -418,7 +502,131 @@ pub fn uninstall_game(game_id: String, source_id: Option<String>) -> Result<(), 
             .ok_or_else(|| "No source found for this game".to_string())?
     };
 
-    launchers::uninstall_source(&source)
+    launchers::uninstall_source(&source)?;
+
+    if source.launcher_type == "gog" || source.launcher_type == "steam" {
+        if let Some(ext_id) = source
+            .external_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let key = format!("uninstall:{}", source.id);
+            if try_register_watcher(key.clone()) {
+                let src_id = source.id.clone();
+                let launcher_type = source.launcher_type.clone();
+                let ext_id = ext_id.to_string();
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    for _ in 0..180 {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        let lt = launcher_type.clone();
+                        let eid = ext_id.clone();
+                        let checked = tokio::task::spawn_blocking(move || match lt.as_str() {
+                            "gog" => Ok(launchers::gog::check_installed_game(&eid)),
+                            "steam" => Ok(launchers::steam::check_installed_game(&eid)),
+                            _ => Err(()),
+                        })
+                        .await;
+
+                        if let Ok(Ok(None)) = checked {
+                            if let Ok(conn) = open_default_db() {
+                                if let Ok(true) = db::update_source_install_state(
+                                    &conn,
+                                    &src_id,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                ) {
+                                    emit_library_updated(&app_handle);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    remove_watcher(&key);
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reconcile_store_installs(app: AppHandle) -> Result<usize, String> {
+    let changed = tokio::task::spawn_blocking(|| -> Result<usize, String> {
+        let gog_installed = launchers::gog::scan_installed_local();
+        let steam_installed = launchers::steam::scan_installed_local();
+
+        let mut installed_map = HashMap::new();
+        for item in gog_installed.into_iter().chain(steam_installed.into_iter()) {
+            if let Some(ext_id) = item
+                .external_app_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                installed_map.insert((item.launcher_type.clone(), ext_id.to_string()), item);
+            }
+        }
+
+        let conn = open_default_db()?;
+        let sources = db::list_all_sources(&conn)?;
+        let mut changed = 0usize;
+
+        for src in sources {
+            if src.launcher_type != "gog" && src.launcher_type != "steam" {
+                continue;
+            }
+            let Some(ext_id) = src
+                .external_app_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+
+            if let Some(found) = installed_map.get(&(src.launcher_type.clone(), ext_id.to_string()))
+            {
+                if !src.is_installed
+                    || (found.install_dir.is_some() && src.install_dir.is_none())
+                    || (found.executable_path.is_some() && src.executable_path.is_none())
+                {
+                    if db::update_source_install_state(
+                        &conn,
+                        &src.id,
+                        true,
+                        found.install_dir.as_deref(),
+                        found.executable_path.as_deref(),
+                        found.launch_args.as_deref(),
+                    )
+                    .unwrap_or(false)
+                    {
+                        changed += 1;
+                    }
+                }
+            } else if src.is_installed {
+                if db::update_source_install_state(&conn, &src.id, false, None, None, None)
+                    .unwrap_or(false)
+                {
+                    changed += 1;
+                }
+            }
+        }
+
+        Ok(changed)
+    })
+    .await
+    .map_err(|e| format!("Failed to join reconcile task: {e}"))??;
+
+    if changed > 0 {
+        emit_library_updated(&app);
+    }
+
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -2021,6 +2229,566 @@ pub async fn bulk_update_metadata(
             persist_and_emit_sync_status(&app_handle, &progress);
             let should_emit = if let Ok(mut guard) = last_emit.lock() {
                 if done % 15 == 0 || guard.elapsed() >= std::time::Duration::from_secs(2) {
+                    *guard = std::time::Instant::now();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                done % 15 == 0
+            };
+            if should_emit {
+                emit_library_updated(&app_handle);
+            }
+        });
+    }
+
+    while let Some(_res) = join_set.join_next().await {}
+
+    let was_cancelled = SYNC_CANCEL.load(Ordering::SeqCst);
+    let final_done = if was_cancelled {
+        completed.load(Ordering::SeqCst)
+    } else {
+        total
+    };
+    let finished = StoreSyncStatus {
+        store: status_key,
+        phase: if was_cancelled {
+            "cancelled".to_string()
+        } else {
+            "complete".to_string()
+        },
+        is_running: false,
+        progress_current: final_done,
+        progress_total: total,
+        last_synced_at: if was_cancelled {
+            None
+        } else {
+            Some(Utc::now().to_rfc3339())
+        },
+        game_count: total,
+        error_message: None,
+        detail_message: if was_cancelled {
+            Some("Metadata update cancelled".to_string())
+        } else {
+            None
+        },
+    };
+    persist_and_emit_sync_status(&app, &finished);
+    emit_library_updated(&app);
+    Ok(finished)
+}
+
+#[tauri::command]
+pub async fn bulk_update_selected_metadata(
+    app: AppHandle,
+    request: BulkSelectedMetadataRequest,
+) -> Result<StoreSyncStatus, String> {
+    SYNC_CANCEL.store(false, Ordering::SeqCst);
+
+    let status_key = "bulk_selected".to_string();
+    let source_norm = request.source.trim().to_ascii_lowercase();
+    let is_artwork_only = source_norm == "steamgriddb";
+    let overwrite_existing = request.overwrite_existing;
+
+    let mut seen_ids = HashSet::new();
+    let mut game_ids = Vec::new();
+    for raw in &request.game_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen_ids.insert(trimmed.to_string()) {
+            game_ids.push(trimmed.to_string());
+        }
+    }
+
+    let fields: HashSet<String> = request
+        .fields
+        .iter()
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    if game_ids.is_empty() || fields.is_empty() {
+        let done = StoreSyncStatus {
+            store: status_key,
+            phase: "complete".to_string(),
+            is_running: false,
+            progress_current: 0,
+            progress_total: 0,
+            last_synced_at: Some(Utc::now().to_rfc3339()),
+            game_count: 0,
+            error_message: None,
+            detail_message: Some("No matching games or fields selected".to_string()),
+        };
+        persist_and_emit_sync_status(&app, &done);
+        return Ok(done);
+    }
+
+    let want_title = !is_artwork_only && fields.contains("title");
+    let want_release_date = !is_artwork_only && fields.contains("release_date");
+    let want_developer = !is_artwork_only && fields.contains("developer");
+    let want_publisher = !is_artwork_only && fields.contains("publisher");
+    let want_franchise = !is_artwork_only && fields.contains("franchise");
+    let want_controller = !is_artwork_only && fields.contains("controller_support");
+    let want_description = !is_artwork_only && fields.contains("description");
+    let want_poster = fields.contains("poster");
+    let want_hero = fields.contains("hero");
+    let want_logo = fields.contains("logo");
+    let want_icon = fields.contains("icon");
+    let need_artwork = want_poster || want_hero || want_logo || want_icon;
+
+    let prep_res = (|| -> Result<_, String> {
+        let conn = open_default_db()?;
+        let settings = db::get_app_settings(&conn)?;
+        let routes = if settings.source_metadata_routes.is_empty() {
+            default_source_metadata_routes()
+        } else {
+            settings.source_metadata_routes.clone()
+        };
+        Ok((routes, settings.generations))
+    })();
+
+    let (routes, generations) = match prep_res {
+        Ok(v) => v,
+        Err(err) => {
+            let failed = StoreSyncStatus {
+                store: status_key,
+                phase: "error".to_string(),
+                is_running: false,
+                progress_current: 0,
+                progress_total: 0,
+                last_synced_at: None,
+                game_count: 0,
+                error_message: Some(err.clone()),
+                detail_message: None,
+            };
+            persist_and_emit_sync_status(&app, &failed);
+            return Err(err);
+        }
+    };
+
+    let total = game_ids.len() as i32;
+    let started = StoreSyncStatus {
+        store: status_key.clone(),
+        phase: "fetching_metadata".to_string(),
+        is_running: true,
+        progress_current: 0,
+        progress_total: total,
+        last_synced_at: None,
+        game_count: total,
+        error_message: None,
+        detail_message: None,
+    };
+    persist_and_emit_sync_status(&app, &started);
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(6));
+    let completed = Arc::new(AtomicI32::new(0));
+    let last_library_emit = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for gid in game_ids {
+        if SYNC_CANCEL.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let sem = Arc::clone(&semaphore);
+        let done_counter = Arc::clone(&completed);
+        let last_emit = Arc::clone(&last_library_emit);
+        let app_handle = app.clone();
+        let store = status_key.clone();
+        let game_id = gid;
+        let routes_map = routes.clone();
+        let gen_rules = generations.clone();
+        let src = source_norm.clone();
+
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            if SYNC_CANCEL.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let loaded = (|| -> Option<(
+                String,
+                Option<i32>,
+                Option<String>,
+                Option<String>,
+                bool,
+                String,
+                String,
+                bool,
+                bool,
+                bool,
+                bool,
+            )> {
+                let conn = open_default_db().ok()?;
+                let g = db::get_game(&conn, &game_id).ok()??;
+                let year = smart_match::extract_release_year(g.release_date.as_deref());
+                let steam_id = g.sources.as_ref().and_then(|srcs| {
+                    srcs.iter()
+                        .find(|s| s.launcher_type == "steam")
+                        .and_then(|s| s.external_app_id.clone())
+                });
+                let gog_id = g.sources.as_ref().and_then(|srcs| {
+                    srcs.iter()
+                        .find(|s| s.launcher_type == "gog")
+                        .and_then(|s| s.external_app_id.clone())
+                });
+                let primary_src = g.sources.as_ref().and_then(|srcs| {
+                    srcs.iter()
+                        .find(|s| s.is_default)
+                        .or_else(|| srcs.first())
+                });
+                let is_rom = g
+                    .sources
+                    .as_ref()
+                    .map(|srcs| srcs.iter().any(|s| s.launcher_type == "emulator"))
+                    .unwrap_or(false);
+                let primary_launcher = if is_rom {
+                    "emulator".to_string()
+                } else {
+                    primary_src
+                        .map(|s| s.launcher_type.clone())
+                        .unwrap_or_else(|| "custom".to_string())
+                };
+                let platform_label = primary_src
+                    .map(|s| s.platform_label.clone())
+                    .unwrap_or_default();
+                Some((
+                    g.title,
+                    year,
+                    steam_id,
+                    gog_id,
+                    is_rom,
+                    primary_launcher,
+                    platform_label,
+                    g.poster_path.is_none(),
+                    g.hero_path.is_none(),
+                    g.logo_path.is_none(),
+                    g.icon_path.is_none(),
+                ))
+            })();
+
+            let Some((
+                title,
+                release_year,
+                steam_app_id,
+                gog_product_id,
+                is_rom,
+                primary_launcher,
+                platform_label,
+                missing_poster,
+                missing_hero,
+                missing_logo,
+                missing_icon,
+            )) = loaded
+            else {
+                let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let progress = StoreSyncStatus {
+                    store,
+                    phase: "fetching_metadata".to_string(),
+                    is_running: true,
+                    progress_current: done,
+                    progress_total: total,
+                    last_synced_at: None,
+                    game_count: total,
+                    error_message: None,
+                    detail_message: None,
+                };
+                persist_and_emit_sync_status(&app_handle, &progress);
+                return;
+            };
+
+            let route = resolve_route_for_launcher(&routes_map, &primary_launcher);
+            let meta_res = metadata::fetch_selected_source_metadata(
+                &src,
+                &title,
+                release_year,
+                steam_app_id.as_deref(),
+                gog_product_id.as_deref(),
+                is_rom,
+                &route,
+                want_controller,
+                want_franchise,
+                need_artwork,
+            )
+            .await;
+
+            if SYNC_CANCEL.load(Ordering::SeqCst) {
+                return;
+            }
+
+            if let Ok((meta, art)) = meta_res {
+                let dl_poster = want_poster && (overwrite_existing || missing_poster);
+                let dl_hero = want_hero && (overwrite_existing || missing_hero);
+                let dl_logo = want_logo && (overwrite_existing || missing_logo);
+                let dl_icon = want_icon && (overwrite_existing || missing_icon);
+
+                let poster_url = if src == "steamgriddb" {
+                    art.posters
+                        .first()
+                        .map(|c| c.url.as_str())
+                        .or(meta.steam_poster_url.as_deref())
+                } else {
+                    meta.steam_poster_url
+                        .as_deref()
+                        .or_else(|| art.posters.first().map(|c| c.url.as_str()))
+                };
+                let hero_url = if src == "steamgriddb" {
+                    art.heroes
+                        .first()
+                        .map(|c| c.url.as_str())
+                        .or(meta.steam_hero_url.as_deref())
+                } else {
+                    meta.steam_hero_url
+                        .as_deref()
+                        .or_else(|| art.heroes.first().map(|c| c.url.as_str()))
+                };
+                let logo_url = if src == "steamgriddb" {
+                    art.logos
+                        .first()
+                        .map(|c| c.url.as_str())
+                        .or(meta.steam_logo_url.as_deref())
+                } else {
+                    meta.steam_logo_url
+                        .as_deref()
+                        .or_else(|| art.logos.first().map(|c| c.url.as_str()))
+                };
+                let icon_url = if src == "steamgriddb" {
+                    art.icons
+                        .first()
+                        .map(|c| c.url.as_str())
+                        .or(meta.icon_url.as_deref())
+                } else {
+                    meta.icon_url
+                        .as_deref()
+                        .or_else(|| art.icons.first().map(|c| c.url.as_str()))
+                };
+
+                let poster_fut = async {
+                    if dl_poster {
+                        if let Some(url) = poster_url {
+                            match artwork::import_auto_poster_from_url(url, &game_id).await {
+                                Ok(p) => Some(p.full_path),
+                                Err(_) if url.ends_with("library_600x900_2x.jpg") => {
+                                    let fallback_url =
+                                        url.replace("library_600x900_2x.jpg", "library_600x900.jpg");
+                                    artwork::import_auto_poster_from_url(&fallback_url, &game_id)
+                                        .await
+                                        .ok()
+                                        .map(|p| p.full_path)
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let hero_fut = async {
+                    if dl_hero {
+                        if let Some(url) = hero_url {
+                            artwork::import_artwork_from_url(url, "hero", &game_id)
+                                .await
+                                .ok()
+                                .map(|p| p.full_path)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let logo_fut = async {
+                    if dl_logo {
+                        if let Some(url) = logo_url {
+                            artwork::import_artwork_from_url(url, "logo", &game_id)
+                                .await
+                                .ok()
+                                .map(|p| p.full_path)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let icon_fut = async {
+                    if dl_icon {
+                        if let Some(url) = icon_url {
+                            artwork::import_artwork_from_url(url, "icon", &game_id)
+                                .await
+                                .ok()
+                                .map(|p| p.full_path)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                let (poster_path, hero_path, logo_path, icon_path) =
+                    tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut);
+
+                if let Ok(conn) = open_default_db() {
+                    if let Ok(Some(mut game)) = db::get_game(&conn, &game_id) {
+                        if want_title {
+                            if let Some(ref t) = meta.title {
+                                let trimmed = t.trim();
+                                if !trimmed.is_empty()
+                                    && (overwrite_existing || game.title.trim().is_empty())
+                                {
+                                    game.title = trimmed.to_string();
+                                    game.sort_title = db::make_sort_title(trimmed);
+                                }
+                            }
+                        }
+
+                        if want_release_date {
+                            if let Some(ref rd) = meta.release_date {
+                                if let Some(normalized) = metadata::normalize_release_date_iso(rd)
+                                    .or_else(|| {
+                                        let t = rd.trim();
+                                        if t.is_empty() {
+                                            None
+                                        } else {
+                                            Some(t.to_string())
+                                        }
+                                    })
+                                {
+                                    if overwrite_existing || game.release_date.is_none() {
+                                        game.release_date = Some(normalized);
+                                        if !game.is_generation_manual_override {
+                                            game.generation_id = compute_game_generation(
+                                                is_rom,
+                                                &platform_label,
+                                                game.release_date.as_deref(),
+                                                &gen_rules,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if want_developer {
+                            if let Some(ref dev) = meta.developer {
+                                let trimmed = dev.trim();
+                                let existing_blank = game
+                                    .developer
+                                    .as_deref()
+                                    .map(|s| s.trim().is_empty())
+                                    .unwrap_or(true);
+                                if !trimmed.is_empty() && (overwrite_existing || existing_blank) {
+                                    game.developer = Some(trimmed.to_string());
+                                }
+                            }
+                        }
+
+                        if want_publisher {
+                            if let Some(ref pub_name) = meta.publisher {
+                                let trimmed = pub_name.trim();
+                                let existing_blank = game
+                                    .publisher
+                                    .as_deref()
+                                    .map(|s| s.trim().is_empty())
+                                    .unwrap_or(true);
+                                if !trimmed.is_empty() && (overwrite_existing || existing_blank) {
+                                    game.publisher = Some(trimmed.to_string());
+                                }
+                            }
+                        }
+
+                        if want_description {
+                            if let Some(ref desc) = meta.description {
+                                let trimmed = desc.trim();
+                                let existing_blank = game
+                                    .description
+                                    .as_deref()
+                                    .map(|s| s.trim().is_empty())
+                                    .unwrap_or(true);
+                                if !trimmed.is_empty() && (overwrite_existing || existing_blank) {
+                                    game.description = Some(trimmed.to_string());
+                                }
+                            }
+                        }
+
+                        if want_controller {
+                            if let Some(ref cs) = meta.controller_support {
+                                let norm = normalize_controller_support(Some(cs));
+                                if overwrite_existing
+                                    || (game.controller_support != "controller"
+                                        && norm == "controller")
+                                {
+                                    game.controller_support = norm;
+                                }
+                            }
+                        }
+
+                        if want_poster
+                            && (overwrite_existing || game.poster_path.is_none())
+                            && poster_path.is_some()
+                        {
+                            game.poster_path = poster_path;
+                        }
+                        if want_hero
+                            && (overwrite_existing || game.hero_path.is_none())
+                            && hero_path.is_some()
+                        {
+                            game.hero_path = hero_path;
+                        }
+                        if want_logo
+                            && (overwrite_existing || game.logo_path.is_none())
+                            && logo_path.is_some()
+                        {
+                            game.logo_path = logo_path;
+                        }
+                        if want_icon
+                            && (overwrite_existing || game.icon_path.is_none())
+                            && icon_path.is_some()
+                        {
+                            game.icon_path = icon_path;
+                        }
+
+                        let existing_franchise_blank = game
+                            .franchise
+                            .as_deref()
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true);
+                        if want_franchise
+                            && !game.is_franchise_locked
+                            && (overwrite_existing || existing_franchise_blank)
+                        {
+                            let _ = apply_franchise_and_collection(
+                                &conn,
+                                &mut game,
+                                meta.franchise_name.as_deref(),
+                            );
+                        } else {
+                            let _ = db::update_game(&conn, &game);
+                        }
+                    }
+                }
+            }
+
+            let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let progress = StoreSyncStatus {
+                store,
+                phase: "fetching_metadata".to_string(),
+                is_running: true,
+                progress_current: done,
+                progress_total: total,
+                last_synced_at: None,
+                game_count: total,
+                error_message: None,
+                detail_message: Some(title),
+            };
+            persist_and_emit_sync_status(&app_handle, &progress);
+            let should_emit = if let Ok(mut guard) = last_emit.lock() {
+                if done % 15 == 0 || guard.elapsed() >= std::time::Duration::from_millis(1500) {
                     *guard = std::time::Instant::now();
                     true
                 } else {

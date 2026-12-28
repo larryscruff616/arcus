@@ -2,9 +2,120 @@
 //! and `Uninstall\<id>_is1` entries) plus paginated GOG OAuth owned-library fetch.
 
 use crate::credentials;
-use crate::models::DiscoveredGame;
+use crate::models::{DiscoveredGame, GameSource};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "windows")]
+fn detect_galaxy_exe() -> Option<PathBuf> {
+    use std::path::Path;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for sub_path in [
+        r"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths",
+        r"SOFTWARE\GOG.com\GalaxyClient\paths",
+    ] {
+        if let Ok(key) = hklm.open_subkey(sub_path) {
+            if let Ok(client_dir) = key.get_value::<String, _>("client") {
+                let candidate = Path::new(client_dir.trim()).join("GalaxyClient.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn is_galaxy_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq GalaxyClient.exe", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .to_ascii_lowercase()
+                .contains("galaxyclient.exe")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn lookup_registry_game_info(game_id: &str) -> Option<(String, Option<String>, Option<String>)> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let target = game_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for base in [
+        r"SOFTWARE\WOW6432Node\GOG.com\Games",
+        r"SOFTWARE\GOG.com\Games",
+    ] {
+        let Ok(games_key) = hklm.open_subkey(base) else {
+            continue;
+        };
+        if let Ok(sub) = games_key.open_subkey(target) {
+            if let Ok(install_dir) = sub.get_value::<String, _>("path") {
+                let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
+                if !dir_clean.is_empty() {
+                    let exe_path = sub
+                        .get_value::<String, _>("exe")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let launch_args = sub
+                        .get_value::<String, _>("launchParam")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    return Some((dir_clean, exe_path, launch_args));
+                }
+            }
+        }
+        for subkey_name in games_key.enum_keys().flatten() {
+            if subkey_name.to_ascii_uppercase().starts_with("GOGPACK") {
+                continue;
+            }
+            let Ok(sub) = games_key.open_subkey(&subkey_name) else {
+                continue;
+            };
+            let reg_gid = sub
+                .get_value::<String, _>("gameID")
+                .unwrap_or_else(|_| subkey_name.clone());
+            if reg_gid.trim() != target {
+                continue;
+            }
+            if let Ok(install_dir) = sub.get_value::<String, _>("path") {
+                let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
+                if !dir_clean.is_empty() {
+                    let exe_path = sub
+                        .get_value::<String, _>("exe")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let launch_args = sub
+                        .get_value::<String, _>("launchParam")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    return Some((dir_clean, exe_path, launch_args));
+                }
+            }
+        }
+    }
+    None
+}
 
 /// Triggers installation of a GOG game via GOG Galaxy client (on Windows) or protocol URI.
 pub fn install_game(game_id: &str) -> Result<(), String> {
@@ -16,47 +127,10 @@ pub fn install_game(game_id: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::path::Path;
         use std::process::Command;
-        use winreg::enums::HKEY_LOCAL_MACHINE;
-        use winreg::RegKey;
 
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        let mut galaxy_exe = None;
-        for sub_path in [
-            r"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths",
-            r"SOFTWARE\GOG.com\GalaxyClient\paths",
-        ] {
-            if let Ok(key) = hklm.open_subkey(sub_path) {
-                if let Ok(client_dir) = key.get_value::<String, _>("client") {
-                    let candidate = Path::new(client_dir.trim()).join("GalaxyClient.exe");
-                    if candidate.is_file() {
-                        galaxy_exe = Some(candidate);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(exe) = galaxy_exe {
-            fn is_galaxy_running() -> bool {
-                use std::os::windows::process::CommandExt;
-                use std::process::Command;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                Command::new("tasklist")
-                    .args(["/FI", "IMAGENAME eq GalaxyClient.exe", "/NH"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|out| {
-                        String::from_utf8_lossy(&out.stdout)
-                            .to_ascii_lowercase()
-                            .contains("galaxyclient.exe")
-                    })
-                    .unwrap_or(false)
-            }
-
+        if let Some(exe) = detect_galaxy_exe() {
             let gid = gid.to_string();
-            let galaxy_uri = galaxy_uri.clone();
             std::thread::spawn(move || {
                 use std::path::PathBuf;
                 use std::time::{Duration, Instant};
@@ -73,7 +147,7 @@ pub fn install_game(game_id: &str) -> Result<(), String> {
                     let baseline_mtime = lock_file
                         .as_ref()
                         .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-                    let _ = Command::new(&exe).spawn();
+                    let _ = Command::new(&exe).arg("/launchViaAutostart").spawn();
 
                     let has_lock_dir = lock_file
                         .as_ref()
@@ -106,9 +180,6 @@ pub fn install_game(game_id: &str) -> Result<(), String> {
                 let _ = Command::new(&exe)
                     .args([format!("/gameId={gid}"), "/command=installGame".to_string()])
                     .spawn();
-
-                std::thread::sleep(Duration::from_millis(2500));
-                let _ = crate::launchers::open_uri(&galaxy_uri);
             });
             return Ok(());
         }
@@ -116,6 +187,362 @@ pub fn install_game(game_id: &str) -> Result<(), String> {
 
     crate::launchers::open_uri(&galaxy_uri)
         .or_else(|_| crate::launchers::open_uri("https://www.gog.com/account"))
+}
+
+/// Primary playable task parsed from a `goggame-{id}.info` manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GogPlayTask {
+    File {
+        path: PathBuf,
+        working_dir: PathBuf,
+        args: Vec<String>,
+    },
+    Url(String),
+}
+
+fn is_abs_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') || trimmed.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let normalized = rel.replace('\\', "/");
+        let mut out = base.to_path_buf();
+        for part in normalized.split('/') {
+            if !part.is_empty() && part != "." {
+                out.push(part);
+            }
+        }
+        out
+    }
+    #[cfg(target_os = "windows")]
+    {
+        base.join(rel.trim().trim_start_matches(['\\', '/']))
+    }
+}
+
+/// Parses the primary `playTasks` entry from a `goggame-{id}.info` JSON document.
+pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Option<GogPlayTask> {
+    let val = serde_json::from_str::<serde_json::Value>(info_json).ok()?;
+    let tasks = val.get("playTasks")?.as_array()?;
+    if tasks.is_empty() {
+        return None;
+    }
+
+    let is_hidden = |t: &serde_json::Value| {
+        t.get("isHidden")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    let is_primary = |t: &serde_json::Value| {
+        t.get("isPrimary")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    let category_lower = |t: &serde_json::Value| {
+        t.get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let task_type_lower = |t: &serde_json::Value| {
+        t.get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("FileTask")
+            .trim()
+            .to_ascii_lowercase()
+    };
+
+    let selected = tasks
+        .iter()
+        .find(|t| is_primary(t) && !is_hidden(t))
+        .or_else(|| {
+            tasks.iter().find(|t| {
+                !is_hidden(t) && !matches!(category_lower(t).as_str(), "document" | "tool")
+            })
+        })
+        .or_else(|| {
+            tasks
+                .iter()
+                .find(|t| !is_hidden(t) && task_type_lower(t) == "filetask")
+        })
+        .or_else(|| tasks.iter().find(|t| !is_hidden(t)))?;
+
+    if task_type_lower(selected) == "urltask" {
+        let link = selected
+            .get("link")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return Some(GogPlayTask::Url(link.to_string()));
+    }
+
+    let raw_path = selected
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let raw_wd = selected
+        .get("workingDir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_args = selected
+        .get("arguments")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let norm_path = raw_path.replace('\\', "/").to_ascii_lowercase();
+    let norm_wd = raw_wd
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+
+    let (full_exe, full_working_dir) = if !norm_wd.is_empty() {
+        let wd = if is_abs_path(raw_wd) {
+            PathBuf::from(raw_wd)
+        } else {
+            join_rel(install_dir, raw_wd)
+        };
+        let exe = if is_abs_path(raw_path) {
+            PathBuf::from(raw_path)
+        } else if norm_path == norm_wd || norm_path.starts_with(&format!("{norm_wd}/")) {
+            join_rel(install_dir, raw_path)
+        } else {
+            let from_install = join_rel(install_dir, raw_path);
+            let from_wd = join_rel(&wd, raw_path);
+            if !from_install.exists() && from_wd.exists() {
+                from_wd
+            } else {
+                from_install
+            }
+        };
+        (exe, wd)
+    } else {
+        let exe = if is_abs_path(raw_path) {
+            PathBuf::from(raw_path)
+        } else {
+            join_rel(install_dir, raw_path)
+        };
+        let wd = exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| install_dir.to_path_buf());
+        (exe, wd)
+    };
+
+    let args = if raw_args.is_empty() {
+        Vec::new()
+    } else {
+        crate::launchers::split_args(raw_args)
+    };
+
+    Some(GogPlayTask::File {
+        path: full_exe,
+        working_dir: full_working_dir,
+        args,
+    })
+}
+
+/// Launches a GOG game directly via `goggame-{id}.info` / executable (default, no Galaxy),
+/// or optionally via GOG Galaxy when `launch_via_galaxy` is enabled and Galaxy is installed.
+pub fn launch_game(
+    source: &GameSource,
+    launch_via_galaxy: bool,
+    skip_launchers: bool,
+) -> Result<Option<u32>, String> {
+    let gid = source
+        .external_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    #[cfg(target_os = "windows")]
+    let reg_info = gid.and_then(lookup_registry_game_info);
+    #[cfg(not(target_os = "windows"))]
+    let reg_info: Option<(String, Option<String>, Option<String>)> = None;
+
+    let install_dir = source
+        .install_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| reg_info.as_ref().map(|(d, _, _)| d.clone()));
+
+    if launch_via_galaxy {
+        #[cfg(target_os = "windows")]
+        if let (Some(galaxy_exe), Some(game_id)) = (detect_galaxy_exe(), gid) {
+            use std::process::Command;
+            let mut cmd_args = vec![
+                "/launchViaAutostart".to_string(),
+                format!("/gameId={game_id}"),
+                "/command=runGame".to_string(),
+            ];
+            if let Some(ref dir) = install_dir {
+                cmd_args.push(format!("/path={dir}"));
+            }
+            Command::new(&galaxy_exe)
+                .args(&cmd_args)
+                .spawn()
+                .map_err(|e| format!("Failed to launch GOG Galaxy: {e}"))?;
+            return Ok(None);
+        }
+    }
+
+    // Default: Direct launch without GOG Galaxy.
+    if let (Some(game_id), Some(ref dir)) = (gid, &install_dir) {
+        let install_dir_path = Path::new(dir);
+        let info_path = install_dir_path.join(format!("goggame-{game_id}.info"));
+        if info_path.is_file() {
+            if let Ok(info_json) = std::fs::read_to_string(&info_path) {
+                if let Some(task) = parse_gog_primary_play_task(&info_json, install_dir_path) {
+                    match task {
+                        GogPlayTask::Url(u) => {
+                            return crate::launchers::open_uri(&u).map(|_| None);
+                        }
+                        GogPlayTask::File {
+                            path,
+                            working_dir,
+                            mut args,
+                        } => {
+                            if let Some(user_args) = source
+                                .launch_args
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                args.extend(crate::launchers::split_args(user_args));
+                            }
+                            let (target_exe, target_dir, target_args) = if skip_launchers {
+                                let plan = crate::launchers::sublauncher::apply_direct_skip(
+                                    &path,
+                                    Some(&working_dir),
+                                    Some(install_dir_path),
+                                    args,
+                                );
+                                (plan.exe, plan.working_dir, plan.args)
+                            } else {
+                                (path, Some(working_dir), args)
+                            };
+                            let mut cmd = std::process::Command::new(&target_exe);
+                            if let Some(ref wd) = target_dir {
+                                if wd.is_dir() {
+                                    cmd.current_dir(wd);
+                                }
+                            }
+                            if !target_args.is_empty() {
+                                cmd.args(&target_args);
+                            }
+                            let child = cmd.spawn().map_err(|e| {
+                                format!(
+                                    "Failed to launch GOG executable '{}': {e}",
+                                    target_exe.display()
+                                )
+                            })?;
+                            return Ok(Some(child.id()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: explicit source.executable_path or registry `exe`.
+    let fallback_exe = source
+        .executable_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| reg_info.as_ref().and_then(|(_, e, _)| e.clone()));
+
+    if let Some(exe_str) = fallback_exe {
+        let exe_path = PathBuf::from(&exe_str);
+        if exe_path.is_file() || cfg!(target_os = "windows") {
+            let install_dir_path = install_dir.as_deref().map(Path::new);
+            let working_dir = install_dir_path
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    exe_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                });
+            let mut args = Vec::new();
+            if let Some(ref reg_args) = reg_info.as_ref().and_then(|(_, _, a)| a.clone()) {
+                args.extend(crate::launchers::split_args(reg_args));
+            }
+            if let Some(user_args) = source
+                .launch_args
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.extend(crate::launchers::split_args(user_args));
+            }
+            let (target_exe, target_dir, target_args) = if skip_launchers {
+                let plan = crate::launchers::sublauncher::apply_direct_skip(
+                    &exe_path,
+                    working_dir.as_deref(),
+                    install_dir_path,
+                    args,
+                );
+                (plan.exe, plan.working_dir, plan.args)
+            } else {
+                (exe_path, working_dir, args)
+            };
+            let mut cmd = std::process::Command::new(&target_exe);
+            if let Some(ref wd) = target_dir {
+                if wd.is_dir() {
+                    cmd.current_dir(wd);
+                }
+            }
+            if !target_args.is_empty() {
+                cmd.args(&target_args);
+            }
+            let child = cmd.spawn().map_err(|e| {
+                format!(
+                    "Failed to launch GOG executable '{}': {e}",
+                    target_exe.display()
+                )
+            })?;
+            return Ok(Some(child.id()));
+        }
+    }
+
+    Err(
+        "GOG game executable not found on disk. Verify the install folder or reinstall the game."
+            .to_string(),
+    )
+}
+
+/// Scans installed GOG games locally without any network requests.
+pub fn scan_installed_local() -> Vec<DiscoveredGame> {
+    scan_installed_registry()
+}
+
+/// Checks whether a specific GOG game ID is currently installed locally.
+pub fn check_installed_game(game_id: &str) -> Option<DiscoveredGame> {
+    let target = game_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    scan_installed_local()
+        .into_iter()
+        .find(|g| g.external_app_id.as_deref() == Some(target))
 }
 
 /// Triggers uninstallation of a GOG game using its local Inno Setup uninstaller,
@@ -348,6 +775,8 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
                 return;
             }
 
+            let mut exe_path = exe_path;
+            let mut launch_args = launch_args;
             let info_path = dir_path.join(format!("goggame-{gid}.info"));
             if info_path.is_file() {
                 let Ok(info_json) = std::fs::read_to_string(&info_path) else {
@@ -355,6 +784,20 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
                 };
                 if !parse_gog_info_is_base_game(&info_json, &gid) {
                     return;
+                }
+                let exe_missing = exe_path
+                    .as_deref()
+                    .map(|p| !Path::new(p.trim()).is_file())
+                    .unwrap_or(true);
+                if exe_missing {
+                    if let Some(GogPlayTask::File { path, args, .. }) =
+                        parse_gog_primary_play_task(&info_json, dir_path)
+                    {
+                        exe_path = Some(path.to_string_lossy().to_string());
+                        if launch_args.is_none() && !args.is_empty() {
+                            launch_args = Some(args.join(" "));
+                        }
+                    }
                 }
             } else {
                 let has_real_exe = exe_path
@@ -378,7 +821,7 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
                     rom_path: None,
                     install_dir: Some(dir_clean),
                     executable_path: exe_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                    launch_uri: Some(format!("goggalaxy://openGameView/{gid}")),
+                    launch_uri: None,
                     install_uri: Some(format!("goggalaxy://openGameView/{gid}")),
                     launch_args: launch_args.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                     is_installed: true,
@@ -537,7 +980,7 @@ pub fn parse_filtered_products_page(json_str: &str) -> Result<(Vec<DiscoveredGam
             rom_path: None,
             install_dir: None,
             executable_path: None,
-            launch_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
+            launch_uri: None,
             install_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
             launch_args: None,
             is_installed: false,
@@ -743,7 +1186,7 @@ async fn fetch_owned_games(
                 rom_path: None,
                 install_dir: None,
                 executable_path: None,
-                launch_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
+                launch_uri: None,
                 install_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
                 launch_args: None,
                 is_installed: false,
@@ -845,5 +1288,86 @@ mod tests {
         assert_eq!(games[0].external_app_id.as_deref(), Some("1207664663"));
         assert_eq!(games[0].release_date.as_deref(), Some("2015-05-19"));
         assert!(!games[0].is_installed);
+        assert_eq!(games[0].launch_uri, None);
+    }
+
+    #[test]
+    fn parses_gog_primary_play_task() {
+        let install = Path::new("/games/gog/test");
+
+        // 1. Normal relative path with arguments
+        let normal = r#"{
+            "gameId": "100",
+            "playTasks": [{
+                "isPrimary": true,
+                "type": "FileTask",
+                "path": "bin\\game.exe",
+                "arguments": "-fullscreen --lang \"en US\""
+            }]
+        }"#;
+        assert_eq!(
+            parse_gog_primary_play_task(normal, install),
+            Some(GogPlayTask::File {
+                path: install.join("bin").join("game.exe"),
+                working_dir: install.join("bin"),
+                args: vec![
+                    "-fullscreen".to_string(),
+                    "--lang".to_string(),
+                    "en US".to_string(),
+                ],
+            })
+        );
+
+        // 2. Witcher 3 quirk: path already includes workingDir prefix (must NOT double-join)
+        let witcher3 = r#"{
+            "gameId": "1495134320",
+            "playTasks": [{
+                "isPrimary": true,
+                "type": "FileTask",
+                "path": "bin\\x64\\witcher3.exe",
+                "workingDir": "bin\\x64"
+            }]
+        }"#;
+        assert_eq!(
+            parse_gog_primary_play_task(witcher3, install),
+            Some(GogPlayTask::File {
+                path: install.join("bin").join("x64").join("witcher3.exe"),
+                working_dir: install.join("bin").join("x64"),
+                args: vec![],
+            })
+        );
+
+        // 3. URLTask
+        let url_task = r#"{
+            "gameId": "200",
+            "playTasks": [{
+                "isPrimary": true,
+                "type": "URLTask",
+                "link": "https://example.com/play"
+            }]
+        }"#;
+        assert_eq!(
+            parse_gog_primary_play_task(url_task, install),
+            Some(GogPlayTask::Url("https://example.com/play".to_string()))
+        );
+
+        // 4. Multiple tasks selects isPrimary: true (non-hidden)
+        let multi = r#"{
+            "gameId": "300",
+            "playTasks": [
+                { "category": "document", "type": "FileTask", "path": "manual.pdf" },
+                { "isPrimary": true, "isHidden": true, "type": "FileTask", "path": "hidden.exe" },
+                { "isPrimary": true, "type": "FileTask", "path": "Game.exe" },
+                { "category": "tool", "type": "FileTask", "path": "config.exe" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_gog_primary_play_task(multi, install),
+            Some(GogPlayTask::File {
+                path: install.join("Game.exe"),
+                working_dir: install.to_path_buf(),
+                args: vec![],
+            })
+        );
     }
 }

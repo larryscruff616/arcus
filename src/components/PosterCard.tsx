@@ -52,11 +52,14 @@ interface SeriesCardProps {
   selected?: boolean;
   isHidden?: boolean;
   memberGames?: Game[];
+  draggable?: boolean;
   onClick: (e: React.MouseEvent) => void;
   onContextMenu?: (e: React.MouseEvent) => void;
   onUnmerge?: () => void;
+  onDragStart?: (e: React.DragEvent) => void;
   onDragOver?: (e: React.DragEvent) => void;
   onDrop?: (e: React.DragEvent) => void;
+  onDragEnd?: (e: React.DragEvent) => void;
 }
 
 export const SeriesPosterCard = memo(function SeriesPosterCard({
@@ -68,14 +71,37 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   selected = false,
   isHidden = false,
   memberGames,
+  draggable = false,
   onClick,
   onContextMenu,
   onUnmerge,
+  onDragStart,
   onDragOver,
   onDrop,
+  onDragEnd,
 }: SeriesCardProps) {
-  const { showPlatformBanners, selectedPlatformBanners, customPlatformBanners, bannerManifest } =
-    useArcusBannerSettings();
+  const {
+    showPlatformBanners,
+    selectedPlatformBanners,
+    customPlatformBanners,
+    bannerManifest,
+    coverAspectRatio,
+    coverFitMode,
+    dimUninstalledGames,
+  } = useArcusBannerSettings();
+
+  const aspectClass =
+    coverAspectRatio === '2:3'
+      ? 'aspect-[2/3]'
+      : coverAspectRatio === '1:1'
+      ? 'aspect-square'
+      : 'aspect-[3/4]';
+  const fitClass =
+    coverFitMode === 'contain'
+      ? 'object-contain'
+      : coverFitMode === 'fill'
+      ? 'object-fill'
+      : 'object-cover';
 
   const bannerUrl = showPlatformBanners
     ? resolveCollectionBannerUrl(
@@ -87,20 +113,24 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     : undefined;
   const collagePaths = posters.filter((p) => Boolean(p)).slice(0, 4);
   const customPosterPath = seriesItem.poster_path;
-  const dimClass = installed ? '' : 'brightness-[0.55] saturate-50';
+  const shouldDim = !installed && dimUninstalledGames;
+  const dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
 
   return (
     <div
       data-selectable-card="true"
       className="group flex cursor-pointer flex-col select-none"
+      draggable={draggable}
       onClick={onClick}
       onContextMenu={onContextMenu}
+      onDragStart={onDragStart}
       onDragOver={onDragOver}
       onDrop={onDrop}
+      onDragEnd={onDragEnd}
     >
       <div className="pt-2">
         <div
-          className={`arcus-card relative flex aspect-[2/3] w-full flex-col overflow-hidden ${
+          className={`arcus-card relative flex ${aspectClass} w-full flex-col overflow-hidden ${
             selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
           }`}
         >
@@ -121,7 +151,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               <ThumbImg
                 path={customPosterPath}
                 alt={seriesItem.name}
-                className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
+                className={`h-full w-full ${fitClass} transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
               />
             ) : collagePaths.length >= 2 ? (
               <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-[2px] bg-[#0E1015]">
@@ -144,7 +174,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               <ThumbImg
                 path={collagePaths[0]}
                 alt={seriesItem.name}
-                className={`h-full w-full object-cover ${dimClass}`}
+                className={`h-full w-full ${fitClass} ${dimClass}`}
               />
             ) : (
               <div
@@ -174,16 +204,6 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               {badgeText}
             </span>
 
-            {/* Uninstalled subtle cloud icon */}
-            {!installed && !onUnmerge && (
-              <span
-                className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur"
-                title="Uninstalled"
-              >
-                <CloudDownload className="h-3.5 w-3.5" />
-              </span>
-            )}
-
             {/* Optional unmerge pill for sub-collections */}
             {onUnmerge && (
               <button
@@ -206,7 +226,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
       <div className="mt-2 px-0.5">
         <p
           className={`truncate text-[13px] font-medium ${
-            installed ? 'text-slate-100 group-hover:text-white' : 'text-slate-400'
+            shouldDim ? 'text-slate-400' : 'text-slate-100 group-hover:text-white'
           }`}
         >
           {seriesItem.name}
@@ -246,8 +266,28 @@ export const GamePosterCard = memo(function GamePosterCard({
   onDragOver,
   onDrop,
 }: GameCardProps) {
-  const { showPlatformBanners, selectedPlatformBanners, customPlatformBanners, bannerManifest } =
-    useArcusBannerSettings();
+  const {
+    showPlatformBanners,
+    selectedPlatformBanners,
+    customPlatformBanners,
+    bannerManifest,
+    coverAspectRatio,
+    coverFitMode,
+    dimUninstalledGames,
+  } = useArcusBannerSettings();
+
+  const aspectClass =
+    coverAspectRatio === '2:3'
+      ? 'aspect-[2/3]'
+      : coverAspectRatio === '1:1'
+      ? 'aspect-square'
+      : 'aspect-[3/4]';
+  const fitClass =
+    coverFitMode === 'contain'
+      ? 'object-contain'
+      : coverFitMode === 'fill'
+      ? 'object-fill'
+      : 'object-cover';
 
   const platformLabel = game.sources?.[0]?.platform_label ?? 'PC';
   const bannerUrl = showPlatformBanners
@@ -258,7 +298,8 @@ export const GamePosterCard = memo(function GamePosterCard({
         customPlatformBanners
       )
     : undefined;
-  const dimClass = installed ? '' : 'brightness-[0.55] saturate-50';
+  const shouldDim = !installed && dimUninstalledGames;
+  const dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
 
   return (
     <div
@@ -273,7 +314,7 @@ export const GamePosterCard = memo(function GamePosterCard({
     >
       <div className="pt-2">
         <div
-          className={`arcus-card relative flex aspect-[2/3] w-full flex-col overflow-hidden ${
+          className={`arcus-card relative flex ${aspectClass} w-full flex-col overflow-hidden ${
             selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
           }`}
         >
@@ -295,7 +336,7 @@ export const GamePosterCard = memo(function GamePosterCard({
               <ThumbImg
                 path={game.poster_path}
                 alt={game.title}
-                className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
+                className={`h-full w-full ${fitClass} transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
               />
             ) : (
               <div
@@ -320,32 +361,22 @@ export const GamePosterCard = memo(function GamePosterCard({
               </span>
             )}
 
-            {/* Uninstalled subtle cloud icon */}
-            {!installed && (
-              <span
-                className="absolute right-2.5 bottom-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-white/15 bg-black/65 text-slate-200 backdrop-blur transition-opacity duration-150 group-hover:opacity-0"
-                title="Uninstalled"
-              >
-                <CloudDownload className="h-3.5 w-3.5" />
-              </span>
-            )}
-
             {/* Hover Play/Install + Edit bottom-center action strip */}
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/80 via-black/35 to-transparent pb-3 pt-10 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-              <div className="pointer-events-auto flex items-center gap-2">
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/80 via-black/35 to-transparent pb-2 pt-7 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+              <div className="pointer-events-auto flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onPlay();
                   }}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#06C8C8] text-[#081214] shadow-[0_4px_16px_rgba(6,200,200,0.5)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
+                  className="flex h-7 w-7 items-center justify-center rounded-md bg-[#06C8C8] text-[#081214] shadow-[0_4px_16px_rgba(6,200,200,0.5)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
                   title={installed ? `Play ${game.title}` : `Install ${game.title}`}
                 >
                   {installed ? (
-                    <Play className="ml-0.5 h-4 w-4 fill-current" />
+                    <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
                   ) : (
-                    <CloudDownload className="h-4 w-4" />
+                    <CloudDownload className="h-3.5 w-3.5" />
                   )}
                 </button>
 
@@ -355,10 +386,10 @@ export const GamePosterCard = memo(function GamePosterCard({
                     e.stopPropagation();
                     onEdit();
                   }}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/20 bg-[#131722]/92 text-slate-100 shadow-lg backdrop-blur transition-all duration-150 hover:scale-105 hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+                  className="flex h-7 w-7 items-center justify-center rounded-md border border-white/20 bg-[#131722]/92 text-slate-100 shadow-lg backdrop-blur transition-all duration-150 hover:scale-105 hover:border-[#06C8C8] hover:text-[#2DD4BF]"
                   title={`Edit ${game.title}`}
                 >
-                  <Pencil className="h-4 w-4" />
+                  <Pencil className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
@@ -369,7 +400,7 @@ export const GamePosterCard = memo(function GamePosterCard({
       <div className="mt-2 px-0.5">
         <p
           className={`truncate text-[13px] font-medium ${
-            installed ? 'text-slate-100 group-hover:text-white' : 'text-slate-400'
+            shouldDim ? 'text-slate-400' : 'text-slate-100 group-hover:text-white'
           }`}
         >
           {game.title}

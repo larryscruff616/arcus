@@ -404,8 +404,21 @@ function ContextMenuPanel({
           {isBulk ? `Edit ${targetIds.length} Games` : 'Edit Game'}
         </button>
 
-        {/* Search Metadata submenu trigger (single game only) */}
-        {!isBulk && (
+        {/* Search Metadata (single game submenu / bulk modal) */}
+        {isBulk ? (
+          <button
+            type="button"
+            onMouseEnter={closeSubmenuNow}
+            onClick={() => {
+              setActiveModal({ type: 'bulk_search_metadata', gameIds: targetIds });
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          >
+            <Search className="h-3.5 w-3.5 text-slate-400" />
+            Search Metadata...
+          </button>
+        ) : (
           <div
             ref={metadataRowRef}
             className="relative"

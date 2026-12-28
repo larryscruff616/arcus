@@ -6,6 +6,7 @@ pub mod emulators;
 pub mod epic;
 pub mod gog;
 pub mod steam;
+pub mod sublauncher;
 pub mod ubisoft;
 pub mod xbox;
 
@@ -39,15 +40,37 @@ pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, St
     emulators::scan_emulator_roms(emulator)
 }
 
+/// Options controlling how game sources are launched.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchOptions {
+    pub gog_launch_via_galaxy: bool,
+    pub skip_game_launchers: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            gog_launch_via_galaxy: false,
+            skip_game_launchers: true,
+        }
+    }
+}
+
 /// Launches a game source (store URI, WinRT AppUserModelID, emulator ROM, or
 /// standalone executable). Returns the spawned child PID when available.
 pub fn launch_source(
     source: &GameSource,
     emulator: Option<&Emulator>,
+    opts: &LaunchOptions,
 ) -> Result<Option<u32>, String> {
+    let effective_skip = source
+        .skip_launcher_override
+        .unwrap_or(opts.skip_game_launchers);
     match source.launcher_type.to_lowercase().as_str() {
         "emulator" => emulators::launch_rom(source, emulator),
-        "custom" => custom::launch(source),
+        "custom" => custom::launch(source, effective_skip),
+        "gog" => gog::launch_game(source, opts.gog_launch_via_galaxy, effective_skip),
+        "steam" => steam::launch_game(source, effective_skip),
         _ => {
             if let Some(ref uri) = source.launch_uri {
                 if !uri.trim().is_empty() {
@@ -55,8 +78,12 @@ pub fn launch_source(
                     return Ok(None);
                 }
             }
-            if source.executable_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-                return custom::launch(source);
+            if source
+                .executable_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                return custom::launch(source, effective_skip);
             }
             Err(format!(
                 "No launch URI or executable path configured for source '{}'",
@@ -201,9 +228,12 @@ pub async fn check_emulator_update(
 pub(crate) fn open_uri(uri: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         Command::new("cmd")
             .args(["/C", "start", "", uri])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Failed to launch URI '{uri}': {e}"))?;
         Ok(())
@@ -354,6 +384,7 @@ mod tests {
             is_installed: false,
             is_default: true,
             install_size_bytes: None,
+            skip_launcher_override: None,
         }
     }
 

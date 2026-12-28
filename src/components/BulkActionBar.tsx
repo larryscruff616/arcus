@@ -5,6 +5,7 @@ import {
   FolderKanban,
   Layers,
   Pencil,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
@@ -104,6 +105,18 @@ export function BulkActionBar() {
       >
         <Pencil className="h-3.5 w-3.5 shrink-0" />
         Edit Selected ({selectedGameIds.length})
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setActiveModal({ type: 'bulk_search_metadata', gameIds: selectedGameIds });
+          setOpenMenu('none');
+        }}
+        className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-xs text-slate-200 hover:border-[#06C8C8]/50"
+      >
+        <Search className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+        Search Metadata
       </button>
 
       {/* Add to Collection */}

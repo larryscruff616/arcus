@@ -104,6 +104,8 @@ pub struct GameSource {
     pub is_installed: bool,
     pub is_default: bool,
     pub install_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub skip_launcher_override: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,6 +629,14 @@ fn default_poster_zoom() -> i32 {
     165
 }
 
+fn default_cover_aspect_ratio() -> String {
+    "3:4".to_string()
+}
+
+fn default_cover_fit_mode() -> String {
+    "cover".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_library_view_mode")]
@@ -637,6 +647,16 @@ pub struct AppSettings {
     pub start_with_windows: bool,
     #[serde(default = "default_on_game_launch")]
     pub on_game_launch: String, // "minimize_to_tray" | "minimize" | "stay_open"
+    #[serde(default)]
+    pub gog_launch_via_galaxy: bool,
+    #[serde(default = "default_true")]
+    pub skip_game_launchers: bool,
+    #[serde(default = "default_cover_aspect_ratio")]
+    pub cover_aspect_ratio: String, // "3:4" | "2:3" | "1:1"
+    #[serde(default = "default_cover_fit_mode")]
+    pub cover_fit_mode: String, // "cover" | "contain" | "fill"
+    #[serde(default = "default_true")]
+    pub dim_uninstalled_games: bool,
     #[serde(default = "default_true")]
     pub show_platform_banners: bool,
     #[serde(default)]
@@ -676,6 +696,11 @@ impl Default for AppSettings {
             close_to_tray: true,
             start_with_windows: false,
             on_game_launch: default_on_game_launch(),
+            gog_launch_via_galaxy: false,
+            skip_game_launchers: true,
+            cover_aspect_ratio: default_cover_aspect_ratio(),
+            cover_fit_mode: default_cover_fit_mode(),
+            dim_uninstalled_games: true,
             show_platform_banners: true,
             enabled_banner_platforms: Vec::new(),
             sidebar_collapsed: false,
@@ -874,6 +899,8 @@ pub struct MetadataSearchResult {
     pub hero_url: Option<String>,
     pub logo_url: Option<String>,
     pub icon_url: Option<String>,
+    #[serde(default)]
+    pub franchise_options: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -938,6 +965,15 @@ pub struct BulkUpdateGamesRequest {
     pub extra_generation_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub edition_tag: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkSelectedMetadataRequest {
+    pub game_ids: Vec<String>,
+    pub source: String, // "default" | "gog" | "steam" | "igdb" | "launchbox" | "steamgriddb"
+    pub fields: Vec<String>, // "title"|"release_date"|"developer"|"publisher"|"franchise"|"controller_support"|"description"|"poster"|"hero"|"logo"|"icon"
+    #[serde(default = "default_true")]
+    pub overwrite_existing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

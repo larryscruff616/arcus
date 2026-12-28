@@ -148,6 +148,33 @@ pub fn is_title_match(query: &str, candidate: &str) -> bool {
     false
 }
 
+fn title_similarity_score(query: &str, candidate: &str) -> f64 {
+    let a = normalize_title_for_match(query);
+    let b = normalize_title_for_match(candidate);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    let set_a: std::collections::HashSet<&str> = a.split_whitespace().collect();
+    let set_b: std::collections::HashSet<&str> = b.split_whitespace().collect();
+    if set_a.is_empty() || set_b.is_empty() {
+        return 0.0;
+    }
+    let shared = set_a.intersection(&set_b).count();
+    let dice = (2.0 * shared as f64) / (set_a.len() + set_b.len()) as f64;
+    if a.contains(&b) || b.contains(&a) {
+        let shorter = a.chars().count().min(b.chars().count()) as f64;
+        let longer = a.chars().count().max(b.chars().count()) as f64;
+        let containment = if longer > 0.0 { shorter / longer } else { 0.0 };
+        dice.max(containment * 0.9)
+    } else {
+        dice
+    }
+}
+
+
 /// Normalizes Steam `appdetails` JSON controller support to Arcus's 2-value
 /// taxonomy: `"controller"` (Full id 28, Partial id 18, or `"full"`/`"partial"`)
 /// or `"km_only"` when absent.
@@ -878,11 +905,47 @@ struct IgdbGame {
     summary: Option<String>,
     first_release_date: Option<i64>,
     collection: Option<IgdbNamed>,
+    collections: Option<Vec<IgdbNamed>>,
     franchises: Option<Vec<IgdbNamed>>,
     involved_companies: Option<Vec<IgdbInvolvedCompany>>,
     cover: Option<IgdbImage>,
     artworks: Option<Vec<IgdbImage>>,
     screenshots: Option<Vec<IgdbImage>>,
+}
+
+fn collect_igdb_franchise_options(g: &IgdbGame) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    };
+    if let Some(c) = g.collection.as_ref() {
+        if let Some(name) = c.name.as_deref() {
+            push(name);
+        }
+    }
+    if let Some(cols) = g.collections.as_ref() {
+        for c in cols {
+            if let Some(name) = c.name.as_deref() {
+                push(name);
+            }
+        }
+    }
+    if let Some(frs) = g.franchises.as_ref() {
+        for f in frs {
+            if let Some(name) = f.name.as_deref() {
+                push(name);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -920,7 +983,7 @@ async fn fetch_from_igdb(
     let client = http_client()?;
     let escaped = title.replace('"', "\\\"");
     let query = format!(
-        r#"search "{escaped}"; fields name,summary,first_release_date,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 5;"#
+        r#"search "{escaped}"; fields name,summary,first_release_date,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 5;"#
     );
 
     let resp = client
@@ -960,6 +1023,12 @@ async fn fetch_from_igdb(
         .as_ref()
         .and_then(|c| c.name.clone().map(|n| (Some(n), Some(format!("igdb_col_{}", c.id)))))
         .or_else(|| {
+            g.collections
+                .as_ref()
+                .and_then(|cs| cs.first())
+                .and_then(|c| c.name.clone().map(|n| (Some(n), Some(format!("igdb_col_{}", c.id)))))
+        })
+        .or_else(|| {
             g.franchises
                 .as_ref()
                 .and_then(|fs| fs.first())
@@ -983,7 +1052,7 @@ async fn fetch_from_igdb(
     let mut art = ArtworkCandidates::default();
     let mut cover_url = None;
     if let Some(img_id) = g.cover.as_ref().and_then(|c| c.image_id.as_deref()) {
-        let full = format!("https://images.igdb.com/igdb/image/upload/t_cover_big/{img_id}.jpg");
+        let full = format!("https://images.igdb.com/igdb/image/upload/t_cover_big_2x/{img_id}.jpg");
         let thumb = format!("https://images.igdb.com/igdb/image/upload/t_cover_small/{img_id}.jpg");
         cover_url = Some(full.clone());
         art.posters.push(ArtworkCandidate {
@@ -2404,7 +2473,7 @@ pub async fn search_metadata_by_source(
             let client = http_client()?;
             let escaped = trimmed.replace('"', "\\\"");
             let body = format!(
-                r#"search "{escaped}"; fields name,summary,first_release_date,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 15;"#
+                r#"search "{escaped}"; fields name,summary,first_release_date,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 15;"#
             );
             let resp = client
                 .post("https://api.igdb.com/v4/games")
@@ -2431,13 +2500,24 @@ pub async fn search_metadata_by_source(
                         .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
                         .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
                         .unwrap_or((None, None));
-                    let (franchise_name, external_franchise_id) = g
+                    let franchise_options = collect_igdb_franchise_options(&g);
+                    let (mut franchise_name, external_franchise_id) = g
                         .collection
                         .as_ref()
                         .and_then(|c| {
                             c.name
                                 .clone()
                                 .map(|n| (Some(n), Some(format!("igdb_col_{}", c.id))))
+                        })
+                        .or_else(|| {
+                            g.collections
+                                .as_ref()
+                                .and_then(|cs| cs.first())
+                                .and_then(|c| {
+                                    c.name
+                                        .clone()
+                                        .map(|n| (Some(n), Some(format!("igdb_col_{}", c.id))))
+                                })
                         })
                         .or_else(|| {
                             g.franchises
@@ -2450,6 +2530,9 @@ pub async fn search_metadata_by_source(
                                 })
                         })
                         .unwrap_or((None, None));
+                    if franchise_name.is_none() {
+                        franchise_name = franchise_options.first().cloned();
+                    }
                     let mut developer = None;
                     let mut publisher = None;
                     if let Some(companies) = &g.involved_companies {
@@ -2469,7 +2552,7 @@ pub async fn search_metadata_by_source(
                         .map(|img_id| {
                             (
                                 Some(format!(
-                                    "https://images.igdb.com/igdb/image/upload/t_cover_big/{img_id}.jpg"
+                                    "https://images.igdb.com/igdb/image/upload/t_cover_big_2x/{img_id}.jpg"
                                 )),
                                 Some(format!(
                                     "https://images.igdb.com/igdb/image/upload/t_cover_small/{img_id}.jpg"
@@ -2506,6 +2589,7 @@ pub async fn search_metadata_by_source(
                         hero_url,
                         logo_url: None,
                         icon_url: None,
+                        franchise_options,
                     }
                 })
                 .collect())
@@ -2593,6 +2677,7 @@ pub async fn search_metadata_by_source(
                         hero_url,
                         logo_url: None,
                         icon_url: None,
+                        franchise_options: Vec::new(),
                     }
                 })
                 .filter(|r| !r.external_id.is_empty())
@@ -2657,6 +2742,7 @@ pub async fn search_metadata_by_source(
                             "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/logo.png"
                         )),
                         icon_url: None,
+                        franchise_options: Vec::new(),
                     })
                 })
                 .collect())
@@ -2711,6 +2797,7 @@ pub async fn search_metadata_by_source(
                             developer: meta.developer,
                             publisher: meta.publisher,
                             description: meta.description,
+                            franchise_options: meta.franchise_name.clone().into_iter().collect(),
                             franchise_name: meta.franchise_name,
                             external_franchise_id: None,
                             controller_support: None,
@@ -2810,6 +2897,7 @@ pub async fn search_metadata_by_source(
                             hero_url: None,
                             logo_url: None,
                             icon_url: None,
+                            franchise_options: Vec::new(),
                         },
                     ))
                 });
@@ -2953,40 +3041,302 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
         _ => {}
     }
 
-    if enriched.franchise_name.is_none() {
-        let cleaned = clean_game_title(&enriched.title);
-        if !cleaned.is_empty() {
-            if result.source.trim().to_ascii_lowercase() != "igdb" {
-                if let Some(igdb_meta) = query_single_metadata_source(
-                    "igdb",
-                    &cleaned,
-                    enriched.release_year,
-                    None,
-                    None,
-                    false,
-                )
-                .await
-                {
-                    if enriched.franchise_name.is_none() {
-                        enriched.franchise_name = igdb_meta.franchise_name;
-                    }
-                    if enriched.external_franchise_id.is_none() {
-                        enriched.external_franchise_id = igdb_meta.external_franchise_id;
-                    }
+    let cleaned = clean_game_title(&enriched.title);
+
+    if enriched.controller_support.is_none() && !cleaned.is_empty() {
+        if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
+            enriched.controller_support = Some(support);
+        }
+    }
+
+    if enriched.franchise_name.is_none() && !cleaned.is_empty() {
+        if result.source.trim().to_ascii_lowercase() != "igdb" {
+            if let Some(igdb_meta) = query_single_metadata_source(
+                "igdb",
+                &cleaned,
+                enriched.release_year,
+                None,
+                None,
+                false,
+            )
+            .await
+            {
+                if enriched.franchise_name.is_none() {
+                    enriched.franchise_name = igdb_meta.franchise_name;
+                }
+                if enriched.external_franchise_id.is_none() {
+                    enriched.external_franchise_id = igdb_meta.external_franchise_id;
                 }
             }
-            if enriched.franchise_name.is_none() {
-                if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
-                    enriched.franchise_name = Some(franchise);
-                    if enriched.external_franchise_id.is_none() {
-                        enriched.external_franchise_id = Some(qid);
-                    }
+        }
+        if enriched.franchise_name.is_none() {
+            if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+                enriched.franchise_name = Some(franchise);
+                if enriched.external_franchise_id.is_none() {
+                    enriched.external_franchise_id = Some(qid);
                 }
             }
         }
     }
 
+    if let Some(ref f) = enriched.franchise_name {
+        let trimmed = f.trim();
+        if !trimmed.is_empty()
+            && !enriched
+                .franchise_options
+                .iter()
+                .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+        {
+            enriched.franchise_options.insert(0, trimmed.to_string());
+        }
+    }
+
     enriched
+}
+
+/// Targeted single-source / field-aware metadata fetch for Bulk Selected Metadata.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_selected_source_metadata(
+    source: &str,
+    title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+    is_rom: bool,
+    route: &crate::models::SourceMetadataRoute,
+    need_controller: bool,
+    need_franchise: bool,
+    need_artwork: bool,
+) -> Result<(FetchedMetadata, ArtworkCandidates), String> {
+    let cleaned = clean_game_title(title);
+
+    match source.trim().to_ascii_lowercase().as_str() {
+        "default" => {
+            let mut meta = fetch_game_metadata_with_route(
+                title,
+                release_year,
+                steam_app_id,
+                gog_product_id,
+                is_rom,
+                route,
+            )
+            .await?;
+            if need_franchise && meta.franchise_name.is_none() && !cleaned.is_empty() {
+                if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+                    meta.franchise_name = Some(franchise);
+                    if meta.external_franchise_id.is_none() {
+                        meta.external_franchise_id = Some(qid);
+                    }
+                }
+            }
+            let art = if need_artwork {
+                let art_source = if route.artwork.trim().eq_ignore_ascii_case("same")
+                    || route.artwork.trim().is_empty()
+                {
+                    route.primary.as_str()
+                } else {
+                    route.artwork.as_str()
+                };
+                fetch_artwork_by_source(&cleaned, art_source, steam_app_id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                ArtworkCandidates::default()
+            };
+            Ok((meta, art))
+        }
+        "gog" => {
+            let details = if let Some(pid) = gog_product_id.map(str::trim).filter(|s| !s.is_empty())
+            {
+                fetch_gog_product_details(pid).await?
+            } else {
+                let candidates = search_metadata_by_source(&cleaned, "gog").await?;
+                let best = candidates
+                    .into_iter()
+                    .filter(|c| is_title_match(&cleaned, &c.title))
+                    .max_by(|a, b| {
+                        title_similarity_score(&cleaned, &a.title)
+                            .partial_cmp(&title_similarity_score(&cleaned, &b.title))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                if let Some(best) = best {
+                    fetch_gog_product_details(&best.external_id).await?
+                } else {
+                    None
+                }
+            };
+            match details {
+                Some((meta, art)) => Ok((
+                    meta,
+                    if need_artwork {
+                        art
+                    } else {
+                        ArtworkCandidates::default()
+                    },
+                )),
+                None => Ok((
+                    FetchedMetadata {
+                        source: "gog".to_string(),
+                        ..Default::default()
+                    },
+                    ArtworkCandidates::default(),
+                )),
+            }
+        }
+        "steam" | "steam_store" => {
+            let details = if let Some(sid) = steam_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+                fetch_steam_appdetails(sid).await?
+            } else {
+                let candidates = search_metadata_by_source(&cleaned, "steam").await?;
+                let best = candidates
+                    .into_iter()
+                    .filter(|c| is_title_match(&cleaned, &c.title))
+                    .max_by(|a, b| {
+                        title_similarity_score(&cleaned, &a.title)
+                            .partial_cmp(&title_similarity_score(&cleaned, &b.title))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                if let Some(best) = best {
+                    fetch_steam_appdetails(&best.external_id).await?
+                } else {
+                    None
+                }
+            };
+            match details {
+                Some(meta) => {
+                    let art = if need_artwork {
+                        let mut art = steam_cdn_candidates(meta.external_id.as_deref());
+                        if art.posters.is_empty() {
+                            if let Some(ref url) = meta.steam_poster_url {
+                                art.posters.push(ArtworkCandidate {
+                                    url: url.clone(),
+                                    thumb_url: None,
+                                    width: None,
+                                    height: None,
+                                    source: "steam".to_string(),
+                                });
+                            }
+                        }
+                        if art.heroes.is_empty() {
+                            if let Some(ref url) = meta.steam_hero_url {
+                                art.heroes.push(ArtworkCandidate {
+                                    url: url.clone(),
+                                    thumb_url: None,
+                                    width: None,
+                                    height: None,
+                                    source: "steam".to_string(),
+                                });
+                            }
+                        }
+                        if art.logos.is_empty() {
+                            if let Some(ref url) = meta.steam_logo_url {
+                                art.logos.push(ArtworkCandidate {
+                                    url: url.clone(),
+                                    thumb_url: None,
+                                    width: None,
+                                    height: None,
+                                    source: "steam".to_string(),
+                                });
+                            }
+                        }
+                        if art.icons.is_empty() {
+                            if let Some(ref url) = meta.icon_url {
+                                art.icons.push(ArtworkCandidate {
+                                    url: url.clone(),
+                                    thumb_url: None,
+                                    width: None,
+                                    height: None,
+                                    source: "steam".to_string(),
+                                });
+                            }
+                        }
+                        art
+                    } else {
+                        ArtworkCandidates::default()
+                    };
+                    Ok((meta, art))
+                }
+                None => Ok((
+                    FetchedMetadata {
+                        source: "steam".to_string(),
+                        ..Default::default()
+                    },
+                    ArtworkCandidates::default(),
+                )),
+            }
+        }
+        "igdb" => {
+            let client_id = credentials::get_secret("igdb_client_id")?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "IGDB Client ID / Secret not configured in Settings -> Metadata".to_string()
+                })?;
+            let client_secret = credentials::get_secret("igdb_client_secret")?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "IGDB Client ID / Secret not configured in Settings -> Metadata".to_string()
+                })?;
+            match fetch_from_igdb(client_id.trim(), client_secret.trim(), &cleaned, release_year)
+                .await?
+            {
+                Some((mut meta, mut art)) => {
+                    if need_controller && !is_rom && meta.controller_support.is_none() {
+                        if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
+                            meta.controller_support = Some(support);
+                        }
+                    }
+                    if !need_artwork {
+                        art = ArtworkCandidates::default();
+                    }
+                    Ok((meta, art))
+                }
+                None => Ok((
+                    FetchedMetadata {
+                        source: "igdb".to_string(),
+                        ..Default::default()
+                    },
+                    ArtworkCandidates::default(),
+                )),
+            }
+        }
+        "launchbox" => match fetch_from_launchbox(&cleaned).await? {
+            Some((mut meta, mut art)) => {
+                if need_controller && !is_rom && meta.controller_support.is_none() {
+                    if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
+                        meta.controller_support = Some(support);
+                    }
+                }
+                if !need_artwork {
+                    art = ArtworkCandidates::default();
+                }
+                Ok((meta, art))
+            }
+            None => Ok((
+                FetchedMetadata {
+                    source: "launchbox".to_string(),
+                    ..Default::default()
+                },
+                ArtworkCandidates::default(),
+            )),
+        },
+        "steamgriddb" => {
+            let art = if need_artwork {
+                fetch_artwork_by_source(&cleaned, "steamgriddb", steam_app_id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                ArtworkCandidates::default()
+            };
+            Ok((
+                FetchedMetadata {
+                    source: "steamgriddb".to_string(),
+                    ..Default::default()
+                },
+                art,
+            ))
+        }
+        other => Err(format!("Unsupported metadata source '{other}'")),
+    }
 }
 
 #[cfg(test)]
@@ -3271,5 +3621,59 @@ mod tests {
 
         let empty = serde_json::Map::new();
         assert_eq!(parse_pcgw_controller_row(&empty), None);
+    }
+
+    #[test]
+    fn collect_igdb_franchise_options_deduplicates() {
+        let g = IgdbGame {
+            id: 42,
+            name: Some("Batman: Arkham City".to_string()),
+            summary: None,
+            first_release_date: None,
+            collection: Some(IgdbNamed {
+                id: 1,
+                name: Some("  Batman: Arkham ".to_string()),
+            }),
+            collections: Some(vec![
+                IgdbNamed {
+                    id: 1,
+                    name: Some("batman: arkham".to_string()),
+                },
+                IgdbNamed {
+                    id: 2,
+                    name: Some("   ".to_string()),
+                },
+                IgdbNamed {
+                    id: 3,
+                    name: Some("DC Superheroes".to_string()),
+                },
+            ]),
+            franchises: Some(vec![
+                IgdbNamed {
+                    id: 10,
+                    name: Some("Batman".to_string()),
+                },
+                IgdbNamed {
+                    id: 11,
+                    name: Some("BATMAN".to_string()),
+                },
+                IgdbNamed {
+                    id: 12,
+                    name: None,
+                },
+            ]),
+            involved_companies: None,
+            cover: None,
+            artworks: None,
+            screenshots: None,
+        };
+        assert_eq!(
+            collect_igdb_franchise_options(&g),
+            vec![
+                "Batman: Arkham".to_string(),
+                "DC Superheroes".to_string(),
+                "Batman".to_string(),
+            ]
+        );
     }
 }

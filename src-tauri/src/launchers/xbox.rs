@@ -225,10 +225,14 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
     use std::process::Command;
 
     let script = r#"Get-AppxPackage | Where-Object { $_.IsFramework -eq $false -and $_.InstallLocation -match 'WindowsApps' } | Select-Object Name, PackageFamilyName, InstallLocation | ConvertTo-Json -Compress"#;
-    let Ok(output) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-    else {
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let Ok(output) = cmd.output() else {
         return Vec::new();
     };
     if !output.status.success() {
