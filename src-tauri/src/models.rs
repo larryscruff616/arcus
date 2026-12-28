@@ -199,19 +199,19 @@ pub struct MetadataSourceConfig {
 pub fn default_metadata_sources() -> Vec<MetadataSourceConfig> {
     vec![
         MetadataSourceConfig {
-            id: "steam".to_string(),
-            enabled: true,
-        },
-        MetadataSourceConfig {
             id: "igdb".to_string(),
             enabled: true,
         },
         MetadataSourceConfig {
-            id: "launchbox".to_string(),
+            id: "gog".to_string(),
             enabled: true,
         },
         MetadataSourceConfig {
-            id: "gog".to_string(),
+            id: "steam".to_string(),
+            enabled: true,
+        },
+        MetadataSourceConfig {
+            id: "launchbox".to_string(),
             enabled: true,
         },
         MetadataSourceConfig {
@@ -542,8 +542,8 @@ pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> 
     routes.insert(
         "emulator".to_string(),
         SourceMetadataRoute {
-            primary: "launchbox".to_string(),
-            fallback: Some("igdb".to_string()),
+            primary: "igdb".to_string(),
+            fallback: Some("launchbox".to_string()),
             artwork: "same".to_string(),
         },
     );
@@ -639,6 +639,54 @@ fn default_cover_fit_mode() -> String {
     "cover".to_string()
 }
 
+fn default_min_games_for_collection() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollectionVisibilitySettings {
+    #[serde(default = "default_true")]
+    pub show_in_library: bool,
+    #[serde(default = "default_true")]
+    pub show_in_favorites: bool,
+    #[serde(default = "default_true")]
+    pub show_in_sources: bool,
+    #[serde(default = "default_true")]
+    pub show_in_platform_filter: bool,
+    #[serde(default = "default_true")]
+    pub show_in_controller_filter: bool,
+    #[serde(default = "default_true")]
+    pub show_in_status_filter: bool,
+    #[serde(default)]
+    pub show_in_generation_filter: bool,
+    #[serde(default)]
+    pub show_in_type_filter: bool,
+    #[serde(default = "default_true")]
+    pub show_in_search: bool,
+    #[serde(default = "default_min_games_for_collection")]
+    pub min_games_for_collection: u32,
+    #[serde(default)]
+    pub category_overrides: HashMap<String, bool>,
+}
+
+impl Default for CollectionVisibilitySettings {
+    fn default() -> Self {
+        Self {
+            show_in_library: true,
+            show_in_favorites: true,
+            show_in_sources: true,
+            show_in_platform_filter: true,
+            show_in_controller_filter: true,
+            show_in_status_filter: true,
+            show_in_generation_filter: false,
+            show_in_type_filter: false,
+            show_in_search: true,
+            min_games_for_collection: default_min_games_for_collection(),
+            category_overrides: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_library_view_mode")]
@@ -682,6 +730,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub sidebar_layout: SidebarLayoutSettings,
     #[serde(default)]
+    pub collection_visibility: CollectionVisibilitySettings,
+    #[serde(default)]
     pub has_igdb_credentials: bool,
     #[serde(default)]
     pub has_steamgriddb_key: bool,
@@ -714,6 +764,7 @@ impl Default for AppSettings {
             source_metadata_routes: default_source_metadata_routes(),
             generations: default_generations(),
             sidebar_layout: SidebarLayoutSettings::default(),
+            collection_visibility: CollectionVisibilitySettings::default(),
             has_igdb_credentials: false,
             has_steamgriddb_key: false,
         }
@@ -1048,8 +1099,8 @@ mod tests {
         assert_eq!(routes["gog"].fallback.as_deref(), Some("steam"));
         assert_eq!(routes["steam"].primary, "steam");
         assert_eq!(routes["steam"].fallback.as_deref(), Some("igdb"));
-        assert_eq!(routes["emulator"].primary, "launchbox");
-        assert_eq!(routes["emulator"].fallback.as_deref(), Some("igdb"));
+        assert_eq!(routes["emulator"].primary, "igdb");
+        assert_eq!(routes["emulator"].fallback.as_deref(), Some("launchbox"));
         for k in ["epic", "ea", "xbox", "ubisoft", "custom"] {
             assert_eq!(routes[k].primary, "steam");
             assert_eq!(routes[k].fallback.as_deref(), Some("launchbox"));

@@ -360,6 +360,32 @@ pub fn update_game_source(source: GameSource) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn merge_games(
+    app: AppHandle,
+    primary_game_id: String,
+    secondary_game_ids: Vec<String>,
+    source_labels: Option<HashMap<String, String>>,
+) -> Result<(), String> {
+    let conn = open_default_db()?;
+    db::merge_games(
+        &conn,
+        &primary_game_id,
+        &secondary_game_ids,
+        source_labels.as_ref(),
+    )?;
+    emit_library_updated(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn split_game_source(app: AppHandle, source_id: String) -> Result<String, String> {
+    let conn = open_default_db()?;
+    let new_game_id = db::split_game_source(&conn, &source_id)?;
+    emit_library_updated(&app);
+    Ok(new_game_id)
+}
+
+#[tauri::command]
 pub fn launch_game(
     app: AppHandle,
     game_id: String,
@@ -1004,24 +1030,113 @@ pub async fn refresh_emulator_definitions(app: AppHandle) -> Result<usize, Strin
 }
 
 #[tauri::command]
-pub fn detect_emulators(
+pub async fn detect_emulators(
     app: AppHandle,
     search_dirs: Vec<String>,
 ) -> Result<Vec<DetectedEmulator>, String> {
-    let defs_json = read_emulator_definitions_json(&app)?;
-    launchers::detect_emulators(search_dirs, &defs_json)
+    tokio::task::spawn_blocking(move || {
+        let defs_json = read_emulator_definitions_json(&app)?;
+        launchers::detect_emulators(search_dirs, &defs_json)
+    })
+    .await
+    .map_err(|e| format!("Failed to join emulator detection task: {}", e))?
 }
 
 #[tauri::command]
-pub fn scan_emulator_roms(app: AppHandle, emulator_id: String) -> Result<i32, String> {
-    let conn = open_default_db()?;
-    let emu = db::get_emulator(&conn, &emulator_id)?
-        .ok_or_else(|| "Emulator not found".to_string())?;
-    let settings = db::get_app_settings(&conn)?;
-    let discovered = launchers::scan_emulator_roms(&emu)?;
-    let (imported, _created) =
-        db::upsert_discovered_games_batch(&conn, &discovered, &settings.generations)?;
+pub async fn scan_emulator_roms(app: AppHandle, emulator_id: String) -> Result<i32, String> {
+    let (imported, ids_to_enrich, routes, generations) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let conn = open_default_db()?;
+            let emu = db::get_emulator(&conn, &emulator_id)?
+                .ok_or_else(|| "Emulator not found".to_string())?;
+            let settings = db::get_app_settings(&conn)?;
+            let discovered = launchers::scan_emulator_roms(&emu)?;
+            let (imported, created_ids) =
+                db::upsert_discovered_games_batch(&conn, &discovered, &settings.generations)?;
+
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut ids_to_enrich: Vec<String> = Vec::new();
+            for id in created_ids {
+                if seen.insert(id.clone()) {
+                    ids_to_enrich.push(id);
+                }
+            }
+
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT gs.game_id
+                         FROM game_sources gs
+                         INNER JOIN games g ON g.id = gs.game_id
+                         WHERE gs.emulator_id = ?1
+                           AND (g.poster_path IS NULL OR g.poster_path = '' OR g.description IS NULL OR g.description = '')",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params![emulator_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    if seen.insert(row.clone()) {
+                        ids_to_enrich.push(row);
+                    }
+                }
+            }
+
+            let routes = if settings.source_metadata_routes.is_empty() {
+                default_source_metadata_routes()
+            } else {
+                settings.source_metadata_routes.clone()
+            };
+
+            Ok((imported, ids_to_enrich, routes, settings.generations))
+        })
+        .await
+        .map_err(|e| format!("Failed to join ROM scan task: {}", e))??;
+
     emit_library_updated(&app);
+
+    if !ids_to_enrich.is_empty() {
+        SYNC_CANCEL.store(false, Ordering::SeqCst);
+        let total = ids_to_enrich.len() as i32;
+        let fetching_status = StoreSyncStatus {
+            store: "emulator".to_string(),
+            phase: "fetching_metadata".to_string(),
+            is_running: true,
+            progress_current: 0,
+            progress_total: total,
+            last_synced_at: None,
+            game_count: imported,
+            error_message: None,
+            detail_message: None,
+        };
+        persist_and_emit_sync_status(&app, &fetching_status);
+
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = enrich_new_games_with_metadata(
+                &app_handle,
+                "emulator",
+                &ids_to_enrich,
+                &routes,
+                &generations,
+            )
+            .await;
+            let done = StoreSyncStatus {
+                store: "emulator".to_string(),
+                phase: "complete".to_string(),
+                is_running: false,
+                progress_current: total,
+                progress_total: total,
+                last_synced_at: Some(Utc::now().to_rfc3339()),
+                game_count: imported,
+                error_message: None,
+                detail_message: None,
+            };
+            persist_and_emit_sync_status(&app_handle, &done);
+            emit_library_updated(&app_handle);
+        });
+    }
+
     Ok(imported)
 }
 
@@ -2369,7 +2484,6 @@ pub async fn bulk_update_selected_metadata(
         return Ok(done);
     }
 
-    let want_title = !is_artwork_only && fields.contains("title");
     let want_release_date = !is_artwork_only && fields.contains("release_date");
     let want_developer = !is_artwork_only && fields.contains("developer");
     let want_publisher = !is_artwork_only && fields.contains("publisher");
@@ -2681,18 +2795,6 @@ pub async fn bulk_update_selected_metadata(
 
                 if let Ok(conn) = open_default_db() {
                     if let Ok(Some(mut game)) = db::get_game(&conn, &game_id) {
-                        if want_title {
-                            if let Some(ref t) = meta.title {
-                                let trimmed = t.trim();
-                                if !trimmed.is_empty()
-                                    && (overwrite_existing || game.title.trim().is_empty())
-                                {
-                                    game.title = trimmed.to_string();
-                                    game.sort_title = db::make_sort_title(trimmed);
-                                }
-                            }
-                        }
-
                         if want_release_date {
                             if let Some(ref rd) = meta.release_date {
                                 if let Some(normalized) = metadata::normalize_release_date_iso(rd)
@@ -3018,13 +3120,6 @@ pub async fn apply_metadata_search_result(
         .map(|srcs| srcs.iter().any(|s| s.launcher_type == "emulator"))
         .unwrap_or(false);
 
-    if wants("title", apply_fields) {
-        let title_trimmed = enriched.title.trim();
-        if !title_trimmed.is_empty() {
-            game.title = title_trimmed.to_string();
-            game.sort_title = db::make_sort_title(title_trimmed);
-        }
-    }
     if wants("release_date", apply_fields) {
         if let Some(ref rd) = enriched.release_date {
             if let Some(normalized) = metadata::normalize_release_date_iso(rd).or_else(|| {

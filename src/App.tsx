@@ -14,6 +14,7 @@ import {
   SimpleNameModal,
 } from './components/EditSeriesModal';
 import { AddManualGameModal } from './components/AddManualGameModal';
+import { MergeGamesModal } from './components/MergeGamesModal';
 import { ToastContainer } from './components/ToastContainer';
 import { LibraryView } from './views/LibraryView';
 import { HomeView } from './views/HomeView';
@@ -112,6 +113,13 @@ function ArcusShell() {
 
       {activeModal.type === 'bulk_search_metadata' && (
         <BulkMetadataModal
+          gameIds={activeModal.gameIds}
+          onClose={() => setActiveModal({ type: 'none' })}
+        />
+      )}
+
+      {activeModal.type === 'merge_games' && (
+        <MergeGamesModal
           gameIds={activeModal.gameIds}
           onClose={() => setActiveModal({ type: 'none' })}
         />

@@ -38,6 +38,7 @@ import type {
 import { arcusApi, isTauriRuntime } from '../lib/api';
 import {
   compareNamesAZ,
+  DEFAULT_COLLECTION_VISIBILITY,
   DEFAULT_GENERATIONS,
   DEFAULT_METADATA_SOURCES,
   DEFAULT_SIDEBAR_LAYOUT,
@@ -74,6 +75,7 @@ export type ActiveModal =
   | { type: 'edit_game'; gameId: string }
   | { type: 'bulk_edit_games'; gameIds: string[] }
   | { type: 'bulk_search_metadata'; gameIds: string[] }
+  | { type: 'merge_games'; gameIds: string[] }
   | { type: 'edit_series'; seriesId: string }
   | { type: 'edit_category'; categoryId: string }
   | { type: 'add_manual_game' }
@@ -140,6 +142,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   source_metadata_routes: DEFAULT_SOURCE_METADATA_ROUTES,
   generations: DEFAULT_GENERATIONS,
   sidebar_layout: DEFAULT_SIDEBAR_LAYOUT,
+  collection_visibility: DEFAULT_COLLECTION_VISIBILITY,
   stores: makeEmptyStores(),
   has_igdb_credentials: false,
   has_steamgriddb_key: false,
@@ -243,6 +246,17 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
     source_metadata_routes: sourceMetadataRoutes,
     generations,
     sidebar_layout: sidebarLayout,
+    collection_visibility: {
+      ...DEFAULT_COLLECTION_VISIBILITY,
+      ...(incoming.collection_visibility ?? {}),
+      min_games_for_collection: Math.max(
+        2,
+        Number(incoming.collection_visibility?.min_games_for_collection) || 2
+      ),
+      category_overrides: {
+        ...(incoming.collection_visibility?.category_overrides ?? {}),
+      },
+    },
     stores,
     enabled_banner_platforms: Array.isArray(incoming.enabled_banner_platforms)
       ? incoming.enabled_banner_platforms
@@ -453,6 +467,12 @@ interface ArcusCoreContextValue {
   addManualGame: (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => Promise<void>;
   updateGame: (game: Game, categoryIds?: string[]) => Promise<void>;
   bulkUpdateGames: (req: BulkUpdateGamesRequest) => Promise<void>;
+  mergeGames: (
+    primaryGameId: string,
+    secondaryGameIds: string[],
+    sourceLabels?: Record<string, string>
+  ) => Promise<void>;
+  splitGameSource: (sourceId: string) => Promise<string | null>;
   bulkUpdateMetadata: (
     targetKind: 'store' | 'platform',
     targetValue: string,
@@ -631,6 +651,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   }, [hasOpenModal]);
 
   const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'info') => {
+    if (tone === 'success' || tone === 'info') return;
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
     window.setTimeout(() => {
@@ -1344,6 +1365,38 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       } catch (err) {
         pushToast(`Bulk update failed: ${errMessage(err)}`, 'error');
         throw err;
+      }
+    },
+    [refreshLibrary, pushToast]
+  );
+
+  const mergeGames = useCallback(
+    async (
+      primaryGameId: string,
+      secondaryGameIds: string[],
+      sourceLabels?: Record<string, string>
+    ) => {
+      try {
+        await arcusApi.mergeGames(primaryGameId, secondaryGameIds, sourceLabels);
+        clearSelection();
+        await refreshLibrary();
+      } catch (err) {
+        pushToast(`Failed to merge games: ${errMessage(err)}`, 'error');
+        throw err;
+      }
+    },
+    [clearSelection, refreshLibrary, pushToast]
+  );
+
+  const splitGameSource = useCallback(
+    async (sourceId: string): Promise<string | null> => {
+      try {
+        const newGameId = await arcusApi.splitGameSource(sourceId);
+        await refreshLibrary();
+        return newGameId;
+      } catch (err) {
+        pushToast(`Failed to split game source: ${errMessage(err)}`, 'error');
+        return null;
       }
     },
     [refreshLibrary, pushToast]
@@ -2168,6 +2221,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       addManualGame,
       updateGame,
       bulkUpdateGames,
+      mergeGames,
+      splitGameSource,
       bulkUpdateMetadata,
       bulkUpdateSelectedMetadata,
       setGameStatus,
@@ -2267,6 +2322,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       addManualGame,
       updateGame,
       bulkUpdateGames,
+      mergeGames,
+      splitGameSource,
       bulkUpdateMetadata,
       bulkUpdateSelectedMetadata,
       setGameStatus,

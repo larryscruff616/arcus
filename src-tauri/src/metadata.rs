@@ -85,12 +85,23 @@ pub fn clean_game_title(title: &str) -> String {
     s.trim().trim_end_matches(&['-', ':'][..]).trim().to_string()
 }
 
-fn normalize_title_for_match(raw: &str) -> String {
-    let cleaned = clean_game_title(raw).to_ascii_lowercase();
-    let mut out = String::with_capacity(cleaned.len());
+fn normalize_exact_title(raw: &str) -> String {
+    static REGION_DUMP_RE: OnceLock<Regex> = OnceLock::new();
+    let region_dump_re = REGION_DUMP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\s*(?:\[[^\]]*\]|\((?:usa|europe|japan|world|pal|ntsc(?:-[ju])?|rev\s*[\da-z.]+|disc\s*\d+)[^)]*\))",
+        )
+        .unwrap()
+    });
+
+    let stripped = strip_trademark_symbols(raw);
+    let no_tags = region_dump_re.replace_all(&stripped, " ");
+    let lowered = no_tags.to_lowercase().replace('&', " and ");
+
+    let mut out = String::with_capacity(lowered.len());
     let mut prev_space = true;
-    for c in cleaned.chars() {
-        if c.is_ascii_alphanumeric() {
+    for c in lowered.chars() {
+        if c.is_alphanumeric() {
             out.push(c);
             prev_space = false;
         } else if !prev_space {
@@ -101,76 +112,21 @@ fn normalize_title_for_match(raw: &str) -> String {
     out.trim().to_string()
 }
 
-/// Returns `true` when `candidate` is a reliable title match for `query`,
-/// preventing garbage matches like `"Xbox360BackwardCompat"` -> `"Caromble!"`
-/// or `"Fallout"` -> `"Fallout Shelter"`.
+/// Returns `true` when `candidate` is an exact normalized title match for
+/// `query` (stripping trademark symbols and region/dump tags only, never
+/// subtitles, sequel numbers, or edition names).
 pub fn is_title_match(query: &str, candidate: &str) -> bool {
-    let a = normalize_title_for_match(query);
-    let b = normalize_title_for_match(candidate);
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a == b {
-        return true;
-    }
-
-    let tokens_a: Vec<&str> = a.split_whitespace().collect();
-    let tokens_b: Vec<&str> = b.split_whitespace().collect();
-    if tokens_a.is_empty() || tokens_b.is_empty() {
-        return false;
-    }
-
-    // Count shared unique tokens (Dice coefficient).
-    let mut set_a = std::collections::HashSet::new();
-    for t in &tokens_a {
-        set_a.insert(*t);
-    }
-    let mut set_b = std::collections::HashSet::new();
-    for t in &tokens_b {
-        set_b.insert(*t);
-    }
-    let shared_count = set_a.intersection(&set_b).count();
-    let dice = (2.0 * shared_count as f64) / (set_a.len() + set_b.len()) as f64;
-    if dice >= 0.65 && (shared_count >= 2 || set_a.len() == set_b.len()) {
-        return true;
-    }
-
-    // Containment fallback with a strict length ratio so single-word titles
-    // do not match unrelated subtitles/spin-offs (e.g. "Fallout" vs "Fallout Shelter").
-    if a.contains(&b) || b.contains(&a) {
-        let shorter = a.chars().count().min(b.chars().count()) as f64;
-        let longer = a.chars().count().max(b.chars().count()) as f64;
-        if longer > 0.0 && (shorter / longer) >= 0.55 {
-            return true;
-        }
-    }
-
-    false
+    let a = normalize_exact_title(query);
+    let b = normalize_exact_title(candidate);
+    !a.is_empty() && !b.is_empty() && a == b
 }
 
+#[allow(dead_code)]
 fn title_similarity_score(query: &str, candidate: &str) -> f64 {
-    let a = normalize_title_for_match(query);
-    let b = normalize_title_for_match(candidate);
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    if a == b {
-        return 1.0;
-    }
-    let set_a: std::collections::HashSet<&str> = a.split_whitespace().collect();
-    let set_b: std::collections::HashSet<&str> = b.split_whitespace().collect();
-    if set_a.is_empty() || set_b.is_empty() {
-        return 0.0;
-    }
-    let shared = set_a.intersection(&set_b).count();
-    let dice = (2.0 * shared as f64) / (set_a.len() + set_b.len()) as f64;
-    if a.contains(&b) || b.contains(&a) {
-        let shorter = a.chars().count().min(b.chars().count()) as f64;
-        let longer = a.chars().count().max(b.chars().count()) as f64;
-        let containment = if longer > 0.0 { shorter / longer } else { 0.0 };
-        dice.max(containment * 0.9)
+    if is_title_match(query, candidate) {
+        1.0
     } else {
-        dice
+        0.0
     }
 }
 
@@ -904,6 +860,7 @@ struct IgdbGame {
     name: Option<String>,
     summary: Option<String>,
     first_release_date: Option<i64>,
+    version_parent: Option<u64>,
     collection: Option<IgdbNamed>,
     collections: Option<Vec<IgdbNamed>>,
     franchises: Option<Vec<IgdbNamed>>,
@@ -983,7 +940,7 @@ async fn fetch_from_igdb(
     let client = http_client()?;
     let escaped = title.replace('"', "\\\"");
     let query = format!(
-        r#"search "{escaped}"; fields name,summary,first_release_date,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 5;"#
+        r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 25;"#
     );
 
     let resp = client
@@ -1111,22 +1068,13 @@ async fn fetch_from_igdb(
     Ok(Some((meta, art)))
 }
 
-fn pick_best_igdb_game(games: &[IgdbGame], release_year: Option<i32>) -> Option<&IgdbGame> {
-    if games.is_empty() {
-        return None;
-    }
-    if let Some(target_year) = release_year {
-        games.iter().min_by_key(|g| {
-            let y = g
-                .first_release_date
-                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-                .map(|dt| dt.year())
-                .unwrap_or(0);
-            (y - target_year).abs()
-        })
-    } else {
-        games.first()
-    }
+fn pick_best_igdb_game(games: &[IgdbGame], _release_year: Option<i32>) -> Option<&IgdbGame> {
+    games.iter().min_by_key(|g| {
+        (
+            g.first_release_date.unwrap_or(i64::MAX),
+            g.version_parent.is_some(),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1329,7 +1277,8 @@ async fn fetch_from_launchbox(
         .await
         .map_err(|e| format!("Failed to read LaunchBox search HTML: {e}"))?;
     let candidates = parse_launchbox_search_results(&html);
-    for detail_url in candidates.into_iter().take(3) {
+    let mut matches: Vec<(FetchedMetadata, ArtworkCandidates)> = Vec::new();
+    for detail_url in candidates.into_iter().take(5) {
         let Ok(detail_resp) = client.get(&detail_url).send().await else {
             continue;
         };
@@ -1346,11 +1295,20 @@ async fn fetch_from_launchbox(
             .map(|t| is_title_match(title, t))
             .unwrap_or(false)
         {
-            return Ok(Some((meta, art)));
+            matches.push((meta, art));
         }
     }
 
-    Ok(None)
+    let best = matches.into_iter().min_by_key(|(m, _)| {
+        let date_key = m
+            .release_date
+            .as_deref()
+            .and_then(normalize_release_date_iso)
+            .unwrap_or_else(|| "9999-99-99".to_string());
+        (m.release_year.unwrap_or(i32::MAX), date_key)
+    });
+
+    Ok(best)
 }
 
 // ---------------------------------------------------------------------------
@@ -1863,7 +1821,7 @@ async fn fetch_from_gog(
     let cleaned_title = clean_game_title(title);
     let encoded = percent_encode(&cleaned_title);
     let url = format!(
-        "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=5&productType=in:game,pack"
+        "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=15&productType=in:game,pack"
     );
     let resp = client
         .get(&url)
@@ -1879,12 +1837,19 @@ async fn fetch_from_gog(
         .get("products")
         .and_then(|v| v.as_array())
         .and_then(|arr| {
-            arr.iter().find(|p| {
-                p.get("title")
-                    .and_then(|v| v.as_str())
-                    .map(|pt| is_title_match(&cleaned_title, pt))
-                    .unwrap_or(false)
-            })
+            arr.iter()
+                .filter(|p| {
+                    p.get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|pt| is_title_match(&cleaned_title, pt))
+                        .unwrap_or(false)
+                })
+                .min_by_key(|p| {
+                    p.get("releaseDate")
+                        .and_then(|v| v.as_str())
+                        .and_then(normalize_release_date_iso)
+                        .unwrap_or_else(|| "9999-99-99".to_string())
+                })
         })
     else {
         return Ok(None);
@@ -3154,10 +3119,13 @@ pub async fn fetch_selected_source_metadata(
                 let best = candidates
                     .into_iter()
                     .filter(|c| is_title_match(&cleaned, &c.title))
-                    .max_by(|a, b| {
-                        title_similarity_score(&cleaned, &a.title)
-                            .partial_cmp(&title_similarity_score(&cleaned, &b.title))
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                    .min_by_key(|c| {
+                        let date_key = c
+                            .release_date
+                            .as_deref()
+                            .and_then(normalize_release_date_iso)
+                            .unwrap_or_else(|| "9999-99-99".to_string());
+                        (c.release_year.unwrap_or(i32::MAX), date_key)
                     });
                 if let Some(best) = best {
                     fetch_gog_product_details(&best.external_id).await?
@@ -3191,10 +3159,13 @@ pub async fn fetch_selected_source_metadata(
                 let best = candidates
                     .into_iter()
                     .filter(|c| is_title_match(&cleaned, &c.title))
-                    .max_by(|a, b| {
-                        title_similarity_score(&cleaned, &a.title)
-                            .partial_cmp(&title_similarity_score(&cleaned, &b.title))
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                    .min_by_key(|c| {
+                        let date_key = c
+                            .release_date
+                            .as_deref()
+                            .and_then(normalize_release_date_iso)
+                            .unwrap_or_else(|| "9999-99-99".to_string());
+                        (c.release_year.unwrap_or(i32::MAX), date_key)
                     });
                 if let Some(best) = best {
                     fetch_steam_appdetails(&best.external_id).await?
@@ -3452,13 +3423,21 @@ mod tests {
     #[test]
     fn matches_titles_strictly() {
         assert!(is_title_match("Fallout New Vegas", "Fallout: New Vegas"));
-        assert!(is_title_match("The Witcher 3 Wild Hunt", "The Witcher 3"));
-        assert!(is_title_match(
+        assert!(is_title_match("Ratchet & Clank", "Ratchet and Clank"));
+        assert!(is_title_match("Resident Evil 2 (USA) [!]", "Resident Evil 2"));
+        assert!(is_title_match("Batman™: Arkham City", "Batman: Arkham City"));
+
+        assert!(!is_title_match("Silent Hill 2", "Silent Hill 3"));
+        assert!(!is_title_match("God of War", "God of War II"));
+        assert!(!is_title_match("Metal Gear Solid 2", "Metal Gear Solid 3"));
+        assert!(!is_title_match("Persona 3", "Persona 3 Reload"));
+        assert!(!is_title_match("Resident Evil 2", "Resident Evil 2 Remake"));
+        assert!(!is_title_match("The Witcher 3 Wild Hunt", "The Witcher 3"));
+        assert!(!is_title_match(
             "Batman™: Arkham City - Game of the Year Edition",
             "Batman: Arkham City"
         ));
-        assert!(is_title_match("Control Ultimate Edition", "Control"));
-
+        assert!(!is_title_match("Control Ultimate Edition", "Control"));
         assert!(!is_title_match("Xbox360BackwardCompat", "Caromble!"));
         assert!(!is_title_match("Deus Ex", "Caromble!"));
         assert!(!is_title_match("Fallout", "Fallout Shelter"));
@@ -3666,6 +3645,7 @@ mod tests {
             cover: None,
             artworks: None,
             screenshots: None,
+            version_parent: None,
         };
         assert_eq!(
             collect_igdb_franchise_options(&g),
@@ -3675,5 +3655,33 @@ mod tests {
                 "Batman".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn pick_best_igdb_game_prefers_earliest_release_and_base_entry() {
+        let make_game = |id: u64, ts: Option<i64>, version_parent: Option<u64>| IgdbGame {
+            id,
+            name: Some("Silent Hill 2".to_string()),
+            summary: None,
+            first_release_date: ts,
+            collection: None,
+            collections: None,
+            franchises: None,
+            involved_companies: None,
+            cover: None,
+            artworks: None,
+            screenshots: None,
+            version_parent,
+        };
+
+        // 2024-10-08 vs 2001-09-24
+        let remake_2024 = make_game(2024, Some(1_728_345_600), None);
+        let original_2001_port = make_game(2002, Some(1_001_289_600), Some(2001));
+        let original_2001 = make_game(2001, Some(1_001_289_600), None);
+        let undated = make_game(9999, None, None);
+
+        let games = vec![undated, remake_2024, original_2001_port, original_2001];
+        assert_eq!(pick_best_igdb_game(&games, Some(2024)).map(|g| g.id), Some(2001));
+        assert_eq!(pick_best_igdb_game(&games, None).map(|g| g.id), Some(2001));
     }
 }

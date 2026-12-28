@@ -1,5 +1,7 @@
 import type {
+  AppSettings,
   Category,
+  CollectionVisibilitySettings,
   CompletionStatus,
   ControllerSupport,
   EditionTag,
@@ -294,10 +296,10 @@ export const METADATA_SOURCE_META: Record<
 };
 
 export const DEFAULT_METADATA_SOURCES: MetadataSourceConfig[] = [
-  { id: 'steam', enabled: true },
   { id: 'igdb', enabled: true },
-  { id: 'launchbox', enabled: true },
   { id: 'gog', enabled: true },
+  { id: 'steam', enabled: true },
+  { id: 'launchbox', enabled: true },
   { id: 'steamgriddb', enabled: true },
 ];
 
@@ -308,8 +310,22 @@ export const DEFAULT_SOURCE_METADATA_ROUTES: Record<MetadataRoutingKey, SourceMe
   ea: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
   xbox: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
   ubisoft: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
-  emulator: { primary: 'launchbox', fallback: 'igdb', artwork: 'same' },
+  emulator: { primary: 'igdb', fallback: 'launchbox', artwork: 'same' },
   custom: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
+};
+
+export const DEFAULT_COLLECTION_VISIBILITY: CollectionVisibilitySettings = {
+  show_in_library: true,
+  show_in_favorites: true,
+  show_in_sources: true,
+  show_in_platform_filter: true,
+  show_in_controller_filter: true,
+  show_in_status_filter: true,
+  show_in_generation_filter: false,
+  show_in_type_filter: false,
+  show_in_search: true,
+  min_games_for_collection: 2,
+  category_overrides: {},
 };
 
 export const DEFAULT_SIDEBAR_LAYOUT: SidebarLayoutSettings = {
@@ -807,4 +823,93 @@ export function describeActiveLibraryFilters(
   }
 
   return labels;
+}
+
+export function isDefaultFlatCategory(cat: Category): boolean {
+  if (cat.is_smart_filter && cat.filter_rules_json) {
+    try {
+      const rules = JSON.parse(cat.filter_rules_json) as SmartCategoryRules;
+      if (
+        (Array.isArray(rules.generation_ids) && rules.generation_ids.length > 0) ||
+        (Array.isArray(rules.edition_tags) && rules.edition_tags.length > 0)
+      ) {
+        return true;
+      }
+    } catch {
+      // Fall through to name check
+    }
+  }
+  const trimmed = cat.name.trim();
+  return /^generation\s+\d+$/i.test(trimmed) || /^(remasters?|remakes?)$/i.test(trimmed);
+}
+
+export function getCategoryShowsCollections(
+  cat: Category,
+  vis?: CollectionVisibilitySettings
+): boolean {
+  const overrideVal = vis?.category_overrides?.[cat.id];
+  if (typeof overrideVal === 'boolean') {
+    return overrideVal;
+  }
+  return !isDefaultFlatCategory(cat);
+}
+
+export function shouldShowCollectionsInView(
+  settings: AppSettings,
+  filters: LibraryFilterState,
+  categories: Category[]
+): boolean {
+  if (settings.library_view_mode !== 'series_merged') return false;
+  const vis: CollectionVisibilitySettings = {
+    ...DEFAULT_COLLECTION_VISIBILITY,
+    ...(settings.collection_visibility ?? {}),
+    category_overrides: {
+      ...(settings.collection_visibility?.category_overrides ?? {}),
+    },
+  };
+
+  let hasScopedContext = false;
+
+  if (filters.category_id) {
+    hasScopedContext = true;
+    const cat = categories.find((c) => c.id === filters.category_id);
+    if (cat && !getCategoryShowsCollections(cat, vis)) return false;
+  }
+  if (filters.favorites_only) {
+    hasScopedContext = true;
+    if (!vis.show_in_favorites) return false;
+  }
+  if (filters.sources.length > 0) {
+    hasScopedContext = true;
+    if (!vis.show_in_sources) return false;
+  }
+  if (filters.platforms.length > 0) {
+    hasScopedContext = true;
+    if (!vis.show_in_platform_filter) return false;
+  }
+  if (filters.controller_mode !== 'both') {
+    hasScopedContext = true;
+    if (!vis.show_in_controller_filter) return false;
+  }
+  if (filters.completion_statuses.length > 0) {
+    hasScopedContext = true;
+    if (!vis.show_in_status_filter) return false;
+  }
+  if (filters.generation_ids.length > 0) {
+    hasScopedContext = true;
+    if (!vis.show_in_generation_filter) return false;
+  }
+  if (filters.edition_tags.length > 0) {
+    hasScopedContext = true;
+    if (!vis.show_in_type_filter) return false;
+  }
+  if (filters.search_query.trim().length > 0) {
+    hasScopedContext = true;
+    if (!vis.show_in_search) return false;
+  }
+
+  if (!hasScopedContext) {
+    return vis.show_in_library;
+  }
+  return true;
 }

@@ -27,6 +27,7 @@ import {
   doesGameMatchLibraryFilters,
   EDITION_TAG_LABELS,
   hasActiveLibraryFilters,
+  shouldShowCollectionsInView,
   STATUS_LABELS,
 } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
@@ -100,6 +101,7 @@ export function LibraryView() {
     isGameInstalled,
     getCategoryGames,
     getSeriesMembers,
+    getSubSeries,
     requestRemoveGames,
     navigateGameDetail,
     navigateSeriesHub,
@@ -220,10 +222,13 @@ export function LibraryView() {
     });
 
   const gridItems = useMemo<GridItem[]>(() => {
-    const viewMode = settings.library_view_mode;
     const items: GridItem[] = [];
 
-    if (viewMode === 'series_merged') {
+    if (shouldShowCollectionsInView(settings, filters, categories)) {
+      const minCollectionGames = Math.max(
+        2,
+        settings.collection_visibility?.min_games_for_collection ?? 2
+      );
       const topSeries = series.filter((s) => s.parent_series_id === null);
       const handledGameIds = new Set<string>();
 
@@ -233,7 +238,7 @@ export function LibraryView() {
           ? allMembers
           : allMembers.filter((g) => !g.is_hidden);
         const matching = visiblePool.filter(gameMatchesFilters);
-        if (matching.length <= 1) continue;
+        if (matching.length < minCollectionGames) continue;
         for (const m of allMembers) handledGameIds.add(m.id);
 
         const matchingSet = new Set(matching.map((g) => g.id));
@@ -322,6 +327,7 @@ export function LibraryView() {
     seriesById,
     filters,
     settings.library_view_mode,
+    settings.collection_visibility,
     availableGenerations,
     activeCategoryGameIds,
     getCategoryGames,
@@ -393,7 +399,7 @@ export function LibraryView() {
       if (
         !(e.target instanceof Element) ||
         !e.target.closest(
-          '[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu]'
+          '[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu], [data-game-play-menu]'
         )
       ) {
         clearSelection();
@@ -1098,6 +1104,7 @@ export function LibraryView() {
                           <SeriesPosterCard
                             key={item.key}
                             seriesItem={item.series}
+                            subSeries={getSubSeries(item.series.id)}
                             posters={item.posters}
                             badgeText={String(item.totalGames)}
                             installed={item.hasInstalled}
@@ -1165,6 +1172,8 @@ export function LibraryView() {
                               ? void launchGame(item.game.id)
                               : void installGame(item.game.id)
                           }
+                          onPlaySource={(sourceId) => void launchGame(item.game.id, sourceId)}
+                          onInstallSource={(sourceId) => void installGame(item.game.id, sourceId)}
                           onEdit={() => setActiveModal({ type: 'edit_game', gameId: item.game.id })}
                         />
                       );

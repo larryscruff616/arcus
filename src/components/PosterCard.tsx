@@ -3,12 +3,31 @@ import { createPortal } from 'react-dom';
 import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
 import type { Game, Series } from '../types/arcus';
 import { useArcusBannerSettings } from '../store/ArcusStore';
+import { compareNamesAZ, LAUNCHER_LABELS } from '../lib/format';
 import {
   resolveCollectionBannerUrl,
   resolveGameBannerUrl,
   toAssetUrl,
   toThumbAssetUrl,
 } from '../lib/artwork';
+
+function sortGamesByReleaseDate(list: Game[]): Game[] {
+  return [...list].sort((a, b) => {
+    const da = a.release_date?.trim() ?? '';
+    const db = b.release_date?.trim() ?? '';
+    if (da && db) {
+      const cmp = da.localeCompare(db);
+      if (cmp !== 0) return cmp;
+    } else if (da && !db) {
+      return -1;
+    } else if (!da && db) {
+      return 1;
+    }
+    return (a.sort_title || a.title).localeCompare(b.sort_title || b.title, undefined, {
+      sensitivity: 'base',
+    });
+  });
+}
 
 interface ThumbImgProps {
   path: string | null | undefined;
@@ -54,6 +73,7 @@ interface SeriesCardProps {
   isHidden?: boolean;
   memberGames?: Game[];
   playMenuGames?: Game[];
+  subSeries?: Series[];
   isGameInstalledFn?: (game: Game) => boolean;
   onPlayGame?: (gameId: string) => void;
   onInstallGame?: (gameId: string) => void;
@@ -77,6 +97,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   isHidden = false,
   memberGames,
   playMenuGames,
+  subSeries,
   isGameInstalledFn,
   onPlayGame,
   onInstallGame,
@@ -108,24 +129,58 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   const hasPlayMenu =
     rawPlayGames.length > 0 && Boolean(onPlayGame || onInstallGame);
 
-  const sortedPlayGames = useMemo(() => {
-    if (!menuOpen || rawPlayGames.length === 0) return [];
-    return [...rawPlayGames].sort((a, b) => {
-      const da = a.release_date?.trim() ?? '';
-      const db = b.release_date?.trim() ?? '';
-      if (da && db) {
-        const cmp = da.localeCompare(db);
-        if (cmp !== 0) return cmp;
-      } else if (da && !db) {
-        return -1;
-      } else if (!da && db) {
-        return 1;
+  const playMenuSections = useMemo(() => {
+    if (!menuOpen || rawPlayGames.length === 0) {
+      return [] as { id: string; label: string | null; games: Game[] }[];
+    }
+    const orderedSubs = [...(subSeries ?? [])].sort((a, b) =>
+      seriesItem.custom_sub_order
+        ? a.sort_position - b.sort_position || compareNamesAZ(a.name, b.name)
+        : compareNamesAZ(a.name, b.name)
+    );
+    const subIdSet = new Set(orderedSubs.map((s) => s.id));
+    const subBuckets = new Map<string, Game[]>();
+    const mainBucket: Game[] = [];
+
+    for (const g of rawPlayGames) {
+      if (g.series_id && subIdSet.has(g.series_id)) {
+        const list = subBuckets.get(g.series_id) ?? [];
+        list.push(g);
+        subBuckets.set(g.series_id, list);
+      } else {
+        mainBucket.push(g);
       }
-      return (a.sort_title || a.title).localeCompare(b.sort_title || b.title, undefined, {
-        sensitivity: 'base',
+    }
+
+    const nonEmptySubs = orderedSubs
+      .map((sub) => ({
+        id: sub.id,
+        label: sub.name,
+        games: sortGamesByReleaseDate(subBuckets.get(sub.id) ?? []),
+      }))
+      .filter((sec) => sec.games.length > 0);
+
+    if (nonEmptySubs.length === 0) {
+      return [
+        {
+          id: '__flat__',
+          label: null,
+          games: sortGamesByReleaseDate(rawPlayGames),
+        },
+      ];
+    }
+
+    const sections: { id: string; label: string | null; games: Game[] }[] = [];
+    if (mainBucket.length > 0) {
+      sections.push({
+        id: '__main__',
+        label: 'Main Collection',
+        games: sortGamesByReleaseDate(mainBucket),
       });
-    });
-  }, [menuOpen, rawPlayGames]);
+    }
+    sections.push(...nonEmptySubs);
+    return sections;
+  }, [menuOpen, rawPlayGames, subSeries, seriesItem.custom_sub_order]);
 
   useLayoutEffect(() => {
     if (!menuOpen || !playBtnRef.current) {
@@ -135,7 +190,9 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     const btnRect = playBtnRef.current.getBoundingClientRect();
     const menuEl = menuRef.current;
     const width = menuEl?.offsetWidth || 240;
-    const height = menuEl?.offsetHeight || Math.min(256, 36 + rawPlayGames.length * 36);
+    const height =
+      menuEl?.offsetHeight ||
+      Math.min(320, 36 + rawPlayGames.length * 36 + playMenuSections.length * 22);
     const pad = 8;
 
     let left = btnRect.left + btnRect.width / 2 - width / 2;
@@ -154,7 +211,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     }
 
     setMenuPos({ left, top });
-  }, [menuOpen, rawPlayGames.length]);
+  }, [menuOpen, rawPlayGames.length, playMenuSections.length]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -376,7 +433,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                 ? { left: `${menuPos.left}px`, top: `${menuPos.top}px` }
                 : { left: '-9999px', top: '-9999px' }
             }
-            className="fixed z-[65] max-h-64 w-60 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+            className="fixed z-[65] max-h-80 w-60 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
@@ -384,42 +441,60 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               {seriesItem.name}
             </div>
             <div className="mt-1 flex flex-col gap-0.5">
-              {sortedPlayGames.map((g) => {
-                const gameInstalled = checkGameInstalled(g);
-                return (
-                  <button
-                    key={g.id}
-                    type="button"
-                    role="menuitem"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMenuOpen(false);
-                      if (gameInstalled) {
-                        onPlayGame?.(g.id);
-                      } else {
-                        onInstallGame?.(g.id);
-                      }
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
-                  >
-                    {gameInstalled ? (
-                      <Play className="h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
-                    ) : (
-                      <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                    )}
-                    <span
-                      className={`min-w-0 flex-1 truncate ${
-                        gameInstalled ? 'text-slate-100' : 'text-slate-400'
-                      }`}
-                    >
-                      {g.title}
-                    </span>
-                    {g.is_hidden && (
-                      <EyeOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                    )}
-                  </button>
-                );
-              })}
+              {playMenuSections.map((section, sectionIdx) => (
+                <div
+                  key={section.id}
+                  className={
+                    section.label && sectionIdx > 0
+                      ? 'mt-1 border-t border-white/6 pt-1'
+                      : undefined
+                  }
+                >
+                  {section.label && (
+                    <div className="truncate px-2.5 py-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                      {section.label}
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-0.5">
+                    {section.games.map((g) => {
+                      const gameInstalled = checkGameInstalled(g);
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          role="menuitem"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMenuOpen(false);
+                            if (gameInstalled) {
+                              onPlayGame?.(g.id);
+                            } else {
+                              onInstallGame?.(g.id);
+                            }
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                        >
+                          {gameInstalled ? (
+                            <Play className="h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
+                          ) : (
+                            <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          )}
+                          <span
+                            className={`min-w-0 flex-1 truncate ${
+                              gameInstalled ? 'text-slate-100' : 'text-slate-400'
+                            }`}
+                          >
+                            {g.title}
+                          </span>
+                          {g.is_hidden && (
+                            <EyeOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>,
           document.body
@@ -437,6 +512,8 @@ interface GameCardProps {
   onClick: (e: React.MouseEvent) => void;
   onContextMenu: (e: React.MouseEvent) => void;
   onPlay: () => void;
+  onPlaySource?: (sourceId: string) => void;
+  onInstallSource?: (sourceId: string) => void;
   onEdit: () => void;
   onDragStart?: (e: React.DragEvent) => void;
   onDragOver?: (e: React.DragEvent) => void;
@@ -452,6 +529,8 @@ export const GamePosterCard = memo(function GamePosterCard({
   onClick,
   onContextMenu,
   onPlay,
+  onPlaySource,
+  onInstallSource,
   onEdit,
   onDragStart,
   onDragOver,
@@ -466,6 +545,78 @@ export const GamePosterCard = memo(function GamePosterCard({
     coverFitMode,
     dimUninstalledGames,
   } = useArcusBannerSettings();
+
+  const [gamePlayMenuOpen, setGamePlayMenuOpen] = useState(false);
+  const [gamePlayMenuPos, setGamePlayMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const gamePlayBtnRef = useRef<HTMLButtonElement | null>(null);
+  const gamePlayMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const mergedSources = game.sources ?? [];
+  const hasMergedPicker =
+    mergedSources.length > 1 && Boolean(onPlaySource || onInstallSource);
+
+  useLayoutEffect(() => {
+    if (!gamePlayMenuOpen || !gamePlayBtnRef.current) {
+      setGamePlayMenuPos(null);
+      return;
+    }
+    const btnRect = gamePlayBtnRef.current.getBoundingClientRect();
+    const menuEl = gamePlayMenuRef.current;
+    const width = menuEl?.offsetWidth || 240;
+    const height = menuEl?.offsetHeight || Math.min(288, 36 + mergedSources.length * 36);
+    const pad = 8;
+
+    let left = btnRect.left + btnRect.width / 2 - width / 2;
+    left = Math.max(pad, Math.min(left, window.innerWidth - width - pad));
+
+    let top = btnRect.bottom + 6;
+    if (top + height > window.innerHeight - pad) {
+      const aboveTop = btnRect.top - height - 6;
+      if (aboveTop >= pad) {
+        top = aboveTop;
+      } else {
+        top = Math.max(pad, window.innerHeight - height - pad);
+      }
+    } else {
+      top = Math.max(pad, top);
+    }
+
+    setGamePlayMenuPos({ left, top });
+  }, [gamePlayMenuOpen, mergedSources.length]);
+
+  useEffect(() => {
+    if (!gamePlayMenuOpen) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (gamePlayMenuRef.current && target && gamePlayMenuRef.current.contains(target)) return;
+      if (gamePlayBtnRef.current && target && gamePlayBtnRef.current.contains(target)) return;
+      setGamePlayMenuOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setGamePlayMenuOpen(false);
+      }
+    };
+    const handleBlur = () => {
+      setGamePlayMenuOpen(false);
+    };
+    const handleScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (gamePlayMenuRef.current && target && gamePlayMenuRef.current.contains(target)) return;
+      setGamePlayMenuOpen(false);
+    };
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('blur', handleBlur);
+    window.addEventListener('scroll', handleScroll, true);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('scroll', handleScroll, true);
+    };
+  }, [gamePlayMenuOpen]);
 
   const aspectClass =
     coverAspectRatio === '2:3'
@@ -553,16 +704,33 @@ export const GamePosterCard = memo(function GamePosterCard({
             )}
 
             {/* Hover Play/Install + Edit bottom-center action strip */}
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/30 to-transparent pb-2 pt-6 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+            <div
+              className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/30 to-transparent pb-2 pt-6 transition-opacity duration-150 ${
+                gamePlayMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+              }`}
+            >
               <div className="pointer-events-auto flex items-center gap-2.5">
                 <button
+                  ref={gamePlayBtnRef}
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onPlay();
+                    if (hasMergedPicker) {
+                      setGamePlayMenuOpen((prev) => !prev);
+                    } else {
+                      onPlay();
+                    }
                   }}
                   className="flex items-center justify-center p-0.5 text-[#06C8C8] drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] transition-transform duration-150 hover:scale-115 hover:text-[#2DD4BF]"
-                  title={installed ? `Play ${game.title}` : `Install ${game.title}`}
+                  title={
+                    hasMergedPicker
+                      ? `Choose version to play for ${game.title}`
+                      : installed
+                      ? `Play ${game.title}`
+                      : `Install ${game.title}`
+                  }
+                  aria-haspopup={hasMergedPicker ? 'menu' : undefined}
+                  aria-expanded={hasMergedPicker ? gamePlayMenuOpen : undefined}
                 >
                   {installed ? (
                     <Play className="h-[18px] w-[18px] fill-current" strokeWidth={2.5} strokeLinejoin="round" />
@@ -598,6 +766,66 @@ export const GamePosterCard = memo(function GamePosterCard({
         </p>
         {subtitle && <p className="truncate text-[11px] text-slate-500">{subtitle}</p>}
       </div>
+
+      {gamePlayMenuOpen &&
+        hasMergedPicker &&
+        createPortal(
+          <div
+            ref={gamePlayMenuRef}
+            data-game-play-menu="true"
+            role="menu"
+            style={
+              gamePlayMenuPos
+                ? { left: `${gamePlayMenuPos.left}px`, top: `${gamePlayMenuPos.top}px` }
+                : { left: '-9999px', top: '-9999px' }
+            }
+            className="fixed z-[65] max-h-72 w-60 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="truncate border-b border-white/6 px-2.5 py-1 text-[11px] font-semibold text-slate-400">
+              {game.title}
+            </div>
+            <div className="mt-1 flex flex-col gap-0.5">
+              {mergedSources.map((src) => {
+                const label =
+                  src.edition_label?.trim() ||
+                  `${LAUNCHER_LABELS[src.launcher_type]} (${src.platform_label})`;
+                return (
+                  <button
+                    key={src.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setGamePlayMenuOpen(false);
+                      if (src.is_installed) {
+                        onPlaySource?.(src.id);
+                      } else {
+                        onInstallSource?.(src.id);
+                      }
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                  >
+                    {src.is_installed ? (
+                      <Play className="h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
+                    ) : (
+                      <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    )}
+                    <span
+                      className={`min-w-0 flex-1 truncate ${
+                        src.is_installed ? 'text-slate-100' : 'text-slate-400'
+                      }`}
+                    >
+                      {label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 });

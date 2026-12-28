@@ -7,6 +7,7 @@ import {
   EyeOff,
   FolderKanban,
   FolderOpen,
+  GitMerge,
   Layers,
   PackageX,
   Pencil,
@@ -20,7 +21,7 @@ import {
   useArcusCore,
   useArcusContextMenu,
 } from '../store/ArcusStore';
-import { compareNamesAZ, sortSeriesFlatAZ } from '../lib/format';
+import { compareNamesAZ, LAUNCHER_LABELS, sortSeriesFlatAZ } from '../lib/format';
 import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
 
 const METADATA_SOURCES: { id: MetadataSourceId; label: string }[] = [
@@ -82,7 +83,7 @@ function ContextMenuPanel({
     requestRemoveGames,
   } = useArcusCore();
 
-  const [submenu, setSubmenu] = useState<'none' | 'series' | 'category' | 'metadata'>('none');
+  const [submenu, setSubmenu] = useState<'none' | 'play' | 'series' | 'category' | 'metadata'>('none');
   const [confirmDeleteCategory, setConfirmDeleteCategory] = useState(false);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({
     left: contextMenu.x,
@@ -95,6 +96,7 @@ function ContextMenuPanel({
   } | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const playRowRef = useRef<HTMLDivElement>(null);
   const seriesRowRef = useRef<HTMLDivElement>(null);
   const categoryRowRef = useRef<HTMLDivElement>(null);
   const metadataRowRef = useRef<HTMLDivElement>(null);
@@ -109,7 +111,7 @@ function ContextMenuPanel({
   }, []);
 
   const scheduleCloseSubmenu = useCallback(
-    (expected: 'series' | 'category' | 'metadata') => {
+    (expected: 'play' | 'series' | 'category' | 'metadata') => {
       cancelCloseSubmenu();
       closeTimerRef.current = window.setTimeout(() => {
         closeTimerRef.current = null;
@@ -157,7 +159,9 @@ function ContextMenuPanel({
 
   useLayoutEffect(() => {
     const anchor =
-      submenu === 'series'
+      submenu === 'play'
+        ? playRowRef.current
+        : submenu === 'series'
         ? seriesRowRef.current
         : submenu === 'category'
         ? categoryRowRef.current
@@ -410,18 +414,51 @@ function ContextMenuPanel({
         </div>
 
         {!isBulk && game && (
-          <button
-            type="button"
-            onMouseEnter={closeSubmenuNow}
-            onClick={() => {
-              void (installed ? launchGame(game.id) : installGame(game.id));
-              closeContextMenu();
-            }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/12"
-          >
-            {installed ? <Play className="h-3.5 w-3.5" /> : <CloudDownload className="h-3.5 w-3.5" />}
-            {installed ? 'Play' : 'Install'}
-          </button>
+          (game.sources?.length ?? 0) > 1 ? (
+            <div
+              ref={playRowRef}
+              className="relative"
+              onMouseEnter={() => {
+                cancelCloseSubmenu();
+                setSubmenu('play');
+              }}
+              onMouseLeave={() => scheduleCloseSubmenu('play')}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  cancelCloseSubmenu();
+                  setSubmenu((cur) => (cur === 'play' ? 'none' : 'play'));
+                }}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors ${
+                  submenu === 'play' ? 'bg-[#06C8C8]/16' : 'hover:bg-[#06C8C8]/12'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  {installed ? (
+                    <Play className="h-3.5 w-3.5" />
+                  ) : (
+                    <CloudDownload className="h-3.5 w-3.5" />
+                  )}
+                  {installed ? 'Play' : 'Install'}
+                </span>
+                <ChevronRight className="h-3.5 w-3.5 text-[#2DD4BF]/70" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onMouseEnter={closeSubmenuNow}
+              onClick={() => {
+                void (installed ? launchGame(game.id) : installGame(game.id));
+                closeContextMenu();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/12"
+            >
+              {installed ? <Play className="h-3.5 w-3.5" /> : <CloudDownload className="h-3.5 w-3.5" />}
+              {installed ? 'Play' : 'Install'}
+            </button>
+          )
         )}
 
         <button
@@ -440,6 +477,21 @@ function ContextMenuPanel({
           <Pencil className="h-3.5 w-3.5 text-slate-400" />
           {isBulk ? `Edit ${targetIds.length} Games` : 'Edit Game'}
         </button>
+
+        {isBulk && targetIds.length >= 2 && (
+          <button
+            type="button"
+            onMouseEnter={closeSubmenuNow}
+            onClick={() => {
+              setActiveModal({ type: 'merge_games', gameIds: targetIds });
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          >
+            <GitMerge className="h-3.5 w-3.5 text-slate-400" />
+            Merge Games...
+          </button>
+        )}
 
         {/* Search Metadata (single game submenu / bulk modal) */}
         {isBulk ? (
@@ -621,6 +673,36 @@ function ContextMenuPanel({
             onClick={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.preventDefault()}
           >
+            {submenu === 'play' && !isBulk && game && (
+              <div className="w-60 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {(game.sources ?? []).map((s) => {
+                  const label =
+                    s.edition_label?.trim() ||
+                    `${LAUNCHER_LABELS[s.launcher_type]} (${s.platform_label})`;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        void (s.is_installed
+                          ? launchGame(game.id, s.id)
+                          : installGame(game.id, s.id));
+                        closeContextMenu();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
+                    >
+                      {s.is_installed ? (
+                        <Play className="h-3.5 w-3.5 shrink-0 text-[#2DD4BF]" />
+                      ) : (
+                        <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      )}
+                      <span className="truncate">{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {submenu === 'metadata' && !isBulk && game && (
               <div className="w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
                 {METADATA_SOURCES.map((src) => (

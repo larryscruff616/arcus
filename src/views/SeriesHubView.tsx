@@ -34,6 +34,7 @@ export function SeriesListView() {
     clearPendingViewScrollRestore,
     isGameInstalled,
     getSeriesMembers,
+    getSubSeries,
     requestRemoveGames,
     navigateSeriesHub,
     toggleSelectKey,
@@ -186,7 +187,7 @@ export function SeriesListView() {
       if (
         !(e.target instanceof Element) ||
         !e.target.closest(
-          '[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu]'
+          '[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu], [data-game-play-menu]'
         )
       ) {
         clearSelection();
@@ -257,6 +258,7 @@ export function SeriesListView() {
               <SeriesPosterCard
                 key={s.id}
                 seriesItem={s}
+                subSeries={getSubSeries(s.id)}
                 posters={posters}
                 badgeText={String(visibleMembers.length)}
                 subtitle={`${visibleMembers.length} game${visibleMembers.length === 1 ? '' : 's'}`}
@@ -646,7 +648,7 @@ export function SeriesHubView({
       if (
         !(e.target instanceof Element) ||
         !e.target.closest(
-          '[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu]'
+          '[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu], [data-game-play-menu]'
         )
       ) {
         clearSelection();
@@ -942,6 +944,8 @@ export function SeriesHubView({
                       onPlay={() =>
                         void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
                       }
+                      onPlaySource={(sourceId) => void launchGame(game.id, sourceId)}
+                      onInstallSource={(sourceId) => void installGame(game.id, sourceId)}
                       onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
                     />
                   );
@@ -1075,6 +1079,8 @@ export function SeriesHubView({
                           onPlay={() =>
                             void (isGameInstalled(game) ? launchGame(game.id) : installGame(game.id))
                           }
+                          onPlaySource={(sourceId) => void launchGame(game.id, sourceId)}
+                          onInstallSource={(sourceId) => void installGame(game.id, sourceId)}
                           onEdit={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
                         />
                       );

@@ -26,6 +26,7 @@ struct EmulatorDefinition {
     #[serde(default)]
     exe_patterns: Vec<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     product_name_hints: Vec<String>,
     #[serde(default)]
     default_args: String,
@@ -40,7 +41,9 @@ struct EmulatorDefinition {
 #[derive(Debug, Default)]
 struct PeVersionInfo {
     file_version: Option<String>,
+    #[allow(dead_code)]
     product_name: Option<String>,
+    #[allow(dead_code)]
     original_filename: Option<String>,
 }
 
@@ -105,55 +108,43 @@ fn pattern_matches_exe(pattern: &str, file_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn hints_match_pe(hints: &[String], pe: &PeVersionInfo) -> bool {
-    if hints.is_empty() {
-        return false;
-    }
-    let prod = pe
-        .product_name
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let orig = pe
-        .original_filename
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if prod.is_empty() && orig.is_empty() {
-        return false;
-    }
-    hints.iter().any(|hint| {
-        let h = hint.trim().to_ascii_lowercase();
-        !h.is_empty() && (prod.contains(&h) || orig.contains(&h))
-    })
-}
-
-/// Auto-detects installed emulators by scanning `search_dirs` plus standard
-/// Windows install locations against the bundled `emulators.json` definitions.
+/// Auto-detects installed emulators by scanning `search_dirs` (when provided)
+/// or standard Windows install locations (when `search_dirs` is empty) against
+/// the bundled `emulators.json` definitions.
 pub fn detect_emulators(
     search_dirs: Vec<String>,
     definitions_json: &str,
 ) -> Result<Vec<DetectedEmulator>, String> {
     let defs = parse_emulator_definitions(definitions_json)?;
 
-    let mut dirs_to_scan: Vec<PathBuf> = search_dirs
+    let user_dirs: Vec<PathBuf> = search_dirs
         .into_iter()
-        .map(|d| PathBuf::from(d.trim()))
-        .filter(|p| p.exists())
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
         .collect();
 
-    for std_dir in standard_emulator_dirs() {
-        if std_dir.exists() && !dirs_to_scan.contains(&std_dir) {
-            dirs_to_scan.push(std_dir);
-        }
-    }
+    let (dirs_to_scan, max_depth): (Vec<PathBuf>, usize) = if !user_dirs.is_empty() {
+        (
+            user_dirs.into_iter().filter(|p| p.exists()).collect(),
+            5,
+        )
+    } else {
+        (
+            standard_emulator_dirs()
+                .into_iter()
+                .filter(|p| p.exists())
+                .collect(),
+            3,
+        )
+    };
 
     let mut detected = Vec::new();
     let mut seen_paths = HashSet::new();
 
     for dir in dirs_to_scan {
         for entry in WalkDir::new(&dir)
-            .max_depth(3)
+            .max_depth(max_depth)
             .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok())
@@ -177,26 +168,15 @@ pub fn detect_emulators(
                 continue;
             }
 
-            let mut matched_def = defs.iter().find(|def| {
+            let matched_def = defs.iter().find(|def| {
                 def.exe_patterns
                     .iter()
                     .any(|pat| pattern_matches_exe(pat, file_name))
             });
 
-            let pe_info = if matched_def.is_some() || cfg!(target_os = "windows") {
-                read_pe_version_info(path)
-            } else {
-                PeVersionInfo::default()
-            };
-
-            if matched_def.is_none() {
-                matched_def = defs
-                    .iter()
-                    .find(|def| hints_match_pe(&def.product_name_hints, &pe_info));
-            }
-
             if let Some(def) = matched_def {
                 seen_paths.insert(canonical);
+                let pe_info = read_pe_version_info(path);
                 let working_dir = path
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
@@ -451,7 +431,7 @@ pub fn filter_and_group_roms(
             .and_then(|s| s.to_str())
             .unwrap_or_default();
         let clean_title = clean_rom_title(raw_stem);
-        let group_key = if group_multi_disc {
+        let group_key = if group_multi_disc && has_disc_marker(raw_stem) {
             let parent_key = path
                 .parent()
                 .map(|p| p.to_string_lossy().to_ascii_lowercase())
@@ -502,19 +482,38 @@ pub fn filter_and_group_roms(
     out
 }
 
+fn disc_paren_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*[\(\[]\s*(?:disc|disk|cd|dvd|side)\s*(?:\d+|[a-d])\b[^\)\]]*[\)\]]")
+            .unwrap()
+    })
+}
+
+fn disc_delimited_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\s*[-–—_,]\s*|\s+)\b(?:(?:disc|disk|cd|dvd)\s*\d+|side\s+[a-d])\b")
+            .unwrap()
+    })
+}
+
+/// Returns `true` when a ROM filename stem contains a genuine multi-disc tag
+/// (e.g. `(Disc 1)`, `[CD2]`, `- Disc 2`, `Side A`), without matching substrings
+/// inside words such as `Resident Evil`, `Darksiders`, `Inside`, or `Discworld`.
+pub fn has_disc_marker(stem: &str) -> bool {
+    let s = stem.replace('_', " ");
+    disc_paren_re().is_match(&s) || disc_delimited_re().is_match(&s)
+}
+
 /// Cleans a ROM filename stem by stripping region/revision/dump tags and
 /// multi-disc indicators (e.g., `(USA)`, `[!]`, `(Rev 1)`, `(Disc 1)`).
 pub fn clean_rom_title(stem: &str) -> String {
     static BRACKET_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static DISC_RE: OnceLock<Regex> = OnceLock::new();
     static PAREN_META_RE: OnceLock<Regex> = OnceLock::new();
     static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
 
     let bracket_re = BRACKET_TAG_RE.get_or_init(|| Regex::new(r"\[[^\]]*\]").unwrap());
-    let disc_re = DISC_RE.get_or_init(|| {
-        Regex::new(r"(?i)\s*(?:\(|\[|-)?\s*(?:disc|disk|cd|side)\s*(?:\d+|[a-z])\s*(?:\)|\])?")
-            .unwrap()
-    });
     let paren_meta_re = PAREN_META_RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\s*\(",
@@ -528,19 +527,37 @@ pub fn clean_rom_title(stem: &str) -> String {
     let multi_space_re = MULTI_SPACE_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
 
     let mut s = stem.replace('_', " ");
+    s = disc_paren_re().replace_all(&s, " ").to_string();
     s = bracket_re.replace_all(&s, " ").to_string();
     s = paren_meta_re.replace_all(&s, " ").to_string();
-    s = disc_re.replace_all(&s, " ").to_string();
+    s = disc_delimited_re().replace_all(&s, " ").to_string();
     s = multi_space_re.replace_all(&s, " ").to_string();
-    s.trim()
+    let cleaned = s
+        .trim()
         .trim_end_matches(|c: char| c == '-' || c == ':' || c == ',')
         .trim()
-        .to_string()
+        .to_string();
+    if cleaned.is_empty() {
+        stem.replace('_', " ").trim().to_string()
+    } else {
+        cleaned
+    }
 }
 
-/// Expands `{rom_path}`, `{rom_dir}`, and `{rom_name}` placeholders in an emulator
-/// launch argument template.
+/// Expands Arcus placeholders (`{rom_path}`, `{rom_dir}`, `{rom_name}`) and
+/// Playnite placeholders (`{ImagePath}`, `{ImageName}`, `{ImageNameNoExt}`,
+/// `{EmulatorDir}`) in an emulator launch argument template.
 pub fn expand_rom_args(template: &str, rom_path: &str) -> String {
+    expand_rom_args_with_dir(template, rom_path, None)
+}
+
+/// Expands Arcus and Playnite placeholders in an emulator launch argument
+/// template, resolving `{EmulatorDir}` from `emulator_dir` when provided.
+pub fn expand_rom_args_with_dir(
+    template: &str,
+    rom_path: &str,
+    emulator_dir: Option<&str>,
+) -> String {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return format!("\"{rom_path}\"");
@@ -556,15 +573,29 @@ pub fn expand_rom_args(template: &str, rom_path: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
+    let image_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let emu_dir = emulator_dir.unwrap_or("").trim();
 
     let has_placeholder = trimmed.contains("{rom_path}")
         || trimmed.contains("{rom_dir}")
-        || trimmed.contains("{rom_name}");
+        || trimmed.contains("{rom_name}")
+        || trimmed.contains("{ImagePath}")
+        || trimmed.contains("{ImageName}")
+        || trimmed.contains("{ImageNameNoExt}")
+        || trimmed.contains("{EmulatorDir}");
 
     let mut expanded = trimmed
         .replace("{rom_path}", rom_path)
         .replace("{rom_dir}", &rom_dir)
-        .replace("{rom_name}", &rom_name);
+        .replace("{rom_name}", &rom_name)
+        .replace("{ImagePath}", rom_path)
+        .replace("{ImageName}", &image_name)
+        .replace("{ImageNameNoExt}", &rom_name)
+        .replace("{EmulatorDir}", emu_dir);
 
     if !has_placeholder {
         expanded.push_str(&format!(" \"{rom_path}\""));
@@ -595,7 +626,14 @@ pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Op
         .filter(|s| !s.is_empty())
         .unwrap_or(emu.launch_args_template.as_str());
 
-    let expanded = expand_rom_args(template, rom_path);
+    let emulator_dir = emu
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| Path::new(&emu.executable_path).parent().and_then(|p| p.to_str()));
+
+    let expanded = expand_rom_args_with_dir(template, rom_path, emulator_dir);
 
     let mut cmd = Command::new(&emu.executable_path);
     if let Some(ref wd) = emu.working_dir {
@@ -894,5 +932,60 @@ mod tests {
             expand_rom_args("-fullscreen", "/roms/gba/Metroid.gba"),
             "-fullscreen \"/roms/gba/Metroid.gba\""
         );
+    }
+
+    #[test]
+    fn expands_playnite_placeholders() {
+        let out = expand_rom_args_with_dir(
+            "--emu \"{EmulatorDir}\" --file \"{ImageName}\" --stem \"{ImageNameNoExt}\" \"{ImagePath}\"",
+            "/roms/ps2/Silent Hill 2.iso",
+            Some("/emulators/pcsx2"),
+        );
+        assert_eq!(
+            out,
+            "--emu \"/emulators/pcsx2\" --file \"Silent Hill 2.iso\" --stem \"Silent Hill 2\" \"/roms/ps2/Silent Hill 2.iso\""
+        );
+
+        let fallback = expand_rom_args(
+            "--emu \"{EmulatorDir}\" \"{ImagePath}\"",
+            "/roms/ps2/Silent Hill 2.iso",
+        );
+        assert_eq!(fallback, "--emu \"\" \"/roms/ps2/Silent Hill 2.iso\"");
+    }
+
+    #[test]
+    fn disc_marker_does_not_corrupt_normal_titles_or_group_distinct_regions() {
+        assert_eq!(clean_rom_title("Resident Evil 4 (USA)"), "Resident Evil 4");
+        assert_eq!(clean_rom_title("Darksiders (USA)"), "Darksiders");
+        assert!(!has_disc_marker("Resident Evil 4 (USA)"));
+        assert!(!has_disc_marker("Darksiders (USA)"));
+        assert!(!has_disc_marker("Darkside"));
+        assert!(!has_disc_marker("Inside"));
+        assert!(!has_disc_marker("Outside"));
+        assert!(!has_disc_marker("Disco"));
+        assert!(!has_disc_marker("Discworld"));
+        assert!(has_disc_marker("Final Fantasy VII (USA) (Disc 1)"));
+        assert!(has_disc_marker("Metal Gear Solid - Disc 2"));
+        assert!(has_disc_marker("Game [CD1]"));
+        assert!(has_disc_marker("Game Side A"));
+
+        let dir = PathBuf::from("/roms/ps2");
+        let files = vec![
+            dir.join("Silent Hill 2 (USA).iso"),
+            dir.join("Silent Hill 2 (Europe).iso"),
+            dir.join("Final Fantasy VII (USA) (Disc 1).cue"),
+            dir.join("Final Fantasy VII (USA) (Disc 2).cue"),
+        ];
+        let games = filter_and_group_roms(&files, "pcsx2", "PlayStation 2", true);
+        assert_eq!(games.len(), 3);
+        let paths: Vec<&str> = games
+            .iter()
+            .filter_map(|g| g.rom_path.as_deref())
+            .collect();
+        assert!(paths.iter().any(|p| p.ends_with("Silent Hill 2 (USA).iso")));
+        assert!(paths.iter().any(|p| p.ends_with("Silent Hill 2 (Europe).iso")));
+        assert!(paths
+            .iter()
+            .any(|p| p.ends_with("Final Fantasy VII (USA) (Disc 1).cue")));
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -33,11 +33,13 @@ import { arcusApi } from '../lib/api';
 import { getStorefrontBannerVariants, toAssetUrl } from '../lib/artwork';
 import type {
   ArtworkProviderId,
+  CollectionVisibilitySettings,
   CoverAspectRatio,
   CoverFitMode,
   PlatformBannerEntry,
   DetectedEmulator,
   Emulator,
+  EmulatorPlatform,
   EmulatorPreset,
   GenerationRule,
   MetadataProviderId,
@@ -48,11 +50,14 @@ import type {
 } from '../types/arcus';
 import {
   compareNamesAZ,
+  DEFAULT_COLLECTION_VISIBILITY,
   DEFAULT_GENERATIONS,
   DEFAULT_SOURCE_METADATA_ROUTES,
   formatIsoToDDMMYYYY,
   formatRelativeDate,
+  getCategoryShowsCollections,
   getGenerationRangeLabel,
+  isDefaultFlatCategory,
   LAUNCHER_LABELS,
   METADATA_ROUTING_KEYS,
   parseDDMMYYYYToIso,
@@ -61,6 +66,75 @@ import {
   toSmartTitleCase,
 } from '../lib/format';
 import { StoreIcon } from '../components/StoreIcons';
+
+type CollectionVisibilityToggleKey = Exclude<
+  keyof CollectionVisibilitySettings,
+  'category_overrides' | 'min_games_for_collection'
+>;
+
+const COLLECTION_VISIBILITY_OPTIONS: { key: CollectionVisibilityToggleKey; label: string }[] = [
+  { key: 'show_in_library', label: 'All Games Library' },
+  { key: 'show_in_favorites', label: 'Favorites' },
+  { key: 'show_in_sources', label: 'Store / Source Filters' },
+  { key: 'show_in_platform_filter', label: 'Platform Filter' },
+  { key: 'show_in_controller_filter', label: 'Controller Filter' },
+  { key: 'show_in_status_filter', label: 'Status Filter' },
+  { key: 'show_in_generation_filter', label: 'Generation Filter' },
+  { key: 'show_in_type_filter', label: 'Type (Remaster / Remake)' },
+  { key: 'show_in_search', label: 'Search Results' },
+];
+
+function parseJsonStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((v) => String(v)).filter((v) => v.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function formatExtensionsDraft(rawJson: string | null | undefined): string {
+  return parseJsonStringArray(rawJson)
+    .map((ext) => ext.trim().replace(/^\.+/, '').toLowerCase())
+    .filter(Boolean)
+    .join(', ');
+}
+
+function normalizeExtensionsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of raw.split(/[\s,;]+/)) {
+    const clean = token.trim().replace(/^\.+/, '').toLowerCase();
+    if (!clean) continue;
+    const dotted = `.${clean}`;
+    if (!seen.has(dotted)) {
+      seen.add(dotted);
+      out.push(dotted);
+    }
+  }
+  return out;
+}
+
+function parseExcludePatternsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of raw.split(',')) {
+    const clean = token.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function cloneEmulatorDraft(emu: Emulator): Emulator {
+  return {
+    ...emu,
+    platforms: (emu.platforms ?? []).map((p) => ({ ...p })),
+  };
+}
 
 const NAV_TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
   { id: 'general', label: 'General', icon: <HardDrive className="h-3.5 w-3.5" /> },
@@ -85,19 +159,19 @@ const ROUTING_SOURCE_LABELS: Record<MetadataRoutingKey, string> = {
 };
 
 const METADATA_PROVIDER_OPTIONS: { value: MetadataProviderId; label: string }[] = [
+  { value: 'igdb', label: 'IGDB' },
   { value: 'gog', label: 'GOG' },
   { value: 'steam', label: 'Steam' },
-  { value: 'igdb', label: 'IGDB' },
   { value: 'launchbox', label: 'LaunchBox' },
 ];
 
 const ARTWORK_PROVIDER_OPTIONS: { value: ArtworkProviderId; label: string }[] = [
   { value: 'same', label: 'Same as Metadata' },
-  { value: 'steamgriddb', label: 'SteamGridDB' },
+  { value: 'igdb', label: 'IGDB' },
   { value: 'gog', label: 'GOG' },
   { value: 'steam', label: 'Steam' },
-  { value: 'igdb', label: 'IGDB' },
   { value: 'launchbox', label: 'LaunchBox' },
+  { value: 'steamgriddb', label: 'SteamGridDB' },
 ];
 
 const BANNER_GROUP_ORDER = [
@@ -262,7 +336,19 @@ export function SettingsView() {
   const [detectedResults, setDetectedResults] = useState<DetectedEmulator[] | null>(null);
   const [refreshingDefs, setRefreshingDefs] = useState(false);
   const [scanningEmuId, setScanningEmuId] = useState<string | null>(null);
-  const [emuRomFolders, setEmuRomFolders] = useState<Record<string, string>>({});
+
+  // Master-detail emulator editor state
+  const [selectedEmuId, setSelectedEmuId] = useState<string | null>(null);
+  const [emuDraft, setEmuDraft] = useState<Emulator | null>(null);
+  const [extensionsDraft, setExtensionsDraft] = useState('');
+  const [excludeDrafts, setExcludeDrafts] = useState<Record<string, string>>({});
+  const [emuDirty, setEmuDirty] = useState(false);
+  const [savingEmu, setSavingEmu] = useState(false);
+  const [confirmDeleteEmuId, setConfirmDeleteEmuId] = useState<string | null>(null);
+  const lastSyncedEmuRef = useRef<{ id: string | null; snapshot: string }>({
+    id: null,
+    snapshot: '',
+  });
 
   useEffect(() => {
     if (activeSettingsTab === 'emulators' && presets.length === 0) {
@@ -276,18 +362,46 @@ export function SettingsView() {
   }, [activeSettingsTab, presets.length]);
 
   useEffect(() => {
-    const map: Record<string, string> = {};
-    for (const emu of emulators) {
-      try {
-        const raw = emu.platforms?.[0]?.rom_folders_json;
-        const arr = raw ? (JSON.parse(raw) as string[]) : [];
-        map[emu.id] = arr[0] ?? '';
-      } catch {
-        map[emu.id] = '';
-      }
+    if (emulators.length === 0) {
+      setSelectedEmuId(null);
+      return;
     }
-    setEmuRomFolders(map);
-  }, [emulators]);
+    if (!selectedEmuId || !emulators.some((e) => e.id === selectedEmuId)) {
+      setSelectedEmuId(emulators[0].id);
+    }
+  }, [emulators, selectedEmuId]);
+
+  useEffect(() => {
+    if (!selectedEmuId) {
+      setEmuDraft(null);
+      setExtensionsDraft('');
+      setExcludeDrafts({});
+      setEmuDirty(false);
+      setConfirmDeleteEmuId(null);
+      lastSyncedEmuRef.current = { id: null, snapshot: '' };
+      return;
+    }
+    const target = emulators.find((e) => e.id === selectedEmuId);
+    if (!target) return;
+    const snapshot = JSON.stringify(target);
+    const idChanged = lastSyncedEmuRef.current.id !== selectedEmuId;
+    const snapshotChanged = lastSyncedEmuRef.current.snapshot !== snapshot;
+    if (!idChanged && (!snapshotChanged || emuDirty)) {
+      return;
+    }
+    setEmuDraft(cloneEmulatorDraft(target));
+    setExtensionsDraft(formatExtensionsDraft(target.file_extensions_json));
+    const nextExcludes: Record<string, string> = {};
+    for (const p of target.platforms ?? []) {
+      nextExcludes[p.id] = parseJsonStringArray(p.exclude_patterns_json).join(', ');
+    }
+    setExcludeDrafts(nextExcludes);
+    setEmuDirty(false);
+    if (idChanged) {
+      setConfirmDeleteEmuId(null);
+    }
+    lastSyncedEmuRef.current = { id: selectedEmuId, snapshot };
+  }, [emulators, selectedEmuId, emuDirty]);
 
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
@@ -307,12 +421,16 @@ export function SettingsView() {
     return availablePlatforms[0] ?? '';
   }, [availablePlatforms, selectedBulkPlatform]);
 
+  const allSortedCategories = useMemo(
+    () => [...categories].sort((a, b) => compareNamesAZ(a.name, b.name)),
+    [categories]
+  );
+
   const sortedCategories = useMemo(() => {
-    const all = [...categories].sort((a, b) => compareNamesAZ(a.name, b.name));
     const q = categorySearch.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter((cat) => cat.name.toLowerCase().includes(q));
-  }, [categories, categorySearch]);
+    if (!q) return allSortedCategories;
+    return allSortedCategories.filter((cat) => cat.name.toLowerCase().includes(q));
+  }, [allSortedCategories, categorySearch]);
 
   const filteredSeriesRows = useMemo(() => {
     const allSorted = sortSeriesFlatAZ(series);
@@ -427,15 +545,61 @@ export function SettingsView() {
 
   const filteredPresets = useMemo(() => {
     const q = presetSearch.trim().toLowerCase();
-    if (!q) return presets.slice(0, 50);
-    return presets
-      .filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) ||
-          p.platforms.some((pl) => pl.toLowerCase().includes(q))
-      )
-      .slice(0, 50);
+    const list = q
+      ? presets.filter(
+          (p) =>
+            p.name.toLowerCase().includes(q) ||
+            p.platforms.some((pl) => pl.toLowerCase().includes(q))
+        )
+      : presets;
+    return [...list].sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    );
   }, [presets, presetSearch]);
+
+  const platformSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of settings.generations) {
+      for (const p of g.platforms) {
+        const trimmed = p.trim();
+        if (trimmed) set.add(trimmed);
+      }
+    }
+    for (const preset of presets) {
+      for (const p of preset.platforms) {
+        const trimmed = p.trim();
+        if (trimmed) set.add(trimmed);
+      }
+    }
+    return Array.from(set).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' })
+    );
+  }, [settings.generations, presets]);
+
+  const matchedEmuPreset = useMemo(() => {
+    if (!emuDraft?.preset_id) return null;
+    return presets.find((p) => p.id === emuDraft.preset_id) ?? null;
+  }, [emuDraft?.preset_id, presets]);
+
+  const collectionVis: CollectionVisibilitySettings = useMemo(
+    () => ({
+      ...DEFAULT_COLLECTION_VISIBILITY,
+      ...(settings.collection_visibility ?? {}),
+      category_overrides: {
+        ...(settings.collection_visibility?.category_overrides ?? {}),
+      },
+    }),
+    [settings.collection_visibility]
+  );
+
+  const updateCollectionVisibility = (patch: Partial<CollectionVisibilitySettings>) => {
+    void updateSettings({
+      collection_visibility: {
+        ...collectionVis,
+        ...patch,
+      },
+    });
+  };
 
   const handleCheckBannerUpdates = async () => {
     setCheckingBanners(true);
@@ -711,8 +875,9 @@ export function SettingsView() {
   const handleAddPresetEmulator = async (preset: EmulatorPreset) => {
     setPresetDropdownOpen(false);
     setPresetSearch('');
+    const id = `emu-${preset.id}-${Date.now()}`;
     const newEmu: Emulator = {
-      id: `emu-${preset.id}-${Date.now()}`,
+      id,
       name: preset.name,
       executable_path: '',
       working_dir: null,
@@ -723,8 +888,8 @@ export function SettingsView() {
       installed_version: null,
       platforms: [
         {
-          id: `plat-${preset.id}-${Date.now()}`,
-          emulator_id: '',
+          id: `plat-${id}`,
+          emulator_id: id,
           platform_name: preset.platforms[0] ?? preset.name,
           rom_folders_json: '[]',
           scan_subfolders: true,
@@ -733,8 +898,36 @@ export function SettingsView() {
         },
       ],
     };
-    newEmu.platforms![0].emulator_id = newEmu.id;
     await saveEmulator(newEmu);
+    setSelectedEmuId(id);
+  };
+
+  const handleAddCustomEmulator = async () => {
+    const id = `emu-custom-${Date.now()}`;
+    const newEmu: Emulator = {
+      id,
+      name: 'Custom Emulator',
+      executable_path: '',
+      working_dir: null,
+      launch_args_template: '"{rom_path}"',
+      file_extensions_json: '[]',
+      preset_id: null,
+      auto_update_enabled: false,
+      installed_version: null,
+      platforms: [
+        {
+          id: `plat-${id}`,
+          emulator_id: id,
+          platform_name: '',
+          rom_folders_json: '[]',
+          scan_subfolders: true,
+          group_multi_disc: true,
+          exclude_patterns_json: '[]',
+        },
+      ],
+    };
+    await saveEmulator(newEmu);
+    setSelectedEmuId(id);
   };
 
   const handleAutoDetectEmulators = async (pickCustomFolder: boolean) => {
@@ -789,6 +982,7 @@ export function SettingsView() {
         },
       ],
     });
+    setSelectedEmuId(id);
     setDetectedResults((prev) =>
       prev ? prev.filter((x) => x.executable_path !== det.executable_path) : null
     );
@@ -808,45 +1002,202 @@ export function SettingsView() {
     }
   };
 
-  const handlePickEmuExe = async (emu: Emulator) => {
+  const updateEmuDraft = (patch: Partial<Emulator>) => {
+    setEmuDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+    setEmuDirty(true);
+  };
+
+  const updatePlatformDraft = (platId: string, patch: Partial<EmulatorPlatform>) => {
+    setEmuDraft((prev) => {
+      if (!prev) return prev;
+      const nextPlatforms = (prev.platforms ?? []).map((p) =>
+        p.id === platId ? { ...p, ...patch } : p
+      );
+      return { ...prev, platforms: nextPlatforms };
+    });
+    setEmuDirty(true);
+  };
+
+  const handlePickDraftExe = async () => {
+    if (!emuDraft) return;
     try {
-      const file = await arcusApi.pickFile(`Select ${emu.name} Executable`, ['exe']);
+      const file = await arcusApi.pickFile(
+        `Select ${emuDraft.name || 'Emulator'} Executable`,
+        ['exe']
+      );
       if (!file) return;
-      await saveEmulator({ ...emu, executable_path: file });
+      updateEmuDraft({ executable_path: file });
     } catch (err) {
       pushToast(`File picker failed: ${String(err)}`, 'error');
     }
   };
 
-  const handlePickRomFolder = async (emu: Emulator) => {
+  const handlePickDraftWorkingDir = async () => {
+    if (!emuDraft) return;
     try {
-      const folder = await arcusApi.pickFolder(`Select ROM Folder for ${emu.name}`);
+      const folder = await arcusApi.pickFolder(
+        `Select Working Directory for ${emuDraft.name || 'Emulator'}`
+      );
       if (!folder) return;
-      setEmuRomFolders((prev) => ({ ...prev, [emu.id]: folder }));
-      const existingPlat = emu.platforms?.[0];
-      const nextPlatforms = [
-        {
-          id: existingPlat?.id ?? `plat-${emu.id}`,
-          emulator_id: emu.id,
-          platform_name: existingPlat?.platform_name ?? emu.name,
-          rom_folders_json: JSON.stringify([folder]),
-          scan_subfolders: existingPlat?.scan_subfolders ?? true,
-          group_multi_disc: existingPlat?.group_multi_disc ?? true,
-          exclude_patterns_json: existingPlat?.exclude_patterns_json ?? '[]',
-        },
-      ];
-      await saveEmulator({ ...emu, platforms: nextPlatforms });
+      updateEmuDraft({ working_dir: folder });
     } catch (err) {
       pushToast(`Folder picker failed: ${String(err)}`, 'error');
     }
   };
 
-  const handleScanEmu = async (emu: Emulator) => {
-    setScanningEmuId(emu.id);
+  const handleResetEmuToPreset = () => {
+    if (!emuDraft || !matchedEmuPreset) return;
+    updateEmuDraft({
+      launch_args_template: matchedEmuPreset.default_args || '"{rom_path}"',
+    });
+    setExtensionsDraft(
+      (matchedEmuPreset.file_extensions ?? [])
+        .map((ext) => ext.trim().replace(/^\.+/, '').toLowerCase())
+        .filter(Boolean)
+        .join(', ')
+    );
+    pushToast(`Restored ${matchedEmuPreset.name} defaults — click Save Changes to apply`, 'info');
+  };
+
+  const handleAddPlatformRow = () => {
+    if (!emuDraft) return;
+    const newPlatId = `plat-${emuDraft.id}-${Date.now()}`;
+    const newPlat: EmulatorPlatform = {
+      id: newPlatId,
+      emulator_id: emuDraft.id,
+      platform_name: '',
+      rom_folders_json: '[]',
+      scan_subfolders: true,
+      group_multi_disc: true,
+      exclude_patterns_json: '[]',
+    };
+    setEmuDraft((prev) =>
+      prev ? { ...prev, platforms: [...(prev.platforms ?? []), newPlat] } : prev
+    );
+    setExcludeDrafts((prev) => ({ ...prev, [newPlatId]: '' }));
+    setEmuDirty(true);
+  };
+
+  const handleRemovePlatformRow = (platId: string) => {
+    if (!emuDraft) return;
+    setEmuDraft((prev) =>
+      prev
+        ? { ...prev, platforms: (prev.platforms ?? []).filter((p) => p.id !== platId) }
+        : prev
+    );
+    setExcludeDrafts((prev) => {
+      if (!(platId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[platId];
+      return copy;
+    });
+    setEmuDirty(true);
+  };
+
+  const handleAddRomFolder = async (plat: EmulatorPlatform) => {
+    if (!emuDraft) return;
     try {
-      await scanEmulatorRoms(emu.id);
+      const label = plat.platform_name.trim() || emuDraft.name || 'Emulator';
+      const folder = await arcusApi.pickFolder(`Select ROM Folder for ${label}`);
+      if (!folder) return;
+      const current = parseJsonStringArray(plat.rom_folders_json);
+      if (current.some((f) => f.toLowerCase() === folder.toLowerCase())) {
+        return;
+      }
+      updatePlatformDraft(plat.id, {
+        rom_folders_json: JSON.stringify([...current, folder]),
+      });
+    } catch (err) {
+      pushToast(`Folder picker failed: ${String(err)}`, 'error');
+    }
+  };
+
+  const handleUpdateRomFolder = (plat: EmulatorPlatform, index: number, value: string) => {
+    const current = parseJsonStringArray(plat.rom_folders_json);
+    const next = [...current];
+    next[index] = value;
+    updatePlatformDraft(plat.id, {
+      rom_folders_json: JSON.stringify(next),
+    });
+  };
+
+  const handleRemoveRomFolder = (plat: EmulatorPlatform, index: number) => {
+    const current = parseJsonStringArray(plat.rom_folders_json);
+    const next = current.filter((_, i) => i !== index);
+    updatePlatformDraft(plat.id, {
+      rom_folders_json: JSON.stringify(next),
+    });
+  };
+
+  const buildFinalEmulatorFromDraft = (draft: Emulator): Emulator => {
+    const normalizedExts = normalizeExtensionsInput(extensionsDraft);
+    const platforms = (draft.platforms ?? []).map((p) => {
+      const cleanedFolders = parseJsonStringArray(p.rom_folders_json)
+        .map((f) => f.trim())
+        .filter(Boolean);
+      const excludeGlobs = parseExcludePatternsInput(excludeDrafts[p.id] ?? '');
+      return {
+        ...p,
+        emulator_id: draft.id,
+        platform_name: p.platform_name.trim(),
+        rom_folders_json: JSON.stringify(cleanedFolders),
+        exclude_patterns_json: JSON.stringify(excludeGlobs),
+      };
+    });
+    return {
+      ...draft,
+      name: draft.name.trim() || 'Custom Emulator',
+      executable_path: draft.executable_path.trim(),
+      working_dir: draft.working_dir?.trim() || null,
+      launch_args_template: draft.launch_args_template || '"{rom_path}"',
+      file_extensions_json: JSON.stringify(normalizedExts),
+      platforms,
+    };
+  };
+
+  const handleSaveEmuDraft = async (): Promise<Emulator | null> => {
+    if (!emuDraft) return null;
+    const finalEmu = buildFinalEmulatorFromDraft(emuDraft);
+    setSavingEmu(true);
+    try {
+      await saveEmulator(finalEmu);
+      lastSyncedEmuRef.current = { id: finalEmu.id, snapshot: JSON.stringify(finalEmu) };
+      setEmuDraft(cloneEmulatorDraft(finalEmu));
+      setExtensionsDraft(formatExtensionsDraft(finalEmu.file_extensions_json));
+      const nextExcludes: Record<string, string> = {};
+      for (const p of finalEmu.platforms ?? []) {
+        nextExcludes[p.id] = parseJsonStringArray(p.exclude_patterns_json).join(', ');
+      }
+      setExcludeDrafts(nextExcludes);
+      setEmuDirty(false);
+      return finalEmu;
+    } finally {
+      setSavingEmu(false);
+    }
+  };
+
+  const handleScanEmu = async () => {
+    if (!emuDraft) return;
+    setScanningEmuId(emuDraft.id);
+    try {
+      let targetId = emuDraft.id;
+      if (emuDirty) {
+        const saved = await handleSaveEmuDraft();
+        if (!saved) return;
+        targetId = saved.id;
+      }
+      await scanEmulatorRoms(targetId);
     } finally {
       setScanningEmuId(null);
+    }
+  };
+
+  const handleDeleteEmu = async (emuId: string) => {
+    await deleteEmulator(emuId);
+    setConfirmDeleteEmuId(null);
+    if (selectedEmuId === emuId) {
+      const remaining = emulators.filter((e) => e.id !== emuId);
+      setSelectedEmuId(remaining[0]?.id ?? null);
     }
   };
 
@@ -1956,7 +2307,7 @@ export function SettingsView() {
                 <div>
                   <h1 className="text-[15px] font-bold text-slate-100">Emulators</h1>
                   <p className="mt-0.5 text-[11px] text-slate-400">
-                    Powered by Playnite&apos;s emulator database ({presets.length || '100+'} presets). Scan real folders — no fake auto-detections.
+                    Powered by Playnite&apos;s emulator database ({presets.length || '100+'} presets). Pick a folder to scan for installed emulators, add from presets, or configure a custom emulator.
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1971,17 +2322,16 @@ export function SettingsView() {
                   </button>
                   <button
                     type="button"
-                    disabled={detectingEmus}
-                    onClick={() => void handleAutoDetectEmulators(true)}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                    onClick={() => void handleAddCustomEmulator()}
+                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
-                    <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" />
-                    Scan Folder
+                    <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
+                    Add Custom Emulator
                   </button>
                   <button
                     type="button"
                     disabled={detectingEmus}
-                    onClick={() => void handleAutoDetectEmulators(false)}
+                    onClick={() => void handleAutoDetectEmulators(true)}
                     className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     {detectingEmus ? (
@@ -2063,7 +2413,7 @@ export function SettingsView() {
                       placeholder="Search emulators or platforms (e.g. PCSX2, Dolphin, SNES, RetroArch)..."
                       className="mb-2.5 w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
-                    <div className="max-h-64 space-y-1 overflow-y-auto">
+                    <div className="max-h-[min(28rem,55vh)] space-y-1 overflow-y-auto">
                       {filteredPresets.map((p) => (
                         <button
                           key={p.id}
@@ -2087,99 +2437,428 @@ export function SettingsView() {
                 )}
               </div>
 
-              {/* Configured emulators */}
-              <div className="space-y-3">
-                {emulators.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
-                    No emulators configured yet. Use Auto-Detect Emulators or add one from Playnite presets above.
+              {/* Shared platform suggestions datalist */}
+              <datalist id="arcus-platform-suggestions">
+                {platformSuggestions.map((plat) => (
+                  <option key={plat} value={plat} />
+                ))}
+              </datalist>
+
+              {/* Master-Detail Playnite-Style Emulator Editor */}
+              {emulators.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
+                  No emulators configured yet. Use Auto-Detect Emulators, add one from Playnite presets, or add a custom emulator above.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-[220px_1fr]">
+                  {/* Left pane: selectable emulator list */}
+                  <div className="rounded-xl border border-white/[0.08] bg-[#161B26] p-2 space-y-1 self-start max-h-[min(42rem,72vh)] overflow-y-auto">
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                      Configured ({emulators.length})
+                    </div>
+                    {emulators.map((emu) => {
+                      const isSelected = selectedEmuId === emu.id;
+                      const platCount = emu.platforms?.length ?? 0;
+                      return (
+                        <button
+                          key={emu.id}
+                          type="button"
+                          onClick={() => setSelectedEmuId(emu.id)}
+                          className={`relative flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            isSelected
+                              ? 'bg-[#06C8C8]/14 text-slate-100'
+                              : 'text-slate-300 hover:bg-white/[0.04] hover:text-white'
+                          }`}
+                        >
+                          {isSelected && (
+                            <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
+                          )}
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="truncate text-[12px] font-semibold">
+                              {isSelected && emuDraft ? emuDraft.name || emu.name : emu.name}
+                            </span>
+                            {emu.installed_version && (
+                              <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                                v{emu.installed_version}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                            <span>
+                              {platCount} {platCount === 1 ? 'platform' : 'platforms'}
+                            </span>
+                            {isSelected && emuDirty && (
+                              <span className="text-[#2DD4BF] font-medium">• Unsaved</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
-                ) : (
-                  emulators.map((emu) => (
-                    <div
-                      key={emu.id}
-                      className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3 space-y-2.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                          <Cpu className="h-3.5 w-3.5 text-[#06C8C8]" />
-                          <span className="text-[13px] font-semibold text-slate-100">{emu.name}</span>
-                          {emu.installed_version && (
-                            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] text-slate-400">
-                              v{emu.installed_version}
+
+                  {/* Right pane: emulator configuration editor */}
+                  {emuDraft ? (
+                    <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Cpu className="h-4 w-4 shrink-0 text-[#06C8C8]" />
+                          <h2 className="truncate text-[13px] font-semibold text-slate-100">
+                            {emuDraft.name || 'Custom Emulator'}
+                          </h2>
+                          {emuDraft.installed_version && (
+                            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
+                              v{emuDraft.installed_version}
+                            </span>
+                          )}
+                          {emuDirty && (
+                            <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                              Unsaved changes
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2">
+                        {matchedEmuPreset && (
                           <button
                             type="button"
-                            disabled={scanningEmuId === emu.id}
-                            onClick={() => void handleScanEmu(emu)}
-                            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
+                            onClick={handleResetEmuToPreset}
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                          >
+                            <RotateCcw className="h-3 w-3 text-[#06C8C8]" />
+                            Reset to Preset Defaults
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Core fields */}
+                      <div className="space-y-2.5">
+                        <label className="block">
+                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                            Name
+                          </span>
+                          <input
+                            value={emuDraft.name}
+                            onChange={(e) => updateEmuDraft({ name: e.target.value })}
+                            placeholder="Emulator name"
+                            className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                          />
+                        </label>
+
+                        <div>
+                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                            Executable
+                          </span>
+                          <div className="flex gap-2">
+                            <input
+                              value={emuDraft.executable_path}
+                              onChange={(e) => updateEmuDraft({ executable_path: e.target.value })}
+                              placeholder="Path to emulator executable (.exe)"
+                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handlePickDraftExe()}
+                              className="shrink-0 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                            >
+                              Browse
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="mb-1 flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              Working Directory
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              defaults to executable folder
+                            </span>
+                          </div>
+                          <div className="flex gap-2">
+                            <input
+                              value={emuDraft.working_dir ?? ''}
+                              onChange={(e) =>
+                                updateEmuDraft({ working_dir: e.target.value || null })
+                              }
+                              placeholder="Leave blank to use executable folder"
+                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handlePickDraftWorkingDir()}
+                              className="shrink-0 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                            >
+                              Browse
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                            Arguments
+                          </span>
+                          <input
+                            value={emuDraft.launch_args_template}
+                            onChange={(e) =>
+                              updateEmuDraft({ launch_args_template: e.target.value })
+                            }
+                            placeholder='"{rom_path}"'
+                            className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                          />
+                          <p className="mt-1 text-[10px] text-slate-500">
+                            Placeholders: <code className="text-slate-400">{'{rom_path}'}</code> /{' '}
+                            <code className="text-slate-400">{'{ImagePath}'}</code>,{' '}
+                            <code className="text-slate-400">{'{rom_dir}'}</code>,{' '}
+                            <code className="text-slate-400">{'{rom_name}'}</code> /{' '}
+                            <code className="text-slate-400">{'{ImageNameNoExt}'}</code>,{' '}
+                            <code className="text-slate-400">{'{EmulatorDir}'}</code>
+                          </p>
+                        </div>
+
+                        <div>
+                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                            Supported File Types
+                          </span>
+                          <input
+                            value={extensionsDraft}
+                            onChange={(e) => {
+                              setExtensionsDraft(e.target.value);
+                              setEmuDirty(true);
+                            }}
+                            placeholder="iso, chd, zso, bin, cue"
+                            className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                          />
+                          <p className="mt-1 text-[10px] text-slate-500">
+                            Comma-separated extensions (saved normalized as dotted lowercase list, e.g. <code>.iso</code>, <code>.chd</code>).
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Platforms & ROM Folders */}
+                      <div className="space-y-2.5 border-t border-white/[0.06] pt-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-[12px] font-semibold text-slate-100">
+                              Platforms &amp; ROM Folders
+                            </h3>
+                            <p className="text-[10px] text-slate-500">
+                              Configure auto-scan folders, subfolder recursion, multi-disc grouping, and exclude globs per platform.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleAddPlatformRow}
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                          >
+                            <Plus className="h-3 w-3 text-[#06C8C8]" />
+                            Add Platform
+                          </button>
+                        </div>
+
+                        {(emuDraft.platforms ?? []).length === 0 ? (
+                          <div className="rounded-lg border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-slate-500">
+                            No platforms configured yet. Click &ldquo;+ Add Platform&rdquo; to add a ROM scan folder.
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {(emuDraft.platforms ?? []).map((plat) => {
+                              const romFolders = parseJsonStringArray(plat.rom_folders_json);
+                              return (
+                                <div
+                                  key={plat.id}
+                                  className="rounded-lg border border-white/[0.07] bg-[#0E1015] p-2.5 space-y-2.5"
+                                >
+                                  <div className="flex items-end gap-2">
+                                    <label className="min-w-0 flex-1">
+                                      <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                        Platform Name
+                                      </span>
+                                      <input
+                                        list="arcus-platform-suggestions"
+                                        value={plat.platform_name}
+                                        onChange={(e) =>
+                                          updatePlatformDraft(plat.id, {
+                                            platform_name: e.target.value,
+                                          })
+                                        }
+                                        placeholder="e.g. PlayStation 2, GameCube, SNES"
+                                        className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                      />
+                                    </label>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemovePlatformRow(plat.id)}
+                                      className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                                      title="Remove platform"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                        ROM Folders ({romFolders.length})
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleAddRomFolder(plat)}
+                                        className="inline-flex items-center gap-1 rounded border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                                      >
+                                        <FolderOpen className="h-3 w-3 text-[#06C8C8]" />
+                                        + Add Folder
+                                      </button>
+                                    </div>
+
+                                    {romFolders.length === 0 ? (
+                                      <p className="text-[10px] text-slate-500">
+                                        No ROM folders added yet.
+                                      </p>
+                                    ) : (
+                                      <div className="space-y-1">
+                                        {romFolders.map((folder, idx) => (
+                                          <div key={`${plat.id}-folder-${idx}`} className="flex gap-1.5">
+                                            <input
+                                              value={folder}
+                                              onChange={(e) =>
+                                                handleUpdateRomFolder(plat, idx, e.target.value)
+                                              }
+                                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() => handleRemoveRomFolder(plat, idx)}
+                                              className="shrink-0 rounded-lg border border-white/10 bg-[#161B26] px-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
+                                              title="Remove folder"
+                                            >
+                                              <X className="h-3.5 w-3.5" />
+                                            </button>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5">
+                                    <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-200">
+                                      <input
+                                        type="checkbox"
+                                        checked={plat.scan_subfolders}
+                                        onChange={(e) =>
+                                          updatePlatformDraft(plat.id, {
+                                            scan_subfolders: e.target.checked,
+                                          })
+                                        }
+                                        className="h-3.5 w-3.5 accent-[#06C8C8]"
+                                      />
+                                      Scan Subfolders
+                                    </label>
+                                    <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-200">
+                                      <input
+                                        type="checkbox"
+                                        checked={plat.group_multi_disc}
+                                        onChange={(e) =>
+                                          updatePlatformDraft(plat.id, {
+                                            group_multi_disc: e.target.checked,
+                                          })
+                                        }
+                                        className="h-3.5 w-3.5 accent-[#06C8C8]"
+                                      />
+                                      Group Multi-Disc Games
+                                    </label>
+                                  </div>
+
+                                  <label className="block">
+                                    <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                      Exclude Patterns
+                                    </span>
+                                    <input
+                                      value={excludeDrafts[plat.id] ?? ''}
+                                      onChange={(e) => {
+                                        setExcludeDrafts((prev) => ({
+                                          ...prev,
+                                          [plat.id]: e.target.value,
+                                        }));
+                                        setEmuDirty(true);
+                                      }}
+                                      placeholder="*BIOS*, *.sav"
+                                      className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                    />
+                                  </label>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Footer actions */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={savingEmu || !emuDirty}
+                            onClick={() => void handleSaveEmuDraft()}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                          >
+                            {savingEmu ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
+                            Save Changes
+                          </button>
+                          <button
+                            type="button"
+                            disabled={scanningEmuId === emuDraft.id || savingEmu}
+                            onClick={() => void handleScanEmu()}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:opacity-50"
                           >
                             <RefreshCw
                               className={`h-3.5 w-3.5 ${
-                                scanningEmuId === emu.id ? 'animate-spin' : ''
+                                scanningEmuId === emuDraft.id ? 'animate-spin' : ''
                               }`}
                             />
                             Scan ROMs Now
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void deleteEmulator(emu.id)}
-                            className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
-                            title="Delete emulator"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
                         </div>
-                      </div>
 
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        <div>
-                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                            Executable (.exe)
-                          </span>
-                          <div className="flex gap-2">
-                            <input
-                              readOnly
-                              value={emu.executable_path}
-                              placeholder="Select executable..."
-                              className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-300"
-                            />
+                        <div className="flex items-center gap-1.5">
+                          {confirmDeleteEmuId === emuDraft.id ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteEmu(emuDraft.id)}
+                                className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                              >
+                                Confirm Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteEmuId(null)}
+                                className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
                             <button
                               type="button"
-                              onClick={() => void handlePickEmuExe(emu)}
-                              className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                              onClick={() => setConfirmDeleteEmuId(emuDraft.id)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
                             >
-                              Browse
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete Emulator
                             </button>
-                          </div>
-                        </div>
-                        <div>
-                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                            ROM Folder
-                          </span>
-                          <div className="flex gap-2">
-                            <input
-                              readOnly
-                              value={emuRomFolders[emu.id] ?? ''}
-                              placeholder="Select ROM folder..."
-                              className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-300"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => void handlePickRomFolder(emu)}
-                              className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
-                            >
-                              Browse
-                            </button>
-                          </div>
+                          )}
                         </div>
                       </div>
+                    </section>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
+                      Select an emulator from the list to edit its configuration.
                     </div>
-                  ))
-                )}
-              </div>
+                  )}
+                </div>
+              )}
             </>
           )}
 
@@ -2416,6 +3095,162 @@ export function SettingsView() {
                   Manage manual and smart filter categories, plus franchise collections and nested sub-collections across your library.
                 </p>
               </div>
+
+              {/* Where Collections Appear Card */}
+              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-[13px] font-semibold text-slate-100">
+                      Where Collections Appear
+                    </h2>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Choose which views, filters, and categories group games into collections. When off, matching games appear individually.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateSettings({
+                        collection_visibility: {
+                          ...DEFAULT_COLLECTION_VISIBILITY,
+                          category_overrides: {},
+                        },
+                      })
+                    }
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset Defaults
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                    Views &amp; Toolbar Filters
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 md:grid-cols-3">
+                    {COLLECTION_VISIBILITY_OPTIONS.map((opt) => (
+                      <label
+                        key={opt.key}
+                        className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={collectionVis[opt.key]}
+                          onChange={(e) =>
+                            updateCollectionVisibility({ [opt.key]: e.target.checked })
+                          }
+                          className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                        />
+                        <span className="truncate">{opt.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5">
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-200">
+                      Minimum Games to Show Collection
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-slate-400">
+                      Only show a collection when it has at least this many matching games (otherwise show games individually).
+                    </p>
+                  </div>
+                  <input
+                    type="number"
+                    min={2}
+                    max={50}
+                    value={collectionVis.min_games_for_collection}
+                    onChange={(e) => {
+                      const parsed = parseInt(e.target.value, 10);
+                      const clamped = Number.isFinite(parsed)
+                        ? Math.max(2, Math.min(50, parsed))
+                        : 2;
+                      updateCollectionVisibility({ min_games_for_collection: clamped });
+                    }}
+                    aria-label="Minimum games to show collection"
+                    className="w-16 rounded-lg border border-white/10 bg-[#0E1015] px-2 py-1 text-center text-[12px] font-medium text-slate-100 tabular-nums outline-none focus:border-[#06C8C8]/60"
+                  />
+                </div>
+
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                      Per-Category Visibility ({allSortedCategories.length})
+                    </span>
+                    {allSortedCategories.length > 0 && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next: Record<string, boolean> = {};
+                            for (const cat of allSortedCategories) next[cat.id] = true;
+                            updateCollectionVisibility({ category_overrides: next });
+                          }}
+                          className="rounded border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                        >
+                          All On
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next: Record<string, boolean> = {};
+                            for (const cat of allSortedCategories) next[cat.id] = false;
+                            updateCollectionVisibility({ category_overrides: next });
+                          }}
+                          className="rounded border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                        >
+                          All Off
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {allSortedCategories.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-white/10 px-3 py-3 text-center text-[11px] text-slate-500">
+                      No categories created yet.
+                    </div>
+                  ) : (
+                    <div className="max-h-52 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1.5 pr-1">
+                      {allSortedCategories.map((cat) => {
+                        const checked = getCategoryShowsCollections(cat, collectionVis);
+                        const defaultFlat = isDefaultFlatCategory(cat);
+                        return (
+                          <label
+                            key={cat.id}
+                            title={
+                              defaultFlat
+                                ? `${cat.name} (defaults to individual games)`
+                                : cat.name
+                            }
+                            className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                updateCollectionVisibility({
+                                  category_overrides: {
+                                    ...collectionVis.category_overrides,
+                                    [cat.id]: e.target.checked,
+                                  },
+                                })
+                              }
+                              className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                            />
+                            <span className="min-w-0 flex-1 truncate">{cat.name}</span>
+                            {defaultFlat &&
+                              typeof collectionVis.category_overrides[cat.id] !== 'boolean' && (
+                                <span className="shrink-0 text-[9px] text-slate-500">flat</span>
+                              )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
 
               {/* Categories Card */}
               <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">

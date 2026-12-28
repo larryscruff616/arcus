@@ -16,7 +16,7 @@ use crate::models::{
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -251,6 +251,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_7_updates(conn)?;
     migrate_v0_8_updates(conn)?;
     migrate_split_cross_source_games_v1(conn)?;
+    migrate_v0_11_emulator_igdb_default(conn)?;
+    migrate_v0_11_repair_corrupted_rom_titles(conn)?;
     Ok(())
 }
 
@@ -563,6 +565,177 @@ fn migrate_split_cross_source_games_v1(conn: &Connection) -> Result<(), String> 
             Err(err)
         }
     }
+}
+
+/// One-time v0.11 migration updating saved `source_metadata_routes.emulator`
+/// from `primary: "launchbox"` to `primary: "igdb"`, `fallback: "launchbox"`.
+fn migrate_v0_11_emulator_igdb_default(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_11_emulator_igdb_default'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(json_str) = raw {
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            let should_update = value
+                .get("source_metadata_routes")
+                .and_then(|r| r.get("emulator"))
+                .and_then(|e| e.get("primary"))
+                .and_then(|p| p.as_str())
+                == Some("launchbox");
+            if should_update {
+                if let Some(emu_route) = value
+                    .get_mut("source_metadata_routes")
+                    .and_then(|r| r.get_mut("emulator"))
+                    .and_then(|e| e.as_object_mut())
+                {
+                    emu_route.insert(
+                        "primary".to_string(),
+                        serde_json::Value::String("igdb".to_string()),
+                    );
+                    emu_route.insert(
+                        "fallback".to_string(),
+                        serde_json::Value::String("launchbox".to_string()),
+                    );
+                }
+                if let Ok(updated_json) = serde_json::to_string(&value) {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                        params![updated_json],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_11_emulator_igdb_default', '1')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Replicates the pre-v0.11 buggy ROM title cleaner (unanchored `disc`/`disk`/`cd`/`side` regex)
+/// strictly so `migrate_v0_11_repair_corrupted_rom_titles` only repairs titles that were
+/// actually corrupted by that bug while leaving manual user renames untouched.
+fn clean_rom_title_legacy(stem: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static BRACKET_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static DISC_RE: OnceLock<Regex> = OnceLock::new();
+    static PAREN_META_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let bracket_re = BRACKET_TAG_RE.get_or_init(|| Regex::new(r"\[[^\]]*\]").unwrap());
+    let disc_re = DISC_RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*(?:\(|\[|-)?\s*(?:disc|disk|cd|side)\s*(?:\d+|[a-z])\s*(?:\)|\])?")
+            .unwrap()
+    });
+    let paren_meta_re = PAREN_META_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\s*\(",
+            r"(?:usa|europe|japan|world|pal|ntsc(?:-[ju])?|en|fr|de|es|it|pt|nl|sv|ja|",
+            r"en,[a-z,]+|rev\s*[\da-z.]+|v\d+[\d.]*|beta|proto|demo|sample|unl|",
+            r"alt|track\s*\d+|greatest\s*hits|platinum|player's\s*choice)",
+            r"[^)]*\)"
+        ))
+        .unwrap()
+    });
+    let multi_space_re = MULTI_SPACE_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
+
+    let mut s = stem.replace('_', " ");
+    s = bracket_re.replace_all(&s, " ").to_string();
+    s = paren_meta_re.replace_all(&s, " ").to_string();
+    s = disc_re.replace_all(&s, " ").to_string();
+    s = multi_space_re.replace_all(&s, " ").to_string();
+    s.trim()
+        .trim_end_matches(|c: char| c == '-' || c == ':' || c == ',')
+        .trim()
+        .to_string()
+}
+
+/// One-time v0.11 migration repairing already-imported emulator ROM titles that were
+/// mangled by the old unanchored `disc`/`side` regex (e.g. `"Re t Evil - Code Veronica X"`
+/// -> `"Resident Evil - Code Veronica X"`). Manual user renames are left untouched.
+fn migrate_v0_11_repair_corrupted_rom_titles(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_11_repair_corrupted_rom_titles'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT g.id, g.title, gs.rom_path
+                 FROM games g
+                 JOIN game_sources gs ON gs.game_id = g.id
+                 WHERE gs.launcher_type = 'emulator'
+                   AND gs.rom_path IS NOT NULL
+                   AND gs.rom_path != ''",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.filter_map(|r| r.ok()).collect()
+    };
+
+    for (game_id, current_title, rom_path) in rows {
+        let Some(raw_stem) = Path::new(&rom_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        else {
+            continue;
+        };
+        let legacy = clean_rom_title_legacy(raw_stem);
+        let repaired = crate::launchers::emulators::clean_rom_title(raw_stem);
+        if !repaired.is_empty()
+            && legacy != repaired
+            && current_title.trim().eq_ignore_ascii_case(legacy.trim())
+        {
+            let sort_title = make_sort_title(&repaired);
+            conn.execute(
+                "UPDATE games SET title = ?2, sort_title = ?3 WHERE id = ?1",
+                params![game_id, repaired, sort_title],
+            )
+            .map_err(|e| format!("Failed to repair ROM title for {game_id}: {e}"))?;
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_11_repair_corrupted_rom_titles', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 /// One-time v0.4.0 cleanup removing stray `Xbox360BackwardCompat` entries.
@@ -2979,6 +3152,238 @@ pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), 
     Ok(())
 }
 
+/// Merges one or more secondary games into a primary game inside an atomic transaction.
+/// Sources from secondary games are reassigned to `primary_game_id` with preserved/resolved labels,
+/// manual categories are copied, and secondary `games` rows are deleted.
+pub fn merge_games(
+    conn: &Connection,
+    primary_game_id: &str,
+    secondary_game_ids: &[String],
+    source_labels: Option<&HashMap<String, String>>,
+) -> Result<(), String> {
+    let clean_label = |raw: Option<&String>| -> Option<String> {
+        raw.map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin merge transaction: {}", e))?;
+
+    let result = (|| -> Result<(), String> {
+        let primary_title: String = conn
+            .query_row(
+                "SELECT title FROM games WHERE id = ?1",
+                params![primary_game_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Primary game not found".to_string())?;
+
+        let primary_sources: Vec<(String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, edition_label FROM game_sources WHERE game_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![primary_game_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        for (src_id, existing_label) in primary_sources {
+            let explicit = source_labels
+                .and_then(|m| clean_label(m.get(&src_id)))
+                .or_else(|| source_labels.and_then(|m| clean_label(m.get(primary_game_id))));
+            let new_label = if let Some(lbl) = explicit {
+                Some(lbl)
+            } else if clean_label(existing_label.as_ref()).is_none() {
+                Some(primary_title.clone())
+            } else {
+                None
+            };
+            if let Some(lbl) = new_label {
+                conn.execute(
+                    "UPDATE game_sources SET edition_label = ?1 WHERE id = ?2",
+                    params![lbl, src_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        let mut seen: HashSet<&str> = HashSet::new();
+        seen.insert(primary_game_id);
+
+        for sec_id in secondary_game_ids {
+            if !seen.insert(sec_id.as_str()) {
+                continue;
+            }
+            let sec_title: Option<String> = conn
+                .query_row(
+                    "SELECT title FROM games WHERE id = ?1",
+                    params![sec_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(sec_title) = sec_title else {
+                continue;
+            };
+
+            let sec_sources: Vec<(String, Option<String>)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, edition_label FROM game_sources WHERE game_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![sec_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+
+            for (src_id, existing_label) in sec_sources {
+                let label = source_labels
+                    .and_then(|m| clean_label(m.get(&src_id)))
+                    .or_else(|| source_labels.and_then(|m| clean_label(m.get(sec_id))))
+                    .or_else(|| clean_label(existing_label.as_ref()))
+                    .unwrap_or_else(|| sec_title.clone());
+                conn.execute(
+                    "UPDATE game_sources SET game_id = ?1, is_default = 0, edition_label = ?2 WHERE id = ?3",
+                    params![primary_game_id, label, src_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            conn.execute(
+                "INSERT OR IGNORE INTO category_items (category_id, game_id, position)
+                 SELECT category_id, ?1, position FROM category_items WHERE game_id = ?2",
+                params![primary_game_id, sec_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            conn.execute("DELETE FROM games WHERE id = ?1", params![sec_id])
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit merge transaction: {}", e))?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+/// Splits a single source off its parent game into a new standalone game row.
+/// Returns the newly created game ID.
+pub fn split_game_source(conn: &Connection, source_id: &str) -> Result<String, String> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin split transaction: {}", e))?;
+
+    let result = (|| -> Result<String, String> {
+        let (parent_game_id, edition_label): (String, Option<String>) = conn
+            .query_row(
+                "SELECT game_id, edition_label FROM game_sources WHERE id = ?1",
+                params![source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Game source not found".to_string())?;
+
+        let source_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM game_sources WHERE game_id = ?1",
+                params![parent_game_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if source_count < 2 {
+            return Err("Cannot split a game that has fewer than 2 sources".to_string());
+        }
+
+        let (parent_title, controller_support, generation_id): (String, String, Option<String>) =
+            conn.query_row(
+                "SELECT title, controller_support, generation_id FROM games WHERE id = ?1",
+                params![parent_game_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Parent game not found".to_string())?;
+
+        let new_title = edition_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or(parent_title);
+        let new_sort_title = make_sort_title(&new_title);
+        let new_game_id = Uuid::new_v4().to_string();
+        let now = now_iso();
+
+        conn.execute(
+            "INSERT INTO games (
+                id, title, sort_title, controller_support, generation_id,
+                added_at, completion_status, is_favorite, is_hidden
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'unplayed', 0, 0)",
+            params![
+                new_game_id,
+                new_title,
+                new_sort_title,
+                controller_support,
+                generation_id,
+                now,
+            ],
+        )
+        .map_err(|e| format!("Failed to create split game row: {}", e))?;
+
+        conn.execute(
+            "UPDATE game_sources SET game_id = ?1, is_default = 1 WHERE id = ?2",
+            params![new_game_id, source_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE game_sources SET is_default = 1
+             WHERE id = (
+                 SELECT id FROM game_sources
+                 WHERE game_id = ?1
+                 ORDER BY is_default DESC, is_installed DESC
+                 LIMIT 1
+             )",
+            params![parent_game_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(new_game_id)
+    })();
+
+    match result {
+        Ok(new_game_id) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit split transaction: {}", e))?;
+            Ok(new_game_id)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
 /// Updates installation state and local paths for a single `game_sources` row.
 /// Returns `Ok(true)` if the row actually changed, `Ok(false)` if unchanged or not found.
 pub fn update_source_install_state(
@@ -5270,5 +5675,189 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, "s1");
         assert!(!all[0].custom_sub_order);
+    }
+
+    #[test]
+    fn migrate_v0_11_emulator_igdb_default_upgrades_and_is_idempotent() {
+        let conn = open_in_memory().unwrap();
+        // Reset the migration flag so we can test upgrading a legacy DB with launchbox primary.
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_11_emulator_igdb_default'",
+            [],
+        )
+        .unwrap();
+        let legacy_json = serde_json::json!({
+            "source_metadata_routes": {
+                "emulator": {
+                    "primary": "launchbox",
+                    "fallback": "igdb",
+                    "artwork": "same"
+                },
+                "steam": {
+                    "primary": "steam",
+                    "fallback": "igdb",
+                    "artwork": "same"
+                }
+            }
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![legacy_json.to_string()],
+        )
+        .unwrap();
+
+        migrate_v0_11_emulator_igdb_default(&conn).unwrap();
+        let settings = get_app_settings(&conn).unwrap();
+        assert_eq!(settings.source_metadata_routes["emulator"].primary, "igdb");
+        assert_eq!(
+            settings.source_metadata_routes["emulator"].fallback.as_deref(),
+            Some("launchbox")
+        );
+        assert_eq!(settings.source_metadata_routes["emulator"].artwork, "same");
+
+        // User explicitly switches back to launchbox after migration; re-running must be a no-op.
+        let mut custom = settings.clone();
+        if let Some(emu) = custom.source_metadata_routes.get_mut("emulator") {
+            emu.primary = "launchbox".to_string();
+            emu.fallback = Some("igdb".to_string());
+        }
+        save_app_settings(&conn, &custom).unwrap();
+        migrate_v0_11_emulator_igdb_default(&conn).unwrap();
+        let after = get_app_settings(&conn).unwrap();
+        assert_eq!(after.source_metadata_routes["emulator"].primary, "launchbox");
+    }
+
+    #[test]
+    fn merge_and_split_games_roundtrip() {
+        let conn = open_in_memory().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g1', 'Chrono Trigger', 'Chrono Trigger', 'controller', 'playing', 1, 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g2', 'Chrono Trigger (SNES)', 'Chrono Trigger (SNES)', 'controller', 'unplayed', 0, 0, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, is_installed, is_default)
+             VALUES ('s1', 'g1', 'steam', 'PC', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, is_installed, is_default)
+             VALUES ('s2', 'g2', 'emulator', 'SNES', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO categories (id, name, is_smart_filter, pin_to_home) VALUES ('c1', 'JRPGs', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO category_items (category_id, game_id, position) VALUES ('c1', 'g2', 0)",
+            [],
+        )
+        .unwrap();
+
+        let mut labels = HashMap::new();
+        labels.insert("s1".to_string(), "PC Remaster".to_string());
+
+        merge_games(&conn, "g1", &["g2".to_string()], Some(&labels)).unwrap();
+
+        // Secondary game deleted
+        assert!(get_game(&conn, "g2").unwrap().is_none());
+        // Primary has both sources with preserved/resolved labels
+        let g1 = get_game(&conn, "g1").unwrap().unwrap();
+        let srcs = g1.sources.unwrap();
+        assert_eq!(srcs.len(), 2);
+        let s1 = srcs.iter().find(|s| s.id == "s1").unwrap();
+        let s2 = srcs.iter().find(|s| s.id == "s2").unwrap();
+        assert_eq!(s1.edition_label.as_deref(), Some("PC Remaster"));
+        assert_eq!(s2.edition_label.as_deref(), Some("Chrono Trigger (SNES)"));
+        assert!(s1.is_default);
+        assert!(!s2.is_default);
+        // Manual category preserved on primary
+        let cat_items = list_all_category_items(&conn).unwrap();
+        assert!(cat_items
+            .iter()
+            .any(|ci| ci.category_id == "c1" && ci.game_id == "g1"));
+
+        // Split s2 back out
+        let split_id = split_game_source(&conn, "s2").unwrap();
+        let g1_after = get_game(&conn, "g1").unwrap().unwrap();
+        let g1_srcs = g1_after.sources.unwrap();
+        assert_eq!(g1_srcs.len(), 1);
+        assert!(g1_srcs[0].is_default);
+        assert_eq!(g1_srcs[0].id, "s1");
+
+        let split_game = get_game(&conn, &split_id).unwrap().unwrap();
+        assert_eq!(split_game.title, "Chrono Trigger (SNES)");
+        let split_srcs = split_game.sources.unwrap();
+        assert_eq!(split_srcs.len(), 1);
+        assert_eq!(split_srcs[0].id, "s2");
+        assert!(split_srcs[0].is_default);
+    }
+
+    #[test]
+    fn migrate_v0_11_repairs_corrupted_resident_evil_rom_title() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_11_repair_corrupted_rom_titles'",
+            [],
+        )
+        .unwrap();
+
+        let rom_path = "/roms/ps2/Resident Evil - Code Veronica X (USA).iso";
+        let corrupted = clean_rom_title_legacy("Resident Evil - Code Veronica X (USA)");
+        assert_eq!(corrupted, "Re t Evil - Code Veronica X");
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, added_at) VALUES ('re-cvx', ?1, ?1, ?2)",
+            params![corrupted, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, rom_path, is_installed, is_default)
+             VALUES ('src-re', 're-cvx', 'emulator', 'Sony PlayStation 2', ?1, 1, 1)",
+            params![rom_path],
+        )
+        .unwrap();
+
+        // Second game whose title was manually renamed by user — must NOT be overwritten.
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, added_at) VALUES ('re-manual', 'My Custom RE Title', 'my custom re title', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, rom_path, is_installed, is_default)
+             VALUES ('src-manual', 're-manual', 'emulator', 'Sony PlayStation 2', '/roms/ps2/Resident Evil 4 (USA).iso', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        migrate_v0_11_repair_corrupted_rom_titles(&conn).unwrap();
+
+        let repaired = get_game(&conn, "re-cvx").unwrap().unwrap();
+        assert_eq!(repaired.title, "Resident Evil - Code Veronica X");
+        assert_eq!(repaired.sort_title, "Resident Evil - Code Veronica X");
+
+        let manual = get_game(&conn, "re-manual").unwrap().unwrap();
+        assert_eq!(manual.title, "My Custom RE Title");
+
+        // Idempotent second run must stay clean.
+        migrate_v0_11_repair_corrupted_rom_titles(&conn).unwrap();
+        assert_eq!(
+            get_game(&conn, "re-cvx").unwrap().unwrap().title,
+            "Resident Evil - Code Veronica X"
+        );
     }
 }

@@ -52,10 +52,13 @@ export function GameDetailView({ gameId }: { gameId: string }) {
 
   const [selectedSourceId, setSelectedSourceId] = useState<string>(defaultSource?.id ?? '');
   const [sourceOpen, setSourceOpen] = useState(false);
+  const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const sourceRef = useRef<HTMLDivElement>(null);
+  const playMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setSelectedSourceId(defaultSource?.id ?? '');
+    setPlayMenuOpen(false);
   }, [gameId, defaultSource?.id]);
 
   useEffect(() => {
@@ -63,9 +66,22 @@ export function GameDetailView({ gameId }: { gameId: string }) {
       if (sourceRef.current && !sourceRef.current.contains(e.target as Node)) {
         setSourceOpen(false);
       }
+      if (playMenuRef.current && !playMenuRef.current.contains(e.target as Node)) {
+        setPlayMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSourceOpen(false);
+        setPlayMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onOutside);
-    return () => window.removeEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const parentSeries = game?.series_id ? series.find((s) => s.id === game.series_id) : null;
@@ -198,22 +214,70 @@ export function GameDetailView({ gameId }: { gameId: string }) {
 
               {/* Primary CTA row */}
               <div className="mb-5 flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void (isActiveInstalled
-                      ? launchGame(game.id, activeSource?.id)
-                      : installGame(game.id, activeSource?.id))
-                  }
-                  className="flex items-center gap-2 rounded-lg bg-[#06C8C8] px-6 py-2.5 text-sm font-bold text-[#081214] shadow-[0_0_22px_rgba(6,200,200,0.4)] transition-colors hover:bg-[#1ADADA]"
-                >
-                  {isActiveInstalled ? (
-                    <Play className="h-4 w-4 fill-current" />
-                  ) : (
-                    <CloudDownload className="h-4 w-4" />
+                <div ref={playMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (sources.length > 1) {
+                        setPlayMenuOpen((o) => !o);
+                      } else {
+                        void (isActiveInstalled
+                          ? launchGame(game.id, activeSource?.id)
+                          : installGame(game.id, activeSource?.id));
+                      }
+                    }}
+                    aria-haspopup={sources.length > 1 ? 'menu' : undefined}
+                    aria-expanded={sources.length > 1 ? playMenuOpen : undefined}
+                    className="flex items-center gap-2 rounded-lg bg-[#06C8C8] px-6 py-2.5 text-sm font-bold text-[#081214] shadow-[0_0_22px_rgba(6,200,200,0.4)] transition-colors hover:bg-[#1ADADA]"
+                  >
+                    {isActiveInstalled ? (
+                      <Play className="h-4 w-4 fill-current" />
+                    ) : (
+                      <CloudDownload className="h-4 w-4" />
+                    )}
+                    {isActiveInstalled ? 'Play' : 'Install'}
+                    {sources.length > 1 && <ChevronDown className="h-4 w-4 opacity-80" />}
+                  </button>
+                  {playMenuOpen && sources.length > 1 && (
+                    <div
+                      role="menu"
+                      className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 max-h-72 w-64 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+                    >
+                      {sources.map((s) => {
+                        const label =
+                          s.edition_label?.trim() ||
+                          `${LAUNCHER_LABELS[s.launcher_type]} (${s.platform_label})`;
+                        return (
+                          <button
+                            key={s.id}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setPlayMenuOpen(false);
+                              void (s.is_installed
+                                ? launchGame(game.id, s.id)
+                                : installGame(game.id, s.id));
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-white/8"
+                          >
+                            {s.is_installed ? (
+                              <Play className="h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
+                            ) : (
+                              <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            )}
+                            <span
+                              className={`min-w-0 flex-1 truncate ${
+                                s.is_installed ? 'text-slate-100' : 'text-slate-400'
+                              }`}
+                            >
+                              {label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
-                  {isActiveInstalled ? 'Play' : 'Install'}
-                </button>
+                </div>
 
                 {/* Source / Edition dropdown */}
                 {activeSource && (
@@ -225,7 +289,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                     >
                       <StoreIcon store={activeSource.launcher_type} className="h-3.5 w-3.5 text-slate-300" />
                       <span>
-                        {LAUNCHER_LABELS[activeSource.launcher_type]} •{' '}
+                        {activeSource.edition_label?.trim() || LAUNCHER_LABELS[activeSource.launcher_type]} •{' '}
                         {activeSource.is_installed ? 'Installed' : 'Uninstalled'}
                       </span>
                       <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
@@ -240,17 +304,19 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                               setSelectedSourceId(s.id);
                               setSourceOpen(false);
                             }}
-                            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs ${
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs ${
                               s.id === activeSource.id
                                 ? 'bg-[#06C8C8]/15 text-[#2DD4BF]'
                                 : 'text-slate-200 hover:bg-white/6'
                             }`}
                           >
-                            <span className="flex items-center gap-2">
-                              <StoreIcon store={s.launcher_type} className="h-3.5 w-3.5" />
-                              {LAUNCHER_LABELS[s.launcher_type]}
+                            <span className="flex min-w-0 items-center gap-2">
+                              <StoreIcon store={s.launcher_type} className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">
+                                {s.edition_label?.trim() || LAUNCHER_LABELS[s.launcher_type]}
+                              </span>
                             </span>
-                            <span className="text-[10px] opacity-75">
+                            <span className="shrink-0 text-[10px] opacity-75">
                               {s.is_installed ? 'Installed' : 'Uninstalled'}
                             </span>
                           </button>
@@ -434,6 +500,8 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                   onPlay={() =>
                     void (isGameInstalled(item) ? launchGame(item.id) : installGame(item.id))
                   }
+                  onPlaySource={(sourceId) => void launchGame(item.id, sourceId)}
+                  onInstallSource={(sourceId) => void installGame(item.id, sourceId)}
                   onEdit={() => setActiveModal({ type: 'edit_game', gameId: item.id })}
                 />
               </div>

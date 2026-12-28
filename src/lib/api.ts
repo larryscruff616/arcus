@@ -97,6 +97,18 @@ export const arcusApi = {
     callIpc<BlacklistedItem[]>('blacklist_games_batch', { items }),
   setGamesHidden: (gameIds: string[], isHidden: boolean) =>
     callIpc<void>('set_games_hidden', { gameIds, isHidden }),
+  mergeGames: (
+    primaryGameId: string,
+    secondaryGameIds: string[],
+    sourceLabels?: Record<string, string>
+  ) =>
+    callIpc<void>('merge_games', {
+      primaryGameId,
+      secondaryGameIds,
+      sourceLabels: sourceLabels ?? null,
+    }),
+  splitGameSource: (sourceId: string) =>
+    callIpc<string>('split_game_source', { sourceId }),
   listBlacklistedItems: () =>
     callIpc<BlacklistedItem[]>('list_blacklisted_items'),
   removeBlacklistedItem: (id: string) =>

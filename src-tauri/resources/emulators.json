@@ -1671,7 +1671,12 @@
         ".gz",
         ".cso",
         ".chd",
-        ".m3u"
+        ".m3u",
+        ".zso",
+        ".cue",
+        ".elf",
+        ".isz",
+        ".bz2"
       ],
       "update_repo": "PCSX2/pcsx2"
     },

@@ -16,6 +16,7 @@ import {
   Link2,
   Lock,
   Search,
+  Split,
   Trash2,
   X,
 } from 'lucide-react';
@@ -188,6 +189,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     createCategory,
     updateGame,
     bulkUpdateGames,
+    splitGameSource,
     refreshLibrary,
     requestRemoveGames,
     pushToast,
@@ -364,6 +366,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [mediaSearchKind, setMediaSearchKind] = useState<ArtworkKind | null>(null);
   const [urlPromptKind, setUrlPromptKind] = useState<ArtworkKind | null>(null);
   const [urlInput, setUrlInput] = useState('');
+  const [sourceLabelDrafts, setSourceLabelDrafts] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    for (const src of singleGame?.sources ?? []) {
+      init[src.id] = src.edition_label ?? '';
+    }
+    return init;
+  });
+
+  useEffect(() => {
+    const next: Record<string, string> = {};
+    for (const src of singleGame?.sources ?? []) {
+      next[src.id] = src.edition_label ?? '';
+    }
+    setSourceLabelDrafts(next);
+  }, [singleGame?.sources]);
 
   useEffect(() => {
     if (franchiseLockRef.current) {
@@ -1815,6 +1832,59 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         {src.rom_path && <div>ROM: {src.rom_path}</div>}
                         {src.install_dir && <div>DIR: {src.install_dir}</div>}
                         {src.launch_uri && <div>URI: {src.launch_uri}</div>}
+                      </div>
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
+                        <label className="flex min-w-[200px] flex-1 items-center gap-2">
+                          <span className="shrink-0 text-[11px] font-medium text-slate-400">
+                            Play Menu Label
+                          </span>
+                          <input
+                            type="text"
+                            value={sourceLabelDrafts[src.id] ?? ''}
+                            placeholder="e.g. Main Game, Bonus Disc..."
+                            onChange={(e) =>
+                              setSourceLabelDrafts((prev) => ({
+                                ...prev,
+                                [src.id]: e.target.value,
+                              }))
+                            }
+                            onBlur={async () => {
+                              const raw = sourceLabelDrafts[src.id] ?? '';
+                              const nextLabel = raw.trim() || null;
+                              const curLabel = src.edition_label?.trim() || null;
+                              if (nextLabel === curLabel) return;
+                              try {
+                                await arcusApi.updateGameSource({
+                                  ...src,
+                                  edition_label: nextLabel,
+                                });
+                                await refreshLibrary();
+                              } catch (err) {
+                                pushToast(
+                                  `Failed to update play menu label: ${String(err)}`,
+                                  'error'
+                                );
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            className="min-w-0 flex-1 rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
+                          />
+                        </label>
+                        {(singleGame.sources?.length ?? 0) > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => void splitGameSource(src.id)}
+                            className="flex shrink-0 items-center gap-1 rounded-md border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
+                          >
+                            <Split className="h-3 w-3" />
+                            Split into Separate Game
+                          </button>
+                        )}
                       </div>
                       {src.launcher_type !== 'emulator' && (
                         <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2">

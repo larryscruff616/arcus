@@ -497,6 +497,8 @@ pub fn run() {
             commands::set_default_game_source,
             commands::unlink_game_source,
             commands::update_game_source,
+            commands::merge_games,
+            commands::split_game_source,
             commands::launch_game,
             commands::install_game,
             commands::uninstall_game,

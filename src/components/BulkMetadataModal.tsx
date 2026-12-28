@@ -9,9 +9,9 @@ type BulkSourceOption = {
 };
 
 const BULK_SOURCE_OPTIONS: BulkSourceOption[] = [
+  { id: 'igdb', label: 'IGDB' },
   { id: 'gog', label: 'GOG' },
   { id: 'steam', label: 'Steam' },
-  { id: 'igdb', label: 'IGDB' },
   { id: 'launchbox', label: 'LaunchBox' },
   { id: 'steamgriddb', label: 'SteamGridDB — Artwork Only' },
   { id: 'default', label: 'Store / Platform Default' },
@@ -24,7 +24,6 @@ type FieldDef = {
 };
 
 const DATA_FIELDS: FieldDef[] = [
-  { key: 'title', label: 'Title', isArtwork: false },
   { key: 'release_date', label: 'Release Date', isArtwork: false },
   { key: 'developer', label: 'Developer', isArtwork: false },
   { key: 'publisher', label: 'Publisher', isArtwork: false },
@@ -53,7 +52,7 @@ export function BulkMetadataModal({
   const { syncStatus, cancelSync } = useArcusSync();
   const hasSeriesSelected = selectedKeys.some((k) => k.startsWith('series:'));
 
-  const [source, setSource] = useState<'default' | MetadataSourceId>('steam');
+  const [source, setSource] = useState<'default' | MetadataSourceId>('igdb');
   const [selectedFields, setSelectedFields] = useState<BulkSelectedMetadataField[]>([]);
   const [overwriteExisting, setOverwriteExisting] = useState(true);
   const [submitting, setSubmitting] = useState(false);

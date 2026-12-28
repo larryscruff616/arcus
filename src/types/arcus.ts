@@ -95,6 +95,20 @@ export interface SidebarLayoutSettings {
   show_sources_section: boolean;
 }
 
+export interface CollectionVisibilitySettings {
+  show_in_library: boolean;
+  show_in_favorites: boolean;
+  show_in_sources: boolean;
+  show_in_platform_filter: boolean;
+  show_in_controller_filter: boolean;
+  show_in_status_filter: boolean;
+  show_in_generation_filter: boolean;
+  show_in_type_filter: boolean;
+  show_in_search: boolean;
+  min_games_for_collection: number;
+  category_overrides: Record<string, boolean>;
+}
+
 export interface AppUpdateInfo {
   current_version: string;
   latest_version: string | null;
@@ -300,6 +314,7 @@ export interface AppSettings {
   source_metadata_routes: Record<MetadataRoutingKey, SourceMetadataRoute>;
   generations: GenerationRule[];
   sidebar_layout: SidebarLayoutSettings;
+  collection_visibility?: CollectionVisibilitySettings;
   stores: Record<StoreLauncherType, StoreConnectionSettings>;
   has_igdb_credentials: boolean;
   has_steamgriddb_key: boolean;

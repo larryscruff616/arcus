@@ -45,7 +45,6 @@ const ARTWORK_KIND_LABELS: Record<ArtworkKind, string> = {
 };
 
 type CompareFieldKey =
-  | 'title'
   | 'release_date'
   | 'developer'
   | 'publisher'
@@ -58,7 +57,6 @@ type CompareFieldKey =
   | 'icon';
 
 const ALL_COMPARE_FIELDS: CompareFieldKey[] = [
-  'title',
   'release_date',
   'developer',
   'publisher',
@@ -96,11 +94,6 @@ function getFieldPair(
   candidate: MetadataSearchResult
 ): { oldRaw: string; newRaw: string } {
   switch (field) {
-    case 'title':
-      return {
-        oldRaw: game?.title?.trim() ?? '',
-        newRaw: candidate.title?.trim() ?? '',
-      };
     case 'release_date':
       return {
         oldRaw: formatCompareDate(game?.release_date),
@@ -201,7 +194,6 @@ export interface MetadataSearchModalProps {
 }
 
 const TEXT_FIELDS: { key: CompareFieldKey; label: string; multiline?: boolean }[] = [
-  { key: 'title', label: 'Title' },
   { key: 'release_date', label: 'Release Date' },
   { key: 'developer', label: 'Developer' },
   { key: 'publisher', label: 'Publisher' },
