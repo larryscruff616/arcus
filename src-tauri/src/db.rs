@@ -235,6 +235,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
 
     migrate_game_columns(conn)?;
     migrate_game_source_columns(conn)?;
+    migrate_series_columns(conn)?;
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_games_last_played ON games(last_played_at);
@@ -321,6 +322,34 @@ fn migrate_game_source_columns(conn: &Connection) -> Result<(), String> {
     {
         conn.execute_batch("ALTER TABLE game_sources ADD COLUMN skip_launcher_override INTEGER NULL")
             .map_err(|e| format!("Failed to add column skip_launcher_override: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Idempotently adds new columns to `series` for existing databases.
+fn migrate_series_columns(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(series)")
+        .map_err(|e| format!("Failed to inspect series columns: {}", e))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    if cols.is_empty() {
+        return Ok(());
+    }
+
+    if !cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("custom_sub_order"))
+    {
+        conn.execute_batch(
+            "ALTER TABLE series ADD COLUMN custom_sub_order INTEGER NOT NULL DEFAULT 0",
+        )
+        .map_err(|e| format!("Failed to add column custom_sub_order: {e}"))?;
     }
     Ok(())
 }
@@ -942,24 +971,6 @@ fn migrate_v0_7_updates(conn: &Connection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             }
         }
-    }
-
-    // Ensure series.custom_sub_order exists on older databases (Issue #1).
-    let series_cols: Vec<String> = {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(series)")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(|e| e.to_string())?;
-        rows.filter_map(|r| r.ok()).collect()
-    };
-    if !series_cols.is_empty() && !series_cols.iter().any(|c| c == "custom_sub_order") {
-        conn.execute(
-            "ALTER TABLE series ADD COLUMN custom_sub_order INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(|e| format!("Failed to add series.custom_sub_order column: {}", e))?;
     }
 
     // 3. Seed 15 default Smart Categories (skip any whose lower(trim(name)) already exists)
@@ -5223,5 +5234,41 @@ mod tests {
         let updated_parent = all.iter().find(|s| s.id == parent.id).unwrap();
         assert!(updated_parent.custom_sub_order);
         assert_eq!(updated_parent.sort_mode, original_sort_mode);
+    }
+
+    #[test]
+    fn migrates_v090_series_table_missing_custom_sub_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE series (
+                id TEXT PRIMARY KEY,
+                parent_series_id TEXT NULL,
+                name TEXT NOT NULL,
+                sort_title TEXT NOT NULL,
+                overview TEXT NULL,
+                display_mode TEXT NOT NULL DEFAULT 'sections',
+                sort_mode TEXT NOT NULL DEFAULT 'release_date',
+                sort_position INTEGER NOT NULL DEFAULT 0,
+                poster_path TEXT NULL,
+                hero_path TEXT NULL,
+                logo_path TEXT NULL,
+                external_franchise_id TEXT NULL,
+                is_manual_override INTEGER NOT NULL DEFAULT 0,
+                collapse_in_library INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+            INSERT INTO app_settings (key, value_json) VALUES ('migrated_v0_7_0', 'true');
+            INSERT INTO series (id, name, sort_title) VALUES ('s1', 'BioShock Collection', 'bioshock collection');",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        let all = list_series(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "s1");
+        assert!(!all[0].custom_sub_order);
     }
 }

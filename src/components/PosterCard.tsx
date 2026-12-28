@@ -110,21 +110,22 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
 
   const sortedPlayGames = useMemo(() => {
     if (!menuOpen || rawPlayGames.length === 0) return [];
-    const checkInstalled = (g: Game) =>
-      isGameInstalledFn
-        ? isGameInstalledFn(g)
-        : Boolean(g.sources?.some((s) => s.is_installed));
-    const installedGames: Game[] = [];
-    const uninstalledGames: Game[] = [];
-    for (const g of rawPlayGames) {
-      if (checkInstalled(g)) {
-        installedGames.push(g);
-      } else {
-        uninstalledGames.push(g);
+    return [...rawPlayGames].sort((a, b) => {
+      const da = a.release_date?.trim() ?? '';
+      const db = b.release_date?.trim() ?? '';
+      if (da && db) {
+        const cmp = da.localeCompare(db);
+        if (cmp !== 0) return cmp;
+      } else if (da && !db) {
+        return -1;
+      } else if (!da && db) {
+        return 1;
       }
-    }
-    return [...installedGames, ...uninstalledGames];
-  }, [menuOpen, rawPlayGames, isGameInstalledFn]);
+      return (a.sort_title || a.title).localeCompare(b.sort_title || b.title, undefined, {
+        sensitivity: 'base',
+      });
+    });
+  }, [menuOpen, rawPlayGames]);
 
   useLayoutEffect(() => {
     if (!menuOpen || !playBtnRef.current) {
@@ -311,11 +312,11 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
             {/* Hover Play button bottom-center gradient strip for collections */}
             {hasPlayMenu && (
               <div
-                className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/80 via-black/35 to-transparent pb-2 pt-7 transition-opacity duration-150 ${
+                className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/30 to-transparent pb-2 pt-6 transition-opacity duration-150 ${
                   menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                 }`}
               >
-                <div className="pointer-events-auto flex items-center gap-1.5">
+                <div className="pointer-events-auto flex items-center gap-2.5">
                   <button
                     ref={playBtnRef}
                     type="button"
@@ -323,12 +324,12 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                       e.stopPropagation();
                       setMenuOpen((prev) => !prev);
                     }}
-                    className="flex h-7 w-7 items-center justify-center rounded-md bg-[#06C8C8] text-[#081214] shadow-[0_4px_16px_rgba(6,200,200,0.5)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
+                    className="flex items-center justify-center p-0.5 text-[#06C8C8] drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] transition-transform duration-150 hover:scale-115 hover:text-[#2DD4BF]"
                     title={`Play a game in ${seriesItem.name}`}
                     aria-haspopup="menu"
                     aria-expanded={menuOpen}
                   >
-                    <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
+                    <Play className="h-[18px] w-[18px] fill-current" strokeWidth={2.5} strokeLinejoin="round" />
                   </button>
                 </div>
               </div>
@@ -552,21 +553,21 @@ export const GamePosterCard = memo(function GamePosterCard({
             )}
 
             {/* Hover Play/Install + Edit bottom-center action strip */}
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/80 via-black/35 to-transparent pb-2 pt-7 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-              <div className="pointer-events-auto flex items-center gap-1.5">
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/30 to-transparent pb-2 pt-6 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+              <div className="pointer-events-auto flex items-center gap-2.5">
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onPlay();
                   }}
-                  className="flex h-7 w-7 items-center justify-center rounded-md bg-[#06C8C8] text-[#081214] shadow-[0_4px_16px_rgba(6,200,200,0.5)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
+                  className="flex items-center justify-center p-0.5 text-[#06C8C8] drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] transition-transform duration-150 hover:scale-115 hover:text-[#2DD4BF]"
                   title={installed ? `Play ${game.title}` : `Install ${game.title}`}
                 >
                   {installed ? (
-                    <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
+                    <Play className="h-[18px] w-[18px] fill-current" strokeWidth={2.5} strokeLinejoin="round" />
                   ) : (
-                    <CloudDownload className="h-3.5 w-3.5" />
+                    <CloudDownload className="h-[18px] w-[18px]" strokeWidth={2.2} />
                   )}
                 </button>
 
@@ -576,10 +577,10 @@ export const GamePosterCard = memo(function GamePosterCard({
                     e.stopPropagation();
                     onEdit();
                   }}
-                  className="flex h-7 w-7 items-center justify-center rounded-md border border-white/20 bg-[#131722]/92 text-slate-100 shadow-lg backdrop-blur transition-all duration-150 hover:scale-105 hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+                  className="flex h-[18px] w-[18px] items-center justify-center rounded-[3px] bg-[#06C8C8] text-[#081214] shadow-[0_2px_6px_rgba(0,0,0,0.85)] transition-transform duration-150 hover:scale-115 hover:bg-[#2DD4BF]"
                   title={`Edit ${game.title}`}
                 >
-                  <Pencil className="h-3.5 w-3.5" />
+                  <Pencil className="h-2.5 w-2.5 stroke-[2.5]" />
                 </button>
               </div>
             </div>

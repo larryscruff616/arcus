@@ -4,7 +4,6 @@ import {
   useVirtualizer,
 } from '@tanstack/react-virtual';
 import {
-  BookmarkPlus,
   Check,
   ChevronDown,
   Cpu,
@@ -22,7 +21,6 @@ import type {
   Game,
   LibrarySortField,
   Series,
-  SmartCategoryRules,
 } from '../types/arcus';
 import {
   DEFAULT_GENERATIONS,
@@ -571,22 +569,6 @@ export function LibraryView() {
     !filters.show_uninstalled ||
     filters.show_hidden;
 
-  const handleSaveAsCategory = () => {
-    const initialRules: SmartCategoryRules = {};
-    if (filters.platforms.length > 0) initialRules.platforms = [...filters.platforms];
-    if (filters.controller_mode !== 'both') initialRules.controller_mode = filters.controller_mode;
-    if (filters.completion_statuses.length > 0) {
-      initialRules.completion_statuses = [...filters.completion_statuses];
-    }
-    if (filters.generation_ids.length > 0) {
-      initialRules.generation_ids = [...filters.generation_ids];
-    }
-    if (filters.edition_tags.length > 0) {
-      initialRules.edition_tags = [...filters.edition_tags];
-    }
-    setActiveModal({ type: 'create_category', initialRules });
-  };
-
   const currentSortLabel =
     SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
   const platformLabel = `Platform: ${
@@ -956,19 +938,6 @@ export function LibraryView() {
             )}
             Show Hidden
           </button>
-
-          {/* Save as Category (shown when Platform / Controller / Status / Generation filter is active) */}
-          {hasSaveableRuleFilter && (
-            <button
-              type="button"
-              onClick={handleSaveAsCategory}
-              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#06C8C8]/50 bg-[#06C8C8]/12 px-2 py-1 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20"
-              title="Save active filters as a Smart Category"
-            >
-              <BookmarkPlus className="h-3 w-3 shrink-0" />
-              Save as Category
-            </button>
-          )}
 
           {hasActiveDropdownFilter && (
             <button
