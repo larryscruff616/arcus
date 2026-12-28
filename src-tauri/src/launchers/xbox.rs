@@ -8,13 +8,29 @@ use crate::models::DiscoveredGame;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
+/// Scans installed Xbox / Microsoft Store PC games locally without any network requests.
+pub fn scan_installed_local() -> Vec<DiscoveredGame> {
+    scan_installed_appx()
+}
+
+/// Checks whether a specific Xbox PackageFamilyName is currently installed locally.
+pub fn check_installed_game(pfn: &str) -> Option<DiscoveredGame> {
+    let target = pfn.trim();
+    if target.is_empty() {
+        return None;
+    }
+    scan_installed_local()
+        .into_iter()
+        .find(|g| g.external_app_id.as_deref() == Some(target))
+}
+
 /// Scans installed Xbox / Microsoft Store PC games and optionally fetches owned
 /// PC titles via Xbox Live OAuth credentials (strictly excluding Game Pass-only
 /// subscription titles, console-only games, and system/runtime packages).
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
 
-    let installed = scan_installed_appx();
+    let installed = scan_installed_local();
 
     let xsts_opt = credentials::get_secret("xbox_xsts_token")
         .ok()
@@ -224,7 +240,7 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
     use std::path::Path;
     use std::process::Command;
 
-    let script = r#"Get-AppxPackage | Where-Object { $_.IsFramework -eq $false -and $_.InstallLocation -match 'WindowsApps' } | Select-Object Name, PackageFamilyName, InstallLocation | ConvertTo-Json -Compress"#;
+    let script = r#"Get-AppxPackage | Where-Object { $_.IsFramework -eq $false -and $_.InstallLocation -match 'WindowsApps' -and $_.Status -eq 'Ok' } | Select-Object Name, PackageFamilyName, InstallLocation | ConvertTo-Json -Compress"#;
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     #[cfg(target_os = "windows")]

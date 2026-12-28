@@ -127,6 +127,7 @@ export interface Series {
   external_franchise_id: string | null;
   is_manual_override: boolean;
   collapse_in_library: boolean;
+  custom_sub_order?: boolean;
 }
 
 export interface Game {

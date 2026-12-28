@@ -1,4 +1,5 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
 import type { Game, Series } from '../types/arcus';
 import { useArcusBannerSettings } from '../store/ArcusStore';
@@ -52,6 +53,10 @@ interface SeriesCardProps {
   selected?: boolean;
   isHidden?: boolean;
   memberGames?: Game[];
+  playMenuGames?: Game[];
+  isGameInstalledFn?: (game: Game) => boolean;
+  onPlayGame?: (gameId: string) => void;
+  onInstallGame?: (gameId: string) => void;
   draggable?: boolean;
   onClick: (e: React.MouseEvent) => void;
   onContextMenu?: (e: React.MouseEvent) => void;
@@ -71,6 +76,10 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   selected = false,
   isHidden = false,
   memberGames,
+  playMenuGames,
+  isGameInstalledFn,
+  onPlayGame,
+  onInstallGame,
   draggable = false,
   onClick,
   onContextMenu,
@@ -89,6 +98,96 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     coverFitMode,
     dimUninstalledGames,
   } = useArcusBannerSettings();
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const playBtnRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const rawPlayGames = playMenuGames ?? memberGames ?? [];
+  const hasPlayMenu =
+    rawPlayGames.length > 0 && Boolean(onPlayGame || onInstallGame);
+
+  const sortedPlayGames = useMemo(() => {
+    if (!menuOpen || rawPlayGames.length === 0) return [];
+    const checkInstalled = (g: Game) =>
+      isGameInstalledFn
+        ? isGameInstalledFn(g)
+        : Boolean(g.sources?.some((s) => s.is_installed));
+    const installedGames: Game[] = [];
+    const uninstalledGames: Game[] = [];
+    for (const g of rawPlayGames) {
+      if (checkInstalled(g)) {
+        installedGames.push(g);
+      } else {
+        uninstalledGames.push(g);
+      }
+    }
+    return [...installedGames, ...uninstalledGames];
+  }, [menuOpen, rawPlayGames, isGameInstalledFn]);
+
+  useLayoutEffect(() => {
+    if (!menuOpen || !playBtnRef.current) {
+      setMenuPos(null);
+      return;
+    }
+    const btnRect = playBtnRef.current.getBoundingClientRect();
+    const menuEl = menuRef.current;
+    const width = menuEl?.offsetWidth || 240;
+    const height = menuEl?.offsetHeight || Math.min(256, 36 + rawPlayGames.length * 36);
+    const pad = 8;
+
+    let left = btnRect.left + btnRect.width / 2 - width / 2;
+    left = Math.max(pad, Math.min(left, window.innerWidth - width - pad));
+
+    let top = btnRect.bottom + 6;
+    if (top + height > window.innerHeight - pad) {
+      const aboveTop = btnRect.top - height - 6;
+      if (aboveTop >= pad) {
+        top = aboveTop;
+      } else {
+        top = Math.max(pad, window.innerHeight - height - pad);
+      }
+    } else {
+      top = Math.max(pad, top);
+    }
+
+    setMenuPos({ left, top });
+  }, [menuOpen, rawPlayGames.length]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (menuRef.current && target && menuRef.current.contains(target)) return;
+      if (playBtnRef.current && target && playBtnRef.current.contains(target)) return;
+      setMenuOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+      }
+    };
+    const handleBlur = () => {
+      setMenuOpen(false);
+    };
+    const handleScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (menuRef.current && target && menuRef.current.contains(target)) return;
+      setMenuOpen(false);
+    };
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('blur', handleBlur);
+    window.addEventListener('scroll', handleScroll, true);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('scroll', handleScroll, true);
+    };
+  }, [menuOpen]);
 
   const aspectClass =
     coverAspectRatio === '2:3'
@@ -115,6 +214,11 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   const customPosterPath = seriesItem.poster_path;
   const shouldDim = !installed && dimUninstalledGames;
   const dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
+
+  const checkGameInstalled = (g: Game) =>
+    isGameInstalledFn
+      ? isGameInstalledFn(g)
+      : Boolean(g.sources?.some((s) => s.is_installed));
 
   return (
     <div
@@ -204,6 +308,32 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               {badgeText}
             </span>
 
+            {/* Hover Play button bottom-center gradient strip for collections */}
+            {hasPlayMenu && (
+              <div
+                className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/80 via-black/35 to-transparent pb-2 pt-7 transition-opacity duration-150 ${
+                  menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                }`}
+              >
+                <div className="pointer-events-auto flex items-center gap-1.5">
+                  <button
+                    ref={playBtnRef}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpen((prev) => !prev);
+                    }}
+                    className="flex h-7 w-7 items-center justify-center rounded-md bg-[#06C8C8] text-[#081214] shadow-[0_4px_16px_rgba(6,200,200,0.5)] transition-transform duration-150 hover:scale-105 hover:bg-[#1ADADA]"
+                    title={`Play a game in ${seriesItem.name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                  >
+                    <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Optional unmerge pill for sub-collections */}
             {onUnmerge && (
               <button
@@ -212,7 +342,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                   e.stopPropagation();
                   onUnmerge();
                 }}
-                className="absolute right-2 bottom-2 z-10 flex items-center gap-1 rounded-full border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+                className="absolute right-2 bottom-2 z-20 flex items-center gap-1 rounded-full border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
                 title="Promote sub-collection to top-level Collection in Library"
               >
                 <Link2Off className="h-3 w-3" />
@@ -233,6 +363,66 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
         </p>
         {subtitle && <p className="truncate text-[11px] text-slate-500">{subtitle}</p>}
       </div>
+
+      {menuOpen &&
+        createPortal(
+          <div
+            ref={menuRef}
+            data-collection-play-menu="true"
+            role="menu"
+            style={
+              menuPos
+                ? { left: `${menuPos.left}px`, top: `${menuPos.top}px` }
+                : { left: '-9999px', top: '-9999px' }
+            }
+            className="fixed z-[65] max-h-64 w-60 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="truncate border-b border-white/6 px-2.5 py-1 text-[11px] font-semibold text-slate-400">
+              {seriesItem.name}
+            </div>
+            <div className="mt-1 flex flex-col gap-0.5">
+              {sortedPlayGames.map((g) => {
+                const gameInstalled = checkGameInstalled(g);
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpen(false);
+                      if (gameInstalled) {
+                        onPlayGame?.(g.id);
+                      } else {
+                        onInstallGame?.(g.id);
+                      }
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                  >
+                    {gameInstalled ? (
+                      <Play className="h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
+                    ) : (
+                      <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    )}
+                    <span
+                      className={`min-w-0 flex-1 truncate ${
+                        gameInstalled ? 'text-slate-100' : 'text-slate-400'
+                      }`}
+                    >
+                      {g.title}
+                    </span>
+                    {g.is_hidden && (
+                      <EyeOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 });

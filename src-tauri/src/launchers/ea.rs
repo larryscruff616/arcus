@@ -151,11 +151,27 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
     crate::launchers::open_uri("ms-settings:appsfeatures")
 }
 
+/// Scans installed EA Desktop / Origin games locally without any network requests.
+pub fn scan_installed_local() -> Vec<DiscoveredGame> {
+    scan_installed_ea()
+}
+
+/// Checks whether a specific EA content ID is currently installed locally.
+pub fn check_installed_game(content_id: &str) -> Option<DiscoveredGame> {
+    let target = content_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    scan_installed_local()
+        .into_iter()
+        .find(|g| g.external_app_id.as_deref() == Some(target))
+}
+
 /// Scans installed EA Desktop games and optionally fetches owned entitlements.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
 
-    for game in scan_installed_ea() {
+    for game in scan_installed_local() {
         if let Some(ref id) = game.external_app_id {
             games_by_id.insert(id.clone(), game);
         }
@@ -229,7 +245,14 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
             if let Some(game) =
                 parse_installer_data_xml(&xml, Some(dir.to_string_lossy().to_string()))
             {
-                out.push(game);
+                let exe_ok = game
+                    .executable_path
+                    .as_deref()
+                    .map(|exe| std::path::Path::new(exe).is_file())
+                    .unwrap_or(true);
+                if exe_ok {
+                    out.push(game);
+                }
             }
         }
     }

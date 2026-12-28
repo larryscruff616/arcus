@@ -22,6 +22,8 @@ struct EpicManifest {
     is_application: Option<bool>,
     #[serde(rename = "bIsExecutable")]
     is_executable: Option<bool>,
+    #[serde(rename = "bIsIncompleteInstall")]
+    is_incomplete_install: Option<bool>,
 }
 
 /// Cleans trademark/copyright symbols and collapses repeated whitespace in Epic titles.
@@ -78,8 +80,11 @@ pub fn is_epic_library_game(
 pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
     let manifest: EpicManifest = serde_json::from_str(json_str).ok()?;
 
-    // Skip DLC / non-executable items.
-    if manifest.is_application == Some(false) || manifest.is_executable == Some(false) {
+    // Skip DLC / non-executable items and incomplete/downloading installs.
+    if manifest.is_application == Some(false)
+        || manifest.is_executable == Some(false)
+        || manifest.is_incomplete_install == Some(true)
+    {
         return None;
     }
     if let (Some(cat_id), Some(main_id)) = (
@@ -150,8 +155,8 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
     })
 }
 
-/// Scans installed Epic manifests and optionally fetches owned entitlements.
-pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
+/// Scans installed Epic Games Store manifests locally without any network requests.
+pub fn scan_installed_local() -> Vec<DiscoveredGame> {
     let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
 
     if let Some(manifests_dir) = epic_manifests_dir() {
@@ -168,7 +173,12 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                                     .as_deref()
                                     .map(|d| std::path::Path::new(d).is_dir())
                                     .unwrap_or(false);
-                                if !dir_ok {
+                                let exe_ok = game
+                                    .executable_path
+                                    .as_deref()
+                                    .map(|p| std::path::Path::new(p).is_file())
+                                    .unwrap_or(true);
+                                if !dir_ok || !exe_ok {
                                     continue;
                                 }
                             }
@@ -179,6 +189,30 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                     }
                 }
             }
+        }
+    }
+
+    games_by_id.into_values().collect()
+}
+
+/// Checks whether a specific Epic app name is currently installed locally.
+pub fn check_installed_game(app_name: &str) -> Option<DiscoveredGame> {
+    let target = app_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    scan_installed_local()
+        .into_iter()
+        .find(|g| g.external_app_id.as_deref() == Some(target))
+}
+
+/// Scans installed Epic manifests and optionally fetches owned entitlements.
+pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
+    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
+
+    for game in scan_installed_local() {
+        if let Some(ref id) = game.external_app_id {
+            games_by_id.insert(id.clone(), game);
         }
     }
 
@@ -592,5 +626,32 @@ mod tests {
         ));
         // No categories provided -> allow if namespace/sandbox ok
         assert!(is_epic_library_game("calluna", "Calluna", None, &[], false));
+    }
+
+    #[test]
+    fn rejects_incomplete_epic_install() {
+        let incomplete_json = r#"{
+            "DisplayName": "Alan Wake 2",
+            "AppName": "AlanWake2",
+            "InstallLocation": "C:\\Program Files\\Epic Games\\AlanWake2",
+            "LaunchExecutable": "AlanWake2.exe",
+            "bIsApplication": true,
+            "bIsExecutable": true,
+            "bIsIncompleteInstall": true
+        }"#;
+        assert!(parse_epic_manifest(incomplete_json).is_none());
+
+        let complete_json = r#"{
+            "DisplayName": "Alan Wake 2",
+            "AppName": "AlanWake2",
+            "InstallLocation": "C:\\Program Files\\Epic Games\\AlanWake2",
+            "LaunchExecutable": "AlanWake2.exe",
+            "bIsApplication": true,
+            "bIsExecutable": true,
+            "bIsIncompleteInstall": false
+        }"#;
+        let game = parse_epic_manifest(complete_json).unwrap();
+        assert_eq!(game.external_app_id.as_deref(), Some("AlanWake2"));
+        assert!(game.is_installed);
     }
 }

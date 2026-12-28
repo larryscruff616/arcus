@@ -26,8 +26,9 @@ import type {
 } from '../types/arcus';
 import {
   DEFAULT_GENERATIONS,
+  doesGameMatchLibraryFilters,
   EDITION_TAG_LABELS,
-  getGameGenerations,
+  hasActiveLibraryFilters,
   STATUS_LABELS,
 } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
@@ -117,6 +118,7 @@ export function LibraryView() {
   const [openFilter, setOpenFilter] = useState<
     'none' | 'platform' | 'controller' | 'status' | 'generation' | 'edition' | 'sort'
   >('none');
+  const [dropdownMaxHeight, setDropdownMaxHeight] = useState(520);
   const [activeLetter, setActiveLetter] = useState<string>('A');
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
@@ -134,6 +136,17 @@ export function LibraryView() {
     window.addEventListener('mousedown', onOutside);
     return () => window.removeEventListener('mousedown', onOutside);
   }, [activeModal.type, removeConfirm]);
+
+  useLayoutEffect(() => {
+    if (openFilter === 'none') return;
+    const updateMaxHeight = () => {
+      const bottom = toolbarRef.current?.getBoundingClientRect().bottom ?? 108;
+      setDropdownMaxHeight(Math.max(160, Math.floor(window.innerHeight - bottom - 16)));
+    };
+    updateMaxHeight();
+    window.addEventListener('resize', updateMaxHeight);
+    return () => window.removeEventListener('resize', updateMaxHeight);
+  }, [openFilter]);
 
   useLayoutEffect(() => {
     const el = scrollParentRef.current;
@@ -200,55 +213,13 @@ export function LibraryView() {
     return new Set(catGames.map((g) => g.id));
   }, [filters.category_id, getCategoryGames, categories, categoryItems, games, settings.generations]);
 
-  const gameMatchesFilters = (game: Game): boolean => {
-    if (!filters.show_hidden && game.is_hidden) return false;
-    const installed = isGameInstalled(game);
-    if (!filters.show_installed && installed) return false;
-    if (!filters.show_uninstalled && !installed) return false;
-    if (filters.favorites_only && !game.is_favorite) return false;
-    if (activeCategoryGameIds && !activeCategoryGameIds.has(game.id)) return false;
-    if (filters.controller_mode !== 'both' && game.controller_support !== filters.controller_mode) {
-      return false;
-    }
-    if (
-      filters.sources.length > 0 &&
-      !(game.sources ?? []).some((s) => filters.sources.includes(s.launcher_type))
-    ) {
-      return false;
-    }
-    if (
-      filters.platforms.length > 0 &&
-      !(game.sources ?? []).some((s) => filters.platforms.includes(s.platform_label))
-    ) {
-      return false;
-    }
-    if (
-      filters.completion_statuses.length > 0 &&
-      !filters.completion_statuses.includes(game.completion_status)
-    ) {
-      return false;
-    }
-    if (filters.generation_ids.length > 0) {
-      const gameGens = getGameGenerations(game, availableGenerations);
-      if (!gameGens.some((id) => filters.generation_ids.includes(id))) {
-        return false;
-      }
-    }
-    if (filters.edition_tags.length > 0) {
-      if (!game.edition_tag || !filters.edition_tags.includes(game.edition_tag)) {
-        return false;
-      }
-    }
-    const q = filters.search_query.trim().toLowerCase();
-    if (q) {
-      const parentSeries = game.series_id ? seriesById.get(game.series_id) : undefined;
-      const matchTitle = game.title.toLowerCase().includes(q);
-      const matchSeries = parentSeries?.name.toLowerCase().includes(q) ?? false;
-      const matchPlatform = (game.sources ?? []).some((s) => s.platform_label.toLowerCase().includes(q));
-      if (!matchTitle && !matchSeries && !matchPlatform) return false;
-    }
-    return true;
-  };
+  const gameMatchesFilters = (game: Game): boolean =>
+    doesGameMatchLibraryFilters(game, filters, {
+      isGameInstalled,
+      activeCategoryGameIds,
+      availableGenerations,
+      seriesById,
+    });
 
   const gridItems = useMemo<GridItem[]>(() => {
     const viewMode = settings.library_view_mode;
@@ -267,6 +238,23 @@ export function LibraryView() {
         if (matching.length <= 1) continue;
         for (const m of allMembers) handledGameIds.add(m.id);
 
+        const matchingSet = new Set(matching.map((g) => g.id));
+        const directMembers = getSeriesMembers(s.id, false);
+        const visibleDirectPosters = directMembers
+          .filter((g) => (filters.show_hidden || !g.is_hidden) && matchingSet.has(g.id))
+          .map((g) => g.poster_path)
+          .filter(Boolean) as string[];
+        const matchingPosters = matching.map((g) => g.poster_path).filter(Boolean) as string[];
+        const directFallbackPosters = directMembers
+          .map((g) => g.poster_path)
+          .filter(Boolean) as string[];
+        const posters =
+          visibleDirectPosters.length > 0
+            ? matchingPosters
+            : directFallbackPosters.length > 0
+            ? directFallbackPosters
+            : matchingPosters;
+
         const releaseDates = matching.map((g) => ts(g.release_date)).filter(Boolean);
         const newestRelease = releaseDates.length ? Math.max(...releaseDates) : 0;
         const oldestRelease = releaseDates.length ? Math.min(...releaseDates) : 0;
@@ -283,7 +271,7 @@ export function LibraryView() {
           visibleMembers: matching,
           totalGames: matching.length,
           hasInstalled: matching.some((g) => isGameInstalled(g)),
-          posters: matching.map((g) => g.poster_path).filter(Boolean) as string[],
+          posters,
         });
       }
 
@@ -406,7 +394,9 @@ export function LibraryView() {
       if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (
         !(e.target instanceof Element) ||
-        !e.target.closest('[data-bulk-action-bar], [data-context-menu], [data-selectable-card]')
+        !e.target.closest(
+          '[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu]'
+        )
       ) {
         clearSelection();
       }
@@ -510,32 +500,62 @@ export function LibraryView() {
     }
   };
 
-  const togglePlatform = (val: string) => {
-    const next = filters.platforms.includes(val)
-      ? filters.platforms.filter((p) => p !== val)
-      : [...filters.platforms, val];
+  const togglePlatform = (val: string, multi: boolean) => {
+    if (multi) {
+      const next = filters.platforms.includes(val)
+        ? filters.platforms.filter((p) => p !== val)
+        : [...filters.platforms, val];
+      updateFilters({ platforms: next });
+      return;
+    }
+    const next =
+      filters.platforms.length === 1 && filters.platforms[0] === val ? [] : [val];
     updateFilters({ platforms: next });
+    setOpenFilter('none');
   };
 
-  const toggleStatus = (val: CompletionStatus) => {
-    const next = filters.completion_statuses.includes(val)
-      ? filters.completion_statuses.filter((s) => s !== val)
-      : [...filters.completion_statuses, val];
+  const toggleStatus = (val: CompletionStatus, multi: boolean) => {
+    if (multi) {
+      const next = filters.completion_statuses.includes(val)
+        ? filters.completion_statuses.filter((s) => s !== val)
+        : [...filters.completion_statuses, val];
+      updateFilters({ completion_statuses: next });
+      return;
+    }
+    const next =
+      filters.completion_statuses.length === 1 && filters.completion_statuses[0] === val
+        ? []
+        : [val];
     updateFilters({ completion_statuses: next });
+    setOpenFilter('none');
   };
 
-  const toggleGeneration = (val: string) => {
-    const next = filters.generation_ids.includes(val)
-      ? filters.generation_ids.filter((id) => id !== val)
-      : [...filters.generation_ids, val];
+  const toggleGeneration = (val: string, multi: boolean) => {
+    if (multi) {
+      const next = filters.generation_ids.includes(val)
+        ? filters.generation_ids.filter((id) => id !== val)
+        : [...filters.generation_ids, val];
+      updateFilters({ generation_ids: next });
+      return;
+    }
+    const next =
+      filters.generation_ids.length === 1 && filters.generation_ids[0] === val ? [] : [val];
     updateFilters({ generation_ids: next });
+    setOpenFilter('none');
   };
 
-  const toggleEditionTag = (val: EditionTag) => {
-    const next = filters.edition_tags.includes(val)
-      ? filters.edition_tags.filter((t) => t !== val)
-      : [...filters.edition_tags, val];
+  const toggleEditionTag = (val: EditionTag, multi: boolean) => {
+    if (multi) {
+      const next = filters.edition_tags.includes(val)
+        ? filters.edition_tags.filter((t) => t !== val)
+        : [...filters.edition_tags, val];
+      updateFilters({ edition_tags: next });
+      return;
+    }
+    const next =
+      filters.edition_tags.length === 1 && filters.edition_tags[0] === val ? [] : [val];
     updateFilters({ edition_tags: next });
+    setOpenFilter('none');
   };
 
   const hasSaveableRuleFilter =
@@ -613,54 +633,75 @@ export function LibraryView() {
       {/* Filter Toolbar */}
       <div
         ref={toolbarRef}
-        className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.05] px-6 py-3"
+        className="flex shrink-0 flex-nowrap items-center justify-between gap-2 overflow-visible border-b border-white/[0.05] px-4 py-2"
       >
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
           {/* Dual independent toggles */}
           <button
             type="button"
             onClick={() => updateFilters({ show_installed: !filters.show_installed })}
-            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-semibold transition-colors ${
               filters.show_installed
                 ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]'
                 : 'border-white/10 bg-[#161B26] text-slate-400 hover:text-slate-200'
             }`}
           >
-            {filters.show_installed && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+            {filters.show_installed && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" />}
             Installed
           </button>
 
           <button
             type="button"
             onClick={() => updateFilters({ show_uninstalled: !filters.show_uninstalled })}
-            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-semibold transition-colors ${
               filters.show_uninstalled
                 ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]'
                 : 'border-white/10 bg-[#161B26] text-slate-400 hover:text-slate-200'
             }`}
           >
-            {filters.show_uninstalled && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+            {filters.show_uninstalled && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" />}
             Uninstalled
           </button>
 
-          <div className="mx-1 h-5 w-px bg-white/10" />
+          <div className="mx-0.5 h-4 w-px shrink-0 bg-white/10" />
 
           {/* Platform filter */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setOpenFilter((o) => (o === 'platform' ? 'none' : 'platform'))}
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                 filters.platforms.length > 0
                   ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
+              title={platformLabel}
             >
-              <span>{platformLabel}</span>
-              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+              <span className="max-w-[120px] truncate">{platformLabel}</span>
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
             </button>
             {openFilter === 'platform' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 max-h-60 w-44 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div
+                style={{ maxHeight: dropdownMaxHeight }}
+                className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-48 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateFilters({ platforms: [] });
+                    setOpenFilter('none');
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs ${
+                    filters.platforms.length === 0
+                      ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                      : 'text-slate-200 hover:bg-white/6'
+                  }`}
+                >
+                  <span>All</span>
+                  {filters.platforms.length === 0 && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                  )}
+                </button>
                 {availablePlatforms.length === 0 ? (
                   <div className="px-2.5 py-1.5 text-[11px] text-slate-500">No platforms yet</div>
                 ) : (
@@ -670,11 +711,11 @@ export function LibraryView() {
                       <button
                         key={p}
                         type="button"
-                        onClick={() => togglePlatform(p)}
+                        onClick={(e) => togglePlatform(p, e.ctrlKey || e.metaKey)}
                         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
                       >
-                        <span>{p}</span>
-                        {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                        <span className="truncate">{p}</span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
                       </button>
                     );
                   })
@@ -684,21 +725,25 @@ export function LibraryView() {
           </div>
 
           {/* Simplified Controller filter: Both / Controller Support / Keyboard & Mouse */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setOpenFilter((o) => (o === 'controller' ? 'none' : 'controller'))}
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                 filters.controller_mode !== 'both'
                   ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
+              title={controllerLabel}
             >
-              <span>{controllerLabel}</span>
-              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+              <span className="max-w-[120px] truncate">{controllerLabel}</span>
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
             </button>
             {openFilter === 'controller' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-48 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div
+                style={{ maxHeight: dropdownMaxHeight }}
+                className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-48 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+              >
                 {CONTROLLER_OPTIONS.map((opt) => {
                   const active = filters.controller_mode === opt.value;
                   return (
@@ -716,7 +761,7 @@ export function LibraryView() {
                       }`}
                     >
                       <span>{opt.label}</span>
-                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                      {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
                     </button>
                   );
                 })}
@@ -725,32 +770,53 @@ export function LibraryView() {
           </div>
 
           {/* Status filter */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setOpenFilter((o) => (o === 'status' ? 'none' : 'status'))}
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                 filters.completion_statuses.length > 0
                   ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
+              title={statusLabel}
             >
-              <span>{statusLabel}</span>
-              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+              <span className="max-w-[120px] truncate">{statusLabel}</span>
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
             </button>
             {openFilter === 'status' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-40 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div
+                style={{ maxHeight: dropdownMaxHeight }}
+                className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-44 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateFilters({ completion_statuses: [] });
+                    setOpenFilter('none');
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs ${
+                    filters.completion_statuses.length === 0
+                      ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                      : 'text-slate-200 hover:bg-white/6'
+                  }`}
+                >
+                  <span>All</span>
+                  {filters.completion_statuses.length === 0 && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                  )}
+                </button>
                 {(['unplayed', 'playing', 'completed', 'dropped'] as CompletionStatus[]).map((st) => {
                   const active = filters.completion_statuses.includes(st);
                   return (
                     <button
                       key={st}
                       type="button"
-                      onClick={() => toggleStatus(st)}
+                      onClick={(e) => toggleStatus(st, e.ctrlKey || e.metaKey)}
                       className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
                     >
                       <span>{STATUS_LABELS[st]}</span>
-                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                      {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
                     </button>
                   );
                 })}
@@ -759,21 +825,42 @@ export function LibraryView() {
           </div>
 
           {/* Generation filter */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setOpenFilter((o) => (o === 'generation' ? 'none' : 'generation'))}
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                 filters.generation_ids.length > 0
                   ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
+              title={generationLabel}
             >
-              <span>{generationLabel}</span>
-              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+              <span className="max-w-[120px] truncate">{generationLabel}</span>
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
             </button>
             {openFilter === 'generation' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 max-h-64 w-48 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div
+                style={{ maxHeight: dropdownMaxHeight }}
+                className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-52 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateFilters({ generation_ids: [] });
+                    setOpenFilter('none');
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs ${
+                    filters.generation_ids.length === 0
+                      ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                      : 'text-slate-200 hover:bg-white/6'
+                  }`}
+                >
+                  <span>All</span>
+                  {filters.generation_ids.length === 0 && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                  )}
+                </button>
                 {availableGenerations.length === 0 ? (
                   <div className="px-2.5 py-1.5 text-[11px] text-slate-500">No generations</div>
                 ) : (
@@ -783,7 +870,7 @@ export function LibraryView() {
                       <button
                         key={gen.id}
                         type="button"
-                        onClick={() => toggleGeneration(gen.id)}
+                        onClick={(e) => toggleGeneration(gen.id, e.ctrlKey || e.metaKey)}
                         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
                       >
                         <span className="truncate">{gen.name}</span>
@@ -797,21 +884,25 @@ export function LibraryView() {
           </div>
 
           {/* Release Type filter */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setOpenFilter((o) => (o === 'edition' ? 'none' : 'edition'))}
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                 filters.edition_tags.length > 0
                   ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
                   : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/20'
               }`}
+              title={editionLabel}
             >
-              <span>{editionLabel}</span>
-              <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+              <span className="max-w-[120px] truncate">{editionLabel}</span>
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
             </button>
             {openFilter === 'edition' && (
-              <div className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-40 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div
+                style={{ maxHeight: dropdownMaxHeight }}
+                className="arcus-animate-in absolute top-full left-0 z-30 mt-1.5 w-40 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+              >
                 <button
                   type="button"
                   onClick={() => {
@@ -825,7 +916,9 @@ export function LibraryView() {
                   }`}
                 >
                   <span>All</span>
-                  {filters.edition_tags.length === 0 && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                  {filters.edition_tags.length === 0 && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                  )}
                 </button>
                 {(['remaster', 'remake'] as EditionTag[]).map((tag) => {
                   const active = filters.edition_tags.includes(tag);
@@ -833,11 +926,11 @@ export function LibraryView() {
                     <button
                       key={tag}
                       type="button"
-                      onClick={() => toggleEditionTag(tag)}
+                      onClick={(e) => toggleEditionTag(tag, e.ctrlKey || e.metaKey)}
                       className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/6"
                     >
                       <span>{EDITION_TAG_LABELS[tag]}</span>
-                      {active && <Check className="h-3.5 w-3.5 text-[#06C8C8]" />}
+                      {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
                     </button>
                   );
                 })}
@@ -849,14 +942,18 @@ export function LibraryView() {
           <button
             type="button"
             onClick={() => updateFilters({ show_hidden: !filters.show_hidden })}
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
               filters.show_hidden
                 ? 'border-[#06C8C8]/60 bg-[#06C8C8]/14 text-[#2DD4BF]'
                 : 'border-white/10 bg-[#161B26] text-slate-400 hover:text-slate-200'
             }`}
             title="Show hidden games"
           >
-            {filters.show_hidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            {filters.show_hidden ? (
+              <Eye className="h-3 w-3 shrink-0" />
+            ) : (
+              <EyeOff className="h-3 w-3 shrink-0" />
+            )}
             Show Hidden
           </button>
 
@@ -865,10 +962,10 @@ export function LibraryView() {
             <button
               type="button"
               onClick={handleSaveAsCategory}
-              className="flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/50 bg-[#06C8C8]/12 px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[#06C8C8]/50 bg-[#06C8C8]/12 px-2 py-1 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20"
               title="Save active filters as a Smart Category"
             >
-              <BookmarkPlus className="h-3.5 w-3.5" />
+              <BookmarkPlus className="h-3 w-3 shrink-0" />
               Save as Category
             </button>
           )}
@@ -877,28 +974,32 @@ export function LibraryView() {
             <button
               type="button"
               onClick={resetFilters}
-              className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] text-slate-400 hover:text-[#2DD4BF]"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-transparent px-2 py-1 text-[11px] text-slate-400 hover:text-[#2DD4BF]"
             >
-              <RotateCcw className="h-3 w-3" />
+              <RotateCcw className="h-3 w-3 shrink-0" />
               Reset
             </button>
           )}
         </div>
 
         {/* Right: Sort + Poster Zoom Slider */}
-        <div className="flex items-center gap-3">
-          <div className="relative">
+        <div className="flex shrink-0 flex-nowrap items-center gap-2">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setOpenFilter((o) => (o === 'sort' ? 'none' : 'sort'))}
-              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-3 py-1.5 text-xs text-slate-200 hover:border-white/20"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-200 hover:border-white/20"
+              title={`Sort: ${currentSortLabel}`}
             >
               <span className="text-slate-400">Sort:</span>
-              <span className="font-medium">{currentSortLabel}</span>
-              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              <span className="max-w-[120px] truncate font-medium">{currentSortLabel}</span>
+              <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
             </button>
             {openFilter === 'sort' && (
-              <div className="arcus-animate-in absolute top-full right-0 z-30 mt-1.5 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div
+                style={{ maxHeight: dropdownMaxHeight }}
+                className="arcus-animate-in absolute top-full right-0 z-30 mt-1.5 w-56 overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl"
+              >
                 {SORT_OPTIONS.map((opt) => (
                   <button
                     key={opt.value}
@@ -914,14 +1015,14 @@ export function LibraryView() {
                     }`}
                   >
                     <span>{opt.label}</span>
-                    {filters.sort_by === opt.value && <Check className="h-3.5 w-3.5" />}
+                    {filters.sort_by === opt.value && <Check className="h-3.5 w-3.5 shrink-0" />}
                   </button>
                 ))}
               </div>
             )}
           </div>
 
-          <div className="flex items-center gap-2" title="Poster size">
+          <div className="flex shrink-0 items-center gap-2" title="Poster size">
             <input
               type="range"
               min={76}
@@ -929,7 +1030,7 @@ export function LibraryView() {
               step={4}
               value={settings.poster_zoom}
               onChange={(e) => void updateSettings({ poster_zoom: Number(e.target.value) })}
-              className="arcus-slider w-24"
+              className="arcus-slider w-20"
               aria-label="Poster zoom"
             />
           </div>
@@ -1034,6 +1135,10 @@ export function LibraryView() {
                             selected={selected}
                             isHidden={item.matchingGames.every((g) => g.is_hidden)}
                             memberGames={item.visibleMembers}
+                            playMenuGames={item.visibleMembers}
+                            isGameInstalledFn={isGameInstalled}
+                            onPlayGame={(gameId) => void launchGame(gameId)}
+                            onInstallGame={(gameId) => void installGame(gameId)}
                             onClick={(e) => {
                               e.stopPropagation();
                               if (e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -1045,7 +1150,11 @@ export function LibraryView() {
                               } else if (selectedKeys.length > 0) {
                                 clearSelection();
                               } else {
-                                navigateSeriesHub(item.series.id, filters.category_id);
+                                navigateSeriesHub(
+                                  item.series.id,
+                                  filters.category_id,
+                                  hasActiveLibraryFilters(filters) ? { ...filters } : null
+                                );
                               }
                             }}
                             onContextMenu={(e) => {

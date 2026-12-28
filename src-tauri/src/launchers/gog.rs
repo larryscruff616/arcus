@@ -741,10 +741,78 @@ pub fn is_gog_dlc_or_non_game(title: &str, game_type: Option<&str>) -> bool {
         .any(|tok| matches!(tok, "ost" | "dlc" | "mod"))
 }
 
+/// Resolves and disk-verifies a GOG install candidate directory.
+/// Returns `Some((resolved_exe_path, resolved_launch_args))` only when the
+/// entry is a playable base game AND (either its primary play task is a URLTask
+/// or its resolved executable actually exists on disk).
+pub fn resolve_installed_gog_entry(
+    dir_path: &Path,
+    gid: &str,
+    title: &str,
+    registry_exe: Option<&str>,
+    registry_args: Option<&str>,
+) -> Option<(Option<String>, Option<String>)> {
+    if !dir_path.is_dir() {
+        return None;
+    }
+
+    let mut exe_path = registry_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut launch_args = registry_args
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let info_path = dir_path.join(format!("goggame-{gid}.info"));
+    if info_path.is_file() {
+        let info_json = std::fs::read_to_string(&info_path).ok()?;
+        if !parse_gog_info_is_base_game(&info_json, gid) {
+            return None;
+        }
+        let primary_task = parse_gog_primary_play_task(&info_json, dir_path);
+        if matches!(primary_task, Some(GogPlayTask::Url(_))) {
+            return Some((exe_path, launch_args));
+        }
+        let exe_missing = exe_path
+            .as_deref()
+            .map(|p| !Path::new(p.trim()).is_file())
+            .unwrap_or(true);
+        if exe_missing {
+            if let Some(GogPlayTask::File { path, args, .. }) = primary_task {
+                exe_path = Some(path.to_string_lossy().to_string());
+                if launch_args.is_none() && !args.is_empty() {
+                    launch_args = Some(args.join(" "));
+                }
+            }
+        }
+        // Require the resolved executable to actually exist on disk so a
+        // staging/downloading folder that already has goggame-<id>.info is not
+        // marked installed prematurely.
+        let has_real_exe = exe_path
+            .as_deref()
+            .map(|p| Path::new(p.trim()).is_file())
+            .unwrap_or(false);
+        if !has_real_exe {
+            return None;
+        }
+    } else {
+        let has_real_exe = exe_path
+            .as_deref()
+            .map(|p| Path::new(p.trim()).is_file())
+            .unwrap_or(false);
+        if !has_real_exe || is_gog_dlc_or_non_game(title, None) {
+            return None;
+        }
+    }
+
+    Some((exe_path, launch_args))
+}
+
 #[cfg(target_os = "windows")]
 fn scan_installed_registry() -> Vec<DiscoveredGame> {
     use regex::Regex;
-    use std::path::Path;
     use std::sync::OnceLock;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -771,43 +839,15 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
                 return;
             }
             let dir_path = Path::new(&dir_clean);
-            if !dir_path.is_dir() {
+            let Some((exe_path, launch_args)) = resolve_installed_gog_entry(
+                dir_path,
+                &gid,
+                &title_clean,
+                exe_path.as_deref(),
+                launch_args.as_deref(),
+            ) else {
                 return;
-            }
-
-            let mut exe_path = exe_path;
-            let mut launch_args = launch_args;
-            let info_path = dir_path.join(format!("goggame-{gid}.info"));
-            if info_path.is_file() {
-                let Ok(info_json) = std::fs::read_to_string(&info_path) else {
-                    return;
-                };
-                if !parse_gog_info_is_base_game(&info_json, &gid) {
-                    return;
-                }
-                let exe_missing = exe_path
-                    .as_deref()
-                    .map(|p| !Path::new(p.trim()).is_file())
-                    .unwrap_or(true);
-                if exe_missing {
-                    if let Some(GogPlayTask::File { path, args, .. }) =
-                        parse_gog_primary_play_task(&info_json, dir_path)
-                    {
-                        exe_path = Some(path.to_string_lossy().to_string());
-                        if launch_args.is_none() && !args.is_empty() {
-                            launch_args = Some(args.join(" "));
-                        }
-                    }
-                }
-            } else {
-                let has_real_exe = exe_path
-                    .as_deref()
-                    .map(|p| Path::new(p.trim()).is_file())
-                    .unwrap_or(false);
-                if !has_real_exe || is_gog_dlc_or_non_game(&title_clean, None) {
-                    return;
-                }
-            }
+            };
 
             games_by_id.insert(
                 gid.clone(),
@@ -1369,5 +1409,62 @@ mod tests {
                 args: vec![],
             })
         );
+    }
+
+    #[test]
+    fn resolves_installed_gog_entry_requires_exe_on_disk() {
+        let base = std::env::temp_dir().join(format!(
+            "arcus_gog_resolve_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let base_info = r#"{
+            "gameId": "123",
+            "rootGameId": "123",
+            "playTasks": [{
+                "isPrimary": true,
+                "type": "FileTask",
+                "path": "game.exe",
+                "arguments": "-dx11"
+            }]
+        }"#;
+        std::fs::write(base.join("goggame-123.info"), base_info).unwrap();
+
+        // (a) .info points to game.exe, but game.exe does not exist yet -> None
+        assert_eq!(
+            resolve_installed_gog_entry(&base, "123", "Test Game", None, None),
+            None
+        );
+
+        // (b) game.exe exists on disk -> Some((exe_path, launch_args))
+        let exe_file = base.join("game.exe");
+        std::fs::write(&exe_file, b"MZ").unwrap();
+        assert_eq!(
+            resolve_installed_gog_entry(&base, "123", "Test Game", None, None),
+            Some((
+                Some(exe_file.to_string_lossy().to_string()),
+                Some("-dx11".to_string())
+            ))
+        );
+
+        // (c) DLC info (rootGameId != gameId) -> None even when exe exists
+        let dlc_info = r#"{
+            "gameId": "456",
+            "rootGameId": "123",
+            "playTasks": [{
+                "isPrimary": true,
+                "type": "FileTask",
+                "path": "game.exe"
+            }]
+        }"#;
+        std::fs::write(base.join("goggame-456.info"), dlc_info).unwrap();
+        assert_eq!(
+            resolve_installed_gog_entry(&base, "456", "Test DLC", None, None),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

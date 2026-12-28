@@ -9,10 +9,10 @@ use crate::models::{
     compute_game_generation, default_source_metadata_routes, normalize_controller_support,
     AppSettings, AppUpdateInfo, ArtworkCandidates, ArtworkPaths, BackupResult, BannerManifest,
     BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem, BulkSelectedMetadataRequest,
-    BulkUpdateGamesRequest, Category, CreateManualGameRequest, DetectedEmulator, Emulator,
-    EmulatorUpdateInfo, FetchedMetadata, Game, GameSource, GenerationRule, LibraryPayload,
-    MetadataSearchResult, Series, SourceMetadataRoute, StoreConnectionSettings, StoreSyncStatus,
-    SyncStatus,
+    BulkUpdateGamesRequest, Category, CreateManualGameRequest, DetectedEmulator, DiscoveredGame,
+    Emulator, EmulatorUpdateInfo, FetchedMetadata, Game, GameSource, GenerationRule,
+    LibraryPayload, MetadataSearchResult, Series, SourceMetadataRoute, StoreConnectionSettings,
+    StoreSyncStatus, SyncStatus,
 };
 use crate::smart_match;
 use crate::updater;
@@ -406,6 +406,25 @@ pub fn launch_game(
     Ok(pid)
 }
 
+fn is_watchable_store(launcher_type: &str) -> bool {
+    matches!(
+        launcher_type,
+        "gog" | "steam" | "epic" | "xbox" | "ea" | "ubisoft"
+    )
+}
+
+fn check_store_installed_game(launcher_type: &str, ext_id: &str) -> Option<DiscoveredGame> {
+    match launcher_type {
+        "gog" => launchers::gog::check_installed_game(ext_id),
+        "steam" => launchers::steam::check_installed_game(ext_id),
+        "epic" => launchers::epic::check_installed_game(ext_id),
+        "xbox" => launchers::xbox::check_installed_game(ext_id),
+        "ea" => launchers::ea::check_installed_game(ext_id),
+        "ubisoft" => launchers::ubisoft::check_installed_game(ext_id),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub fn install_game(
     app: AppHandle,
@@ -425,7 +444,7 @@ pub fn install_game(
 
     launchers::install_source(&source)?;
 
-    if source.launcher_type == "gog" || source.launcher_type == "steam" {
+    if is_watchable_store(&source.launcher_type) {
         if let Some(ext_id) = source
             .external_app_id
             .as_deref()
@@ -438,15 +457,18 @@ pub fn install_game(
                 let launcher_type = source.launcher_type.clone();
                 let ext_id = ext_id.to_string();
                 let app_handle = app.clone();
+                let (poll_secs, max_iters) = if launcher_type == "xbox" {
+                    (8u64, 900usize)
+                } else {
+                    (3u64, 2400usize)
+                };
                 tauri::async_runtime::spawn(async move {
-                    for _ in 0..720 {
-                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    for _ in 0..max_iters {
+                        tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
                         let lt = launcher_type.clone();
                         let eid = ext_id.clone();
-                        let found = tokio::task::spawn_blocking(move || match lt.as_str() {
-                            "gog" => launchers::gog::check_installed_game(&eid),
-                            "steam" => launchers::steam::check_installed_game(&eid),
-                            _ => None,
+                        let found = tokio::task::spawn_blocking(move || {
+                            check_store_installed_game(&lt, &eid)
                         })
                         .await
                         .ok()
@@ -504,7 +526,7 @@ pub fn uninstall_game(
 
     launchers::uninstall_source(&source)?;
 
-    if source.launcher_type == "gog" || source.launcher_type == "steam" {
+    if is_watchable_store(&source.launcher_type) {
         if let Some(ext_id) = source
             .external_app_id
             .as_deref()
@@ -517,15 +539,22 @@ pub fn uninstall_game(
                 let launcher_type = source.launcher_type.clone();
                 let ext_id = ext_id.to_string();
                 let app_handle = app.clone();
+                let (poll_secs, max_iters) = if launcher_type == "xbox" {
+                    (8u64, 112usize)
+                } else {
+                    (3u64, 300usize)
+                };
                 tauri::async_runtime::spawn(async move {
-                    for _ in 0..180 {
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    for _ in 0..max_iters {
+                        tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
                         let lt = launcher_type.clone();
                         let eid = ext_id.clone();
-                        let checked = tokio::task::spawn_blocking(move || match lt.as_str() {
-                            "gog" => Ok(launchers::gog::check_installed_game(&eid)),
-                            "steam" => Ok(launchers::steam::check_installed_game(&eid)),
-                            _ => Err(()),
+                        let checked = tokio::task::spawn_blocking(move || {
+                            if is_watchable_store(&lt) {
+                                Ok(check_store_installed_game(&lt, &eid))
+                            } else {
+                                Err(())
+                            }
                         })
                         .await;
 
@@ -557,27 +586,42 @@ pub fn uninstall_game(
 #[tauri::command]
 pub async fn reconcile_store_installs(app: AppHandle) -> Result<usize, String> {
     let changed = tokio::task::spawn_blocking(|| -> Result<usize, String> {
-        let gog_installed = launchers::gog::scan_installed_local();
-        let steam_installed = launchers::steam::scan_installed_local();
+        let conn = open_default_db()?;
+        let sources = db::list_all_sources(&conn)?;
+
+        let present_stores: HashSet<String> = sources
+            .iter()
+            .filter(|s| is_watchable_store(&s.launcher_type))
+            .map(|s| s.launcher_type.clone())
+            .collect();
 
         let mut installed_map = HashMap::new();
-        for item in gog_installed.into_iter().chain(steam_installed.into_iter()) {
-            if let Some(ext_id) = item
-                .external_app_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                installed_map.insert((item.launcher_type.clone(), ext_id.to_string()), item);
+        for store in &present_stores {
+            let scanned = match store.as_str() {
+                "gog" => launchers::gog::scan_installed_local(),
+                "steam" => launchers::steam::scan_installed_local(),
+                "epic" => launchers::epic::scan_installed_local(),
+                "xbox" => launchers::xbox::scan_installed_local(),
+                "ea" => launchers::ea::scan_installed_local(),
+                "ubisoft" => launchers::ubisoft::scan_installed_local(),
+                _ => Vec::new(),
+            };
+            for item in scanned {
+                if let Some(ext_id) = item
+                    .external_app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    installed_map.insert((item.launcher_type.clone(), ext_id.to_string()), item);
+                }
             }
         }
 
-        let conn = open_default_db()?;
-        let sources = db::list_all_sources(&conn)?;
         let mut changed = 0usize;
 
         for src in sources {
-            if src.launcher_type != "gog" && src.launcher_type != "steam" {
+            if !is_watchable_store(&src.launcher_type) {
                 continue;
             }
             let Some(ext_id) = src
@@ -2279,6 +2323,8 @@ pub async fn bulk_update_metadata(
     Ok(finished)
 }
 
+// Safeguard: bulk_update_selected_metadata only updates `games` rows matching valid game IDs;
+// it never modifies `series` (collection) metadata, poster, hero, logo, or overview fields.
 #[tauri::command]
 pub async fn bulk_update_selected_metadata(
     app: AppHandle,

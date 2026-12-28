@@ -63,6 +63,7 @@ function ContextMenuPanel({
     games,
     series,
     categories,
+    selectedKeys,
     selectedGameIds,
     isGameInstalled,
     launchGame,
@@ -241,56 +242,6 @@ function ContextMenuPanel({
     opacity: submenuPos ? 1 : 0,
   };
 
-  if (contextMenu.kind === 'series') {
-    const targetSeries = series.find((s) => s.id === contextMenu.seriesId);
-    if (!targetSeries) return null;
-    const members = getSeriesMembers(targetSeries.id, true);
-    const allHidden = members.length > 0 && members.every((g) => g.is_hidden);
-
-    return (
-      <div
-        ref={menuRef}
-        data-context-menu="true"
-        className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
-        style={{ left: menuPos.left, top: menuPos.top }}
-        onClick={(e) => e.stopPropagation()}
-        onContextMenu={(e) => e.preventDefault()}
-      >
-        <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
-          {targetSeries.name}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            setActiveModal({ type: 'edit_series', seriesId: targetSeries.id });
-            closeContextMenu();
-          }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
-        >
-          <Pencil className="h-3.5 w-3.5 text-slate-400" />
-          Edit Collection
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            void hideSeries(targetSeries.id, !allHidden);
-            closeContextMenu();
-          }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
-        >
-          {allHidden ? (
-            <Eye className="h-3.5 w-3.5 text-slate-400" />
-          ) : (
-            <EyeOff className="h-3.5 w-3.5 text-slate-400" />
-          )}
-          {allHidden ? 'Unhide Collection' : 'Hide Collection'}
-        </button>
-      </div>
-    );
-  }
-
   if (contextMenu.kind === 'category') {
     const targetCategory = categories.find((c) => c.id === contextMenu.categoryId);
     if (!targetCategory) return null;
@@ -345,18 +296,104 @@ function ContextMenuPanel({
     );
   }
 
-  const game = games.find((g) => g.id === contextMenu.gameId);
-  if (!game) return null;
+  let game: (typeof games)[number] | undefined;
+  let isBulk = false;
+  let targetIds: string[] = [];
+  let showStandalone = false;
 
-  const isBulk = selectedGameIds.length > 1 && selectedGameIds.includes(game.id);
-  const targetIds = isBulk ? selectedGameIds : [game.id];
-  const installed = isGameInstalled(game);
-  const isStoreInstalled = (s: NonNullable<typeof game.sources>[number]) =>
+  if (contextMenu.kind === 'series') {
+    const targetSeries = series.find((s) => s.id === contextMenu.seriesId);
+    if (!targetSeries) return null;
+    const members = getSeriesMembers(targetSeries.id, true);
+    const seriesKey = `series:${targetSeries.id}`;
+    const isBulkSelection =
+      selectedKeys.includes(seriesKey) && selectedKeys.length > 1 && selectedGameIds.length > 0;
+
+    if (!isBulkSelection) {
+      const allHidden = members.length > 0 && members.every((g) => g.is_hidden);
+
+      return (
+        <div
+          ref={menuRef}
+          data-context-menu="true"
+          className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+          style={{ left: menuPos.left, top: menuPos.top }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
+            {targetSeries.name}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveModal({ type: 'edit_series', seriesId: targetSeries.id });
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          >
+            <Pencil className="h-3.5 w-3.5 text-slate-400" />
+            Edit Collection
+          </button>
+
+          {members.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveModal({
+                  type: 'bulk_search_metadata',
+                  gameIds: members.map((m) => m.id),
+                });
+                closeContextMenu();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+            >
+              <Search className="h-3.5 w-3.5 text-slate-400" />
+              {`Search Metadata (${members.length} ${members.length === 1 ? 'Game' : 'Games'})...`}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              void hideSeries(targetSeries.id, !allHidden);
+              closeContextMenu();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          >
+            {allHidden ? (
+              <Eye className="h-3.5 w-3.5 text-slate-400" />
+            ) : (
+              <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+            )}
+            {allHidden ? 'Unhide Collection' : 'Hide Collection'}
+          </button>
+        </div>
+      );
+    }
+
+    isBulk = true;
+    targetIds = selectedGameIds;
+    showStandalone = true;
+  } else {
+    game = games.find((g) => g.id === contextMenu.gameId);
+    if (!game) return null;
+
+    isBulk = selectedGameIds.length > 1 && selectedGameIds.includes(game.id);
+    targetIds = isBulk ? selectedGameIds : [game.id];
+    showStandalone = isBulk || Boolean(game.series_id);
+  }
+
+  const installed = game ? isGameInstalled(game) : false;
+  const isStoreInstalled = (s: NonNullable<NonNullable<typeof game>['sources']>[number]) =>
     s.is_installed && s.launcher_type !== 'emulator' && s.launcher_type !== 'custom';
-  const uninstallableSource =
-    (game.sources ?? []).find((s) => s.is_default && isStoreInstalled(s)) ??
-    (game.sources ?? []).find(isStoreInstalled);
-  const showStandalone = isBulk || Boolean(game.series_id);
+  const uninstallableSource = game
+    ? (game.sources ?? []).find((s) => s.is_default && isStoreInstalled(s)) ??
+      (game.sources ?? []).find(isStoreInstalled)
+    : undefined;
+  const referenceGame = game ?? games.find((g) => targetIds.includes(g.id));
+  const targetIsHidden = referenceGame?.is_hidden ?? false;
 
   return (
     <>
@@ -369,10 +406,10 @@ function ContextMenuPanel({
         onContextMenu={(e) => e.preventDefault()}
       >
         <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
-          {isBulk ? `${targetIds.length} Games Selected` : game.title}
+          {isBulk ? `${targetIds.length} Games Selected` : game?.title}
         </div>
 
-        {!isBulk && (
+        {!isBulk && game && (
           <button
             type="button"
             onMouseEnter={closeSubmenuNow}
@@ -393,7 +430,7 @@ function ContextMenuPanel({
           onClick={() => {
             if (isBulk) {
               setActiveModal({ type: 'bulk_edit_games', gameIds: targetIds });
-            } else {
+            } else if (game) {
               setActiveModal({ type: 'edit_game', gameId: game.id });
             }
             closeContextMenu();
@@ -509,7 +546,7 @@ function ContextMenuPanel({
           </button>
         </div>
 
-        {!isBulk && installed && (
+        {!isBulk && game && installed && (
           <button
             type="button"
             onMouseEnter={closeSubmenuNow}
@@ -524,7 +561,7 @@ function ContextMenuPanel({
           </button>
         )}
 
-        {!isBulk && installed && uninstallableSource && (
+        {!isBulk && game && installed && uninstallableSource && (
           <button
             type="button"
             onMouseEnter={closeSubmenuNow}
@@ -545,17 +582,17 @@ function ContextMenuPanel({
           type="button"
           onMouseEnter={closeSubmenuNow}
           onClick={() => {
-            void toggleHideGame(targetIds, !game.is_hidden);
+            void toggleHideGame(targetIds, !targetIsHidden);
             closeContextMenu();
           }}
           className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
         >
-          {game.is_hidden ? (
+          {targetIsHidden ? (
             <Eye className="h-3.5 w-3.5 text-slate-400" />
           ) : (
             <EyeOff className="h-3.5 w-3.5 text-slate-400" />
           )}
-          {game.is_hidden ? 'Unhide' : 'Hide'}
+          {targetIsHidden ? 'Unhide' : 'Hide'}
         </button>
 
         <button
@@ -584,7 +621,7 @@ function ContextMenuPanel({
             onClick={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.preventDefault()}
           >
-            {submenu === 'metadata' && !isBulk && (
+            {submenu === 'metadata' && !isBulk && game && (
               <div className="w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
                 {METADATA_SOURCES.map((src) => (
                   <button
@@ -610,10 +647,10 @@ function ContextMenuPanel({
               <CollectionPicker
                 items={seriesItems}
                 placeholder="Search or create collection..."
-                selectedId={!isBulk ? game.series_id : undefined}
+                selectedId={!isBulk && game ? game.series_id : undefined}
                 showStandalone={showStandalone}
                 standaloneLabel="None / Standalone"
-                standaloneActive={!isBulk && !game.series_id}
+                standaloneActive={!isBulk && Boolean(game && !game.series_id)}
                 onSelectStandalone={() => {
                   void moveGamesToSeries(targetIds, null);
                   closeContextMenu();

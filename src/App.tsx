@@ -28,6 +28,7 @@ function ArcusShell() {
     selectedGameId,
     selectedSeriesId,
     seriesHubCategoryId,
+    seriesHubFilters,
     activeModal,
     setActiveModal,
     removeConfirm,
@@ -65,7 +66,11 @@ function ArcusShell() {
             {activeView === 'home' && <HomeView />}
             {activeView === 'series' && <SeriesListView />}
             {activeView === 'series_hub' && selectedSeriesId && (
-              <SeriesHubView seriesId={selectedSeriesId} categoryId={seriesHubCategoryId} />
+              <SeriesHubView
+                seriesId={selectedSeriesId}
+                categoryId={seriesHubCategoryId}
+                libraryFilters={seriesHubFilters}
+              />
             )}
             {activeView === 'game_detail' && selectedGameId && (
               <GameDetailView gameId={selectedGameId} />

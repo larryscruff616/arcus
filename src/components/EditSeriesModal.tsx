@@ -13,7 +13,6 @@ import type {
   CompletionStatus,
   ControllerFilterMode,
   EditionTag,
-  SeriesDisplayMode,
   SeriesSortMode,
   SmartCategoryRules,
 } from '../types/arcus';
@@ -41,7 +40,6 @@ export function EditSeriesModal({
 
   const [name, setName] = useState(target?.name ?? '');
   const [overview, setOverview] = useState(target?.overview ?? '');
-  const [displayMode, setDisplayMode] = useState<SeriesDisplayMode>(target?.display_mode ?? 'cards');
   const [sortMode, setSortMode] = useState<SeriesSortMode>(target?.sort_mode ?? 'release_date');
   const [posterPath, setPosterPath] = useState<string | null>(target?.poster_path ?? null);
   const [heroPath, setHeroPath] = useState<string | null>(target?.hero_path ?? null);
@@ -139,7 +137,7 @@ export function EditSeriesModal({
       name: formattedName,
       sort_title: formattedName,
       overview: overview.trim() || null,
-      display_mode: displayMode,
+      display_mode: 'sections',
       sort_mode: sortMode,
       poster_path: posterPath,
       hero_path: heroPath,
@@ -188,21 +186,7 @@ export function EditSeriesModal({
               />
             </label>
 
-            <label className="block">
-              <span className="mb-1 block text-[11px] font-medium text-slate-400">
-                Sub-Collection Display Mode
-              </span>
-              <select
-                value={displayMode}
-                onChange={(e) => setDisplayMode(e.target.value as SeriesDisplayMode)}
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-              >
-                <option value="cards">Cards (Nested Posters)</option>
-                <option value="sections">Sections (Inline Collapsible)</option>
-              </select>
-            </label>
-
-            <label className="block">
+            <label className="col-span-2 block">
               <span className="mb-1 block text-[11px] font-medium text-slate-400">
                 Default Sort Mode
               </span>

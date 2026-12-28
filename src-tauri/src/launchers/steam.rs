@@ -310,7 +310,8 @@ pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<Dis
     let is_installed = match state.get_str_ci("StateFlags") {
         Some(raw) => {
             let flags: u64 = raw.trim().parse().ok()?;
-            if (flags & 4) == 0 {
+            // Bit 4 = StateFullyInstalled, Bit 2048 = StateUninstalling.
+            if (flags & 4) == 0 || (flags & 2048) != 0 {
                 return None;
             }
             true
@@ -1064,5 +1065,29 @@ mod tests {
         }
         "#;
         assert!(parse_app_manifest(minimal_acf, Path::new("D:\\Steam\\steamapps")).is_some());
+
+        // 2052 = 4 (StateFullyInstalled) | 2048 (StateUninstalling) -> must return None
+        let uninstalling_acf = r#"
+        "AppState"
+        {
+            "appid"       "1145360"
+            "name"        "Hades"
+            "StateFlags"  "2052"
+            "installdir"  "Hades"
+        }
+        "#;
+        assert!(parse_app_manifest(uninstalling_acf, Path::new("D:\\Steam\\steamapps")).is_none());
+
+        // 1049602 = downloading/updating without StateFullyInstalled -> must return None
+        let downloading_big_acf = r#"
+        "AppState"
+        {
+            "appid"       "1145360"
+            "name"        "Hades"
+            "StateFlags"  "1049602"
+            "installdir"  "Hades"
+        }
+        "#;
+        assert!(parse_app_manifest(downloading_big_acf, Path::new("D:\\Steam\\steamapps")).is_none());
     }
 }

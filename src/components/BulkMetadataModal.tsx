@@ -49,8 +49,9 @@ export function BulkMetadataModal({
   gameIds: string[];
   onClose: () => void;
 }) {
-  const { bulkUpdateSelectedMetadata } = useArcusCore();
+  const { bulkUpdateSelectedMetadata, selectedKeys } = useArcusCore();
   const { syncStatus, cancelSync } = useArcusSync();
+  const hasSeriesSelected = selectedKeys.some((k) => k.startsWith('series:'));
 
   const [source, setSource] = useState<'default' | MetadataSourceId>('steam');
   const [selectedFields, setSelectedFields] = useState<BulkSelectedMetadataField[]>([]);
@@ -153,6 +154,12 @@ export function BulkMetadataModal({
 
         {/* Body */}
         <div className="space-y-4 p-4">
+          {hasSeriesSelected && (
+            <p className="rounded-lg border border-white/8 bg-[#0E1015]/60 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+              {`Collections themselves are not updated (cover art is user-supplied only) — metadata will be fetched for the ${gameIds.length} ${gameIds.length === 1 ? 'game' : 'games'} inside.`}
+            </p>
+          )}
+
           {/* Metadata Source */}
           <div className="space-y-1.5">
             <label

@@ -103,6 +103,7 @@ interface NavEntry {
   selectedGameId: string | null;
   selectedSeriesId: string | null;
   seriesHubCategoryId?: string | null;
+  seriesHubFilters?: LibraryFilterState | null;
   activeSettingsTab: SettingsTab;
   libraryScrollTop: number;
   scrollTop?: number;
@@ -371,6 +372,7 @@ interface ArcusCoreContextValue {
   selectedGameId: string | null;
   selectedSeriesId: string | null;
   seriesHubCategoryId: string | null;
+  seriesHubFilters: LibraryFilterState | null;
   activeSettingsTab: SettingsTab;
   setActiveSettingsTab: (tab: SettingsTab) => void;
   canGoBack: boolean;
@@ -387,7 +389,11 @@ interface ArcusCoreContextValue {
   navigateLibrary: (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => void;
   navigateHome: () => void;
   navigateSeriesList: () => void;
-  navigateSeriesHub: (seriesId: string, categoryId?: string | null) => void;
+  navigateSeriesHub: (
+    seriesId: string,
+    categoryId?: string | null,
+    filterSnapshot?: LibraryFilterState | null
+  ) => void;
   clearSeriesHubCategory: () => void;
   navigateGameDetail: (gameId: string) => void;
   navigateSettings: (tab?: SettingsTab) => void;
@@ -439,7 +445,7 @@ interface ArcusCoreContextValue {
   getSeriesMembers: (seriesId: string, includeSubSeries?: boolean) => Game[];
   getSubSeries: (parentId: string) => Series[];
   getGameCategoryIds: (gameId: string) => string[];
-  getCategoryGames: (categoryId: string) => Game[];
+  getCategoryGames: (categoryId: string, includeHidden?: boolean) => Game[];
   getCategoryGameCount: (categoryId: string) => number;
   isGameInstalled: (game: Game) => boolean;
 
@@ -548,6 +554,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const selectedGameId = currentNav.selectedGameId;
   const selectedSeriesId = currentNav.selectedSeriesId;
   const seriesHubCategoryId = currentNav.seriesHubCategoryId ?? null;
+  const seriesHubFilters = currentNav.seriesHubFilters ?? null;
   const activeSettingsTab = currentNav.activeSettingsTab;
 
   // Real SQLite-backed state (seeded synchronously from startup cache when available)
@@ -1070,13 +1077,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   }, [activeView, activeSettingsTab, history, historyIndex, pushNav]);
 
   const navigateSeriesHub = useCallback(
-    (seriesId: string, categoryId?: string | null) => {
+    (
+      seriesId: string,
+      categoryId?: string | null,
+      filterSnapshot?: LibraryFilterState | null
+    ) => {
       setPendingViewScrollRestore(null);
       pushNav({
         view: 'series_hub',
         selectedGameId: null,
         selectedSeriesId: seriesId,
         seriesHubCategoryId: categoryId ?? null,
+        seriesHubFilters: filterSnapshot ?? null,
         activeSettingsTab,
       });
     },
@@ -1086,7 +1098,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const clearSeriesHubCategory = useCallback(() => {
     setHistory((prev) =>
       prev.map((entry, idx) =>
-        idx === historyIndex ? { ...entry, seriesHubCategoryId: null } : entry
+        idx === historyIndex
+          ? { ...entry, seriesHubCategoryId: null, seriesHubFilters: null }
+          : entry
       )
     );
   }, [historyIndex]);
@@ -1164,18 +1178,20 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const getCategoryGames = useCallback(
-    (categoryId: string): Game[] => {
+    (categoryId: string, includeHidden = false): Game[] => {
       const cat = categories.find((c) => c.id === categoryId);
       if (!cat) return [];
       if (cat.is_smart_filter) {
         return games.filter(
-          (g) => !g.is_hidden && evaluateSmartCategory(g, cat.filter_rules_json, settings.generations)
+          (g) =>
+            (includeHidden || !g.is_hidden) &&
+            evaluateSmartCategory(g, cat.filter_rules_json, settings.generations)
         );
       }
       const memberIds = new Set(
         categoryItems.filter((ci) => ci.category_id === categoryId).map((ci) => ci.game_id)
       );
-      return games.filter((g) => !g.is_hidden && memberIds.has(g.id));
+      return games.filter((g) => (includeHidden || !g.is_hidden) && memberIds.has(g.id));
     },
     [categories, categoryItems, games, settings.generations]
   );
@@ -1704,18 +1720,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           if (nextPos !== undefined) {
             return { ...s, sort_position: nextPos };
           }
-          if (s.id === parentSeriesId && s.sort_mode !== 'custom') {
-            return { ...s, sort_mode: 'custom' };
+          if (s.id === parentSeriesId && !s.custom_sub_order) {
+            return { ...s, custom_sub_order: true };
           }
           return s;
         })
       );
       try {
         await arcusApi.reorderSubSeries(orderedSubIds);
-        const parent = seriesRef.current.find((s) => s.id === parentSeriesId);
-        if (parent && parent.sort_mode !== 'custom') {
-          await arcusApi.updateSeries({ ...parent, sort_mode: 'custom' });
-        }
         await refreshLibrary();
       } catch (err) {
         pushToast(`Failed to reorder sub-collections: ${errMessage(err)}`, 'error');
@@ -2094,6 +2106,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       selectedGameId,
       selectedSeriesId,
       seriesHubCategoryId,
+      seriesHubFilters,
       activeSettingsTab,
       setActiveSettingsTab,
       canGoBack,
@@ -2196,6 +2209,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       selectedGameId,
       selectedSeriesId,
       seriesHubCategoryId,
+      seriesHubFilters,
       activeSettingsTab,
       setActiveSettingsTab,
       canGoBack,

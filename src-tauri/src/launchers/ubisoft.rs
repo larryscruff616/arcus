@@ -5,11 +5,27 @@ use crate::credentials;
 use crate::models::DiscoveredGame;
 use std::collections::HashMap;
 
+/// Scans installed Ubisoft Connect games locally without any network requests.
+pub fn scan_installed_local() -> Vec<DiscoveredGame> {
+    scan_installed_registry()
+}
+
+/// Checks whether a specific Ubisoft Connect install ID is currently installed locally.
+pub fn check_installed_game(install_id: &str) -> Option<DiscoveredGame> {
+    let target = install_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    scan_installed_local()
+        .into_iter()
+        .find(|g| g.external_app_id.as_deref() == Some(target))
+}
+
 /// Scans installed Ubisoft Connect games and optionally fetches owned titles.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
 
-    for game in scan_installed_registry() {
+    for game in scan_installed_local() {
         if let Some(ref id) = game.external_app_id {
             games_by_id.insert(id.clone(), game);
         }
@@ -55,6 +71,12 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
         };
         let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
         if dir_clean.is_empty() || !Path::new(&dir_clean).is_dir() {
+            continue;
+        }
+        let has_entries = std::fs::read_dir(&dir_clean)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false);
+        if !has_entries {
             continue;
         }
         let title = Path::new(&dir_clean)

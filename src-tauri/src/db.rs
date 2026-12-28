@@ -79,7 +79,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             logo_path TEXT NULL,
             external_franchise_id TEXT NULL,
             is_manual_override INTEGER NOT NULL DEFAULT 0,
-            collapse_in_library INTEGER NOT NULL DEFAULT 1
+            collapse_in_library INTEGER NOT NULL DEFAULT 1,
+            custom_sub_order INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS games (
@@ -943,6 +944,24 @@ fn migrate_v0_7_updates(conn: &Connection) -> Result<(), String> {
         }
     }
 
+    // Ensure series.custom_sub_order exists on older databases (Issue #1).
+    let series_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(series)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if !series_cols.is_empty() && !series_cols.iter().any(|c| c == "custom_sub_order") {
+        conn.execute(
+            "ALTER TABLE series ADD COLUMN custom_sub_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("Failed to add series.custom_sub_order column: {}", e))?;
+    }
+
     // 3. Seed 15 default Smart Categories (skip any whose lower(trim(name)) already exists)
     let cat_cols: Vec<String> = {
         let mut stmt = conn
@@ -1371,7 +1390,7 @@ pub fn list_series(conn: &Connection) -> Result<Vec<Series>, String> {
         .prepare(
             "SELECT id, parent_series_id, name, sort_title, overview, display_mode, sort_mode,
                     sort_position, poster_path, hero_path, logo_path, external_franchise_id,
-                    is_manual_override, collapse_in_library
+                    is_manual_override, collapse_in_library, custom_sub_order
              FROM series
              ORDER BY LOWER(name) ASC, name ASC",
         )
@@ -1403,6 +1422,7 @@ fn map_series_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Series> {
         external_franchise_id: row.get(11)?,
         is_manual_override: row.get::<_, i32>(12)? != 0,
         collapse_in_library: row.get::<_, i32>(13)? != 0,
+        custom_sub_order: row.get::<_, i32>(14)? != 0,
     })
 }
 
@@ -1421,7 +1441,7 @@ pub fn create_series(
         name.to_string()
     };
     let sort_title = make_sort_title(&final_name);
-    let display_mode = display_mode.unwrap_or("cards");
+    let display_mode = display_mode.unwrap_or("sections");
     let sort_mode = sort_mode.unwrap_or("release_date");
     let sort_position: i32 = conn
         .query_row("SELECT COALESCE(MAX(sort_position), -1) + 1 FROM series", [], |r| r.get(0))
@@ -1430,8 +1450,8 @@ pub fn create_series(
     conn.execute(
         "INSERT INTO series (
             id, parent_series_id, name, sort_title, display_mode, sort_mode,
-            sort_position, is_manual_override, collapse_in_library
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            sort_position, is_manual_override, collapse_in_library, custom_sub_order
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 0)",
         params![
             id,
             parent_series_id,
@@ -1460,6 +1480,7 @@ pub fn create_series(
         external_franchise_id: None,
         is_manual_override,
         collapse_in_library: true,
+        custom_sub_order: false,
     })
 }
 
@@ -1478,7 +1499,8 @@ pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
             logo_path = ?11,
             external_franchise_id = ?12,
             is_manual_override = ?13,
-            collapse_in_library = ?14
+            collapse_in_library = ?14,
+            custom_sub_order = ?15
          WHERE id = ?1",
         params![
             series.id,
@@ -1495,6 +1517,7 @@ pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
             series.external_franchise_id,
             if series.is_manual_override { 1 } else { 0 },
             if series.collapse_in_library { 1 } else { 0 },
+            if series.custom_sub_order { 1 } else { 0 },
         ],
     )
     .map_err(|e| format!("Failed to update series: {}", e))?;
@@ -2275,14 +2298,40 @@ pub fn reorder_games_in_series(conn: &Connection, ordered_game_ids: &[String]) -
 }
 
 pub fn reorder_sub_series(conn: &Connection, ordered_series_ids: &[String]) -> Result<(), String> {
-    for (idx, sid) in ordered_series_ids.iter().enumerate() {
-        conn.execute(
-            "UPDATE series SET sort_position = ?1 WHERE id = ?2",
-            params![idx as i32, sid],
-        )
-        .map_err(|e| format!("Failed to reorder sub-collections: {}", e))?;
+    if ordered_series_ids.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin transaction: {}", e))?;
+    let result: Result<(), String> = (|| {
+        for (idx, sid) in ordered_series_ids.iter().enumerate() {
+            conn.execute(
+                "UPDATE series SET sort_position = ?1 WHERE id = ?2",
+                params![idx as i32, sid],
+            )
+            .map_err(|e| format!("Failed to reorder sub-collections: {}", e))?;
+            conn.execute(
+                "UPDATE series SET custom_sub_order = 1
+                 WHERE id IN (
+                     SELECT DISTINCT parent_series_id
+                     FROM series
+                     WHERE id = ?1 AND parent_series_id IS NOT NULL
+                 )",
+                params![sid],
+            )
+            .map_err(|e| format!("Failed to mark parent custom_sub_order: {}", e))?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("Failed to commit transaction: {}", e)),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 pub fn set_games_hidden(conn: &Connection, game_ids: &[String], is_hidden: bool) -> Result<(), String> {
@@ -5151,6 +5200,10 @@ mod tests {
     fn reorder_sub_series_persists_sort_position() {
         let conn = open_in_memory().unwrap();
         let parent = create_series(&conn, "Resident Evil", None, None, None, true).unwrap();
+        assert_eq!(parent.display_mode, "sections");
+        assert!(!parent.custom_sub_order);
+        let original_sort_mode = parent.sort_mode.clone();
+
         let sub_a = create_series(&conn, "Revelations", Some(&parent.id), None, None, true).unwrap();
         let sub_b = create_series(&conn, "Outbreak", Some(&parent.id), None, None, true).unwrap();
         let sub_c = create_series(&conn, "Chronicles", Some(&parent.id), None, None, true).unwrap();
@@ -5166,5 +5219,9 @@ mod tests {
         assert_eq!(pos_of(&sub_b.id), 0);
         assert_eq!(pos_of(&sub_c.id), 1);
         assert_eq!(pos_of(&sub_a.id), 2);
+
+        let updated_parent = all.iter().find(|s| s.id == parent.id).unwrap();
+        assert!(updated_parent.custom_sub_order);
+        assert_eq!(updated_parent.sort_mode, original_sort_mode);
     }
 }

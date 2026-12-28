@@ -1,10 +1,12 @@
 import type {
+  Category,
   CompletionStatus,
   ControllerSupport,
   EditionTag,
   Game,
   GenerationRule,
   LauncherType,
+  LibraryFilterState,
   MetadataRoutingKey,
   MetadataSourceConfig,
   MetadataSourceId,
@@ -680,4 +682,129 @@ export function sortSeriesFlatAZ(series: Series[]): Series[] {
   }
 
   return result;
+}
+
+export function hasActiveLibraryFilters(filters: LibraryFilterState): boolean {
+  return (
+    Boolean(filters.category_id) ||
+    filters.favorites_only ||
+    !filters.show_installed ||
+    !filters.show_uninstalled ||
+    filters.controller_mode !== 'both' ||
+    filters.sources.length > 0 ||
+    filters.platforms.length > 0 ||
+    filters.completion_statuses.length > 0 ||
+    filters.generation_ids.length > 0 ||
+    filters.edition_tags.length > 0 ||
+    filters.search_query.trim().length > 0
+  );
+}
+
+export interface LibraryFilterMatchContext {
+  isGameInstalled: (g: Game) => boolean;
+  activeCategoryGameIds: Set<string> | null;
+  availableGenerations: GenerationRule[];
+  seriesById: Map<string, Series>;
+  ignoreHidden?: boolean;
+}
+
+export function doesGameMatchLibraryFilters(
+  game: Game,
+  filters: LibraryFilterState,
+  ctx: LibraryFilterMatchContext
+): boolean {
+  if (!ctx.ignoreHidden && !filters.show_hidden && game.is_hidden) return false;
+  const installed = ctx.isGameInstalled(game);
+  if (!filters.show_installed && installed) return false;
+  if (!filters.show_uninstalled && !installed) return false;
+  if (filters.favorites_only && !game.is_favorite) return false;
+  if (ctx.activeCategoryGameIds && !ctx.activeCategoryGameIds.has(game.id)) return false;
+  if (filters.controller_mode !== 'both' && game.controller_support !== filters.controller_mode) {
+    return false;
+  }
+  if (
+    filters.sources.length > 0 &&
+    !(game.sources ?? []).some((s) => filters.sources.includes(s.launcher_type))
+  ) {
+    return false;
+  }
+  if (
+    filters.platforms.length > 0 &&
+    !(game.sources ?? []).some((s) => filters.platforms.includes(s.platform_label))
+  ) {
+    return false;
+  }
+  if (
+    filters.completion_statuses.length > 0 &&
+    !filters.completion_statuses.includes(game.completion_status)
+  ) {
+    return false;
+  }
+  if (filters.generation_ids.length > 0) {
+    const gameGens = getGameGenerations(game, ctx.availableGenerations);
+    if (!gameGens.some((id) => filters.generation_ids.includes(id))) {
+      return false;
+    }
+  }
+  if (filters.edition_tags.length > 0) {
+    if (!game.edition_tag || !filters.edition_tags.includes(game.edition_tag)) {
+      return false;
+    }
+  }
+  const q = filters.search_query.trim().toLowerCase();
+  if (q) {
+    const parentSeries = game.series_id ? ctx.seriesById.get(game.series_id) : undefined;
+    const matchTitle = game.title.toLowerCase().includes(q);
+    const matchSeries = parentSeries?.name.toLowerCase().includes(q) ?? false;
+    const matchPlatform = (game.sources ?? []).some((s) => s.platform_label.toLowerCase().includes(q));
+    if (!matchTitle && !matchSeries && !matchPlatform) return false;
+  }
+  return true;
+}
+
+export function describeActiveLibraryFilters(
+  filters: LibraryFilterState,
+  categories: Category[],
+  generations: GenerationRule[]
+): string[] {
+  const labels: string[] = [];
+
+  if (filters.category_id) {
+    const cat = categories.find((c) => c.id === filters.category_id);
+    if (cat) labels.push(cat.name);
+  }
+  if (filters.favorites_only) {
+    labels.push('Favorites');
+  }
+  if (!filters.show_installed && filters.show_uninstalled) {
+    labels.push('Uninstalled only');
+  } else if (filters.show_installed && !filters.show_uninstalled) {
+    labels.push('Installed only');
+  }
+  if (filters.controller_mode !== 'both') {
+    labels.push(CONTROLLER_LABELS[filters.controller_mode]);
+  }
+  for (const src of filters.sources) {
+    labels.push(LAUNCHER_LABELS[src] ?? src);
+  }
+  for (const plat of filters.platforms) {
+    labels.push(plat);
+  }
+  for (const status of filters.completion_statuses) {
+    labels.push(STATUS_LABELS[status] ?? status);
+  }
+  const genList = generations.length > 0 ? generations : DEFAULT_GENERATIONS;
+  for (const genId of filters.generation_ids) {
+    const gen = genList.find((g) => g.id === genId);
+    labels.push(gen ? gen.name : genId);
+  }
+  for (const tag of filters.edition_tags) {
+    labels.push(EDITION_TAG_LABELS[tag] ?? tag);
+  }
+  const q = filters.search_query.trim();
+  if (q) {
+    labels.push(`"${q}"`);
+  }
+
+  return labels;
 }

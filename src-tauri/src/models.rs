@@ -42,6 +42,8 @@ pub struct Series {
     pub external_franchise_id: Option<String>,
     pub is_manual_override: bool,
     pub collapse_in_library: bool,
+    #[serde(default)]
+    pub custom_sub_order: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
