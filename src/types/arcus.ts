@@ -44,9 +44,9 @@ export type LibraryViewMode = 'series_merged' | 'flat';
 
 export type OnGameLaunchBehavior = 'minimize_to_tray' | 'minimize' | 'stay_open';
 
-export type CoverAspectRatio = '3:4' | '2:3' | '1:1';
+export type CoverAspectRatio = 'igdb' | '3:4' | '2:3' | '1:1';
 
-export type CoverFitMode = 'cover' | 'contain' | 'fill';
+export type CoverFitMode = 'auto' | 'cover' | 'contain' | 'fill';
 
 export type LibrarySortField =
   | 'title'
@@ -183,6 +183,7 @@ export interface GameSource {
   edition_label: string | null;
   platform_label: string;
   emulator_id: string | null;
+  emulator_profile_id?: string | null;
   rom_path: string | null;
   install_dir: string | null;
   executable_path: string | null;
@@ -216,6 +217,19 @@ export interface EmulatorPlatform {
   scan_subfolders: boolean;
   group_multi_disc: boolean;
   exclude_patterns_json: string;
+  profile_name?: string | null;
+  launch_args_template?: string | null;
+  file_extensions_json?: string | null;
+}
+
+export interface RetroArchCoreInfo {
+  id: string;
+  name: string;
+  core_file: string;
+  platforms: string[];
+  default_args: string;
+  file_extensions: string[];
+  installed: boolean;
 }
 
 export interface EmulatorPreset {

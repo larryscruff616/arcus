@@ -407,7 +407,11 @@ export function Header() {
                         </p>
                       </div>
                     </div>
-                    <RefreshCw className="h-3 w-3 shrink-0 text-slate-500" />
+                    <RefreshCw
+                      className={`h-3 w-3 shrink-0 text-slate-500 ${
+                        syncStatus.stores.emulator?.is_running ? 'animate-spin text-[#06C8C8]' : ''
+                      }`}
+                    />
                   </button>
                 </div>
               </div>

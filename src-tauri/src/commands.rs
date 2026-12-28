@@ -11,8 +11,8 @@ use crate::models::{
     BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem, BulkSelectedMetadataRequest,
     BulkUpdateGamesRequest, Category, CreateManualGameRequest, DetectedEmulator, DiscoveredGame,
     Emulator, EmulatorUpdateInfo, FetchedMetadata, Game, GameSource, GenerationRule,
-    LibraryPayload, MetadataSearchResult, Series, SourceMetadataRoute, StoreConnectionSettings,
-    StoreSyncStatus, SyncStatus,
+    LibraryPayload, MetadataSearchResult, RetroArchCoreInfo, Series, SourceMetadataRoute,
+    StoreConnectionSettings, StoreSyncStatus, SyncStatus,
 };
 use crate::smart_match;
 use crate::updater;
@@ -1148,6 +1148,11 @@ pub async fn check_emulator_update(
     launchers::check_emulator_update(&update_repo, installed_version.as_deref()).await
 }
 
+#[tauri::command]
+pub fn list_retroarch_cores(executable_path: Option<String>) -> Vec<RetroArchCoreInfo> {
+    launchers::list_retroarch_cores(executable_path.as_deref())
+}
+
 // ---------------------------------------------------------------------------
 // Store Sync & Metadata Enrichment
 // ---------------------------------------------------------------------------
@@ -1489,7 +1494,7 @@ async fn sync_store_inner(
     emit_sync_progress(&app, &started);
 
     let discovered_result: Result<Vec<_>, String> = if store_key == "emulator" {
-        let emu_res = (|| -> Result<Vec<_>, String> {
+        tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
             let conn = open_default_db()?;
             let emulators = db::list_emulators(&conn)?;
             let mut all_roms = Vec::new();
@@ -1505,8 +1510,9 @@ async fn sync_store_inner(
                 }
             }
             Ok(all_roms)
-        })();
-        emu_res
+        })
+        .await
+        .map_err(|e| format!("Failed to join ROM scan task: {}", e))?
     } else {
         launchers::scan_store(&store_key, include_owned).await
     };

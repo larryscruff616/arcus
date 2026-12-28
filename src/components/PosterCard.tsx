@@ -1,9 +1,14 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
-import type { Game, Series } from '../types/arcus';
+import type { CoverAspectRatio, CoverFitMode, Game, Series } from '../types/arcus';
 import { useArcusBannerSettings } from '../store/ArcusStore';
-import { compareNamesAZ, LAUNCHER_LABELS } from '../lib/format';
+import {
+  compareNamesAZ,
+  getCoverAspectClass,
+  LAUNCHER_LABELS,
+  resolveSmartCoverFitClass,
+} from '../lib/format';
 import {
   resolveCollectionBannerUrl,
   resolveGameBannerUrl,
@@ -33,27 +38,54 @@ interface ThumbImgProps {
   path: string | null | undefined;
   alt: string;
   className?: string;
+  coverFitMode?: CoverFitMode;
+  coverAspectRatio?: CoverAspectRatio;
 }
 
-function ThumbImg({ path, alt, className }: ThumbImgProps) {
+function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: ThumbImgProps) {
   const thumbUrl = toThumbAssetUrl(path);
   const fullUrl = toAssetUrl(path);
   const [failedThumb, setFailedThumb] = useState(false);
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     setFailedThumb(false);
   }, [path]);
 
   const src = failedThumb ? fullUrl : thumbUrl ?? fullUrl;
+
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+    } else {
+      setNaturalSize({ w: 0, h: 0 });
+    }
+  }, [src]);
+
   if (!src) return null;
+
+  const fitClass =
+    coverFitMode && coverAspectRatio
+      ? resolveSmartCoverFitClass(coverFitMode, coverAspectRatio, naturalSize.w, naturalSize.h)
+      : '';
+  const combinedClassName = [fitClass, className].filter(Boolean).join(' ');
 
   return (
     <img
+      ref={imgRef}
       src={src}
       alt={alt}
       loading="eager"
       decoding="async"
-      className={className}
+      className={combinedClassName}
+      onLoad={(e) => {
+        const img = e.currentTarget;
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+        }
+      }}
       onError={() => {
         if (!failedThumb && thumbUrl && fullUrl && thumbUrl !== fullUrl) {
           setFailedThumb(true);
@@ -247,18 +279,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     };
   }, [menuOpen]);
 
-  const aspectClass =
-    coverAspectRatio === '2:3'
-      ? 'aspect-[2/3]'
-      : coverAspectRatio === '1:1'
-      ? 'aspect-square'
-      : 'aspect-[3/4]';
-  const fitClass =
-    coverFitMode === 'contain'
-      ? 'object-contain'
-      : coverFitMode === 'fill'
-      ? 'object-fill'
-      : 'object-cover';
+  const aspectClass = getCoverAspectClass(coverAspectRatio);
 
   const bannerUrl = showPlatformBanners
     ? resolveCollectionBannerUrl(
@@ -292,7 +313,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     >
       <div className="pt-2">
         <div
-          className={`arcus-card relative flex ${aspectClass} w-full flex-col overflow-hidden ${
+          className={`arcus-card relative flex w-full flex-col overflow-hidden ${
             selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
           }`}
         >
@@ -308,12 +329,14 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
             </div>
           )}
 
-          <div className="relative min-h-0 w-full flex-1 overflow-hidden bg-[#1A202E]">
+          <div className={`relative ${aspectClass} w-full overflow-hidden bg-[#1A202E]`}>
             {customPosterPath ? (
               <ThumbImg
                 path={customPosterPath}
                 alt={seriesItem.name}
-                className={`h-full w-full ${fitClass} transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
+                coverFitMode={coverFitMode}
+                coverAspectRatio={coverAspectRatio}
+                className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
               />
             ) : collagePaths.length >= 2 ? (
               <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-[2px] bg-[#0E1015]">
@@ -336,7 +359,9 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               <ThumbImg
                 path={collagePaths[0]}
                 alt={seriesItem.name}
-                className={`h-full w-full ${fitClass} ${dimClass}`}
+                coverFitMode={coverFitMode}
+                coverAspectRatio={coverAspectRatio}
+                className={`h-full w-full ${dimClass}`}
               />
             ) : (
               <div
@@ -618,18 +643,7 @@ export const GamePosterCard = memo(function GamePosterCard({
     };
   }, [gamePlayMenuOpen]);
 
-  const aspectClass =
-    coverAspectRatio === '2:3'
-      ? 'aspect-[2/3]'
-      : coverAspectRatio === '1:1'
-      ? 'aspect-square'
-      : 'aspect-[3/4]';
-  const fitClass =
-    coverFitMode === 'contain'
-      ? 'object-contain'
-      : coverFitMode === 'fill'
-      ? 'object-fill'
-      : 'object-cover';
+  const aspectClass = getCoverAspectClass(coverAspectRatio);
 
   const platformLabel = game.sources?.[0]?.platform_label ?? 'PC';
   const bannerUrl = showPlatformBanners
@@ -656,7 +670,7 @@ export const GamePosterCard = memo(function GamePosterCard({
     >
       <div className="pt-2">
         <div
-          className={`arcus-card relative flex ${aspectClass} w-full flex-col overflow-hidden ${
+          className={`arcus-card relative flex w-full flex-col overflow-hidden ${
             selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
           }`}
         >
@@ -673,12 +687,14 @@ export const GamePosterCard = memo(function GamePosterCard({
             </div>
           )}
 
-          <div className="relative min-h-0 w-full flex-1 overflow-hidden bg-[#1A202E]">
+          <div className={`relative ${aspectClass} w-full overflow-hidden bg-[#1A202E]`}>
             {game.poster_path ? (
               <ThumbImg
                 path={game.poster_path}
                 alt={game.title}
-                className={`h-full w-full ${fitClass} transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
+                coverFitMode={coverFitMode}
+                coverAspectRatio={coverAspectRatio}
+                className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
               />
             ) : (
               <div

@@ -26,6 +26,7 @@ import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
 export function SeriesListView() {
   const {
     series,
+    settings,
     selectedKeys,
     activeModal,
     removeConfirm,
@@ -47,6 +48,34 @@ export function SeriesListView() {
   const { contextMenu, openSeriesContextMenu } = useArcusContextMenu();
   const [showHidden, setShowHidden] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(
+    () => scrollContainerRef.current?.clientWidth || 1100
+  );
+
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (el.clientWidth >= 100) {
+      setContainerWidth(Math.max(320, el.clientWidth));
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect || rect.width < 100 || document.hidden) return;
+      setContainerWidth(Math.max(320, rect.width));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const cardWidth = settings.poster_zoom;
+  const gap = cardWidth < 110 ? 10 : cardWidth < 150 ? 14 : 18;
+  const usableWidth = Math.max(240, containerWidth - 48);
+  const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
 
   useLayoutEffect(() => {
     const el = scrollContainerRef.current;
@@ -206,7 +235,7 @@ export function SeriesListView() {
       onClick={() => {
         if (selectedKeys.length > 0) clearSelection();
       }}
-      className="flex-1 overflow-y-auto bg-[#0E1015] px-7 py-6 select-none"
+      className="flex-1 overflow-y-auto bg-[#0E1015] px-6 py-6 select-none"
     >
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -250,7 +279,13 @@ export function SeriesListView() {
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+        <div
+          className="grid"
+          style={{
+            gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+            gap: `${gap}px`,
+          }}
+        >
           {visibleSeriesEntries.map(({ s, visibleMembers, posters, allHidden }) => {
             const key = `series:${s.id}`;
             const selected = selectedKeys.includes(key);
@@ -349,6 +384,9 @@ export function SeriesHubView({
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const prevSeriesIdRef = useRef<string | null>(null);
+  const [containerWidth, setContainerWidth] = useState(
+    () => scrollContainerRef.current?.clientWidth || 1100
+  );
 
   useLayoutEffect(() => {
     const el = scrollContainerRef.current;
@@ -377,6 +415,31 @@ export function SeriesHubView({
     }
   }, [seriesId, pendingViewScrollRestore, clearPendingViewScrollRestore, viewScrollTopRef]);
   const currentSeries = series.find((s) => s.id === seriesId);
+
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (el.clientWidth >= 100) {
+      setContainerWidth(Math.max(320, el.clientWidth));
+    }
+  }, [currentSeries]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect || rect.width < 100 || document.hidden) return;
+      setContainerWidth(Math.max(320, rect.width));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [currentSeries]);
+
+  const cardWidth = settings.poster_zoom;
+  const gap = cardWidth < 110 ? 10 : cardWidth < 150 ? 14 : 18;
+  const usableWidth = Math.max(240, containerWidth - 48);
+  const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const parentSeries = currentSeries?.parent_series_id
     ? series.find((s) => s.id === currentSeries.parent_series_id)
     : null;
@@ -853,7 +916,7 @@ export function SeriesHubView({
       </div>
 
       {/* Content Sections */}
-      <div className="space-y-8 px-7 py-6">
+      <div className="space-y-8 px-6 py-6">
         {/* Main Collection / Current Group Games */}
         {mainGames.length === 0 && visibleSubSeriesEntries.length > 0 ? (
           draggedGameId !== null && (
@@ -895,7 +958,13 @@ export function SeriesHubView({
                 No games directly in this group yet. Drag games here or use Edit Game → Collection & Categories.
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              <div
+                className="grid"
+                style={{
+                  gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                  gap: `${gap}px`,
+                }}
+              >
                 {mainGames.map((game) => {
                   const key = `game:${game.id}`;
                   const selected = selectedKeys.includes(key);
@@ -1029,7 +1098,13 @@ export function SeriesHubView({
                   </div>
                 </div>
                 {!collapsed && (
-                  <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                  <div
+                    className="grid"
+                    style={{
+                      gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                      gap: `${gap}px`,
+                    }}
+                  >
                     {subGames.map((game) => {
                       const key = `game:${game.id}`;
                       const selected = selectedKeys.includes(key);

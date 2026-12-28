@@ -130,9 +130,12 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             emulator_id TEXT NOT NULL REFERENCES emulators(id) ON DELETE CASCADE,
             platform_name TEXT NOT NULL,
             rom_folders_json TEXT NOT NULL DEFAULT '[]',
-            scan_subfolders INTEGER NOT NULL DEFAULT 1,
+            scan_subfolders INTEGER NOT NULL DEFAULT 0,
             group_multi_disc INTEGER NOT NULL DEFAULT 1,
-            exclude_patterns_json TEXT NOT NULL DEFAULT '[]'
+            exclude_patterns_json TEXT NOT NULL DEFAULT '[]',
+            profile_name TEXT NULL,
+            launch_args_template TEXT NULL,
+            file_extensions_json TEXT NULL
         );
 
         CREATE TABLE IF NOT EXISTS game_sources (
@@ -143,6 +146,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             edition_label TEXT NULL,
             platform_label TEXT NOT NULL DEFAULT 'PC',
             emulator_id TEXT NULL REFERENCES emulators(id) ON DELETE SET NULL,
+            emulator_profile_id TEXT NULL,
             rom_path TEXT NULL,
             install_dir TEXT NULL,
             executable_path TEXT NULL,
@@ -235,6 +239,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
 
     migrate_game_columns(conn)?;
     migrate_game_source_columns(conn)?;
+    migrate_emulator_platform_columns(conn)?;
     migrate_series_columns(conn)?;
     conn.execute_batch(
         "
@@ -253,6 +258,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_split_cross_source_games_v1(conn)?;
     migrate_v0_11_emulator_igdb_default(conn)?;
     migrate_v0_11_repair_corrupted_rom_titles(conn)?;
+    migrate_v0_12_cover_defaults(conn)?;
+    migrate_v0_12_strip_trademarks(conn)?;
     Ok(())
 }
 
@@ -325,6 +332,192 @@ fn migrate_game_source_columns(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("ALTER TABLE game_sources ADD COLUMN skip_launcher_override INTEGER NULL")
             .map_err(|e| format!("Failed to add column skip_launcher_override: {e}"))?;
     }
+    if !cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("emulator_profile_id"))
+    {
+        conn.execute_batch("ALTER TABLE game_sources ADD COLUMN emulator_profile_id TEXT NULL")
+            .map_err(|e| format!("Failed to add column emulator_profile_id: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Idempotently adds profile columns to `emulator_platforms` for existing databases.
+fn migrate_emulator_platform_columns(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(emulator_platforms)")
+        .map_err(|e| format!("Failed to inspect emulator_platforms columns: {}", e))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    if cols.is_empty() {
+        return Ok(());
+    }
+
+    let required = [
+        ("profile_name", "ALTER TABLE emulator_platforms ADD COLUMN profile_name TEXT NULL"),
+        (
+            "launch_args_template",
+            "ALTER TABLE emulator_platforms ADD COLUMN launch_args_template TEXT NULL",
+        ),
+        (
+            "file_extensions_json",
+            "ALTER TABLE emulator_platforms ADD COLUMN file_extensions_json TEXT NULL",
+        ),
+    ];
+
+    for (name, sql) in required {
+        if !cols.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            conn.execute_batch(sql)
+                .map_err(|e| format!("Failed to add column {name} to emulator_platforms: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// One-time v0.12 migration updating legacy default cover settings:
+/// - `cover_aspect_ratio`: `"3:4"` -> `"igdb"`
+/// - `cover_fit_mode`: `"cover"` -> `"auto"`
+/// Explicit custom values (`"2:3"`, `"1:1"`, `"contain"`, `"fill"`) are preserved.
+fn migrate_v0_12_cover_defaults(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_12_cover_defaults'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(json_str) = raw {
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            if let Some(obj) = value.as_object_mut() {
+                let mut changed = false;
+                if obj.get("cover_aspect_ratio").and_then(|v| v.as_str()) == Some("3:4") {
+                    obj.insert(
+                        "cover_aspect_ratio".to_string(),
+                        serde_json::Value::String("igdb".to_string()),
+                    );
+                    changed = true;
+                }
+                if obj.get("cover_fit_mode").and_then(|v| v.as_str()) == Some("cover") {
+                    obj.insert(
+                        "cover_fit_mode".to_string(),
+                        serde_json::Value::String("auto".to_string()),
+                    );
+                    changed = true;
+                }
+                if changed {
+                    if let Ok(updated_json) = serde_json::to_string(&value) {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                            params![updated_json],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_12_cover_defaults', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// One-time v0.12 migration stripping trademark symbols (™, ®, ©, ℠) from
+/// stored `games` and `series` titles/sort_titles.
+fn migrate_v0_12_strip_trademarks(conn: &Connection) -> Result<(), String> {
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_12_strip_trademarks'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    let game_rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, title, sort_title FROM games")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    for (id, title, sort_title) in game_rows {
+        let clean_title = sanitize_title(&title);
+        let raw_clean_sort = sanitize_title(&sort_title);
+        let clean_sort = if raw_clean_sort.is_empty() {
+            make_sort_title(&clean_title)
+        } else {
+            raw_clean_sort
+        };
+        if title != clean_title || sort_title != clean_sort {
+            conn.execute(
+                "UPDATE games SET title = ?2, sort_title = ?3 WHERE id = ?1",
+                params![id, clean_title, clean_sort],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let series_rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, name, sort_title FROM series")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    for (id, name, sort_title) in series_rows {
+        let clean_name = sanitize_title(&name);
+        let raw_clean_sort = sanitize_title(&sort_title);
+        let clean_sort = if raw_clean_sort.is_empty() {
+            make_sort_title(&clean_name)
+        } else {
+            raw_clean_sort
+        };
+        if name != clean_name || sort_title != clean_sort {
+            conn.execute(
+                "UPDATE series SET name = ?2, sort_title = ?3 WHERE id = ?1",
+                params![id, clean_name, clean_sort],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_12_strip_trademarks', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1455,8 +1648,20 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
+/// Strips trademark symbols (`™`, `®`, `©`, `℠`) and tidies stray spaces before colons
+/// (e.g. `"BioShock® : Infinite"` -> `"BioShock: Infinite"`).
+pub fn sanitize_title(raw: &str) -> String {
+    let stripped = crate::metadata::strip_trademark_symbols(raw);
+    let tidied = stripped.replace(" :", ":").trim().to_string();
+    if tidied.is_empty() {
+        raw.trim().to_string()
+    } else {
+        tidied
+    }
+}
+
 pub fn make_sort_title(title: &str) -> String {
-    title.trim().to_string()
+    sanitize_title(title)
 }
 
 pub fn ensure_collection_suffix(name: &str) -> String {
@@ -1619,10 +1824,11 @@ pub fn create_series(
     is_manual_override: bool,
 ) -> Result<Series, String> {
     let id = Uuid::new_v4().to_string();
+    let clean_name = sanitize_title(name);
     let final_name = if parent_series_id.is_none() {
-        ensure_collection_suffix(name)
+        ensure_collection_suffix(&clean_name)
     } else {
-        name.to_string()
+        clean_name
     };
     let sort_title = make_sort_title(&final_name);
     let display_mode = display_mode.unwrap_or("sections");
@@ -1669,6 +1875,13 @@ pub fn create_series(
 }
 
 pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
+    let clean_name = sanitize_title(&series.name);
+    let clean_sort_raw = sanitize_title(&series.sort_title);
+    let clean_sort = if clean_sort_raw.is_empty() {
+        make_sort_title(&clean_name)
+    } else {
+        clean_sort_raw
+    };
     conn.execute(
         "UPDATE series SET
             parent_series_id = ?2,
@@ -1689,8 +1902,8 @@ pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
         params![
             series.id,
             series.parent_series_id,
-            series.name,
-            series.sort_title,
+            clean_name,
+            clean_sort,
             series.overview,
             series.display_mode,
             series.sort_mode,
@@ -2031,7 +2244,8 @@ fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
 pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> Result<Game, String> {
     let game_id = Uuid::new_v4().to_string();
     let source_id = Uuid::new_v4().to_string();
-    let sort_title = make_sort_title(&req.title);
+    let clean_title = sanitize_title(&req.title);
+    let sort_title = make_sort_title(&clean_title);
     let added_at = now_iso();
     let platform = req.platform_label.as_deref().unwrap_or("PC");
     let install_dir = req
@@ -2048,7 +2262,7 @@ pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> R
         params![
             game_id,
             req.series_id,
-            req.title,
+            clean_title,
             sort_title,
             added_at,
             if req.series_id.is_some() { 1 } else { 0 }
@@ -2080,6 +2294,13 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
     let franchise = normalize_optional_trimmed(game.franchise.as_deref());
     let extra_gens = serialize_extra_generation_ids(&game.extra_generation_ids);
     let edition_tag = normalize_edition_tag(game.edition_tag.as_deref());
+    let clean_title = sanitize_title(&game.title);
+    let clean_sort_raw = sanitize_title(&game.sort_title);
+    let clean_sort = if clean_sort_raw.is_empty() {
+        make_sort_title(&clean_title)
+    } else {
+        clean_sort_raw
+    };
     conn.execute(
         "UPDATE games SET
             series_id = ?2,
@@ -2112,8 +2333,8 @@ pub fn update_game(conn: &Connection, game: &Game) -> Result<(), String> {
             game.id,
             game.series_id,
             game.series_position,
-            game.title,
-            game.sort_title,
+            clean_title,
+            clean_sort,
             game.description,
             game.release_date,
             game.developer,
@@ -2559,8 +2780,75 @@ pub fn set_games_completion_status(
     Ok(())
 }
 
+/// Looks up an existing emulator game in the same folder whose ROM stem cleans
+/// to the same title as `discovered.title`, returning `Some(game_id)` if found
+/// and backfilling `edition_label` on the existing source when empty.
+fn find_existing_multi_disc_game(
+    conn: &Connection,
+    discovered: &DiscoveredGame,
+    clean_title: &str,
+) -> Result<Option<String>, String> {
+    let Some(emu_id) = discovered.emulator_id.as_deref() else {
+        return Ok(None);
+    };
+    let install_dir = discovered.install_dir.as_deref().unwrap_or("");
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT gs.id, gs.game_id, gs.rom_path, gs.edition_label
+                 FROM game_sources gs
+                 INNER JOIN games g ON g.id = gs.game_id
+                 WHERE gs.launcher_type = 'emulator'
+                   AND gs.emulator_id = ?1
+                   AND LOWER(COALESCE(gs.install_dir, '')) = LOWER(?2)
+                   AND (LOWER(g.title) = LOWER(?3) OR gs.rom_path IS NOT NULL)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![emu_id, install_dir, clean_title], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        mapped.filter_map(|r| r.ok()).collect()
+    };
+
+    for (src_id, game_id, rom_path, existing_label) in rows {
+        let Some(ref rp) = rom_path else { continue };
+        let Some(stem) = Path::new(rp).file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let existing_clean = crate::launchers::emulators::clean_rom_title(stem);
+        let existing_title_sanitized = sanitize_title(&existing_clean);
+        if existing_title_sanitized.eq_ignore_ascii_case(clean_title)
+            && crate::launchers::emulators::has_disc_marker(stem)
+        {
+            if existing_label
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|s| s.is_empty())
+            {
+                if let Some(backfill) = crate::launchers::emulators::extract_disc_label(stem) {
+                    conn.execute(
+                        "UPDATE game_sources SET edition_label = ?2 WHERE id = ?1",
+                        params![src_id, backfill],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            return Ok(Some(game_id));
+        }
+    }
+    Ok(None)
+}
+
 /// Inserts or merges a discovered game from a store or emulator scan.
-/// Skips blacklisted items and matches only exact `(launcher_type, external_app_id)` or `rom_path`.
+/// Skips blacklisted items and matches exact `(launcher_type, external_app_id)` or `rom_path`,
+/// plus multi-disc emulator ROM sets sharing `multi_disc_group_key`.
 pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) -> Result<Option<String>, String> {
     let blacklist_type = if discovered.launcher_type == "emulator" {
         "rom"
@@ -2608,7 +2896,9 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
                 executable_path = COALESCE(?4, executable_path),
                 launch_uri = COALESCE(?5, launch_uri),
                 install_uri = COALESCE(?6, install_uri),
-                install_size_bytes = COALESCE(?7, install_size_bytes)
+                install_size_bytes = COALESCE(?7, install_size_bytes),
+                emulator_profile_id = COALESCE(?8, emulator_profile_id),
+                edition_label = COALESCE(edition_label, ?9)
              WHERE id = ?1",
             params![
                 source_id,
@@ -2618,18 +2908,30 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
                 discovered.launch_uri,
                 discovered.install_uri,
                 discovered.install_size_bytes,
+                discovered.emulator_profile_id,
+                discovered.edition_label,
             ],
         )
         .map_err(|e| e.to_string())?;
         return Ok(Some(game_id));
     }
 
-    // No exact source match: always create a new standalone game entry
-    let is_new_game = true;
-    let game_id = Uuid::new_v4().to_string();
+    let clean_title = sanitize_title(&discovered.title);
+
+    // 2. For multi-disc emulator ROMs, attach to existing game if found.
+    let existing_multi_game_id = if discovered.launcher_type == "emulator"
+        && discovered.multi_disc_group_key.is_some()
+    {
+        find_existing_multi_disc_game(conn, discovered, &clean_title)?
+    } else {
+        None
+    };
+
+    let is_new_game = existing_multi_game_id.is_none();
+    let game_id = existing_multi_game_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
     if is_new_game {
-        let sort_title = make_sort_title(&discovered.title);
+        let sort_title = make_sort_title(&clean_title);
         let controller = if discovered.launcher_type == "emulator" {
             normalize_controller_support(discovered.controller_support.as_deref().or(Some("controller")))
         } else {
@@ -2653,7 +2955,7 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
              ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, 0, NULL, ?7, 0)",
             params![
                 game_id,
-                discovered.title,
+                clean_title,
                 sort_title,
                 discovered.release_date,
                 controller,
@@ -2664,21 +2966,32 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
         .map_err(|e| format!("Failed to insert discovered game: {}", e))?;
     }
 
+    let effective_edition_label = if !is_new_game && discovered.edition_label.is_none() {
+        discovered
+            .rom_path
+            .as_deref()
+            .and_then(|rp| Path::new(rp).file_stem().and_then(|s| s.to_str()))
+            .and_then(crate::launchers::emulators::extract_disc_label)
+    } else {
+        discovered.edition_label.clone()
+    };
+
     let source_id = Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO game_sources (
             id, game_id, launcher_type, external_app_id, edition_label, platform_label,
-            emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
+            emulator_id, emulator_profile_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
             launch_args, is_installed, is_default, install_size_bytes
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             source_id,
             game_id,
             discovered.launcher_type,
             discovered.external_app_id,
-            discovered.edition_label,
+            effective_edition_label,
             discovered.platform_label,
             discovered.emulator_id,
+            discovered.emulator_profile_id,
             discovered.rom_path,
             discovered.install_dir,
             discovered.executable_path,
@@ -2697,8 +3010,8 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
 
 /// Fast O(N) transactional batch upsert for store/emulator sync.
 /// Skips blacklisted items, updates exact `(launcher_type, external_app_id)` or `rom_path`
-/// matches, creates standalone `games` rows for all other items, and returns
-/// `(upserted_count, newly_created_game_ids)`.
+/// matches, merges multi-disc ROM sets sharing `multi_disc_group_key`, creates standalone
+/// `games` rows for all other items, and returns `(upserted_count, newly_created_game_ids)`.
 pub fn upsert_discovered_games_batch(
     conn: &Connection,
     discovered: &[DiscoveredGame],
@@ -2727,6 +3040,8 @@ pub fn upsert_discovered_games_batch(
         }
     }
 
+    let mut batch_multi_disc_games: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut upserted_count = 0i32;
     let mut created_ids = Vec::new();
     let now = now_iso();
@@ -2771,6 +3086,9 @@ pub fn upsert_discovered_games_batch(
         let effective_installed = d.is_installed || d.launcher_type == "emulator";
 
         if let Some((source_id, game_id)) = existing_source_game {
+            if let Some(ref gk) = d.multi_disc_group_key {
+                batch_multi_disc_games.insert(gk.clone(), game_id.clone());
+            }
             tx.execute(
                 "UPDATE game_sources SET
                     is_installed = ?2,
@@ -2778,7 +3096,9 @@ pub fn upsert_discovered_games_batch(
                     executable_path = COALESCE(?4, executable_path),
                     launch_uri = COALESCE(?5, launch_uri),
                     install_uri = COALESCE(?6, install_uri),
-                    install_size_bytes = COALESCE(?7, install_size_bytes)
+                    install_size_bytes = COALESCE(?7, install_size_bytes),
+                    emulator_profile_id = COALESCE(?8, emulator_profile_id),
+                    edition_label = COALESCE(edition_label, ?9)
                  WHERE id = ?1",
                 params![
                     source_id,
@@ -2788,6 +3108,8 @@ pub fn upsert_discovered_games_batch(
                     d.launch_uri,
                     d.install_uri,
                     d.install_size_bytes,
+                    d.emulator_profile_id,
+                    d.edition_label,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -2811,12 +3133,32 @@ pub fn upsert_discovered_games_batch(
             continue;
         }
 
-        // No exact source match: always create a new standalone game entry
-        let is_new_game = true;
-        let game_id = Uuid::new_v4().to_string();
+        let clean_title = sanitize_title(&d.title);
+
+        // 2. For multi-disc emulator ROMs, reuse batch or existing DB game_id.
+        let existing_multi_game_id = if d.launcher_type == "emulator" {
+            if let Some(ref gk) = d.multi_disc_group_key {
+                if let Some(gid) = batch_multi_disc_games.get(gk) {
+                    Some(gid.clone())
+                } else {
+                    let found = find_existing_multi_disc_game(&tx, d, &clean_title)?;
+                    if let Some(ref gid) = found {
+                        batch_multi_disc_games.insert(gk.clone(), gid.clone());
+                    }
+                    found
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let is_new_game = existing_multi_game_id.is_none();
+        let game_id = existing_multi_game_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
         if is_new_game {
-            let sort_title = make_sort_title(&d.title);
+            let sort_title = make_sort_title(&clean_title);
             let is_rom = d.launcher_type == "emulator";
             let controller = if is_rom {
                 normalize_controller_support(d.controller_support.as_deref().or(Some("controller")))
@@ -2837,7 +3179,7 @@ pub fn upsert_discovered_games_batch(
                  ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, 0, NULL, ?7, 0)",
                 params![
                     game_id,
-                    d.title,
+                    clean_title,
                     sort_title,
                     d.release_date,
                     controller,
@@ -2847,24 +3189,37 @@ pub fn upsert_discovered_games_batch(
             )
             .map_err(|e| format!("Failed to insert discovered game: {}", e))?;
 
+            if let Some(ref gk) = d.multi_disc_group_key {
+                batch_multi_disc_games.insert(gk.clone(), game_id.clone());
+            }
             created_ids.push(game_id.clone());
         }
+
+        let effective_edition_label = if !is_new_game && d.edition_label.is_none() {
+            d.rom_path
+                .as_deref()
+                .and_then(|rp| Path::new(rp).file_stem().and_then(|s| s.to_str()))
+                .and_then(crate::launchers::emulators::extract_disc_label)
+        } else {
+            d.edition_label.clone()
+        };
 
         let source_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO game_sources (
                 id, game_id, launcher_type, external_app_id, edition_label, platform_label,
-                emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
+                emulator_id, emulator_profile_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
                 launch_args, is_installed, is_default, install_size_bytes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 source_id,
                 game_id,
                 d.launcher_type,
                 d.external_app_id,
-                d.edition_label,
+                effective_edition_label,
                 d.platform_label,
                 d.emulator_id,
+                d.emulator_profile_id,
                 d.rom_path,
                 d.install_dir,
                 d.executable_path,
@@ -3033,13 +3388,77 @@ pub fn reconcile_store_installed_state(
 // Game Sources CRUD
 // ---------------------------------------------------------------------------
 
+fn natural_cmp_str(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    while let (Some(&ac), Some(&bc)) = (ai.peek(), bi.peek()) {
+        if ac.is_ascii_digit() && bc.is_ascii_digit() {
+            let mut an = String::new();
+            while let Some(&c) = ai.peek() {
+                if c.is_ascii_digit() {
+                    an.push(c);
+                    ai.next();
+                } else {
+                    break;
+                }
+            }
+            let mut bn = String::new();
+            while let Some(&c) = bi.peek() {
+                if c.is_ascii_digit() {
+                    bn.push(c);
+                    bi.next();
+                } else {
+                    break;
+                }
+            }
+            let av = an.parse::<u64>().unwrap_or(0);
+            let bv = bn.parse::<u64>().unwrap_or(0);
+            match av.cmp(&bv).then_with(|| an.len().cmp(&bn.len())) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        let al = ac.to_ascii_lowercase();
+        let bl = bc.to_ascii_lowercase();
+        match al.cmp(&bl) {
+            std::cmp::Ordering::Equal => {
+                ai.next();
+                bi.next();
+            }
+            ord => return ord,
+        }
+    }
+    ai.peek().is_some().cmp(&bi.peek().is_some())
+}
+
+fn sort_game_sources(sources: &mut [GameSource]) {
+    sources.sort_by(|a, b| {
+        (!a.is_default)
+            .cmp(&(!b.is_default))
+            .then_with(|| (!a.is_installed).cmp(&(!b.is_installed)))
+            .then_with(|| {
+                let ka = a
+                    .edition_label
+                    .as_deref()
+                    .or(a.rom_path.as_deref())
+                    .unwrap_or(&a.id);
+                let kb = b
+                    .edition_label
+                    .as_deref()
+                    .or(b.rom_path.as_deref())
+                    .unwrap_or(&b.id);
+                natural_cmp_str(ka, kb)
+            })
+    });
+}
+
 pub fn list_all_sources(conn: &Connection) -> Result<Vec<GameSource>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
                     emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override
-             FROM game_sources ORDER BY is_default DESC, is_installed DESC",
+                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
+                    emulator_profile_id
+             FROM game_sources ORDER BY is_default DESC, is_installed DESC, COALESCE(edition_label, rom_path, id) ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -3049,6 +3468,7 @@ pub fn list_all_sources(conn: &Connection) -> Result<Vec<GameSource>, String> {
     for r in rows {
         out.push(r.map_err(|e| e.to_string())?);
     }
+    sort_game_sources(&mut out);
     Ok(out)
 }
 
@@ -3057,8 +3477,9 @@ pub fn list_sources_for_game(conn: &Connection, game_id: &str) -> Result<Vec<Gam
         .prepare(
             "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
                     emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override
-             FROM game_sources WHERE game_id = ?1 ORDER BY is_default DESC, is_installed DESC",
+                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
+                    emulator_profile_id
+             FROM game_sources WHERE game_id = ?1 ORDER BY is_default DESC, is_installed DESC, COALESCE(edition_label, rom_path, id) ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -3068,6 +3489,7 @@ pub fn list_sources_for_game(conn: &Connection, game_id: &str) -> Result<Vec<Gam
     for r in rows {
         out.push(r.map_err(|e| e.to_string())?);
     }
+    sort_game_sources(&mut out);
     Ok(out)
 }
 
@@ -3075,7 +3497,8 @@ pub fn get_game_source(conn: &Connection, source_id: &str) -> Result<Option<Game
     conn.query_row(
         "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
                 emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override
+                launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
+                emulator_profile_id
          FROM game_sources WHERE id = ?1",
         params![source_id],
         map_source_row,
@@ -3093,6 +3516,7 @@ fn map_source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GameSource> {
         edition_label: row.get(4)?,
         platform_label: row.get(5)?,
         emulator_id: row.get(6)?,
+        emulator_profile_id: row.get(17)?,
         rom_path: row.get(7)?,
         install_dir: row.get(8)?,
         executable_path: row.get(9)?,
@@ -3134,7 +3558,8 @@ pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), 
             launch_args = ?6,
             executable_path = ?7,
             is_default = ?8,
-            skip_launcher_override = ?9
+            skip_launcher_override = ?9,
+            emulator_profile_id = ?10
          WHERE id = ?1",
         params![
             source.id,
@@ -3146,6 +3571,7 @@ pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), 
             source.executable_path,
             if source.is_default { 1 } else { 0 },
             skip_override,
+            source.emulator_profile_id,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -3666,7 +4092,8 @@ pub fn list_emulator_platforms(conn: &Connection, emulator_id: &str) -> Result<V
     let mut stmt = conn
         .prepare(
             "SELECT id, emulator_id, platform_name, rom_folders_json, scan_subfolders,
-                    group_multi_disc, exclude_patterns_json
+                    group_multi_disc, exclude_patterns_json, profile_name,
+                    launch_args_template, file_extensions_json
              FROM emulator_platforms WHERE emulator_id = ?1 ORDER BY platform_name ASC",
         )
         .map_err(|e| e.to_string())?;
@@ -3680,6 +4107,9 @@ pub fn list_emulator_platforms(conn: &Connection, emulator_id: &str) -> Result<V
                 scan_subfolders: r.get::<_, i32>(4)? != 0,
                 group_multi_disc: r.get::<_, i32>(5)? != 0,
                 exclude_patterns_json: r.get(6)?,
+                profile_name: r.get(7)?,
+                launch_args_template: r.get(8)?,
+                file_extensions_json: r.get(9)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -3740,8 +4170,9 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
             conn.execute(
                 "INSERT INTO emulator_platforms (
                     id, emulator_id, platform_name, rom_folders_json, scan_subfolders,
-                    group_multi_disc, exclude_patterns_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    group_multi_disc, exclude_patterns_json, profile_name,
+                    launch_args_template, file_extensions_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     pid,
                     emu_id,
@@ -3750,6 +4181,9 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
                     if p.scan_subfolders { 1 } else { 0 },
                     if p.group_multi_disc { 1 } else { 0 },
                     p.exclude_patterns_json,
+                    p.profile_name,
+                    p.launch_args_template,
+                    p.file_extensions_json,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -4151,6 +4585,8 @@ mod tests {
             edition_label: None,
             platform_label: "PC".into(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: None,
             install_dir: None,
             executable_path: None,
@@ -4291,6 +4727,8 @@ mod tests {
             edition_label: None,
             platform_label: "PC".into(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: None,
             install_dir: Some("C:/Games/100".into()),
             executable_path: None,
@@ -4389,6 +4827,8 @@ mod tests {
                 edition_label: None,
                 platform_label: "PC".into(),
                 emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
                 rom_path: None,
                 install_dir: None,
                 executable_path: None,
@@ -4408,6 +4848,8 @@ mod tests {
                 edition_label: Some("Ultimate Edition".into()),
                 platform_label: "PC".into(),
                 emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
                 rom_path: None,
                 install_dir: None,
                 executable_path: None,
@@ -4427,6 +4869,8 @@ mod tests {
                 edition_label: None,
                 platform_label: "PC".into(),
                 emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
                 rom_path: None,
                 install_dir: None,
                 executable_path: None,
@@ -4786,6 +5230,8 @@ mod tests {
             edition_label: None,
             platform_label: "SNES".into(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: Some("/roms/snes/chrono.sfc".into()),
             install_dir: None,
             executable_path: None,
@@ -4820,6 +5266,8 @@ mod tests {
             edition_label: None,
             platform_label: "PC".into(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: None,
             install_dir: None,
             executable_path: None,
@@ -5375,6 +5823,8 @@ mod tests {
             edition_label: Some("Original 1998".into()),
             platform_label: "PC".into(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: None,
             install_dir: None,
             executable_path: None,
@@ -5393,6 +5843,8 @@ mod tests {
             edition_label: None,
             platform_label: "PC".into(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: None,
             install_dir: None,
             executable_path: None,
@@ -5556,6 +6008,8 @@ mod tests {
             edition_label: None,
             platform_label: "PC".into(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: None,
             install_dir: None,
             executable_path: None,
@@ -5859,5 +6313,411 @@ mod tests {
             get_game(&conn, "re-cvx").unwrap().unwrap().title,
             "Resident Evil - Code Veronica X"
         );
+    }
+
+    #[test]
+    fn migrates_v0_11_emulator_and_source_profile_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate a v0.11.0-shaped DB missing the new profile columns.
+        conn.execute_batch(
+            "
+            CREATE TABLE emulators (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                executable_path TEXT NOT NULL,
+                working_dir TEXT NULL,
+                launch_args_template TEXT NOT NULL DEFAULT '\"{rom_path}\"',
+                file_extensions_json TEXT NOT NULL DEFAULT '[]',
+                preset_id TEXT NULL,
+                auto_update_enabled INTEGER NOT NULL DEFAULT 1,
+                installed_version TEXT NULL
+            );
+            CREATE TABLE emulator_platforms (
+                id TEXT PRIMARY KEY,
+                emulator_id TEXT NOT NULL REFERENCES emulators(id) ON DELETE CASCADE,
+                platform_name TEXT NOT NULL,
+                rom_folders_json TEXT NOT NULL DEFAULT '[]',
+                scan_subfolders INTEGER NOT NULL DEFAULT 1,
+                group_multi_disc INTEGER NOT NULL DEFAULT 1,
+                exclude_patterns_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE games (
+                id TEXT PRIMARY KEY,
+                series_id TEXT NULL,
+                series_position INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                sort_title TEXT NOT NULL,
+                description TEXT NULL,
+                release_date TEXT NULL,
+                developer TEXT NULL,
+                publisher TEXT NULL,
+                controller_support TEXT NOT NULL DEFAULT 'km_only',
+                completion_status TEXT NOT NULL DEFAULT 'unplayed',
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                poster_path TEXT NULL,
+                hero_path TEXT NULL,
+                logo_path TEXT NULL,
+                icon_path TEXT NULL,
+                metadata_json TEXT NULL,
+                added_at TEXT NOT NULL,
+                is_series_manual_override INTEGER NOT NULL DEFAULT 0,
+                last_played_at TEXT NULL,
+                generation_id TEXT NULL,
+                is_generation_manual_override INTEGER NOT NULL DEFAULT 0,
+                franchise TEXT NULL,
+                is_franchise_locked INTEGER NOT NULL DEFAULT 0,
+                extra_generation_ids TEXT NULL,
+                edition_tag TEXT NULL
+            );
+            CREATE TABLE game_sources (
+                id TEXT PRIMARY KEY,
+                game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                launcher_type TEXT NOT NULL,
+                external_app_id TEXT NULL,
+                edition_label TEXT NULL,
+                platform_label TEXT NOT NULL DEFAULT 'PC',
+                emulator_id TEXT NULL,
+                rom_path TEXT NULL,
+                install_dir TEXT NULL,
+                executable_path TEXT NULL,
+                launch_uri TEXT NULL,
+                install_uri TEXT NULL,
+                launch_args TEXT NULL,
+                is_installed INTEGER NOT NULL DEFAULT 0,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                install_size_bytes INTEGER NULL,
+                skip_launcher_override INTEGER NULL
+            );
+            ",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let ep_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(emulator_platforms)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(ep_cols.contains(&"profile_name".to_string()));
+        assert!(ep_cols.contains(&"launch_args_template".to_string()));
+        assert!(ep_cols.contains(&"file_extensions_json".to_string()));
+
+        let gs_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(game_sources)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(gs_cols.contains(&"emulator_profile_id".to_string()));
+
+        // Running init_schema a second time must be idempotent.
+        init_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn migrate_v0_12_cover_defaults_upgrades_defaults_and_preserves_custom() {
+        // Case 1: legacy defaults ("3:4", "cover") -> ("igdb", "auto")
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_12_cover_defaults'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![r#"{"cover_aspect_ratio":"3:4","cover_fit_mode":"cover"}"#],
+        )
+        .unwrap();
+
+        migrate_v0_12_cover_defaults(&conn).unwrap();
+        let settings = get_app_settings(&conn).unwrap();
+        assert_eq!(settings.cover_aspect_ratio, "igdb");
+        assert_eq!(settings.cover_fit_mode, "auto");
+
+        // Second run must be a no-op even if user switches back to "3:4" / "cover".
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![r#"{"cover_aspect_ratio":"3:4","cover_fit_mode":"cover"}"#],
+        )
+        .unwrap();
+        migrate_v0_12_cover_defaults(&conn).unwrap();
+        let settings_after = get_app_settings(&conn).unwrap();
+        assert_eq!(settings_after.cover_aspect_ratio, "3:4");
+        assert_eq!(settings_after.cover_fit_mode, "cover");
+
+        // Case 2: explicit custom values ("2:3", "contain") are preserved.
+        let conn2 = Connection::open_in_memory().unwrap();
+        init_schema(&conn2).unwrap();
+        conn2
+            .execute(
+                "DELETE FROM app_settings WHERE key = 'migrated_v0_12_cover_defaults'",
+                [],
+            )
+            .unwrap();
+        conn2
+            .execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                params![r#"{"cover_aspect_ratio":"2:3","cover_fit_mode":"contain"}"#],
+            )
+            .unwrap();
+        migrate_v0_12_cover_defaults(&conn2).unwrap();
+        let custom = get_app_settings(&conn2).unwrap();
+        assert_eq!(custom.cover_aspect_ratio, "2:3");
+        assert_eq!(custom.cover_fit_mode, "contain");
+    }
+
+    #[test]
+    fn emulator_profile_and_source_profile_id_round_trip() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let emu = Emulator {
+            id: "ra-1".to_string(),
+            name: "RetroArch".to_string(),
+            executable_path: "/emus/retroarch".to_string(),
+            working_dir: Some("/emus".to_string()),
+            launch_args_template: "\"{rom_path}\"".to_string(),
+            file_extensions_json: r#"[".zip",".7z"]"#.to_string(),
+            preset_id: Some("retroarch".to_string()),
+            auto_update_enabled: true,
+            installed_version: None,
+            platforms: Some(vec![EmulatorPlatform {
+                id: "prof-gba".to_string(),
+                emulator_id: "ra-1".to_string(),
+                platform_name: "Nintendo Game Boy Advance".to_string(),
+                rom_folders_json: r#"["/roms/gba"]"#.to_string(),
+                scan_subfolders: false,
+                group_multi_disc: false,
+                exclude_patterns_json: "[]".to_string(),
+                profile_name: Some("mGBA".to_string()),
+                launch_args_template: Some(r#"-L ".\cores\mgba_libretro.dll" "{rom_path}""#.to_string()),
+                file_extensions_json: Some(r#"[".gba",".zip"]"#.to_string()),
+            }]),
+        };
+
+        let saved = save_emulator(&conn, &emu).unwrap();
+        let plats = saved.platforms.unwrap();
+        assert_eq!(plats.len(), 1);
+        assert_eq!(plats[0].profile_name.as_deref(), Some("mGBA"));
+        assert_eq!(
+            plats[0].launch_args_template.as_deref(),
+            Some(r#"-L ".\cores\mgba_libretro.dll" "{rom_path}""#)
+        );
+        assert_eq!(
+            plats[0].file_extensions_json.as_deref(),
+            Some(r#"[".gba",".zip"]"#)
+        );
+        assert!(!plats[0].scan_subfolders);
+
+        let disc = DiscoveredGame {
+            title: "Metroid Fusion".to_string(),
+            launcher_type: "emulator".to_string(),
+            external_app_id: Some("/roms/gba/Metroid Fusion.gba".to_string()),
+            edition_label: None,
+            platform_label: "Nintendo Game Boy Advance".to_string(),
+            emulator_id: Some("ra-1".to_string()),
+            emulator_profile_id: Some("prof-gba".to_string()),
+            rom_path: Some("/roms/gba/Metroid Fusion.gba".to_string()),
+            install_dir: Some("/roms/gba".to_string()),
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("controller".to_string()),
+            multi_disc_group_key: None,
+        };
+
+        let gid = upsert_discovered_game(&conn, &disc).unwrap().unwrap();
+        let sources = list_sources_for_game(&conn, &gid).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].emulator_profile_id.as_deref(), Some("prof-gba"));
+
+        // Re-upserting without profile id must preserve existing emulator_profile_id.
+        let mut disc_no_profile = disc.clone();
+        disc_no_profile.emulator_profile_id = None;
+        upsert_discovered_game(&conn, &disc_no_profile).unwrap();
+        let sources2 = list_sources_for_game(&conn, &gid).unwrap();
+        assert_eq!(sources2[0].emulator_profile_id.as_deref(), Some("prof-gba"));
+    }
+
+    #[test]
+    fn sanitize_title_and_migrate_v0_12_strip_trademarks() {
+        assert_eq!(sanitize_title("BioShock™"), "BioShock");
+        assert_eq!(sanitize_title("BioShock® 2"), "BioShock 2");
+        assert_eq!(sanitize_title("BioShock® : Infinite"), "BioShock: Infinite");
+        assert_eq!(
+            sanitize_title("The Elder Scrolls® V: Skyrim™"),
+            "The Elder Scrolls V: Skyrim"
+        );
+        // Preserves leading articles ("The", "A", "An").
+        assert_eq!(
+            make_sort_title("The Elder Scrolls® V: Skyrim™"),
+            "The Elder Scrolls V: Skyrim"
+        );
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_12_strip_trademarks'",
+            [],
+        )
+        .unwrap();
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, added_at) VALUES ('g1', 'BioShock™', 'BioShock™', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, added_at) VALUES ('g2', 'BioShock® 2', 'BioShock® 2', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, added_at) VALUES ('g3', 'The Elder Scrolls® V: Skyrim™', 'The Elder Scrolls® V: Skyrim™', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO series (id, name, sort_title) VALUES ('s1', 'BioShock® Collection', 'BioShock® Collection')",
+            [],
+        )
+        .unwrap();
+
+        migrate_v0_12_strip_trademarks(&conn).unwrap();
+
+        let g1 = get_game(&conn, "g1").unwrap().unwrap();
+        assert_eq!(g1.title, "BioShock");
+        assert_eq!(g1.sort_title, "BioShock");
+        let g2 = get_game(&conn, "g2").unwrap().unwrap();
+        assert_eq!(g2.title, "BioShock 2");
+        assert_eq!(g2.sort_title, "BioShock 2");
+        let g3 = get_game(&conn, "g3").unwrap().unwrap();
+        assert_eq!(g3.title, "The Elder Scrolls V: Skyrim");
+        assert_eq!(g3.sort_title, "The Elder Scrolls V: Skyrim");
+
+        let (s_name, s_sort): (String, String) = conn
+            .query_row(
+                "SELECT name, sort_title FROM series WHERE id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(s_name, "BioShock Collection");
+        assert_eq!(s_sort, "BioShock Collection");
+
+        // Idempotent second run.
+        migrate_v0_12_strip_trademarks(&conn).unwrap();
+    }
+
+    #[test]
+    fn upsert_batch_merges_multi_disc_roms_and_backfills_disc_1() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let rules = crate::models::default_generations();
+
+        let emu = Emulator {
+            id: "pcsx2".to_string(),
+            name: "PCSX2".to_string(),
+            executable_path: "/emus/pcsx2".to_string(),
+            working_dir: None,
+            launch_args_template: "\"{rom_path}\"".to_string(),
+            file_extensions_json: r#"[".chd"]"#.to_string(),
+            preset_id: Some("pcsx2".to_string()),
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: None,
+        };
+        save_emulator(&conn, &emu).unwrap();
+
+        let gk = "pcsx2::/roms/ps2::devil may cry 2".to_string();
+        let d1 = DiscoveredGame {
+            title: "Devil May Cry 2".to_string(),
+            launcher_type: "emulator".to_string(),
+            external_app_id: Some("/roms/ps2/Devil May Cry 2 (Disc 1).chd".to_string()),
+            edition_label: Some("Disc 1".to_string()),
+            platform_label: "Sony PlayStation 2".to_string(),
+            emulator_id: Some("pcsx2".to_string()),
+            emulator_profile_id: None,
+            rom_path: Some("/roms/ps2/Devil May Cry 2 (Disc 1).chd".to_string()),
+            install_dir: Some("/roms/ps2".to_string()),
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("controller".to_string()),
+            multi_disc_group_key: Some(gk.clone()),
+        };
+        let d2 = DiscoveredGame {
+            external_app_id: Some("/roms/ps2/Devil May Cry 2 (Disc 2).chd".to_string()),
+            edition_label: Some("Disc 2".to_string()),
+            rom_path: Some("/roms/ps2/Devil May Cry 2 (Disc 2).chd".to_string()),
+            ..d1.clone()
+        };
+
+        // Case 1: Both discs scanned in the same batch -> 1 game with 2 sources.
+        let (count, created) = upsert_discovered_games_batch(&conn, &[d1, d2], &rules).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(created.len(), 1);
+        let sources = list_sources_for_game(&conn, &created[0]).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].edition_label.as_deref(), Some("Disc 1"));
+        assert!(sources[0].is_default);
+        assert_eq!(sources[1].edition_label.as_deref(), Some("Disc 2"));
+        assert!(!sources[1].is_default);
+
+        // Case 2: Disc 1 already existed without edition_label, then Disc 2 arrives later.
+        let conn2 = Connection::open_in_memory().unwrap();
+        init_schema(&conn2).unwrap();
+        save_emulator(&conn2, &emu).unwrap();
+        let existing_d1 = DiscoveredGame {
+            title: "Metal Gear Solid".to_string(),
+            launcher_type: "emulator".to_string(),
+            external_app_id: Some("/roms/ps1/Metal Gear Solid (Disc 1).chd".to_string()),
+            edition_label: None,
+            platform_label: "Sony PlayStation".to_string(),
+            emulator_id: Some("pcsx2".to_string()),
+            emulator_profile_id: None,
+            rom_path: Some("/roms/ps1/Metal Gear Solid (Disc 1).chd".to_string()),
+            install_dir: Some("/roms/ps1".to_string()),
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("controller".to_string()),
+            multi_disc_group_key: None,
+        };
+        let mgs_id = upsert_discovered_game(&conn2, &existing_d1).unwrap().unwrap();
+        let new_d2 = DiscoveredGame {
+            external_app_id: Some("/roms/ps1/Metal Gear Solid (Disc 2).chd".to_string()),
+            edition_label: Some("Disc 2".to_string()),
+            rom_path: Some("/roms/ps1/Metal Gear Solid (Disc 2).chd".to_string()),
+            multi_disc_group_key: Some("pcsx2::/roms/ps1::metal gear solid".to_string()),
+            ..existing_d1.clone()
+        };
+        let (_, created2) = upsert_discovered_games_batch(&conn2, &[new_d2], &rules).unwrap();
+        assert_eq!(created2.len(), 0);
+        let mgs_sources = list_sources_for_game(&conn2, &mgs_id).unwrap();
+        assert_eq!(mgs_sources.len(), 2);
+        assert_eq!(mgs_sources[0].edition_label.as_deref(), Some("Disc 1"));
+        assert!(mgs_sources[0].is_default);
+        assert_eq!(mgs_sources[1].edition_label.as_deref(), Some("Disc 2"));
+        assert!(!mgs_sources[1].is_default);
     }
 }

@@ -4,6 +4,8 @@ import type {
   CollectionVisibilitySettings,
   CompletionStatus,
   ControllerSupport,
+  CoverAspectRatio,
+  CoverFitMode,
   EditionTag,
   Game,
   GenerationRule,
@@ -912,4 +914,59 @@ export function shouldShowCollectionsInView(
     return vis.show_in_library;
   }
   return true;
+}
+
+export function getCoverAspectClass(ratio: CoverAspectRatio): string {
+  switch (ratio) {
+    case 'igdb':
+      return 'aspect-[264/374]';
+    case '2:3':
+      return 'aspect-[2/3]';
+    case '1:1':
+      return 'aspect-square';
+    case '3:4':
+      return 'aspect-[3/4]';
+  }
+}
+
+export function getCoverNumericRatio(ratio: CoverAspectRatio): number {
+  switch (ratio) {
+    case 'igdb':
+      return 264 / 374;
+    case '2:3':
+      return 2 / 3;
+    case '1:1':
+      return 1;
+    case '3:4':
+      return 3 / 4;
+  }
+}
+
+export function getCoverHeightMultiplier(ratio: CoverAspectRatio): number {
+  switch (ratio) {
+    case 'igdb':
+      return 374 / 264;
+    case '2:3':
+      return 1.5;
+    case '1:1':
+      return 1.0;
+    case '3:4':
+      return 4 / 3;
+  }
+}
+
+export function resolveSmartCoverFitClass(
+  mode: CoverFitMode,
+  boxRatio: CoverAspectRatio,
+  naturalWidth: number,
+  naturalHeight: number
+): 'object-cover' | 'object-contain' | 'object-fill' {
+  if (mode === 'contain') return 'object-contain';
+  if (mode === 'fill') return 'object-fill';
+  if (mode === 'cover') return 'object-cover';
+  if (naturalWidth <= 0 || naturalHeight <= 0) return 'object-cover';
+  const imgRatio = naturalWidth / naturalHeight;
+  const target = getCoverNumericRatio(boxRatio);
+  const relDiff = Math.abs(imgRatio - target) / target;
+  return relDiff <= 0.16 ? 'object-fill' : 'object-cover';
 }

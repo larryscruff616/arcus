@@ -92,6 +92,8 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             edition_label: None,
             platform_label: "PC".to_string(),
             emulator_id: None,
+            emulator_profile_id: None,
+            multi_disc_group_key: None,
             rom_path: None,
             install_dir: Some(dir_clean),
             executable_path: None,

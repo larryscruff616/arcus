@@ -2,7 +2,9 @@
 //! and multi-disc grouping), ROM launching, and GitHub Releases update checks.
 
 use crate::launchers::split_args;
-use crate::models::{DetectedEmulator, DiscoveredGame, Emulator, EmulatorUpdateInfo, GameSource};
+use crate::models::{
+    DetectedEmulator, DiscoveredGame, Emulator, EmulatorUpdateInfo, GameSource, RetroArchCoreInfo,
+};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -270,7 +272,7 @@ fn read_pe_version_info(_exe_path: &Path) -> PeVersionInfo {
 
 /// Scans all configured platform ROM folders for an emulator profile.
 pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, String> {
-    let allowed_exts: HashSet<String> = serde_json::from_str::<Vec<String>>(
+    let default_allowed_exts: HashSet<String> = serde_json::from_str::<Vec<String>>(
         &emulator.file_extensions_json,
     )
     .unwrap_or_default()
@@ -286,6 +288,14 @@ pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, St
     let mut all_games = Vec::new();
 
     for platform in platforms {
+        let platform_exts: HashSet<String> = platform
+            .file_extensions_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .map(|list| list.into_iter().map(|e| normalize_ext(&e)).collect())
+            .filter(|set: &HashSet<String>| !set.is_empty())
+            .unwrap_or_else(|| default_allowed_exts.clone());
+
         let folders: Vec<String> =
             serde_json::from_str(&platform.rom_folders_json).unwrap_or_default();
         let excludes: Vec<String> =
@@ -313,7 +323,7 @@ pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, St
                     .map(|e| normalize_ext(e))
                     .unwrap_or_default();
 
-                if !allowed_exts.is_empty() && !allowed_exts.contains(&ext) {
+                if !platform_exts.is_empty() && !platform_exts.contains(&ext) {
                     continue;
                 }
 
@@ -333,9 +343,10 @@ pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, St
             }
         }
 
-        let platform_games = filter_and_group_roms(
+        let platform_games = filter_and_group_roms_with_profile(
             &raw_files,
             &emulator.id,
+            Some(platform.id.as_str()),
             &platform.platform_name,
             platform.group_multi_disc,
         );
@@ -352,6 +363,17 @@ pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, St
 pub fn filter_and_group_roms(
     files: &[PathBuf],
     emulator_id: &str,
+    platform_name: &str,
+    group_multi_disc: bool,
+) -> Vec<DiscoveredGame> {
+    filter_and_group_roms_with_profile(files, emulator_id, None, platform_name, group_multi_disc)
+}
+
+/// Same as `filter_and_group_roms`, additionally attaching `emulator_profile_id`.
+pub fn filter_and_group_roms_with_profile(
+    files: &[PathBuf],
+    emulator_id: &str,
+    emulator_profile_id: Option<&str>,
     platform_name: &str,
     group_multi_disc: bool,
 ) -> Vec<DiscoveredGame> {
@@ -421,8 +443,10 @@ pub fn filter_and_group_roms(
             .cmp(&b.to_string_lossy().to_ascii_lowercase())
     });
 
-    // 4. Emit discovered games, optionally collapsing `(Disc N)` sets.
-    let mut grouped: HashMap<String, PathBuf> = HashMap::new();
+    // 4. Emit discovered games, keeping every disc in a `(Disc N)` group linked
+    // via `multi_disc_group_key` so `db.rs` merges them into one game with multiple sources.
+    let mut grouped: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut group_is_multi: HashMap<String, bool> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
 
     for path in candidates {
@@ -431,55 +455,167 @@ pub fn filter_and_group_roms(
             .and_then(|s| s.to_str())
             .unwrap_or_default();
         let clean_title = clean_rom_title(raw_stem);
-        let group_key = if group_multi_disc && has_disc_marker(raw_stem) {
+        let is_disc = group_multi_disc && has_disc_marker(raw_stem);
+        let group_key = if is_disc {
             let parent_key = path
                 .parent()
-                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
                 .unwrap_or_default();
-            format!("{parent_key}::{}", clean_title.to_ascii_lowercase())
+            format!(
+                "{emulator_id}::{parent_key}::{}",
+                clean_title.to_ascii_lowercase()
+            )
         } else {
             normalize_path_key(&path).to_string_lossy().to_string()
         };
 
         if !grouped.contains_key(&group_key) {
-            grouped.insert(group_key.clone(), path);
-            order.push(group_key);
+            order.push(group_key.clone());
+            group_is_multi.insert(group_key.clone(), is_disc);
         }
+        grouped.entry(group_key).or_default().push(path);
     }
 
     let mut out = Vec::new();
     for key in order {
-        let path = &grouped[&key];
-        let raw_stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let title = clean_rom_title(raw_stem);
-        let rom_path_str = path.to_string_lossy().to_string();
-        let install_size_bytes = std::fs::metadata(path).ok().map(|m| m.len() as i64);
+        let mut paths = grouped.remove(&key).unwrap_or_default();
+        let is_disc_group = group_is_multi.get(&key).copied().unwrap_or(false);
+        paths.sort_by_key(|p| disc_sort_key(p));
 
-        out.push(DiscoveredGame {
-            title,
-            launcher_type: "emulator".to_string(),
-            external_app_id: Some(rom_path_str.clone()),
-            edition_label: None,
-            platform_label: platform_name.to_string(),
-            emulator_id: Some(emulator_id.to_string()),
-            rom_path: Some(rom_path_str),
-            install_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
-            executable_path: None,
-            launch_uri: None,
-            install_uri: None,
-            launch_args: None,
-            is_installed: true,
-            install_size_bytes,
-            release_date: None,
-            controller_support: Some("controller".to_string()),
-        });
+        let is_multi_in_batch = paths.len() >= 2;
+        let mut seen_labels: HashMap<String, usize> = HashMap::new();
+        let computed_labels: Vec<Option<String>> = if is_multi_in_batch {
+            let raw_labels: Vec<String> = paths
+                .iter()
+                .map(|p| {
+                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+                    extract_disc_label(stem).unwrap_or_else(|| stem.to_string())
+                })
+                .collect();
+            for lbl in &raw_labels {
+                *seen_labels.entry(lbl.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+            paths
+                .iter()
+                .zip(raw_labels)
+                .map(|(p, lbl)| {
+                    if seen_labels
+                        .get(&lbl.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                    {
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+                        Some(stem.to_string())
+                    } else {
+                        Some(lbl)
+                    }
+                })
+                .collect()
+        } else {
+            vec![None; paths.len()]
+        };
+
+        for (path, edition_label) in paths.iter().zip(computed_labels) {
+            let raw_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let title = clean_rom_title(raw_stem);
+            let rom_path_str = path.to_string_lossy().to_string();
+            let install_size_bytes = std::fs::metadata(path).ok().map(|m| m.len() as i64);
+
+            out.push(DiscoveredGame {
+                title,
+                launcher_type: "emulator".to_string(),
+                external_app_id: Some(rom_path_str.clone()),
+                edition_label,
+                platform_label: platform_name.to_string(),
+                emulator_id: Some(emulator_id.to_string()),
+                emulator_profile_id: emulator_profile_id.map(String::from),
+                rom_path: Some(rom_path_str),
+                install_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
+                executable_path: None,
+                launch_uri: None,
+                install_uri: None,
+                launch_args: None,
+                is_installed: true,
+                install_size_bytes,
+                release_date: None,
+                controller_support: Some("controller".to_string()),
+                multi_disc_group_key: if is_multi_in_batch || is_disc_group {
+                    Some(key.clone())
+                } else {
+                    None
+                },
+            });
+        }
     }
 
     let _ = m3u_files;
     out
+}
+
+fn disc_label_capture_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(disc|disk|cd|dvd|side)\s*(\d+|[a-d])\b").unwrap()
+    })
+}
+
+/// Extracts a normalized disc/side label from a ROM filename stem, e.g.:
+/// - `"Devil May Cry 2 (Disc 1)"` -> `Some("Disc 1")`
+/// - `"FF7 (USA) [CD2]"` -> `Some("CD 2")`
+/// - `"Game - Disc 2"` -> `Some("Disc 2")`
+/// - `"Game (Side B)"` -> `Some("Side B")`
+/// - `"Game (DVD 2)"` -> `Some("DVD 2")`
+pub fn extract_disc_label(stem: &str) -> Option<String> {
+    let s = stem.replace('_', " ");
+    let caps = disc_paren_re()
+        .find(&s)
+        .and_then(|m| disc_label_capture_re().captures(m.as_str()))
+        .or_else(|| {
+            disc_delimited_re()
+                .find(&s)
+                .and_then(|m| disc_label_capture_re().captures(m.as_str()))
+        })?;
+    let kind_raw = caps.get(1)?.as_str().to_ascii_lowercase();
+    let val_raw = caps.get(2)?.as_str();
+    let kind = match kind_raw.as_str() {
+        "disc" | "disk" => "Disc",
+        "cd" => "CD",
+        "dvd" => "DVD",
+        "side" => "Side",
+        _ => "Disc",
+    };
+    let val = if val_raw.bytes().all(|b| b.is_ascii_digit()) {
+        val_raw.parse::<u32>().map(|n| n.to_string()).unwrap_or_else(|_| val_raw.to_string())
+    } else {
+        val_raw.to_ascii_uppercase()
+    };
+    Some(format!("{kind} {val}"))
+}
+
+fn disc_sort_key(path: &Path) -> (u32, String) {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let num = extract_disc_label(stem)
+        .and_then(|lbl| lbl.split_whitespace().nth(1).map(String::from))
+        .and_then(|tok| {
+            if let Ok(n) = tok.parse::<u32>() {
+                Some(n)
+            } else if tok.len() == 1 {
+                let ch = tok.bytes().next()?;
+                if ch.is_ascii_uppercase() {
+                    Some((ch - b'A' + 1) as u32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or(u32::MAX);
+    (num, path.to_string_lossy().to_ascii_lowercase())
 }
 
 fn disc_paren_re() -> &'static Regex {
@@ -603,6 +739,630 @@ pub fn expand_rom_args_with_dir(
     expanded
 }
 
+fn strip_vendor_prefix(s: &str) -> &str {
+    for prefix in [
+        "nintendo ",
+        "sony ",
+        "sega ",
+        "microsoft ",
+        "nec ",
+        "snk ",
+        "atari ",
+        "bandai ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    s
+}
+
+fn canonical_platform_alias(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = strip_vendor_prefix(&lower);
+    match stripped {
+        "gba" | "game boy advance" => "game boy advance".to_string(),
+        "gb" | "game boy" => "game boy".to_string(),
+        "gbc" | "game boy color" => "game boy color".to_string(),
+        "snes" | "super nintendo entertainment system" | "super nintendo" => "snes".to_string(),
+        "nes" | "nintendo entertainment system" => "nes".to_string(),
+        "ps1" | "psx" | "playstation" => "playstation".to_string(),
+        "ps2" | "playstation 2" => "playstation 2".to_string(),
+        "psp" | "playstation portable" => "playstation portable".to_string(),
+        "n64" | "nintendo 64" => "nintendo 64".to_string(),
+        "nds" | "ds" | "nintendo ds" => "nintendo ds".to_string(),
+        "gc" | "gamecube" => "gamecube".to_string(),
+        "md" | "mega drive" | "genesis" => "genesis".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Resolves the effective launch arguments template for an emulator source:
+/// 1. `source.launch_args` if non-empty.
+/// 2. Matching profile in `emu.platforms` (exact `id` vs `source.emulator_profile_id`,
+///    then case-insensitive/aliased `platform_name` vs `source.platform_label`) if its
+///    `launch_args_template` is non-empty.
+/// 3. Fallback to `emu.launch_args_template`.
+pub fn resolve_emulator_launch_template<'a>(source: &'a GameSource, emu: &'a Emulator) -> &'a str {
+    if let Some(args) = source
+        .launch_args
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return args;
+    }
+
+    if let Some(ref platforms) = emu.platforms {
+        if let Some(profile_id) = source
+            .emulator_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(tmpl) = platforms
+                .iter()
+                .find(|p| p.id == profile_id)
+                .and_then(|p| p.launch_args_template.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return tmpl;
+            }
+        }
+
+        let target_raw = source.platform_label.trim().to_ascii_lowercase();
+        let target_canon = canonical_platform_alias(&target_raw);
+
+        // Exact case-insensitive platform_name match first
+        if !target_raw.is_empty() {
+            if let Some(tmpl) = platforms
+                .iter()
+                .find(|p| p.platform_name.trim().to_ascii_lowercase() == target_raw)
+                .and_then(|p| p.launch_args_template.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return tmpl;
+            }
+
+            // Vendor-prefix stripped / alias match
+            if let Some(tmpl) = platforms
+                .iter()
+                .find(|p| canonical_platform_alias(&p.platform_name) == target_canon)
+                .and_then(|p| p.launch_args_template.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return tmpl;
+            }
+        }
+    }
+
+    emu.launch_args_template.as_str()
+}
+
+struct RetroArchCoreDef {
+    id: &'static str,
+    name: &'static str,
+    core_file: &'static str,
+    platforms: &'static [&'static str],
+    file_extensions: &'static [&'static str],
+}
+
+const RETROARCH_CORES: &[RetroArchCoreDef] = &[
+    // Nintendo
+    RetroArchCoreDef {
+        id: "mgba_libretro",
+        name: "mGBA",
+        core_file: "mgba_libretro.dll",
+        platforms: &[
+            "Nintendo Game Boy Advance",
+            "Nintendo Game Boy",
+            "Nintendo Game Boy Color",
+        ],
+        file_extensions: &[".gba", ".gb", ".gbc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "vbam_libretro",
+        name: "VBA-M",
+        core_file: "vbam_libretro.dll",
+        platforms: &[
+            "Nintendo Game Boy Advance",
+            "Nintendo Game Boy",
+            "Nintendo Game Boy Color",
+        ],
+        file_extensions: &[".gba", ".gb", ".gbc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "gambatte_libretro",
+        name: "Gambatte",
+        core_file: "gambatte_libretro.dll",
+        platforms: &["Nintendo Game Boy", "Nintendo Game Boy Color"],
+        file_extensions: &[".gb", ".gbc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "sameboy_libretro",
+        name: "SameBoy",
+        core_file: "sameboy_libretro.dll",
+        platforms: &["Nintendo Game Boy", "Nintendo Game Boy Color"],
+        file_extensions: &[".gb", ".gbc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "snes9x_libretro",
+        name: "Snes9x",
+        core_file: "snes9x_libretro.dll",
+        platforms: &["Nintendo SNES"],
+        file_extensions: &[".sfc", ".smc", ".swc", ".fig", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "bsnes_libretro",
+        name: "bsnes",
+        core_file: "bsnes_libretro.dll",
+        platforms: &["Nintendo SNES"],
+        file_extensions: &[".sfc", ".smc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mesen-s_libretro",
+        name: "Mesen-S",
+        core_file: "mesen-s_libretro.dll",
+        platforms: &[
+            "Nintendo SNES",
+            "Nintendo Game Boy",
+            "Nintendo Game Boy Color",
+        ],
+        file_extensions: &[".sfc", ".smc", ".gb", ".gbc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mesen_libretro",
+        name: "Mesen",
+        core_file: "mesen_libretro.dll",
+        platforms: &[
+            "Nintendo Entertainment System",
+            "Nintendo Family Computer Disk System",
+        ],
+        file_extensions: &[".nes", ".fds", ".unf", ".unif", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "fceumm_libretro",
+        name: "FCEUmm",
+        core_file: "fceumm_libretro.dll",
+        platforms: &[
+            "Nintendo Entertainment System",
+            "Nintendo Family Computer Disk System",
+        ],
+        file_extensions: &[".nes", ".fds", ".unf", ".unif", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "nestopia_libretro",
+        name: "Nestopia UE",
+        core_file: "nestopia_libretro.dll",
+        platforms: &[
+            "Nintendo Entertainment System",
+            "Nintendo Family Computer Disk System",
+        ],
+        file_extensions: &[".nes", ".fds", ".unf", ".unif", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mupen64plus_next_libretro",
+        name: "Mupen64Plus-Next",
+        core_file: "mupen64plus_next_libretro.dll",
+        platforms: &["Nintendo 64"],
+        file_extensions: &[".n64", ".z64", ".v64", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "parallel_n64_libretro",
+        name: "ParaLLEl N64",
+        core_file: "parallel_n64_libretro.dll",
+        platforms: &["Nintendo 64"],
+        file_extensions: &[".n64", ".z64", ".v64", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "melonds_libretro",
+        name: "melonDS",
+        core_file: "melonds_libretro.dll",
+        platforms: &["Nintendo DS"],
+        file_extensions: &[".nds", ".dsi", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "desmume_libretro",
+        name: "DeSmuME",
+        core_file: "desmume_libretro.dll",
+        platforms: &["Nintendo DS"],
+        file_extensions: &[".nds", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "citra_libretro",
+        name: "Citra",
+        core_file: "citra_libretro.dll",
+        platforms: &["Nintendo 3DS"],
+        file_extensions: &[".3ds", ".cci", ".cxi", ".cia", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "dolphin_libretro",
+        name: "Dolphin",
+        core_file: "dolphin_libretro.dll",
+        platforms: &["Nintendo GameCube", "Nintendo Wii"],
+        file_extensions: &[".iso", ".gcm", ".gcz", ".rvz", ".wbfs", ".ciso", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_vb_libretro",
+        name: "Beetle VB",
+        core_file: "mednafen_vb_libretro.dll",
+        platforms: &["Nintendo Virtual Boy"],
+        file_extensions: &[".vb", ".vboy", ".zip", ".7z"],
+    },
+    // Sony
+    RetroArchCoreDef {
+        id: "swanstation_libretro",
+        name: "SwanStation",
+        core_file: "swanstation_libretro.dll",
+        platforms: &["Sony PlayStation"],
+        file_extensions: &[".chd", ".cue", ".bin", ".iso", ".pbp", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_psx_hw_libretro",
+        name: "Beetle PSX HW",
+        core_file: "mednafen_psx_hw_libretro.dll",
+        platforms: &["Sony PlayStation"],
+        file_extensions: &[".chd", ".cue", ".bin", ".pbp", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "pcsx_rearmed_libretro",
+        name: "PCSX ReARMed",
+        core_file: "pcsx_rearmed_libretro.dll",
+        platforms: &["Sony PlayStation"],
+        file_extensions: &[".chd", ".cue", ".bin", ".iso", ".pbp", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "pcsx2_libretro",
+        name: "LRPS2 / PCSX2",
+        core_file: "pcsx2_libretro.dll",
+        platforms: &["Sony PlayStation 2"],
+        file_extensions: &[".iso", ".chd", ".cso", ".gz", ".bin", ".cue", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "ppsspp_libretro",
+        name: "PPSSPP",
+        core_file: "ppsspp_libretro.dll",
+        platforms: &["Sony PlayStation Portable"],
+        file_extensions: &[".iso", ".cso", ".chd", ".pbp", ".elf"],
+    },
+    // Sega
+    RetroArchCoreDef {
+        id: "genesis_plus_gx_libretro",
+        name: "Genesis Plus GX",
+        core_file: "genesis_plus_gx_libretro.dll",
+        platforms: &[
+            "Sega Genesis",
+            "Sega Master System",
+            "Sega Game Gear",
+            "Sega CD",
+            "Sega SG-1000",
+        ],
+        file_extensions: &[
+            ".md", ".gen", ".smd", ".sms", ".gg", ".sg", ".chd", ".cue", ".bin", ".m3u", ".zip",
+            ".7z",
+        ],
+    },
+    RetroArchCoreDef {
+        id: "picodrive_libretro",
+        name: "PicoDrive",
+        core_file: "picodrive_libretro.dll",
+        platforms: &[
+            "Sega Genesis",
+            "Sega 32X",
+            "Sega CD",
+            "Sega Master System",
+        ],
+        file_extensions: &[
+            ".md", ".gen", ".smd", ".32x", ".sms", ".chd", ".cue", ".bin", ".m3u", ".zip", ".7z",
+        ],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_saturn_libretro",
+        name: "Beetle Saturn",
+        core_file: "mednafen_saturn_libretro.dll",
+        platforms: &["Sega Saturn"],
+        file_extensions: &[".chd", ".cue", ".bin", ".ccd", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "kronos_libretro",
+        name: "Kronos",
+        core_file: "kronos_libretro.dll",
+        platforms: &["Sega Saturn"],
+        file_extensions: &[".chd", ".cue", ".bin", ".iso", ".ccd", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "flycast_libretro",
+        name: "Flycast",
+        core_file: "flycast_libretro.dll",
+        platforms: &["Sega Dreamcast"],
+        file_extensions: &[".chd", ".cdi", ".gdi", ".cue", ".m3u"],
+    },
+    // NEC / SNK / Bandai / Atari / Misc / Computer / Arcade
+    RetroArchCoreDef {
+        id: "mednafen_pce_libretro",
+        name: "Beetle PCE",
+        core_file: "mednafen_pce_libretro.dll",
+        platforms: &[
+            "NEC TurboGrafx 16",
+            "NEC TurboGrafx-CD",
+            "NEC SuperGrafx",
+        ],
+        file_extensions: &[".pce", ".sgx", ".chd", ".cue", ".ccd", ".m3u", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_pce_fast_libretro",
+        name: "Beetle PCE Fast",
+        core_file: "mednafen_pce_fast_libretro.dll",
+        platforms: &["NEC TurboGrafx 16", "NEC TurboGrafx-CD"],
+        file_extensions: &[".pce", ".chd", ".cue", ".ccd", ".m3u", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_pcfx_libretro",
+        name: "Beetle PC-FX",
+        core_file: "mednafen_pcfx_libretro.dll",
+        platforms: &["NEC PC-FX"],
+        file_extensions: &[".chd", ".cue", ".ccd", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_ngp_libretro",
+        name: "Beetle NeoPop",
+        core_file: "mednafen_ngp_libretro.dll",
+        platforms: &["SNK Neo Geo Pocket", "SNK Neo Geo Pocket Color"],
+        file_extensions: &[".ngp", ".ngc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_wswan_libretro",
+        name: "Beetle WonderSwan",
+        core_file: "mednafen_wswan_libretro.dll",
+        platforms: &["Bandai WonderSwan", "Bandai WonderSwan Color"],
+        file_extensions: &[".ws", ".wsc", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "fbneo_libretro",
+        name: "FinalBurn Neo",
+        core_file: "fbneo_libretro.dll",
+        platforms: &["Arcade", "SNK Neo Geo AES"],
+        file_extensions: &[".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mame_libretro",
+        name: "MAME",
+        core_file: "mame_libretro.dll",
+        platforms: &["Arcade"],
+        file_extensions: &[".zip", ".7z", ".chd"],
+    },
+    RetroArchCoreDef {
+        id: "stella_libretro",
+        name: "Stella",
+        core_file: "stella_libretro.dll",
+        platforms: &["Atari 2600"],
+        file_extensions: &[".a26", ".bin", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "atari800_libretro",
+        name: "Atari800",
+        core_file: "atari800_libretro.dll",
+        platforms: &["Atari 5200", "Atari 8-bit"],
+        file_extensions: &[".a52", ".atr", ".xex", ".xfd", ".bin", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "prosystem_libretro",
+        name: "ProSystem",
+        core_file: "prosystem_libretro.dll",
+        platforms: &["Atari 7800"],
+        file_extensions: &[".a78", ".bin", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "mednafen_lynx_libretro",
+        name: "Beetle Lynx",
+        core_file: "mednafen_lynx_libretro.dll",
+        platforms: &["Atari Lynx"],
+        file_extensions: &[".lnx", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "handy_libretro",
+        name: "Handy",
+        core_file: "handy_libretro.dll",
+        platforms: &["Atari Lynx"],
+        file_extensions: &[".lnx", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "virtualjaguar_libretro",
+        name: "Virtual Jaguar",
+        core_file: "virtualjaguar_libretro.dll",
+        platforms: &["Atari Jaguar"],
+        file_extensions: &[".j64", ".jag", ".abs", ".cof", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "opera_libretro",
+        name: "Opera",
+        core_file: "opera_libretro.dll",
+        platforms: &["3DO Interactive Multiplayer"],
+        file_extensions: &[".chd", ".cue", ".iso", ".bin", ".m3u"],
+    },
+    RetroArchCoreDef {
+        id: "dosbox_pure_libretro",
+        name: "DOSBox Pure",
+        core_file: "dosbox_pure_libretro.dll",
+        platforms: &["PC (DOS)"],
+        file_extensions: &[".zip", ".dosz", ".exe", ".com", ".bat", ".iso", ".cue"],
+    },
+    RetroArchCoreDef {
+        id: "vice_x64_libretro",
+        name: "VICE x64",
+        core_file: "vice_x64_libretro.dll",
+        platforms: &["Commodore 64"],
+        file_extensions: &[".d64", ".d71", ".d81", ".t64", ".prg", ".tap", ".crt", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "puae_libretro",
+        name: "PUAE",
+        core_file: "puae_libretro.dll",
+        platforms: &["Commodore Amiga"],
+        file_extensions: &[".adf", ".dms", ".ipf", ".lha", ".hdf", ".m3u", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "bluemsx_libretro",
+        name: "blueMSX",
+        core_file: "bluemsx_libretro.dll",
+        platforms: &["Microsoft MSX", "Microsoft MSX2"],
+        file_extensions: &[".rom", ".mx1", ".mx2", ".dsk", ".cas", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "gearcoleco_libretro",
+        name: "Gearcoleco",
+        core_file: "gearcoleco_libretro.dll",
+        platforms: &["Coleco ColecoVision"],
+        file_extensions: &[".col", ".cv", ".bin", ".rom", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "freeintv_libretro",
+        name: "FreeIntv",
+        core_file: "freeintv_libretro.dll",
+        platforms: &["Mattel Intellivision"],
+        file_extensions: &[".int", ".bin", ".rom", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "fuse_libretro",
+        name: "Fuse",
+        core_file: "fuse_libretro.dll",
+        platforms: &["Sinclair ZX Spectrum"],
+        file_extensions: &[".tzx", ".tap", ".z80", ".rzx", ".scl", ".trd", ".zip", ".7z"],
+    },
+    RetroArchCoreDef {
+        id: "scummvm_libretro",
+        name: "ScummVM",
+        core_file: "scummvm_libretro.dll",
+        platforms: &["PC (DOS)", "PC (Windows)"],
+        file_extensions: &[".scummvm", ".zip", ".7z"],
+    },
+];
+
+fn retroarch_core_args(core_file: &str) -> String {
+    format!(r#"-L ".\cores\{core_file}" "{{rom_path}}""#)
+}
+
+fn clean_core_display_name(stem: &str) -> String {
+    let base = stem
+        .strip_suffix("_libretro")
+        .or_else(|| stem.strip_suffix("_LIBRETRO"))
+        .unwrap_or(stem);
+    base.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Lists curated RetroArch Libretro cores, marking those present under
+/// `<parent_of_exe>/cores` as `installed = true` and appending any unknown
+/// installed `*_libretro.*` cores found on disk.
+pub fn list_retroarch_cores(executable_path: Option<&str>) -> Vec<RetroArchCoreInfo> {
+    let mut installed_map: HashMap<String, String> = HashMap::new();
+
+    if let Some(exe) = executable_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let cores_dir = Path::new(exe)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("cores"));
+
+        if let Some(dir) = cores_dir {
+            if dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.filter_map(|e| e.ok()) {
+                        let path = entry.path();
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let lower = file_name.to_ascii_lowercase();
+                        let ext_ok = lower.ends_with(".dll")
+                            || lower.ends_with(".so")
+                            || lower.ends_with(".dylib");
+                        if !ext_ok {
+                            continue;
+                        }
+                        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let stem_lower = stem.to_ascii_lowercase();
+                        if stem_lower.ends_with("_libretro") {
+                            installed_map.insert(stem_lower, file_name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut matched_stems: HashSet<String> = HashSet::new();
+    let mut out: Vec<RetroArchCoreInfo> = RETROARCH_CORES
+        .iter()
+        .map(|def| {
+            let key = def.id.to_ascii_lowercase();
+            let found_file = installed_map.get(&key);
+            let installed = found_file.is_some();
+            if installed {
+                matched_stems.insert(key);
+            }
+            let core_file = found_file
+                .cloned()
+                .unwrap_or_else(|| def.core_file.to_string());
+            RetroArchCoreInfo {
+                id: def.id.to_string(),
+                name: def.name.to_string(),
+                default_args: retroarch_core_args(&core_file),
+                core_file,
+                platforms: def.platforms.iter().map(|s| (*s).to_string()).collect(),
+                file_extensions: def
+                    .file_extensions
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                installed,
+            }
+        })
+        .collect();
+
+    for (stem_lower, file_name) in installed_map {
+        if matched_stems.contains(&stem_lower) {
+            continue;
+        }
+        let stem = Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&stem_lower);
+        out.push(RetroArchCoreInfo {
+            id: stem.to_string(),
+            name: clean_core_display_name(stem),
+            default_args: retroarch_core_args(&file_name),
+            core_file: file_name,
+            platforms: Vec::new(),
+            file_extensions: vec![".zip".to_string(), ".7z".to_string()],
+            installed: true,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.installed
+            .cmp(&a.installed)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    out
+}
+
 /// Spawns an emulator with the ROM path placeholders expanded.
 pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Option<u32>, String> {
     let emu = emulator.ok_or_else(|| {
@@ -619,12 +1379,7 @@ pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Op
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Emulator source '{}' has no rom_path", source.id))?;
 
-    let template = source
-        .launch_args
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(emu.launch_args_template.as_str());
+    let template = resolve_emulator_launch_template(source, emu);
 
     let emulator_dir = emu
         .working_dir
@@ -824,13 +1579,25 @@ mod tests {
         ];
 
         let games = filter_and_group_roms(&files, "duckstation", "PlayStation", true);
-        assert_eq!(games.len(), 2);
+        assert_eq!(games.len(), 4);
+        let group_key = games[0].multi_disc_group_key.clone().expect("multi_disc_group_key");
         assert_eq!(games[0].title, "Final Fantasy VII");
         assert_eq!(games[0].platform_label, "PlayStation");
         assert_eq!(games[0].controller_support.as_deref(), Some("controller"));
+        assert_eq!(games[0].edition_label.as_deref(), Some("Disc 1"));
         assert!(games[0].rom_path.as_deref().unwrap().ends_with("(Disc 1).cue"));
-        assert_eq!(games[1].title, "Spyro the Dragon");
-        assert!(games[1].rom_path.as_deref().unwrap().ends_with("Spyro the Dragon (USA).cue"));
+        assert_eq!(games[1].title, "Final Fantasy VII");
+        assert_eq!(games[1].multi_disc_group_key.as_deref(), Some(group_key.as_str()));
+        assert_eq!(games[1].edition_label.as_deref(), Some("Disc 2"));
+        assert!(games[1].rom_path.as_deref().unwrap().ends_with("(Disc 2).cue"));
+        assert_eq!(games[2].title, "Final Fantasy VII");
+        assert_eq!(games[2].multi_disc_group_key.as_deref(), Some(group_key.as_str()));
+        assert_eq!(games[2].edition_label.as_deref(), Some("Disc 3"));
+        assert!(games[2].rom_path.as_deref().unwrap().ends_with("(Disc 3).cue"));
+        assert_eq!(games[3].title, "Spyro the Dragon");
+        assert_eq!(games[3].multi_disc_group_key, None);
+        assert_eq!(games[3].edition_label, None);
+        assert!(games[3].rom_path.as_deref().unwrap().ends_with("Spyro the Dragon (USA).cue"));
     }
 
     #[test]
@@ -977,7 +1744,7 @@ mod tests {
             dir.join("Final Fantasy VII (USA) (Disc 2).cue"),
         ];
         let games = filter_and_group_roms(&files, "pcsx2", "PlayStation 2", true);
-        assert_eq!(games.len(), 3);
+        assert_eq!(games.len(), 4);
         let paths: Vec<&str> = games
             .iter()
             .filter_map(|g| g.rom_path.as_deref())
@@ -987,5 +1754,209 @@ mod tests {
         assert!(paths
             .iter()
             .any(|p| p.ends_with("Final Fantasy VII (USA) (Disc 1).cue")));
+        assert!(paths
+            .iter()
+            .any(|p| p.ends_with("Final Fantasy VII (USA) (Disc 2).cue")));
+    }
+
+    #[test]
+    fn extract_disc_label_normalizes_formats() {
+        assert_eq!(
+            extract_disc_label("Devil May Cry 2 (Disc 1)").as_deref(),
+            Some("Disc 1")
+        );
+        assert_eq!(extract_disc_label("FF7 (USA) [CD2]").as_deref(), Some("CD 2"));
+        assert_eq!(extract_disc_label("Game - Disc 2").as_deref(), Some("Disc 2"));
+        assert_eq!(extract_disc_label("Game (Side B)").as_deref(), Some("Side B"));
+        assert_eq!(extract_disc_label("Game (DVD 2)").as_deref(), Some("DVD 2"));
+        assert_eq!(extract_disc_label("Resident Evil 4 (USA)"), None);
+    }
+
+    #[test]
+    fn devil_may_cry_2_emits_both_discs_grouped() {
+        let dir = PathBuf::from("/roms/ps2");
+        let files = vec![
+            dir.join("Devil May Cry 2 (Disc 10).chd"),
+            dir.join("Devil May Cry 2 (Disc 2).chd"),
+            dir.join("Devil May Cry 2 (Disc 1).chd"),
+        ];
+        let games = filter_and_group_roms(&files, "pcsx2", "PlayStation 2", true);
+        assert_eq!(games.len(), 3);
+        let gk = games[0].multi_disc_group_key.clone().expect("group key");
+        assert!(games.iter().all(|g| g.title == "Devil May Cry 2"));
+        assert!(games
+            .iter()
+            .all(|g| g.multi_disc_group_key.as_deref() == Some(gk.as_str())));
+        assert_eq!(games[0].edition_label.as_deref(), Some("Disc 1"));
+        assert_eq!(games[1].edition_label.as_deref(), Some("Disc 2"));
+        assert_eq!(games[2].edition_label.as_deref(), Some("Disc 10"));
+    }
+
+    #[test]
+    fn scan_emulator_roms_uses_per_platform_extensions_and_profile_id() {
+        let tmp = std::env::temp_dir().join(format!("arcus_plat_ext_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("Minish Cap.gba"), b"rom").unwrap();
+        std::fs::write(tmp.join("Ignored.txt"), b"nope").unwrap();
+        std::fs::write(tmp.join("WrongExt.iso"), b"nope").unwrap();
+
+        let emu = Emulator {
+            id: "ra".to_string(),
+            name: "RetroArch".to_string(),
+            executable_path: "/emus/retroarch".to_string(),
+            working_dir: None,
+            launch_args_template: "\"{rom_path}\"".to_string(),
+            file_extensions_json: r#"[".iso"]"#.to_string(),
+            preset_id: Some("retroarch".to_string()),
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: Some(vec![crate::models::EmulatorPlatform {
+                id: "prof-gba".to_string(),
+                emulator_id: "ra".to_string(),
+                platform_name: "Nintendo Game Boy Advance".to_string(),
+                rom_folders_json: serde_json::to_string(&vec![tmp.to_string_lossy().to_string()])
+                    .unwrap(),
+                scan_subfolders: false,
+                group_multi_disc: false,
+                exclude_patterns_json: "[]".to_string(),
+                profile_name: Some("mGBA".to_string()),
+                launch_args_template: Some(
+                    r#"-L ".\cores\mgba_libretro.dll" "{rom_path}""#.to_string(),
+                ),
+                file_extensions_json: Some(r#"[".gba"]"#.to_string()),
+            }]),
+        };
+
+        let games = scan_emulator_roms(&emu).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].title, "Minish Cap");
+        assert_eq!(games[0].emulator_profile_id.as_deref(), Some("prof-gba"));
+    }
+
+    #[test]
+    fn resolve_emulator_launch_template_matches_profile_platform_and_alias() {
+        let mgba_args = r#"-L ".\cores\mgba_libretro.dll" "{rom_path}""#;
+        let snes_args = r#"-L ".\cores\snes9x_libretro.dll" "{rom_path}""#;
+        let emu = Emulator {
+            id: "ra".to_string(),
+            name: "RetroArch".to_string(),
+            executable_path: "/emus/retroarch".to_string(),
+            working_dir: None,
+            launch_args_template: r#""{rom_path}""#.to_string(),
+            file_extensions_json: "[]".to_string(),
+            preset_id: Some("retroarch".to_string()),
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: Some(vec![
+                crate::models::EmulatorPlatform {
+                    id: "prof-gba".to_string(),
+                    emulator_id: "ra".to_string(),
+                    platform_name: "Nintendo Game Boy Advance".to_string(),
+                    rom_folders_json: "[]".to_string(),
+                    scan_subfolders: false,
+                    group_multi_disc: false,
+                    exclude_patterns_json: "[]".to_string(),
+                    profile_name: Some("mGBA".to_string()),
+                    launch_args_template: Some(mgba_args.to_string()),
+                    file_extensions_json: None,
+                },
+                crate::models::EmulatorPlatform {
+                    id: "prof-snes".to_string(),
+                    emulator_id: "ra".to_string(),
+                    platform_name: "Nintendo SNES".to_string(),
+                    rom_folders_json: "[]".to_string(),
+                    scan_subfolders: false,
+                    group_multi_disc: false,
+                    exclude_patterns_json: "[]".to_string(),
+                    profile_name: Some("Snes9x".to_string()),
+                    launch_args_template: Some(snes_args.to_string()),
+                    file_extensions_json: None,
+                },
+            ]),
+        };
+
+        let make_src = |profile_id: Option<&str>, platform: &str, args: Option<&str>| GameSource {
+            id: "s1".to_string(),
+            game_id: "g1".to_string(),
+            launcher_type: "emulator".to_string(),
+            external_app_id: None,
+            edition_label: None,
+            platform_label: platform.to_string(),
+            emulator_id: Some("ra".to_string()),
+            emulator_profile_id: profile_id.map(String::from),
+            rom_path: Some("/roms/test.rom".to_string()),
+            install_dir: None,
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: args.map(String::from),
+            is_installed: true,
+            is_default: true,
+            install_size_bytes: None,
+            skip_launcher_override: None,
+        };
+
+        // 1. Source override wins
+        assert_eq!(
+            resolve_emulator_launch_template(&make_src(Some("prof-gba"), "GBA", Some("-custom")), &emu),
+            "-custom"
+        );
+        // 2. Exact emulator_profile_id match
+        assert_eq!(
+            resolve_emulator_launch_template(&make_src(Some("prof-snes"), "Unknown", None), &emu),
+            snes_args
+        );
+        // 3. Exact platform_name match
+        assert_eq!(
+            resolve_emulator_launch_template(&make_src(None, "Nintendo Game Boy Advance", None), &emu),
+            mgba_args
+        );
+        // 4. Alias match ("GBA" / "Game Boy Advance" -> mGBA core)
+        assert_eq!(
+            resolve_emulator_launch_template(&make_src(None, "GBA", None), &emu),
+            mgba_args
+        );
+        assert_eq!(
+            resolve_emulator_launch_template(&make_src(None, "Game Boy Advance", None), &emu),
+            mgba_args
+        );
+        // 5. Fallback to emulator default
+        assert_eq!(
+            resolve_emulator_launch_template(&make_src(None, "Atari 2600", None), &emu),
+            r#""{rom_path}""#
+        );
+    }
+
+    #[test]
+    fn list_retroarch_cores_detects_known_and_custom_cores() {
+        let tmp = std::env::temp_dir().join(format!("arcus_ra_cores_{}", uuid::Uuid::new_v4()));
+        let cores_dir = tmp.join("cores");
+        std::fs::create_dir_all(&cores_dir).unwrap();
+        std::fs::write(cores_dir.join("mgba_libretro.dll"), b"").unwrap();
+        std::fs::write(cores_dir.join("custom_test_libretro.so"), b"").unwrap();
+        std::fs::write(cores_dir.join("not_a_core.txt"), b"").unwrap();
+
+        let exe = tmp.join("retroarch.exe");
+        let cores = list_retroarch_cores(Some(exe.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mgba = cores.iter().find(|c| c.id == "mgba_libretro").unwrap();
+        assert!(mgba.installed);
+        assert_eq!(mgba.core_file, "mgba_libretro.dll");
+
+        let custom = cores
+            .iter()
+            .find(|c| c.id == "custom_test_libretro")
+            .unwrap();
+        assert!(custom.installed);
+        assert_eq!(custom.name, "Custom Test");
+        assert_eq!(custom.core_file, "custom_test_libretro.so");
+
+        // Installed cores must sort before uninstalled ones.
+        assert!(cores[0].installed);
+        assert!(cores[1].installed);
+        assert!(!cores[2].installed);
     }
 }

@@ -26,6 +26,7 @@ import {
   DEFAULT_GENERATIONS,
   doesGameMatchLibraryFilters,
   EDITION_TAG_LABELS,
+  getCoverHeightMultiplier,
   hasActiveLibraryFilters,
   shouldShowCollectionsInView,
   STATUS_LABELS,
@@ -415,13 +416,9 @@ export function LibraryView() {
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
-  const aspectMultiplier =
-    settings.cover_aspect_ratio === '2:3'
-      ? 1.5
-      : settings.cover_aspect_ratio === '1:1'
-      ? 1.0
-      : 4 / 3;
-  const rowHeight = Math.round(exactCardWidth * aspectMultiplier + 58);
+  const aspectMultiplier = getCoverHeightMultiplier(settings.cover_aspect_ratio);
+  const bannerExtra = settings.show_platform_banners ? exactCardWidth / 6 : 0;
+  const rowHeight = Math.round(exactCardWidth * aspectMultiplier + bannerExtra + 58);
 
   const rows = useMemo(() => {
     const out: GridItem[][] = [];

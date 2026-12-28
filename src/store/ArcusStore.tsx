@@ -129,8 +129,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   on_game_launch: 'minimize_to_tray',
   gog_launch_via_galaxy: false,
   skip_game_launchers: true,
-  cover_aspect_ratio: '3:4',
-  cover_fit_mode: 'cover',
+  cover_aspect_ratio: 'igdb',
+  cover_fit_mode: 'auto',
   dim_uninstalled_games: true,
   show_platform_banners: true,
   enabled_banner_platforms: [],
@@ -265,13 +265,19 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
     skip_game_launchers:
       typeof incoming.skip_game_launchers === 'boolean' ? incoming.skip_game_launchers : true,
     cover_aspect_ratio:
-      incoming.cover_aspect_ratio === '2:3' || incoming.cover_aspect_ratio === '1:1'
+      incoming.cover_aspect_ratio === 'igdb' ||
+      incoming.cover_aspect_ratio === '3:4' ||
+      incoming.cover_aspect_ratio === '2:3' ||
+      incoming.cover_aspect_ratio === '1:1'
         ? incoming.cover_aspect_ratio
-        : '3:4',
+        : 'igdb',
     cover_fit_mode:
-      incoming.cover_fit_mode === 'contain' || incoming.cover_fit_mode === 'fill'
+      incoming.cover_fit_mode === 'auto' ||
+      incoming.cover_fit_mode === 'cover' ||
+      incoming.cover_fit_mode === 'contain' ||
+      incoming.cover_fit_mode === 'fill'
         ? incoming.cover_fit_mode
-        : 'cover',
+        : 'auto',
     dim_uninstalled_games:
       typeof incoming.dim_uninstalled_games === 'boolean'
         ? incoming.dim_uninstalled_games

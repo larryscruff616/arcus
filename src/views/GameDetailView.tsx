@@ -10,7 +10,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
+import { useArcus, useArcusBannerSettings } from '../store/ArcusStore';
 import { toAssetUrl } from '../lib/artwork';
 import type { CompletionStatus } from '../types/arcus';
 import {
@@ -18,8 +18,10 @@ import {
   EDITION_TAG_LABELS,
   extractYear,
   formatBytes,
+  getCoverAspectClass,
   getGameGenerations,
   LAUNCHER_LABELS,
+  resolveSmartCoverFitClass,
   STATUS_LABELS,
 } from '../lib/format';
 import { GamePosterCard } from '../components/PosterCard';
@@ -45,6 +47,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     openContextMenu,
     setActiveModal,
   } = useArcus();
+  const { coverAspectRatio, coverFitMode } = useArcusBannerSettings();
 
   const game = games.find((g) => g.id === gameId);
   const sources = game?.sources ?? [];
@@ -53,8 +56,20 @@ export function GameDetailView({ gameId }: { gameId: string }) {
   const [selectedSourceId, setSelectedSourceId] = useState<string>(defaultSource?.id ?? '');
   const [sourceOpen, setSourceOpen] = useState(false);
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
+  const [coverNaturalSize, setCoverNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const sourceRef = useRef<HTMLDivElement>(null);
   const playMenuRef = useRef<HTMLDivElement>(null);
+  const coverImgRef = useRef<HTMLImageElement | null>(null);
+  const coverSrc = game?.poster_path ? toAssetUrl(game.poster_path) : undefined;
+
+  useEffect(() => {
+    const img = coverImgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setCoverNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+    } else {
+      setCoverNaturalSize({ w: 0, h: 0 });
+    }
+  }, [coverSrc]);
 
   useEffect(() => {
     setSelectedSourceId(defaultSource?.id ?? '');
@@ -100,6 +115,14 @@ export function GameDetailView({ gameId }: { gameId: string }) {
       </div>
     );
   }
+
+  const coverAspectClass = getCoverAspectClass(coverAspectRatio);
+  const coverFitClass = resolveSmartCoverFitClass(
+    coverFitMode,
+    coverAspectRatio,
+    coverNaturalSize.w,
+    coverNaturalSize.h
+  );
 
   const activeSource = sources.find((s) => s.id === selectedSourceId) ?? defaultSource;
   const isActiveInstalled = activeSource ? activeSource.is_installed : isGameInstalled(game);
@@ -156,16 +179,25 @@ export function GameDetailView({ gameId }: { gameId: string }) {
           </div>
 
           <div className="flex flex-col gap-8 md:flex-row md:items-end">
-            {/* 2:3 Poster */}
-            <div className="w-52 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-[#161B26] shadow-2xl">
-              {game.poster_path ? (
+            {/* Poster */}
+            <div className="w-52 shrink-0 overflow-hidden border border-white/15 bg-[#161B26] shadow-2xl">
+              {coverSrc ? (
                 <img
-                  src={toAssetUrl(game.poster_path)}
+                  ref={coverImgRef}
+                  src={coverSrc}
                   alt={game.title}
-                  className="aspect-[2/3] w-full object-cover"
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      setCoverNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+                    }
+                  }}
+                  className={`${coverAspectClass} w-full ${coverFitClass}`}
                 />
               ) : (
-                <div className="flex aspect-[2/3] items-center justify-center p-4 text-center text-sm font-semibold text-slate-300">
+                <div
+                  className={`flex ${coverAspectClass} w-full items-center justify-center p-4 text-center text-sm font-semibold text-slate-300`}
+                >
                   {game.title}
                 </div>
               )}

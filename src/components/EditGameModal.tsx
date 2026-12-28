@@ -38,6 +38,7 @@ import {
   EDITION_TAG_LABELS,
   LAUNCHER_LABELS,
   STATUS_LABELS,
+  stripTrademarkSymbols,
   toSmartTitleCase,
 } from '../lib/format';
 import { StoreIcon } from './StoreIcons';
@@ -183,6 +184,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     games,
     series,
     categories,
+    emulators,
     settings,
     getGameCategoryIds,
     createSeries,
@@ -739,9 +741,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       const finalSeriesId = subSeriesId || mainSeriesId || null;
       const isManualGen = generationId !== '';
       const finalGenId = isManualGen ? generationId : autoDetectedGenId;
-      const finalTitle = formatIfEdited(title, initialTitle, touchedTitle) || singleGame.title;
+      const cleanTitleValue = (raw: string): string => {
+        const trimmed = raw.trim();
+        if (!trimmed) return '';
+        const cleaned = stripTrademarkSymbols(trimmed).replace(/\s+:/g, ':').trim();
+        return cleaned || trimmed;
+      };
+      const finalTitle = cleanTitleValue(
+        formatIfEdited(title, initialTitle, touchedTitle) || singleGame.title
+      );
       const finalSortTitle =
-        formatIfEdited(sortTitle, initialSortTitle, touchedSortTitle) || finalTitle;
+        cleanTitleValue(formatIfEdited(sortTitle, initialSortTitle, touchedSortTitle)) ||
+        finalTitle;
       const finalDev = formatIfEdited(developer, initialDev, touchedDev) || null;
       const finalPub = formatIfEdited(publisher, initialPub, touchedPub) || null;
       const finalFranchise = touchedFranchise
@@ -1886,6 +1897,92 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           </button>
                         )}
                       </div>
+                      {src.launcher_type === 'emulator' && (() => {
+                        const selectedEmulator = emulators.find((emu) => emu.id === src.emulator_id);
+                        const hasSelectedEmu = Boolean(selectedEmulator);
+                        const platforms = selectedEmulator?.platforms ?? [];
+                        return (
+                          <div className="mt-2.5 space-y-2 border-t border-white/[0.06] pt-2">
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="shrink-0 text-[11px] font-medium text-slate-400">
+                                Emulator
+                              </span>
+                              <select
+                                value={hasSelectedEmu ? src.emulator_id ?? '' : ''}
+                                onChange={async (e) => {
+                                  const nextEmuId = e.target.value || null;
+                                  try {
+                                    await arcusApi.updateGameSource({
+                                      ...src,
+                                      emulator_id: nextEmuId,
+                                      emulator_profile_id: null,
+                                    });
+                                    await refreshLibrary();
+                                  } catch (err) {
+                                    pushToast(
+                                      `Failed to update emulator: ${String(err)}`,
+                                      'error'
+                                    );
+                                  }
+                                }}
+                                className="min-w-0 max-w-[320px] rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                              >
+                                {!hasSelectedEmu && (
+                                  <option value="">Select emulator...</option>
+                                )}
+                                {emulators.map((emu) => (
+                                  <option key={emu.id} value={emu.id}>
+                                    {emu.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            {selectedEmulator && platforms.length > 0 && (
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="shrink-0 text-[11px] font-medium text-slate-400">
+                                  Core / Platform Profile
+                                </span>
+                                <select
+                                  value={src.emulator_profile_id ?? ''}
+                                  onChange={async (e) => {
+                                    const nextPlatId = e.target.value || null;
+                                    const chosenPlat = nextPlatId
+                                      ? platforms.find((p) => p.id === nextPlatId)
+                                      : undefined;
+                                    const nextPlatformLabel = chosenPlat?.platform_name?.trim()
+                                      ? chosenPlat.platform_name
+                                      : src.platform_label;
+                                    try {
+                                      await arcusApi.updateGameSource({
+                                        ...src,
+                                        emulator_profile_id: nextPlatId,
+                                        platform_label: nextPlatformLabel,
+                                      });
+                                      await refreshLibrary();
+                                    } catch (err) {
+                                      pushToast(
+                                        `Failed to update emulator profile: ${String(err)}`,
+                                        'error'
+                                      );
+                                    }
+                                  }}
+                                  className="min-w-0 max-w-[320px] rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                >
+                                  <option value="">
+                                    Auto (Match by Platform: {src.platform_label})
+                                  </option>
+                                  {platforms.map((plat) => (
+                                    <option key={plat.id} value={plat.id}>
+                                      {plat.profile_name ? `${plat.profile_name} — ` : ''}
+                                      {plat.platform_name || 'Default'}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                       {src.launcher_type !== 'emulator' && (
                         <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2">
                           <span className="text-[11px] font-medium text-slate-400">

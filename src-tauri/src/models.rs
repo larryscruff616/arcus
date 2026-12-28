@@ -97,6 +97,8 @@ pub struct GameSource {
     pub edition_label: Option<String>,
     pub platform_label: String,
     pub emulator_id: Option<String>,
+    #[serde(default)]
+    pub emulator_profile_id: Option<String>,
     pub rom_path: Option<String>,
     pub install_dir: Option<String>,
     pub executable_path: Option<String>,
@@ -134,6 +136,12 @@ pub struct EmulatorPlatform {
     pub scan_subfolders: bool,
     pub group_multi_disc: bool,
     pub exclude_patterns_json: String,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub launch_args_template: Option<String>,
+    #[serde(default)]
+    pub file_extensions_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -632,11 +640,11 @@ fn default_poster_zoom() -> i32 {
 }
 
 fn default_cover_aspect_ratio() -> String {
-    "3:4".to_string()
+    "igdb".to_string()
 }
 
 fn default_cover_fit_mode() -> String {
-    "cover".to_string()
+    "auto".to_string()
 }
 
 fn default_min_games_for_collection() -> u32 {
@@ -702,9 +710,9 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub skip_game_launchers: bool,
     #[serde(default = "default_cover_aspect_ratio")]
-    pub cover_aspect_ratio: String, // "3:4" | "2:3" | "1:1"
+    pub cover_aspect_ratio: String, // "igdb" | "3:4" | "2:3" | "1:1"
     #[serde(default = "default_cover_fit_mode")]
-    pub cover_fit_mode: String, // "cover" | "contain" | "fill"
+    pub cover_fit_mode: String, // "auto" | "cover" | "contain" | "fill"
     #[serde(default = "default_true")]
     pub dim_uninstalled_games: bool,
     #[serde(default = "default_true")]
@@ -860,6 +868,8 @@ pub struct DiscoveredGame {
     pub edition_label: Option<String>,
     pub platform_label: String,
     pub emulator_id: Option<String>,
+    #[serde(default)]
+    pub emulator_profile_id: Option<String>,
     pub rom_path: Option<String>,
     pub install_dir: Option<String>,
     pub executable_path: Option<String>,
@@ -870,6 +880,19 @@ pub struct DiscoveredGame {
     pub install_size_bytes: Option<i64>,
     pub release_date: Option<String>,
     pub controller_support: Option<String>,
+    #[serde(default)]
+    pub multi_disc_group_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetroArchCoreInfo {
+    pub id: String,
+    pub name: String,
+    pub core_file: String,
+    pub platforms: Vec<String>,
+    pub default_args: String,
+    pub file_extensions: Vec<String>,
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -527,6 +527,7 @@ pub fn run() {
             commands::detect_emulators,
             commands::scan_emulator_roms,
             commands::check_emulator_update,
+            commands::list_retroarch_cores,
             commands::get_sync_status,
             commands::sync_store,
             commands::sync_all_stores,

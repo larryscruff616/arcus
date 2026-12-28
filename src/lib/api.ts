@@ -23,6 +23,7 @@ import type {
   LauncherType,
   LibraryPayload,
   MetadataSearchResult,
+  RetroArchCoreInfo,
   Series,
   StoreSyncStatus,
 } from '../types/arcus';
@@ -277,6 +278,14 @@ export const arcusApi = {
       updateRepo,
       installedVersion: installedVersion ?? null,
     }),
+  listRetroArchCores: (executablePath?: string | null): Promise<RetroArchCoreInfo[]> => {
+    if (!isTauriRuntime()) {
+      return Promise.resolve([]);
+    }
+    return callIpc<RetroArchCoreInfo[]>('list_retroarch_cores', {
+      executablePath: executablePath ?? null,
+    });
+  },
 
   // Backup / Restore
   backupLibrary: (destPath: string, includeArtwork = false) =>

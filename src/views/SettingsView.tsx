@@ -45,6 +45,7 @@ import type {
   MetadataProviderId,
   MetadataRoutingKey,
   OnGameLaunchBehavior,
+  RetroArchCoreInfo,
   SourceMetadataRoute,
   StoreLauncherType,
 } from '../types/arcus';
@@ -134,6 +135,34 @@ function cloneEmulatorDraft(emu: Emulator): Emulator {
     ...emu,
     platforms: (emu.platforms ?? []).map((p) => ({ ...p })),
   };
+}
+
+function isRetroArchEmulator(
+  emu: Pick<Emulator, 'preset_id' | 'name' | 'executable_path'>
+): boolean {
+  return (
+    emu.preset_id === 'retroarch' ||
+    emu.name.toLowerCase().includes('retroarch') ||
+    emu.executable_path.toLowerCase().endsWith('retroarch.exe')
+  );
+}
+
+function findMatchingRetroArchCore(
+  plat: EmulatorPlatform,
+  cores: RetroArchCoreInfo[]
+): RetroArchCoreInfo | null {
+  if (plat.profile_name) {
+    const byName = cores.find((c) => c.name === plat.profile_name);
+    if (byName) return byName;
+  }
+  const argsLower = (plat.launch_args_template ?? '').toLowerCase();
+  if (argsLower) {
+    const byFile = cores.find(
+      (c) => c.core_file && argsLower.includes(c.core_file.toLowerCase())
+    );
+    if (byFile) return byFile;
+  }
+  return null;
 }
 
 const NAV_TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
@@ -342,13 +371,34 @@ export function SettingsView() {
   const [emuDraft, setEmuDraft] = useState<Emulator | null>(null);
   const [extensionsDraft, setExtensionsDraft] = useState('');
   const [excludeDrafts, setExcludeDrafts] = useState<Record<string, string>>({});
+  const [profileExtDrafts, setProfileExtDrafts] = useState<Record<string, string>>({});
   const [emuDirty, setEmuDirty] = useState(false);
   const [savingEmu, setSavingEmu] = useState(false);
   const [confirmDeleteEmuId, setConfirmDeleteEmuId] = useState<string | null>(null);
+  const [retroArchCores, setRetroArchCores] = useState<RetroArchCoreInfo[]>([]);
+  const [loadingRetroArchCores, setLoadingRetroArchCores] = useState(false);
+  const [corePickerOpen, setCorePickerOpen] = useState(false);
+  const [corePickerSearch, setCorePickerSearch] = useState('');
+
   const lastSyncedEmuRef = useRef<{ id: string | null; snapshot: string }>({
     id: null,
     snapshot: '',
   });
+  const emuDraftRef = useRef<Emulator | null>(null);
+  const extensionsDraftRef = useRef<string>('');
+  const excludeDraftsRef = useRef<Record<string, string>>({});
+  const profileExtDraftsRef = useRef<Record<string, string>>({});
+  const emuDirtyRef = useRef(false);
+  const savingEmuRef = useRef(false);
+  const queuedAutoSaveRef = useRef(false);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const draftVersionRef = useRef(0);
+  const saveEmulatorRef = useRef(saveEmulator);
+  const flushAutoSaveRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    saveEmulatorRef.current = saveEmulator;
+  }, [saveEmulator]);
 
   useEffect(() => {
     if (activeSettingsTab === 'emulators' && presets.length === 0) {
@@ -373,11 +423,19 @@ export function SettingsView() {
 
   useEffect(() => {
     if (!selectedEmuId) {
+      emuDraftRef.current = null;
+      extensionsDraftRef.current = '';
+      excludeDraftsRef.current = {};
+      profileExtDraftsRef.current = {};
+      emuDirtyRef.current = false;
       setEmuDraft(null);
       setExtensionsDraft('');
       setExcludeDrafts({});
+      setProfileExtDrafts({});
       setEmuDirty(false);
       setConfirmDeleteEmuId(null);
+      setCorePickerOpen(false);
+      setCorePickerSearch('');
       lastSyncedEmuRef.current = { id: null, snapshot: '' };
       return;
     }
@@ -386,22 +444,73 @@ export function SettingsView() {
     const snapshot = JSON.stringify(target);
     const idChanged = lastSyncedEmuRef.current.id !== selectedEmuId;
     const snapshotChanged = lastSyncedEmuRef.current.snapshot !== snapshot;
-    if (!idChanged && (!snapshotChanged || emuDirty)) {
+    if (!idChanged && (!snapshotChanged || emuDirtyRef.current || savingEmuRef.current)) {
       return;
     }
-    setEmuDraft(cloneEmulatorDraft(target));
-    setExtensionsDraft(formatExtensionsDraft(target.file_extensions_json));
+    const cloned = cloneEmulatorDraft(target);
+    const nextExts = formatExtensionsDraft(target.file_extensions_json);
     const nextExcludes: Record<string, string> = {};
+    const nextProfExts: Record<string, string> = {};
     for (const p of target.platforms ?? []) {
       nextExcludes[p.id] = parseJsonStringArray(p.exclude_patterns_json).join(', ');
+      nextProfExts[p.id] = formatExtensionsDraft(p.file_extensions_json);
     }
+    emuDraftRef.current = cloned;
+    extensionsDraftRef.current = nextExts;
+    excludeDraftsRef.current = nextExcludes;
+    profileExtDraftsRef.current = nextProfExts;
+    emuDirtyRef.current = false;
+    setEmuDraft(cloned);
+    setExtensionsDraft(nextExts);
     setExcludeDrafts(nextExcludes);
+    setProfileExtDrafts(nextProfExts);
     setEmuDirty(false);
     if (idChanged) {
       setConfirmDeleteEmuId(null);
+      setCorePickerOpen(false);
+      setCorePickerSearch('');
     }
     lastSyncedEmuRef.current = { id: selectedEmuId, snapshot };
-  }, [emulators, selectedEmuId, emuDirty]);
+  }, [emulators, selectedEmuId]);
+
+  const selectedIsRetroArch = emuDraft ? isRetroArchEmulator(emuDraft) : false;
+
+  useEffect(() => {
+    if (!emuDraft || !selectedIsRetroArch) {
+      setRetroArchCores([]);
+      setLoadingRetroArchCores(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRetroArchCores(true);
+    void arcusApi
+      .listRetroArchCores(emuDraft.executable_path)
+      .then((cores) => {
+        if (!cancelled) {
+          setRetroArchCores(Array.isArray(cores) ? cores : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRetroArchCores([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingRetroArchCores(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [emuDraft?.id, emuDraft?.executable_path, selectedIsRetroArch]);
+
+  useEffect(() => {
+    if (activeSettingsTab !== 'emulators') return;
+    return () => {
+      flushAutoSaveRef.current();
+    };
+  }, [activeSettingsTab]);
 
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
@@ -580,6 +689,22 @@ export function SettingsView() {
     if (!emuDraft?.preset_id) return null;
     return presets.find((p) => p.id === emuDraft.preset_id) ?? null;
   }, [emuDraft?.preset_id, presets]);
+
+  const filteredRetroArchCores = useMemo(() => {
+    const q = corePickerSearch.trim().toLowerCase();
+    const list = q
+      ? retroArchCores.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) ||
+            c.core_file.toLowerCase().includes(q) ||
+            c.platforms.some((pl) => pl.toLowerCase().includes(q))
+        )
+      : retroArchCores;
+    return [...list].sort((a, b) => {
+      if (a.installed !== b.installed) return a.installed ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
+  }, [retroArchCores, corePickerSearch]);
 
   const collectionVis: CollectionVisibilitySettings = useMemo(
     () => ({
@@ -872,37 +997,214 @@ export function SettingsView() {
     );
   }, [blacklist, blacklistSearch]);
 
+  const buildFinalEmulatorFromDraft = (
+    draft: Emulator,
+    extsDraft: string = extensionsDraftRef.current,
+    exclsDraft: Record<string, string> = excludeDraftsRef.current,
+    profExtDrafts: Record<string, string> = profileExtDraftsRef.current
+  ): Emulator => {
+    const isRa = isRetroArchEmulator(draft);
+    const normalizedExts = normalizeExtensionsInput(extsDraft);
+    const platforms = (draft.platforms ?? []).map((p) => {
+      const cleanedFolders = parseJsonStringArray(p.rom_folders_json)
+        .map((f) => f.trim())
+        .filter(Boolean);
+      const excludeGlobs = parseExcludePatternsInput(exclsDraft[p.id] ?? '');
+      const hasProfileExtDraft = p.id in profExtDrafts;
+      const profileExtJson = isRa
+        ? JSON.stringify(
+            normalizeExtensionsInput(
+              hasProfileExtDraft
+                ? profExtDrafts[p.id]
+                : formatExtensionsDraft(p.file_extensions_json)
+            )
+          )
+        : hasProfileExtDraft
+          ? (() => {
+              const norm = normalizeExtensionsInput(profExtDrafts[p.id]);
+              return norm.length > 0 ? JSON.stringify(norm) : (p.file_extensions_json ?? null);
+            })()
+          : (p.file_extensions_json ?? null);
+      return {
+        ...p,
+        emulator_id: draft.id,
+        platform_name: p.platform_name.trim(),
+        rom_folders_json: JSON.stringify(cleanedFolders),
+        exclude_patterns_json: JSON.stringify(excludeGlobs),
+        profile_name: p.profile_name?.trim() || null,
+        launch_args_template:
+          p.launch_args_template != null ? p.launch_args_template : null,
+        file_extensions_json: profileExtJson,
+      };
+    });
+    return {
+      ...draft,
+      name: draft.name.trim() || 'Custom Emulator',
+      executable_path: draft.executable_path.trim(),
+      working_dir: draft.working_dir?.trim() || null,
+      launch_args_template: draft.launch_args_template || '"{rom_path}"',
+      file_extensions_json: JSON.stringify(normalizedExts),
+      platforms,
+    };
+  };
+
+  const saveDraftDirect = async (
+    draft: Emulator | null,
+    extsDraft: string = extensionsDraftRef.current,
+    exclsDraft: Record<string, string> = excludeDraftsRef.current,
+    profExtDrafts: Record<string, string> = profileExtDraftsRef.current
+  ): Promise<Emulator | null> => {
+    if (!draft) return null;
+    if (savingEmuRef.current) {
+      queuedAutoSaveRef.current = true;
+      return null;
+    }
+    const versionAtStart = draftVersionRef.current;
+    const finalEmu = buildFinalEmulatorFromDraft(
+      draft,
+      extsDraft,
+      exclsDraft,
+      profExtDrafts
+    );
+    savingEmuRef.current = true;
+    setSavingEmu(true);
+    let succeeded = false;
+    try {
+      await saveEmulatorRef.current(finalEmu);
+      succeeded = true;
+      if (lastSyncedEmuRef.current.id === finalEmu.id) {
+        lastSyncedEmuRef.current = {
+          id: finalEmu.id,
+          snapshot: JSON.stringify(finalEmu),
+        };
+      }
+      if (
+        emuDraftRef.current?.id === finalEmu.id &&
+        draftVersionRef.current === versionAtStart
+      ) {
+        emuDirtyRef.current = false;
+        setEmuDirty(false);
+      }
+      return finalEmu;
+    } catch (err) {
+      queuedAutoSaveRef.current = false;
+      pushToast(`Failed to save emulator: ${String(err)}`, 'error');
+      return null;
+    } finally {
+      savingEmuRef.current = false;
+      setSavingEmu(false);
+      if (succeeded && queuedAutoSaveRef.current) {
+        queuedAutoSaveRef.current = false;
+        if (emuDirtyRef.current && emuDraftRef.current) {
+          void saveDraftDirect(
+            emuDraftRef.current,
+            extensionsDraftRef.current,
+            excludeDraftsRef.current,
+            profileExtDraftsRef.current
+          );
+        }
+      }
+    }
+  };
+
+  const flushAutoSave = () => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (emuDirtyRef.current && emuDraftRef.current) {
+      void saveDraftDirect(
+        emuDraftRef.current,
+        extensionsDraftRef.current,
+        excludeDraftsRef.current,
+        profileExtDraftsRef.current
+      );
+    }
+  };
+  flushAutoSaveRef.current = flushAutoSave;
+
+  const scheduleAutoSave = (immediate = false) => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (immediate) {
+      if (emuDraftRef.current) {
+        void saveDraftDirect(
+          emuDraftRef.current,
+          extensionsDraftRef.current,
+          excludeDraftsRef.current,
+          profileExtDraftsRef.current
+        );
+      }
+      return;
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      if (emuDirtyRef.current && emuDraftRef.current) {
+        void saveDraftDirect(
+          emuDraftRef.current,
+          extensionsDraftRef.current,
+          excludeDraftsRef.current,
+          profileExtDraftsRef.current
+        );
+      }
+    }, 650);
+  };
+
+  const markEmuDirty = (immediate = false) => {
+    draftVersionRef.current += 1;
+    emuDirtyRef.current = true;
+    setEmuDirty(true);
+    scheduleAutoSave(immediate);
+  };
+
+  const handleSelectEmulator = (nextId: string) => {
+    if (nextId === selectedEmuId) return;
+    flushAutoSave();
+    setSelectedEmuId(nextId);
+  };
+
   const handleAddPresetEmulator = async (preset: EmulatorPreset) => {
+    flushAutoSave();
     setPresetDropdownOpen(false);
     setPresetSearch('');
     const id = `emu-${preset.id}-${Date.now()}`;
+    const isRa = isRetroArchEmulator({
+      preset_id: preset.id,
+      name: preset.name,
+      executable_path: '',
+    });
     const newEmu: Emulator = {
       id,
       name: preset.name,
       executable_path: '',
       working_dir: null,
-      launch_args_template: preset.default_args || '"{rom_path}"',
+      launch_args_template: isRa ? '"{rom_path}"' : preset.default_args || '"{rom_path}"',
       file_extensions_json: JSON.stringify(preset.file_extensions ?? []),
       preset_id: preset.id,
       auto_update_enabled: Boolean(preset.update_repo),
       installed_version: null,
-      platforms: [
-        {
-          id: `plat-${id}`,
-          emulator_id: id,
-          platform_name: preset.platforms[0] ?? preset.name,
-          rom_folders_json: '[]',
-          scan_subfolders: true,
-          group_multi_disc: true,
-          exclude_patterns_json: '[]',
-        },
-      ],
+      platforms: isRa
+        ? []
+        : [
+            {
+              id: `plat-${id}`,
+              emulator_id: id,
+              platform_name: preset.platforms[0] ?? preset.name,
+              rom_folders_json: '[]',
+              scan_subfolders: false,
+              group_multi_disc: true,
+              exclude_patterns_json: '[]',
+            },
+          ],
     };
     await saveEmulator(newEmu);
     setSelectedEmuId(id);
   };
 
   const handleAddCustomEmulator = async () => {
+    flushAutoSave();
     const id = `emu-custom-${Date.now()}`;
     const newEmu: Emulator = {
       id,
@@ -920,7 +1222,7 @@ export function SettingsView() {
           emulator_id: id,
           platform_name: '',
           rom_folders_json: '[]',
-          scan_subfolders: true,
+          scan_subfolders: false,
           group_multi_disc: true,
           exclude_patterns_json: '[]',
         },
@@ -959,28 +1261,36 @@ export function SettingsView() {
   };
 
   const handleAddDetectedEmulator = async (det: DetectedEmulator) => {
+    flushAutoSave();
     const id = `emu-${det.preset_id}-${Date.now()}`;
+    const isRa = isRetroArchEmulator({
+      preset_id: det.preset_id,
+      name: det.name,
+      executable_path: det.executable_path,
+    });
     await saveEmulator({
       id,
       name: det.name,
       executable_path: det.executable_path,
       working_dir: det.working_dir || null,
-      launch_args_template: det.launch_args_template || '"{rom_path}"',
+      launch_args_template: isRa ? '"{rom_path}"' : det.launch_args_template || '"{rom_path}"',
       file_extensions_json: JSON.stringify(det.file_extensions ?? []),
       preset_id: det.preset_id,
       auto_update_enabled: Boolean(det.update_repo),
       installed_version: det.installed_version,
-      platforms: [
-        {
-          id: `plat-${id}`,
-          emulator_id: id,
-          platform_name: det.platforms[0] ?? det.name,
-          rom_folders_json: '[]',
-          scan_subfolders: true,
-          group_multi_disc: true,
-          exclude_patterns_json: '[]',
-        },
-      ],
+      platforms: isRa
+        ? []
+        : [
+            {
+              id: `plat-${id}`,
+              emulator_id: id,
+              platform_name: det.platforms[0] ?? det.name,
+              rom_folders_json: '[]',
+              scan_subfolders: false,
+              group_multi_disc: true,
+              exclude_patterns_json: '[]',
+            },
+          ],
     });
     setSelectedEmuId(id);
     setDetectedResults((prev) =>
@@ -1002,186 +1312,317 @@ export function SettingsView() {
     }
   };
 
-  const updateEmuDraft = (patch: Partial<Emulator>) => {
-    setEmuDraft((prev) => (prev ? { ...prev, ...patch } : prev));
-    setEmuDirty(true);
+  const updateEmuDraft = (patch: Partial<Emulator>, immediate = false) => {
+    if (!emuDraftRef.current) return;
+    const next = { ...emuDraftRef.current, ...patch };
+    emuDraftRef.current = next;
+    setEmuDraft(next);
+    markEmuDirty(immediate);
   };
 
-  const updatePlatformDraft = (platId: string, patch: Partial<EmulatorPlatform>) => {
-    setEmuDraft((prev) => {
-      if (!prev) return prev;
-      const nextPlatforms = (prev.platforms ?? []).map((p) =>
-        p.id === platId ? { ...p, ...patch } : p
-      );
-      return { ...prev, platforms: nextPlatforms };
-    });
-    setEmuDirty(true);
+  const updatePlatformDraft = (
+    platId: string,
+    patch: Partial<EmulatorPlatform>,
+    immediate = false
+  ) => {
+    if (!emuDraftRef.current) return;
+    const nextPlatforms = (emuDraftRef.current.platforms ?? []).map((p) =>
+      p.id === platId ? { ...p, ...patch } : p
+    );
+    const next = { ...emuDraftRef.current, platforms: nextPlatforms };
+    emuDraftRef.current = next;
+    setEmuDraft(next);
+    markEmuDirty(immediate);
   };
 
   const handlePickDraftExe = async () => {
-    if (!emuDraft) return;
+    if (!emuDraftRef.current) return;
     try {
       const file = await arcusApi.pickFile(
-        `Select ${emuDraft.name || 'Emulator'} Executable`,
+        `Select ${emuDraftRef.current.name || 'Emulator'} Executable`,
         ['exe']
       );
       if (!file) return;
-      updateEmuDraft({ executable_path: file });
+      updateEmuDraft({ executable_path: file }, true);
     } catch (err) {
       pushToast(`File picker failed: ${String(err)}`, 'error');
     }
   };
 
   const handlePickDraftWorkingDir = async () => {
-    if (!emuDraft) return;
+    if (!emuDraftRef.current) return;
     try {
       const folder = await arcusApi.pickFolder(
-        `Select Working Directory for ${emuDraft.name || 'Emulator'}`
+        `Select Working Directory for ${emuDraftRef.current.name || 'Emulator'}`
       );
       if (!folder) return;
-      updateEmuDraft({ working_dir: folder });
+      updateEmuDraft({ working_dir: folder }, true);
     } catch (err) {
       pushToast(`Folder picker failed: ${String(err)}`, 'error');
     }
   };
 
   const handleResetEmuToPreset = () => {
-    if (!emuDraft || !matchedEmuPreset) return;
-    updateEmuDraft({
-      launch_args_template: matchedEmuPreset.default_args || '"{rom_path}"',
-    });
-    setExtensionsDraft(
-      (matchedEmuPreset.file_extensions ?? [])
-        .map((ext) => ext.trim().replace(/^\.+/, '').toLowerCase())
-        .filter(Boolean)
-        .join(', ')
+    if (!emuDraftRef.current || !matchedEmuPreset) return;
+    const nextExts = (matchedEmuPreset.file_extensions ?? [])
+      .map((ext) => ext.trim().replace(/^\.+/, '').toLowerCase())
+      .filter(Boolean)
+      .join(', ');
+    extensionsDraftRef.current = nextExts;
+    setExtensionsDraft(nextExts);
+    updateEmuDraft(
+      {
+        launch_args_template: matchedEmuPreset.default_args || '"{rom_path}"',
+      },
+      true
     );
-    pushToast(`Restored ${matchedEmuPreset.name} defaults — click Save Changes to apply`, 'info');
+    pushToast(`Restored ${matchedEmuPreset.name} defaults`, 'info');
   };
 
   const handleAddPlatformRow = () => {
-    if (!emuDraft) return;
-    const newPlatId = `plat-${emuDraft.id}-${Date.now()}`;
+    if (!emuDraftRef.current) return;
+    const newPlatId = `plat-${emuDraftRef.current.id}-${Date.now()}`;
     const newPlat: EmulatorPlatform = {
       id: newPlatId,
-      emulator_id: emuDraft.id,
+      emulator_id: emuDraftRef.current.id,
       platform_name: '',
       rom_folders_json: '[]',
-      scan_subfolders: true,
+      scan_subfolders: false,
       group_multi_disc: true,
       exclude_patterns_json: '[]',
+      ...(isRetroArchEmulator(emuDraftRef.current)
+        ? {
+            profile_name: null,
+            launch_args_template: '',
+            file_extensions_json: '[]',
+          }
+        : {}),
     };
-    setEmuDraft((prev) =>
-      prev ? { ...prev, platforms: [...(prev.platforms ?? []), newPlat] } : prev
+    const next = {
+      ...emuDraftRef.current,
+      platforms: [...(emuDraftRef.current.platforms ?? []), newPlat],
+    };
+    const nextExcludes = { ...excludeDraftsRef.current, [newPlatId]: '' };
+    const nextProfExts = { ...profileExtDraftsRef.current, [newPlatId]: '' };
+    emuDraftRef.current = next;
+    excludeDraftsRef.current = nextExcludes;
+    profileExtDraftsRef.current = nextProfExts;
+    setEmuDraft(next);
+    setExcludeDrafts(nextExcludes);
+    setProfileExtDrafts(nextProfExts);
+    markEmuDirty(true);
+  };
+
+  const handleAddRetroArchCoreProfile = (core: RetroArchCoreInfo) => {
+    if (!emuDraftRef.current) return;
+    const newPlatId = `plat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const extJson = JSON.stringify(core.file_extensions ?? []);
+    const newPlat: EmulatorPlatform = {
+      id: newPlatId,
+      emulator_id: emuDraftRef.current.id,
+      platform_name: core.platforms[0] ?? '',
+      rom_folders_json: '[]',
+      scan_subfolders: false,
+      group_multi_disc: true,
+      exclude_patterns_json: '[]',
+      profile_name: core.name,
+      launch_args_template: core.default_args,
+      file_extensions_json: extJson,
+    };
+    const next = {
+      ...emuDraftRef.current,
+      platforms: [...(emuDraftRef.current.platforms ?? []), newPlat],
+    };
+    const nextExcludes = { ...excludeDraftsRef.current, [newPlatId]: '' };
+    const nextProfExts = {
+      ...profileExtDraftsRef.current,
+      [newPlatId]: formatExtensionsDraft(extJson),
+    };
+    emuDraftRef.current = next;
+    excludeDraftsRef.current = nextExcludes;
+    profileExtDraftsRef.current = nextProfExts;
+    setEmuDraft(next);
+    setExcludeDrafts(nextExcludes);
+    setProfileExtDrafts(nextProfExts);
+    setCorePickerOpen(false);
+    setCorePickerSearch('');
+    markEmuDirty(true);
+  };
+
+  const handleChangePlatformCore = (plat: EmulatorPlatform, coreId: string) => {
+    if (!emuDraftRef.current) return;
+    if (coreId === 'custom') {
+      updatePlatformDraft(plat.id, { profile_name: null }, true);
+      return;
+    }
+    const core = retroArchCores.find((c) => c.id === coreId);
+    if (!core) return;
+    const extJson = JSON.stringify(core.file_extensions ?? []);
+    const nextProfExts = {
+      ...profileExtDraftsRef.current,
+      [plat.id]: formatExtensionsDraft(extJson),
+    };
+    profileExtDraftsRef.current = nextProfExts;
+    setProfileExtDrafts(nextProfExts);
+    const currentPlatLower = plat.platform_name.trim().toLowerCase();
+    const matchesNewCore =
+      currentPlatLower.length > 0 &&
+      core.platforms.some((p) => p.toLowerCase() === currentPlatLower);
+    const nextPlatformName = matchesNewCore
+      ? plat.platform_name
+      : (core.platforms[0] ?? plat.platform_name);
+    updatePlatformDraft(
+      plat.id,
+      {
+        profile_name: core.name,
+        launch_args_template: core.default_args,
+        file_extensions_json: extJson,
+        platform_name: nextPlatformName,
+      },
+      true
     );
-    setExcludeDrafts((prev) => ({ ...prev, [newPlatId]: '' }));
-    setEmuDirty(true);
   };
 
   const handleRemovePlatformRow = (platId: string) => {
-    if (!emuDraft) return;
-    setEmuDraft((prev) =>
-      prev
-        ? { ...prev, platforms: (prev.platforms ?? []).filter((p) => p.id !== platId) }
-        : prev
-    );
-    setExcludeDrafts((prev) => {
-      if (!(platId in prev)) return prev;
-      const copy = { ...prev };
+    if (!emuDraftRef.current) return;
+    const next = {
+      ...emuDraftRef.current,
+      platforms: (emuDraftRef.current.platforms ?? []).filter((p) => p.id !== platId),
+    };
+    emuDraftRef.current = next;
+    setEmuDraft(next);
+    if (platId in excludeDraftsRef.current) {
+      const copy = { ...excludeDraftsRef.current };
       delete copy[platId];
-      return copy;
-    });
-    setEmuDirty(true);
+      excludeDraftsRef.current = copy;
+      setExcludeDrafts(copy);
+    }
+    if (platId in profileExtDraftsRef.current) {
+      const copy = { ...profileExtDraftsRef.current };
+      delete copy[platId];
+      profileExtDraftsRef.current = copy;
+      setProfileExtDrafts(copy);
+    }
+    markEmuDirty(true);
+  };
+
+  const handleBrowseRomFolder = async (plat: EmulatorPlatform, index: number) => {
+    if (!emuDraftRef.current) return;
+    try {
+      const label = plat.platform_name.trim() || plat.profile_name?.trim() || emuDraftRef.current.name || 'Emulator';
+      const folder = await arcusApi.pickFolder(`Select ROM Folder for ${label}`);
+      if (!folder) return;
+      const latestPlat =
+        (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
+      const current = parseJsonStringArray(latestPlat.rom_folders_json);
+      const next = [...current];
+      if (index < next.length) {
+        next[index] = folder;
+      } else {
+        next.push(folder);
+      }
+      updatePlatformDraft(
+        plat.id,
+        { rom_folders_json: JSON.stringify(next) },
+        true
+      );
+    } catch (err) {
+      pushToast(`Folder picker failed: ${String(err)}`, 'error');
+    }
   };
 
   const handleAddRomFolder = async (plat: EmulatorPlatform) => {
-    if (!emuDraft) return;
+    if (!emuDraftRef.current) return;
     try {
-      const label = plat.platform_name.trim() || emuDraft.name || 'Emulator';
+      const label = plat.platform_name.trim() || plat.profile_name?.trim() || emuDraftRef.current.name || 'Emulator';
       const folder = await arcusApi.pickFolder(`Select ROM Folder for ${label}`);
       if (!folder) return;
-      const current = parseJsonStringArray(plat.rom_folders_json);
+      const latestPlat =
+        (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
+      const current = parseJsonStringArray(latestPlat.rom_folders_json);
       if (current.some((f) => f.toLowerCase() === folder.toLowerCase())) {
         return;
       }
-      updatePlatformDraft(plat.id, {
-        rom_folders_json: JSON.stringify([...current, folder]),
-      });
+      updatePlatformDraft(
+        plat.id,
+        { rom_folders_json: JSON.stringify([...current, folder]) },
+        true
+      );
     } catch (err) {
       pushToast(`Folder picker failed: ${String(err)}`, 'error');
     }
   };
 
   const handleUpdateRomFolder = (plat: EmulatorPlatform, index: number, value: string) => {
-    const current = parseJsonStringArray(plat.rom_folders_json);
+    const latestPlat =
+      (emuDraftRef.current?.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
+    const current = parseJsonStringArray(latestPlat.rom_folders_json);
     const next = [...current];
     next[index] = value;
-    updatePlatformDraft(plat.id, {
-      rom_folders_json: JSON.stringify(next),
-    });
+    updatePlatformDraft(
+      plat.id,
+      { rom_folders_json: JSON.stringify(next) },
+      false
+    );
   };
 
   const handleRemoveRomFolder = (plat: EmulatorPlatform, index: number) => {
-    const current = parseJsonStringArray(plat.rom_folders_json);
+    const latestPlat =
+      (emuDraftRef.current?.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
+    const current = parseJsonStringArray(latestPlat.rom_folders_json);
     const next = current.filter((_, i) => i !== index);
-    updatePlatformDraft(plat.id, {
-      rom_folders_json: JSON.stringify(next),
-    });
-  };
-
-  const buildFinalEmulatorFromDraft = (draft: Emulator): Emulator => {
-    const normalizedExts = normalizeExtensionsInput(extensionsDraft);
-    const platforms = (draft.platforms ?? []).map((p) => {
-      const cleanedFolders = parseJsonStringArray(p.rom_folders_json)
-        .map((f) => f.trim())
-        .filter(Boolean);
-      const excludeGlobs = parseExcludePatternsInput(excludeDrafts[p.id] ?? '');
-      return {
-        ...p,
-        emulator_id: draft.id,
-        platform_name: p.platform_name.trim(),
-        rom_folders_json: JSON.stringify(cleanedFolders),
-        exclude_patterns_json: JSON.stringify(excludeGlobs),
-      };
-    });
-    return {
-      ...draft,
-      name: draft.name.trim() || 'Custom Emulator',
-      executable_path: draft.executable_path.trim(),
-      working_dir: draft.working_dir?.trim() || null,
-      launch_args_template: draft.launch_args_template || '"{rom_path}"',
-      file_extensions_json: JSON.stringify(normalizedExts),
-      platforms,
-    };
+    updatePlatformDraft(
+      plat.id,
+      { rom_folders_json: JSON.stringify(next) },
+      true
+    );
   };
 
   const handleSaveEmuDraft = async (): Promise<Emulator | null> => {
-    if (!emuDraft) return null;
-    const finalEmu = buildFinalEmulatorFromDraft(emuDraft);
-    setSavingEmu(true);
-    try {
-      await saveEmulator(finalEmu);
-      lastSyncedEmuRef.current = { id: finalEmu.id, snapshot: JSON.stringify(finalEmu) };
-      setEmuDraft(cloneEmulatorDraft(finalEmu));
-      setExtensionsDraft(formatExtensionsDraft(finalEmu.file_extensions_json));
-      const nextExcludes: Record<string, string> = {};
-      for (const p of finalEmu.platforms ?? []) {
-        nextExcludes[p.id] = parseJsonStringArray(p.exclude_patterns_json).join(', ');
-      }
-      setExcludeDrafts(nextExcludes);
-      setEmuDirty(false);
-      return finalEmu;
-    } finally {
-      setSavingEmu(false);
+    if (!emuDraftRef.current) return null;
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
     }
+    const saved = await saveDraftDirect(
+      emuDraftRef.current,
+      extensionsDraftRef.current,
+      excludeDraftsRef.current,
+      profileExtDraftsRef.current
+    );
+    if (saved) {
+      const cloned = cloneEmulatorDraft(saved);
+      const nextExts = formatExtensionsDraft(saved.file_extensions_json);
+      const nextExcludes: Record<string, string> = {};
+      const nextProfExts: Record<string, string> = {};
+      for (const p of saved.platforms ?? []) {
+        nextExcludes[p.id] = parseJsonStringArray(p.exclude_patterns_json).join(', ');
+        nextProfExts[p.id] = formatExtensionsDraft(p.file_extensions_json);
+      }
+      if (emuDraftRef.current?.id === saved.id && !emuDirtyRef.current) {
+        emuDraftRef.current = cloned;
+        extensionsDraftRef.current = nextExts;
+        excludeDraftsRef.current = nextExcludes;
+        profileExtDraftsRef.current = nextProfExts;
+        setEmuDraft(cloned);
+        setExtensionsDraft(nextExts);
+        setExcludeDrafts(nextExcludes);
+        setProfileExtDrafts(nextProfExts);
+      }
+    }
+    return saved;
   };
 
   const handleScanEmu = async () => {
-    if (!emuDraft) return;
-    setScanningEmuId(emuDraft.id);
+    if (!emuDraftRef.current) return;
+    setScanningEmuId(emuDraftRef.current.id);
     try {
-      let targetId = emuDraft.id;
-      if (emuDirty) {
+      let targetId = emuDraftRef.current.id;
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      if (emuDirtyRef.current) {
         const saved = await handleSaveEmuDraft();
         if (!saved) return;
         targetId = saved.id;
@@ -1193,6 +1634,14 @@ export function SettingsView() {
   };
 
   const handleDeleteEmu = async (emuId: string) => {
+    if (selectedEmuId === emuId && autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (selectedEmuId === emuId) {
+      emuDirtyRef.current = false;
+      setEmuDirty(false);
+    }
     await deleteEmulator(emuId);
     setConfirmDeleteEmuId(null);
     if (selectedEmuId === emuId) {
@@ -1407,8 +1856,9 @@ export function SettingsView() {
                         }
                         className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                       >
-                        <option value="3:4">3:4 (Playnite / IGDB Default)</option>
-                        <option value="2:3">2:3 (Steam / DVD)</option>
+                        <option value="igdb">IGDB / DVD Box (264:374 Default)</option>
+                        <option value="2:3">2:3 (Steam / GOG)</option>
+                        <option value="3:4">3:4 (Classic Box)</option>
                         <option value="1:1">1:1 (Square)</option>
                       </select>
                     </label>
@@ -1423,9 +1873,10 @@ export function SettingsView() {
                         }
                         className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                       >
+                        <option value="auto">Smart Auto (Scale Close, Crop Square)</option>
+                        <option value="fill">Stretch to Fill (Fill)</option>
                         <option value="cover">Crop to Fill (UniformToFill)</option>
                         <option value="contain">Fit Inside (Uniform)</option>
-                        <option value="fill">Stretch to Fill (Fill)</option>
                       </select>
                     </label>
                   </div>
@@ -2463,7 +2914,7 @@ export function SettingsView() {
                         <button
                           key={emu.id}
                           type="button"
-                          onClick={() => setSelectedEmuId(emu.id)}
+                          onClick={() => handleSelectEmulator(emu.id)}
                           className={`relative flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
                             isSelected
                               ? 'bg-[#06C8C8]/14 text-slate-100'
@@ -2485,7 +2936,14 @@ export function SettingsView() {
                           </div>
                           <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
                             <span>
-                              {platCount} {platCount === 1 ? 'platform' : 'platforms'}
+                              {platCount}{' '}
+                              {isRetroArchEmulator(emu)
+                                ? platCount === 1
+                                  ? 'profile'
+                                  : 'profiles'
+                                : platCount === 1
+                                  ? 'platform'
+                                  : 'platforms'}
                             </span>
                             {isSelected && emuDirty && (
                               <span className="text-[#2DD4BF] font-medium">• Unsaved</span>
@@ -2510,11 +2968,16 @@ export function SettingsView() {
                               v{emuDraft.installed_version}
                             </span>
                           )}
-                          {emuDirty && (
+                          {savingEmu ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              Saving…
+                            </span>
+                          ) : emuDirty ? (
                             <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
                               Unsaved changes
                             </span>
-                          )}
+                          ) : null}
                         </div>
                         {matchedEmuPreset && (
                           <button
@@ -2604,12 +3067,18 @@ export function SettingsView() {
                             className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                           />
                           <p className="mt-1 text-[10px] text-slate-500">
-                            Placeholders: <code className="text-slate-400">{'{rom_path}'}</code> /{' '}
-                            <code className="text-slate-400">{'{ImagePath}'}</code>,{' '}
-                            <code className="text-slate-400">{'{rom_dir}'}</code>,{' '}
-                            <code className="text-slate-400">{'{rom_name}'}</code> /{' '}
-                            <code className="text-slate-400">{'{ImageNameNoExt}'}</code>,{' '}
-                            <code className="text-slate-400">{'{EmulatorDir}'}</code>
+                            {selectedIsRetroArch
+                              ? 'Fallback default — per-profile Core Arguments below override this when configured.'
+                              : (
+                                <>
+                                  Placeholders: <code className="text-slate-400">{'{rom_path}'}</code> /{' '}
+                                  <code className="text-slate-400">{'{ImagePath}'}</code>,{' '}
+                                  <code className="text-slate-400">{'{rom_dir}'}</code>,{' '}
+                                  <code className="text-slate-400">{'{rom_name}'}</code> /{' '}
+                                  <code className="text-slate-400">{'{ImageNameNoExt}'}</code>,{' '}
+                                  <code className="text-slate-400">{'{EmulatorDir}'}</code>
+                                </>
+                              )}
                           </p>
                         </div>
 
@@ -2620,120 +3089,340 @@ export function SettingsView() {
                           <input
                             value={extensionsDraft}
                             onChange={(e) => {
+                              extensionsDraftRef.current = e.target.value;
                               setExtensionsDraft(e.target.value);
-                              setEmuDirty(true);
+                              markEmuDirty(false);
                             }}
                             placeholder="iso, chd, zso, bin, cue"
                             className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                           />
                           <p className="mt-1 text-[10px] text-slate-500">
-                            Comma-separated extensions (saved normalized as dotted lowercase list, e.g. <code>.iso</code>, <code>.chd</code>).
+                            {selectedIsRetroArch ? (
+                              'Fallback default — per-profile File Types below override this when configured.'
+                            ) : (
+                              <>
+                                Comma-separated extensions (saved normalized as dotted lowercase list, e.g. <code>.iso</code>, <code>.chd</code>).
+                              </>
+                            )}
                           </p>
                         </div>
                       </div>
 
-                      {/* Platforms & ROM Folders */}
+                      {/* Platforms / RetroArch Core Profiles & ROM Folders */}
                       <div className="space-y-2.5 border-t border-white/[0.06] pt-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <h3 className="text-[12px] font-semibold text-slate-100">
-                              Platforms &amp; ROM Folders
+                              {selectedIsRetroArch
+                                ? 'RetroArch Core Profiles & ROM Folders'
+                                : 'Platforms & ROM Folders'}
                             </h3>
                             <p className="text-[10px] text-slate-500">
-                              Configure auto-scan folders, subfolder recursion, multi-disc grouping, and exclude globs per platform.
+                              {selectedIsRetroArch
+                                ? 'Add one profile per RetroArch core/system to configure its core DLL, launch arguments, file types, and ROM folder.'
+                                : 'Configure auto-scan folders, subfolder recursion, multi-disc grouping, and exclude globs per platform.'}
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            onClick={handleAddPlatformRow}
-                            className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
-                          >
-                            <Plus className="h-3 w-3 text-[#06C8C8]" />
-                            Add Platform
-                          </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {selectedIsRetroArch && (
+                              <button
+                                type="button"
+                                onClick={() => setCorePickerOpen((o) => !o)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[11px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                              >
+                                <Plus className="h-3 w-3" />
+                                Add Core Profile
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleAddPlatformRow}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                            >
+                              <Plus className="h-3 w-3 text-[#06C8C8]" />
+                              {selectedIsRetroArch ? 'Custom Profile' : 'Add Platform'}
+                            </button>
+                          </div>
                         </div>
+
+                        {/* Searchable RetroArch Core Picker */}
+                        {selectedIsRetroArch && corePickerOpen && (
+                          <div className="arcus-animate-in rounded-lg border border-[#06C8C8]/30 bg-[#0E1015] p-2.5 space-y-2">
+                            <div className="flex items-center gap-2">
+                              <div className="flex flex-1 items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1">
+                                <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                <input
+                                  autoFocus
+                                  value={corePickerSearch}
+                                  onChange={(e) => setCorePickerSearch(e.target.value)}
+                                  placeholder="Search cores or platforms (e.g. mGBA, Genesis, SNES, PS1)..."
+                                  className="w-full bg-transparent text-[11px] text-slate-100 placeholder-slate-500 outline-none"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setCorePickerOpen(false)}
+                                className="rounded-lg border border-white/10 bg-[#161B26] p-1 text-slate-400 hover:text-white"
+                                title="Close core picker"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                              {loadingRetroArchCores ? (
+                                <div className="flex items-center justify-center gap-2 py-4 text-[11px] text-slate-400">
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" />
+                                  Loading RetroArch cores…
+                                </div>
+                              ) : filteredRetroArchCores.length === 0 ? (
+                                <p className="py-4 text-center text-[11px] text-slate-500">
+                                  {retroArchCores.length === 0
+                                    ? 'No RetroArch cores detected. Set the RetroArch executable path above or add a Custom Profile.'
+                                    : 'No matching cores found.'}
+                                </p>
+                              ) : (
+                                filteredRetroArchCores.map((core) => (
+                                  <button
+                                    key={core.id}
+                                    type="button"
+                                    onClick={() => handleAddRetroArchCoreProfile(core)}
+                                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-[#06C8C8]/30 hover:bg-white/[0.05]"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="truncate text-[12px] font-medium text-slate-100">
+                                          {core.name}
+                                        </span>
+                                        {core.installed && (
+                                          <span className="shrink-0 rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-1.5 py-0.5 text-[9px] font-semibold text-[#2DD4BF]">
+                                            Installed
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="truncate text-[10px] text-slate-400">
+                                        {core.platforms.join(', ')}
+                                      </p>
+                                    </div>
+                                    <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                                      {core.core_file}
+                                    </span>
+                                  </button>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                        )}
 
                         {(emuDraft.platforms ?? []).length === 0 ? (
                           <div className="rounded-lg border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-slate-500">
-                            No platforms configured yet. Click &ldquo;+ Add Platform&rdquo; to add a ROM scan folder.
+                            {selectedIsRetroArch
+                              ? 'No core profiles configured yet. Click "+ Add Core Profile" to pick a RetroArch core and ROM folder.'
+                              : 'No platforms configured yet. Click "+ Add Platform" to add a ROM scan folder.'}
                           </div>
                         ) : (
                           <div className="space-y-2.5">
                             {(emuDraft.platforms ?? []).map((plat) => {
                               const romFolders = parseJsonStringArray(plat.rom_folders_json);
+                              const matchedCore = selectedIsRetroArch
+                                ? findMatchingRetroArchCore(plat, retroArchCores)
+                                : null;
+                              const coreSelectValue = matchedCore ? matchedCore.id : 'custom';
+                              const corePlatformListId = `arcus-core-platforms-${plat.id}`;
+                              const corePlatformOptions = matchedCore
+                                ? [
+                                    ...matchedCore.platforms,
+                                    ...platformSuggestions.filter(
+                                      (s) =>
+                                        !matchedCore.platforms.some(
+                                          (cp) => cp.toLowerCase() === s.toLowerCase()
+                                        )
+                                    ),
+                                  ]
+                                : platformSuggestions;
+
                               return (
                                 <div
                                   key={plat.id}
                                   className="rounded-lg border border-white/[0.07] bg-[#0E1015] p-2.5 space-y-2.5"
                                 >
-                                  <div className="flex items-end gap-2">
-                                    <label className="min-w-0 flex-1">
-                                      <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                                        Platform Name
-                                      </span>
-                                      <input
-                                        list="arcus-platform-suggestions"
-                                        value={plat.platform_name}
-                                        onChange={(e) =>
-                                          updatePlatformDraft(plat.id, {
-                                            platform_name: e.target.value,
-                                          })
-                                        }
-                                        placeholder="e.g. PlayStation 2, GameCube, SNES"
-                                        className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                                      />
-                                    </label>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRemovePlatformRow(plat.id)}
-                                      className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
-                                      title="Remove platform"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
+                                  {selectedIsRetroArch ? (
+                                    <>
+                                      <div className="flex items-end gap-2">
+                                        <label className="min-w-0 flex-1">
+                                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                            Core / Profile
+                                          </span>
+                                          <select
+                                            value={coreSelectValue}
+                                            onChange={(e) =>
+                                              handleChangePlatformCore(plat, e.target.value)
+                                            }
+                                            className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                          >
+                                            {retroArchCores.map((core) => (
+                                              <option key={core.id} value={core.id}>
+                                                {core.name}
+                                                {core.installed ? ' (Installed)' : ''}
+                                              </option>
+                                            ))}
+                                            <option value="custom">Custom</option>
+                                          </select>
+                                        </label>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRemovePlatformRow(plat.id)}
+                                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                                          title="Remove core profile"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
 
+                                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                        <label className="block">
+                                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                            Platform Name
+                                          </span>
+                                          <input
+                                            list={corePlatformListId}
+                                            value={plat.platform_name}
+                                            onChange={(e) =>
+                                              updatePlatformDraft(plat.id, {
+                                                platform_name: e.target.value,
+                                              })
+                                            }
+                                            placeholder={
+                                              matchedCore?.platforms[0] ?? 'e.g. Sega Genesis, Game Boy Advance'
+                                            }
+                                            className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                          />
+                                          <datalist id={corePlatformListId}>
+                                            {corePlatformOptions.map((opt) => (
+                                              <option key={opt} value={opt} />
+                                            ))}
+                                          </datalist>
+                                        </label>
+                                        <label className="block">
+                                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                            File Types (Profile)
+                                          </span>
+                                          <input
+                                            value={
+                                              profileExtDrafts[plat.id] ??
+                                              formatExtensionsDraft(plat.file_extensions_json)
+                                            }
+                                            onChange={(e) => {
+                                              const nextProfExts = {
+                                                ...profileExtDraftsRef.current,
+                                                [plat.id]: e.target.value,
+                                              };
+                                              profileExtDraftsRef.current = nextProfExts;
+                                              setProfileExtDrafts(nextProfExts);
+                                              markEmuDirty(false);
+                                            }}
+                                            placeholder="gba, zip, 7z"
+                                            className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                          />
+                                        </label>
+                                      </div>
+
+                                      <label className="block">
+                                        <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                          Core Arguments
+                                        </span>
+                                        <input
+                                          value={plat.launch_args_template ?? ''}
+                                          onChange={(e) =>
+                                            updatePlatformDraft(plat.id, {
+                                              launch_args_template: e.target.value,
+                                            })
+                                          }
+                                          placeholder='-L ".\cores\mgba_libretro.dll" "{rom_path}"'
+                                          className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                        />
+                                      </label>
+                                    </>
+                                  ) : (
+                                    <div className="flex items-end gap-2">
+                                      <label className="min-w-0 flex-1">
+                                        <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                          Platform Name
+                                        </span>
+                                        <input
+                                          list="arcus-platform-suggestions"
+                                          value={plat.platform_name}
+                                          onChange={(e) =>
+                                            updatePlatformDraft(plat.id, {
+                                              platform_name: e.target.value,
+                                            })
+                                          }
+                                          placeholder="e.g. PlayStation 2, GameCube, SNES"
+                                          className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                        />
+                                      </label>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemovePlatformRow(plat.id)}
+                                        className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                                        title="Remove platform"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {/* Always-visible ROM Folder input + Browse */}
                                   <div className="space-y-1.5">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                                        ROM Folders ({romFolders.length})
-                                      </span>
+                                    <span className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                      ROM Folders ({romFolders.length})
+                                    </span>
+
+                                    <div className="space-y-1.5">
+                                      {(romFolders.length === 0 ? [''] : romFolders).map(
+                                        (folder, idx) => (
+                                          <div
+                                            key={`${plat.id}-folder-${idx}`}
+                                            className="flex gap-2"
+                                          >
+                                            <input
+                                              value={folder}
+                                              onChange={(e) =>
+                                                handleUpdateRomFolder(plat, idx, e.target.value)
+                                              }
+                                              placeholder="Paste or browse ROM folder path..."
+                                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() => void handleBrowseRomFolder(plat, idx)}
+                                              className="shrink-0 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                                            >
+                                              Browse
+                                            </button>
+                                            {romFolders.length >= 1 && (
+                                              <button
+                                                type="button"
+                                                onClick={() => handleRemoveRomFolder(plat, idx)}
+                                                className="shrink-0 rounded-lg border border-white/10 bg-[#161B26] px-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
+                                                title="Remove folder"
+                                              >
+                                                <X className="h-3.5 w-3.5" />
+                                              </button>
+                                            )}
+                                          </div>
+                                        )
+                                      )}
+                                    </div>
+
+                                    {romFolders.length >= 1 && (
                                       <button
                                         type="button"
                                         onClick={() => void handleAddRomFolder(plat)}
                                         className="inline-flex items-center gap-1 rounded border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                                       >
                                         <FolderOpen className="h-3 w-3 text-[#06C8C8]" />
-                                        + Add Folder
+                                        + Add Another Folder
                                       </button>
-                                    </div>
-
-                                    {romFolders.length === 0 ? (
-                                      <p className="text-[10px] text-slate-500">
-                                        No ROM folders added yet.
-                                      </p>
-                                    ) : (
-                                      <div className="space-y-1">
-                                        {romFolders.map((folder, idx) => (
-                                          <div key={`${plat.id}-folder-${idx}`} className="flex gap-1.5">
-                                            <input
-                                              value={folder}
-                                              onChange={(e) =>
-                                                handleUpdateRomFolder(plat, idx, e.target.value)
-                                              }
-                                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
-                                            />
-                                            <button
-                                              type="button"
-                                              onClick={() => handleRemoveRomFolder(plat, idx)}
-                                              className="shrink-0 rounded-lg border border-white/10 bg-[#161B26] px-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
-                                              title="Remove folder"
-                                            >
-                                              <X className="h-3.5 w-3.5" />
-                                            </button>
-                                          </div>
-                                        ))}
-                                      </div>
                                     )}
                                   </div>
 
@@ -2743,9 +3432,11 @@ export function SettingsView() {
                                         type="checkbox"
                                         checked={plat.scan_subfolders}
                                         onChange={(e) =>
-                                          updatePlatformDraft(plat.id, {
-                                            scan_subfolders: e.target.checked,
-                                          })
+                                          updatePlatformDraft(
+                                            plat.id,
+                                            { scan_subfolders: e.target.checked },
+                                            true
+                                          )
                                         }
                                         className="h-3.5 w-3.5 accent-[#06C8C8]"
                                       />
@@ -2756,9 +3447,11 @@ export function SettingsView() {
                                         type="checkbox"
                                         checked={plat.group_multi_disc}
                                         onChange={(e) =>
-                                          updatePlatformDraft(plat.id, {
-                                            group_multi_disc: e.target.checked,
-                                          })
+                                          updatePlatformDraft(
+                                            plat.id,
+                                            { group_multi_disc: e.target.checked },
+                                            true
+                                          )
                                         }
                                         className="h-3.5 w-3.5 accent-[#06C8C8]"
                                       />
@@ -2773,11 +3466,13 @@ export function SettingsView() {
                                     <input
                                       value={excludeDrafts[plat.id] ?? ''}
                                       onChange={(e) => {
-                                        setExcludeDrafts((prev) => ({
-                                          ...prev,
+                                        const nextExcludes = {
+                                          ...excludeDraftsRef.current,
                                           [plat.id]: e.target.value,
-                                        }));
-                                        setEmuDirty(true);
+                                        };
+                                        excludeDraftsRef.current = nextExcludes;
+                                        setExcludeDrafts(nextExcludes);
+                                        markEmuDirty(false);
                                       }}
                                       placeholder="*BIOS*, *.sav"
                                       className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
@@ -2797,14 +3492,18 @@ export function SettingsView() {
                             type="button"
                             disabled={savingEmu || !emuDirty}
                             onClick={() => void handleSaveEmuDraft()}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-semibold transition-colors ${
+                              emuDirty || savingEmu
+                                ? 'bg-[#06C8C8] text-[#081214] hover:bg-[#1ADADA] disabled:opacity-60'
+                                : 'border border-white/10 bg-white/[0.04] text-slate-400 cursor-default'
+                            }`}
                           >
                             {savingEmu ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : (
                               <Check className="h-3.5 w-3.5" />
                             )}
-                            Save Changes
+                            {savingEmu ? 'Saving…' : emuDirty ? 'Save Changes' : 'Saved'}
                           </button>
                           <button
                             type="button"

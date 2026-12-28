@@ -10,7 +10,9 @@ pub mod sublauncher;
 pub mod ubisoft;
 pub mod xbox;
 
-use crate::models::{DetectedEmulator, DiscoveredGame, Emulator, EmulatorUpdateInfo, GameSource};
+use crate::models::{
+    DetectedEmulator, DiscoveredGame, Emulator, EmulatorUpdateInfo, GameSource, RetroArchCoreInfo,
+};
 
 /// Scans a storefront for installed games and optionally fetches the user's
 /// full owned library via authenticated API tokens stored in `credentials`.
@@ -38,6 +40,11 @@ pub fn detect_emulators(
 /// Scans all configured platform ROM folders for a single emulator profile.
 pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, String> {
     emulators::scan_emulator_roms(emulator)
+}
+
+/// Lists curated RetroArch Libretro cores and detects installed cores beside `executable_path`.
+pub fn list_retroarch_cores(executable_path: Option<&str>) -> Vec<RetroArchCoreInfo> {
+    emulators::list_retroarch_cores(executable_path)
 }
 
 /// Options controlling how game sources are launched.
@@ -375,6 +382,7 @@ mod tests {
             edition_label: None,
             platform_label: "PC".to_string(),
             emulator_id: None,
+            emulator_profile_id: None,
             rom_path: None,
             install_dir: None,
             executable_path: None,

@@ -501,7 +501,7 @@ export function MetadataSearchModal({
     >
       <div
         className={`arcus-animate-in flex w-full flex-col overflow-hidden rounded-xl border border-white/12 bg-[#0E1015] shadow-2xl ${
-          step === 'compare' ? 'max-h-[88vh] max-w-4xl' : 'max-w-3xl'
+          step === 'compare' ? 'max-h-[88vh] max-w-4xl' : 'max-h-[88vh] max-w-3xl'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -568,7 +568,7 @@ export function MetadataSearchModal({
             </form>
 
             {/* Results */}
-            <div className="max-h-[52vh] min-h-[220px] overflow-y-auto p-4">
+            <div className="max-h-[65vh] min-h-[220px] overflow-y-auto p-4">
               {loading ? (
                 <div className="flex h-44 flex-col items-center justify-center gap-2 text-[12px] text-slate-400">
                   <Loader2 className="h-6 w-6 animate-spin text-[#06C8C8]" />
@@ -613,7 +613,7 @@ export function MetadataSearchModal({
                             <img
                               src={thumbSrc}
                               alt={item.title}
-                              loading="eager"
+                              loading="lazy"
                               decoding="async"
                               className="h-full w-full object-cover"
                             />
@@ -667,29 +667,36 @@ export function MetadataSearchModal({
             </div>
 
             {/* Step 1 Footer */}
-            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/8 bg-[#131722] px-4 py-2.5">
-              <button
-                type="button"
-                onClick={onClose}
-                className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={!selectedItem || enriching}
-                onClick={() => void handleProceedToCompare(selectedItem)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
-              >
-                {enriching ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <>
-                    Next
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </>
-                )}
-              </button>
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-white/8 bg-[#131722] px-4 py-2.5">
+              <span className="text-[11px] text-slate-400">
+                {!loading && !error && results.length > 0
+                  ? `${results.length} result${results.length === 1 ? '' : 's'}`
+                  : ''}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedItem || enriching}
+                  onClick={() => void handleProceedToCompare(selectedItem)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+                >
+                  {enriching ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <>
+                      Next
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </>
         ) : (

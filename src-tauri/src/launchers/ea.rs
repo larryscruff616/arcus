@@ -43,6 +43,8 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
         edition_label: None,
         platform_label: "PC".to_string(),
         emulator_id: None,
+        emulator_profile_id: None,
+        multi_disc_group_key: None,
         rom_path: None,
         install_dir,
         executable_path: None,
