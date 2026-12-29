@@ -80,6 +80,9 @@ fn resolve_route_for_launcher(
             primary: "steam".to_string(),
             fallback: Some("launchbox".to_string()),
             artwork: "same".to_string(),
+            cover_artwork: None,
+            hero_artwork: None,
+            logo_artwork: Some("steamgriddb".to_string()),
         })
 }
 
@@ -2311,7 +2314,6 @@ pub async fn bulk_update_metadata(
                 bool,
                 bool,
                 bool,
-                bool,
             )> {
                 let conn = open_default_db().ok()?;
                 let g = db::get_game(&conn, &game_id).ok()??;
@@ -2725,7 +2727,6 @@ pub async fn bulk_update_selected_metadata(
                 bool,
                 String,
                 String,
-                bool,
                 bool,
                 bool,
                 bool,
