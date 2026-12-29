@@ -222,6 +222,17 @@ function ContextMenuPanel({
     };
   }, [closeContextMenu]);
 
+  const targetExists =
+    contextMenu.kind === 'series'
+      ? series.some((s) => s.id === contextMenu.seriesId)
+      : games.some((g) => g.id === contextMenu.gameId);
+
+  useEffect(() => {
+    if (!targetExists) {
+      closeContextMenu();
+    }
+  }, [targetExists, closeContextMenu]);
+
   const seriesItems = useMemo<CollectionPickerItem[]>(() => {
     const sorted = sortSeriesFlatAZ(series);
     const byId = new Map(series.map((s) => [s.id, s]));
@@ -330,6 +341,11 @@ function ContextMenuPanel({
   }
 
   const installed = game ? isGameInstalled(game) : false;
+  const hasInstallPath = game
+    ? (game.sources ?? []).some((s) =>
+        Boolean(s.install_dir?.trim() || s.executable_path?.trim() || s.rom_path?.trim())
+      )
+    : false;
   const isStoreInstalled = (s: NonNullable<NonNullable<typeof game>['sources']>[number]) =>
     s.is_installed && s.launcher_type !== 'emulator' && s.launcher_type !== 'custom';
   const uninstallableSource = game
@@ -544,7 +560,7 @@ function ContextMenuPanel({
           </button>
         </div>
 
-        {!isBulk && game && installed && (
+        {!isBulk && game && hasInstallPath && (
           <button
             type="button"
             onMouseEnter={closeSubmenuNow}
@@ -610,6 +626,7 @@ function ContextMenuPanel({
       {submenu !== 'none' &&
         createPortal(
           <div
+            key={submenu}
             ref={submenuRef}
             data-context-menu="true"
             className={submenuWrapperClass}
@@ -620,29 +637,34 @@ function ContextMenuPanel({
             onContextMenu={(e) => e.preventDefault()}
           >
             {submenu === 'play' && !isBulk && game && (
-              <div className="w-60 rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div className="max-h-80 w-60 overflow-y-auto rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
                 {(game.sources ?? []).map((s) => {
+                  const launcherLabel = LAUNCHER_LABELS[s.launcher_type] ?? s.launcher_type;
+                  const platformLabel = s.platform_label?.trim();
                   const label =
                     s.edition_label?.trim() ||
-                    `${LAUNCHER_LABELS[s.launcher_type]} (${s.platform_label})`;
+                    (platformLabel ? `${launcherLabel} (${platformLabel})` : launcherLabel);
                   return (
                     <button
                       key={s.id}
                       type="button"
+                      title={label}
                       onClick={() => {
                         void (s.is_installed
                           ? launchGame(game.id, s.id)
                           : installGame(game.id, s.id));
                         closeContextMenu();
                       }}
-                      className="flex w-full items-center gap-2 rounded-none px-2.5 py-1.5 text-left text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
+                      className="flex w-full items-start gap-2 rounded-none px-2.5 py-1.5 text-left text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
                     >
                       {s.is_installed ? (
-                        <Play className="h-3.5 w-3.5 shrink-0 text-[#2DD4BF]" />
+                        <Play className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#2DD4BF]" />
                       ) : (
-                        <CloudDownload className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        <CloudDownload className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
                       )}
-                      <span className="truncate">{label}</span>
+                      <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
+                        {label}
+                      </span>
                     </button>
                   );
                 })}
@@ -683,7 +705,7 @@ function ContextMenuPanel({
                         void bulkUpdateGames({
                           game_ids: targetIds,
                           completion_status: st,
-                        });
+                        }).catch(() => {});
                         closeContextMenu();
                       }}
                       className={`flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-xs transition-colors ${

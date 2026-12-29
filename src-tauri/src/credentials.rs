@@ -2,10 +2,50 @@
 //! on Windows and an in-memory fallback map on non-Windows hosts (for Linux
 //! CI builds and unit tests).
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 const TARGET_PREFIX: &str = "Arcus:";
 
 fn prefixed_target(key: &str) -> String {
     format!("{TARGET_PREFIX}{key}")
+}
+
+fn validate_key(key: &str) -> Result<&str, String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err("Credential key cannot be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("Credential key contains invalid control or NUL characters".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn auth_generations() -> &'static Mutex<HashMap<String, u64>> {
+    static GENS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    GENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the current monotonic auth generation for `store`.
+/// Used to abort in-flight token refreshes or OAuth logins after disconnect.
+pub fn auth_generation(store: &str) -> u64 {
+    let key = store.trim().to_ascii_lowercase();
+    let guard = auth_generations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(&key).copied().unwrap_or(0)
+}
+
+/// Increments and returns the monotonic auth generation for `store`.
+pub fn bump_auth_generation(store: &str) -> u64 {
+    let key = store.trim().to_ascii_lowercase();
+    let mut guard = auth_generations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let next = guard.get(&key).copied().unwrap_or(0).wrapping_add(1);
+    guard.insert(key, next);
+    next
 }
 
 #[cfg(target_os = "windows")]
@@ -23,8 +63,11 @@ mod platform {
 
     const CRED_DPAPI_THRESHOLD: usize = 2400;
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+    fn to_wide_null(s: &str) -> Result<Vec<u16>, String> {
+        if s.contains('\0') {
+            return Err("Credential target contains interior NUL character".to_string());
+        }
+        Ok(s.encode_utf16().chain(std::iter::once(0)).collect())
     }
 
     fn dpapi_file_path(target: &str) -> PathBuf {
@@ -119,7 +162,7 @@ mod platform {
     }
 
     fn delete_cred_manager_entry(target: &str) -> Result<(), String> {
-        let target_w = to_wide_null(target);
+        let target_w = to_wide_null(target)?;
         let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
@@ -143,11 +186,13 @@ mod platform {
             }
             std::fs::write(&file_path, &encrypted)
                 .map_err(|e| format!("Failed to write DPAPI secret for '{target}': {e}"))?;
-            let _ = delete_cred_manager_entry(target);
+            if let Err(e) = delete_cred_manager_entry(target) {
+                eprintln!("[credentials] Failed to clear old CredMan entry for '{target}': {e}");
+            }
             return Ok(());
         }
 
-        let mut target_w = to_wide_null(target);
+        let mut target_w = to_wide_null(target)?;
         let cred = CREDENTIALW {
             Flags: 0,
             Type: CRED_TYPE_GENERIC,
@@ -171,14 +216,18 @@ mod platform {
             let err = unsafe { GetLastError() };
             return Err(format!("CredWriteW failed for '{target}' (error {err})"));
         }
-        if file_path.exists() {
-            let _ = std::fs::remove_file(&file_path);
+        match std::fs::remove_file(&file_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("[credentials] Failed to remove stale DPAPI secret for '{target}': {e}");
+            }
         }
         Ok(())
     }
 
     pub fn get_secret(target: &str) -> Result<Option<String>, String> {
-        let target_w = to_wide_null(target);
+        let target_w = to_wide_null(target)?;
         let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
         let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
         if ok != 0 {
@@ -210,26 +259,24 @@ mod platform {
         }
 
         let file_path = dpapi_file_path(target);
-        if file_path.exists() {
-            let encrypted = std::fs::read(&file_path)
-                .map_err(|e| format!("Failed to read DPAPI secret for '{target}': {e}"))?;
-            let plaintext = dpapi_decrypt(&encrypted)?;
-            return String::from_utf8(plaintext)
-                .map(Some)
-                .map_err(|e| format!("DPAPI secret '{target}' is not valid UTF-8: {e}"));
-        }
-
-        Ok(None)
+        let encrypted = match std::fs::read(&file_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Failed to read DPAPI secret for '{target}': {e}")),
+        };
+        let plaintext = dpapi_decrypt(&encrypted)?;
+        String::from_utf8(plaintext)
+            .map(Some)
+            .map_err(|e| format!("DPAPI secret '{target}' is not valid UTF-8: {e}"))
     }
 
     pub fn delete_secret(target: &str) -> Result<(), String> {
         let cred_res = delete_cred_manager_entry(target);
         let file_path = dpapi_file_path(target);
-        let file_res = if file_path.exists() {
-            std::fs::remove_file(&file_path)
-                .map_err(|e| format!("Failed to delete DPAPI secret for '{target}': {e}"))
-        } else {
-            Ok(())
+        let file_res = match std::fs::remove_file(&file_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Failed to delete DPAPI secret for '{target}': {e}")),
         };
         cred_res.and(file_res)
     }
@@ -271,10 +318,8 @@ mod platform {
 
 /// Saves or updates a secret under the `Arcus:` prefix.
 pub fn save_secret(key: &str, value: &str) -> Result<(), String> {
-    if key.trim().is_empty() {
-        return Err("Credential key cannot be empty".to_string());
-    }
-    platform::save_secret(&prefixed_target(key.trim()), value)
+    let trimmed = validate_key(key)?;
+    platform::save_secret(&prefixed_target(trimmed), value)
 }
 
 /// Retrieves a secret stored under the `Arcus:` prefix, if present.
@@ -282,7 +327,8 @@ pub fn get_secret(key: &str) -> Result<Option<String>, String> {
     if key.trim().is_empty() {
         return Ok(None);
     }
-    platform::get_secret(&prefixed_target(key.trim()))
+    let trimmed = validate_key(key)?;
+    platform::get_secret(&prefixed_target(trimmed))
 }
 
 /// Deletes a secret stored under the `Arcus:` prefix (idempotent if absent).
@@ -290,12 +336,20 @@ pub fn delete_secret(key: &str) -> Result<(), String> {
     if key.trim().is_empty() {
         return Ok(());
     }
-    platform::delete_secret(&prefixed_target(key.trim()))
+    let trimmed = validate_key(key)?;
+    platform::delete_secret(&prefixed_target(trimmed))
 }
 
 /// Returns `true` if a non-empty secret exists for `key`.
 pub fn has_secret(key: &str) -> bool {
-    matches!(get_secret(key), Ok(Some(v)) if !v.trim().is_empty())
+    match get_secret(key) {
+        Ok(Some(v)) => !v.trim().is_empty(),
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!("[credentials] Failed to read secret '{key}': {e}");
+            false
+        }
+    }
 }
 
 /// Returns `true` if the given store has valid credentials stored in the credential vault.
@@ -345,7 +399,9 @@ pub fn clear_store_credentials(store: &str) {
         _ => &[],
     };
     for key in keys {
-        let _ = delete_secret(key);
+        if let Err(e) = delete_secret(key) {
+            eprintln!("[credentials] Failed to delete secret '{key}' while clearing '{store}': {e}");
+        }
     }
 }
 
@@ -371,6 +427,28 @@ mod tests {
         assert!(!has_secret(key));
         // Deleting an absent key should be a no-op.
         delete_secret(key).unwrap();
+    }
+
+    #[test]
+    fn rejects_nul_and_control_chars_in_keys() {
+        assert!(save_secret("bad\0key", "val").is_err());
+        assert!(get_secret("bad\0key").is_err());
+        assert!(delete_secret("bad\0key").is_err());
+        assert!(save_secret("bad\nkey", "val").is_err());
+        assert!(save_secret("bad\rkey", "val").is_err());
+        assert!(save_secret("   ", "val").is_err());
+        assert!(!has_secret("bad\0key"));
+    }
+
+    #[test]
+    fn auth_generation_tracks_normalized_store_keys() {
+        let store_name = "Test_Gen_Store";
+        let initial = auth_generation(store_name);
+        assert_eq!(auth_generation("  test_gen_store "), initial);
+        let bumped = bump_auth_generation("TEST_GEN_STORE");
+        assert_eq!(bumped, initial + 1);
+        assert_eq!(auth_generation(store_name), bumped);
+        assert_eq!(auth_generation("other_unbumped_store_xyz"), 0);
     }
 
     #[test]

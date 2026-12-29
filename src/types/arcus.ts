@@ -244,19 +244,32 @@ export interface EmulatorPreset {
   id: string;
   name: string;
   website?: string | null;
-  exe_patterns?: string[];
-  product_name_hints?: string[];
+  exe_patterns: string[];
+  product_name_hints: string[];
   default_args: string;
   platforms: string[];
   file_extensions: string[];
   update_repo?: string | null;
 }
 
+export type EmulatorPresetEntry = EmulatorPreset;
+
 export interface EmulatorPresetDatabase {
-  source?: string;
-  repo_commit?: string;
+  source: string;
+  repo_commit: string;
   emulator_count: number;
-  emulators: EmulatorPreset[];
+  emulators: EmulatorPresetEntry[];
+}
+
+export interface GameSourcePatch {
+  edition_label?: string | null;
+  platform_label?: string;
+  emulator_id?: string | null;
+  emulator_profile_id?: string | null;
+  skip_launcher_override?: boolean | null;
+  is_default?: boolean;
+  launch_args?: string | null;
+  executable_path?: string | null;
 }
 
 export interface DetectedEmulator {
@@ -286,6 +299,7 @@ export interface Category {
   is_smart_filter: boolean;
   filter_rules_json: string | null;
   pin_to_home: boolean;
+  poster_path?: string | null;
 }
 
 export interface CategoryItem {
@@ -343,22 +357,25 @@ export interface AppSettings {
   start_minimized?: boolean;
   auto_daily_backup?: boolean;
   saved_library_filters_json?: string | null;
-  stores: Record<StoreLauncherType, StoreConnectionSettings>;
+  stores: Partial<Record<StoreLauncherType, StoreConnectionSettings>>;
   has_igdb_credentials: boolean;
   has_steamgriddb_key: boolean;
 }
+
+export type SyncTargetKey = LauncherType | 'all' | 'bulk_selected' | (string & {});
 
 export type SyncPhase =
   | 'idle'
   | 'scanning_installed'
   | 'syncing_owned'
   | 'fetching_metadata'
+  | 'cancelling'
   | 'complete'
   | 'error'
   | 'cancelled';
 
 export interface StoreSyncStatus {
-  store: LauncherType;
+  store: SyncTargetKey;
   phase: SyncPhase;
   is_running: boolean;
   progress_current: number;
@@ -371,7 +388,7 @@ export interface StoreSyncStatus {
 
 export interface SyncStatus {
   is_syncing: boolean;
-  active_store: LauncherType | 'all' | null;
+  active_store: SyncTargetKey | null;
   stores: Record<string, StoreSyncStatus>;
 }
 
@@ -406,8 +423,17 @@ export interface BannerManifest {
   platforms: PlatformBannerEntry[];
 }
 
+export interface BannerManifestSummary {
+  version: string;
+  source: string;
+  repo_commit: string;
+  platform_count: number;
+  banner_count: number;
+  default_region: string;
+}
+
 export interface BannerUpdateStatus {
-  current_commit: string | null;
+  current_commit: string;
   latest_commit: string | null;
   update_available: boolean;
   checked_at: string;
@@ -464,6 +490,12 @@ export interface FetchedMetadata {
   publisher: string | null;
   controller_support: string | null;
   is_non_numbered_mainline: boolean;
+  source: string;
+  external_id: string | null;
+  steam_poster_url: string | null;
+  steam_hero_url: string | null;
+  steam_logo_url: string | null;
+  icon_url?: string | null;
 }
 
 export interface ArtworkCandidate {
@@ -513,8 +545,13 @@ export type BulkSelectedMetadataField =
   | 'description'
   | 'poster'
   | 'hero'
-  | 'logo'
-  | 'icon';
+  | 'logo';
+
+export interface ApplyMetadataResult {
+  game: Game;
+  applied_fields: string[];
+  failed_fields: string[];
+}
 
 export interface BulkSelectedMetadataRequest {
   game_ids: string[];
@@ -550,6 +587,7 @@ export interface LibraryPayload {
   blacklist: BlacklistedItem[];
   settings: AppSettings;
   sync_status: SyncStatus;
+  banner_summary?: BannerManifestSummary | null;
 }
 
 export interface LibraryFilterState {

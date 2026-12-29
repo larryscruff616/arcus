@@ -7,13 +7,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-fn unescape_xml_entities(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
+use crate::launchers::unescape_xml_entities;
 
 /// Parses basic fields from an EA `InstallerData.xml` file.
 pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Option<DiscoveredGame> {
@@ -24,12 +18,43 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
     static CONTENT_ID_RE: OnceLock<Regex> = OnceLock::new();
     static GAME_TITLE_RE: OnceLock<Regex> = OnceLock::new();
     static LOCALE_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static PACKAGE_TYPE_RE: OnceLock<Regex> = OnceLock::new();
+    static IS_TRIAL_RE: OnceLock<Regex> = OnceLock::new();
+    static IS_DLC_RE: OnceLock<Regex> = OnceLock::new();
 
     let content_id_re = CONTENT_ID_RE.get_or_init(|| tag_re("contentID"));
     let game_title_re = GAME_TITLE_RE.get_or_init(|| tag_re("gameTitle"));
     let locale_title_re = LOCALE_TITLE_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<gameTitle[^>]*locale="en_US"[^>]*>(.*?)</gameTitle>"#).unwrap()
+        Regex::new(r#"(?is)<gameTitle[^>]*\blocale\s*=\s*["']en[_-]US["'][^>]*>(.*?)</gameTitle>"#)
+            .unwrap()
     });
+    let package_type_re = PACKAGE_TYPE_RE.get_or_init(|| tag_re("packageType"));
+    let is_trial_re = IS_TRIAL_RE.get_or_init(|| tag_re("isTrial"));
+    let is_dlc_re = IS_DLC_RE.get_or_init(|| tag_re("isDLC"));
+
+    if let Some(pkg) = package_type_re
+        .captures(xml)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_ascii_lowercase())
+    {
+        if matches!(pkg.as_str(), "dlc" | "pd" | "patch" | "bonus") {
+            return None;
+        }
+    }
+    if is_dlc_re
+        .captures(xml)
+        .and_then(|c| c.get(1))
+        .is_some_and(|m| matches!(m.as_str().trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    {
+        return None;
+    }
+    if is_trial_re
+        .captures(xml)
+        .and_then(|c| c.get(1))
+        .is_some_and(|m| matches!(m.as_str().trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    {
+        return None;
+    }
 
     let content_id = content_id_re
         .captures(xml)
@@ -202,7 +227,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     }
 
     let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    out.sort_by_key(|a| a.title.to_lowercase());
     Ok(out)
 }
 
@@ -225,7 +250,10 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
             for key_name in root.enum_keys().flatten() {
                 if let Ok(k) = root.open_subkey(&key_name) {
                     if let Ok(dir) = k.get_value::<String, _>("Install Dir") {
-                        candidate_dirs.push(PathBuf::from(dir));
+                        let cleaned = dir.trim().trim_matches('"').trim();
+                        if !cleaned.is_empty() {
+                            candidate_dirs.push(PathBuf::from(cleaned));
+                        }
                     }
                 }
             }
@@ -317,5 +345,35 @@ mod tests {
         "#;
         let game2 = parse_installer_data_xml(xml_entities, None).unwrap();
         assert_eq!(game2.title, "Command & Conquer: \"Generals' <Edition>\"");
+
+        let xml_single_quote = r#"
+        <DiPManifest>
+            <contentIDs><contentID>Origin.OFR.50.0001234</contentID></contentIDs>
+            <gameTitles>
+                <gameTitle locale="fr_FR">Jeu Test</gameTitle>
+                <gameTitle locale='en-US'>Test &#39;Game&#39; &#x26; More</gameTitle>
+            </gameTitles>
+        </DiPManifest>
+        "#;
+        let game3 = parse_installer_data_xml(xml_single_quote, None).unwrap();
+        assert_eq!(game3.title, "Test 'Game' & More");
+
+        let xml_dlc = r#"
+        <DiPManifest>
+            <packageType>dlc</packageType>
+            <contentIDs><contentID>Origin.OFR.50.0005555</contentID></contentIDs>
+            <gameTitles><gameTitle locale="en_US">Some DLC</gameTitle></gameTitles>
+        </DiPManifest>
+        "#;
+        assert!(parse_installer_data_xml(xml_dlc, None).is_none());
+
+        let xml_trial = r#"
+        <DiPManifest>
+            <isTrial>1</isTrial>
+            <contentIDs><contentID>Origin.OFR.50.0006666</contentID></contentIDs>
+            <gameTitles><gameTitle locale="en_US">Some Trial</gameTitle></gameTitles>
+        </DiPManifest>
+        "#;
+        assert!(parse_installer_data_xml(xml_trial, None).is_none());
     }
 }

@@ -29,14 +29,14 @@ pub fn launch(source: &GameSource, skip_launchers: bool) -> Result<Option<u32>, 
     let exe = source
         .executable_path
         .as_deref()
-        .map(str::trim)
+        .map(|s| s.trim().trim_matches('"').trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Custom game source has no executable_path".to_string())?;
 
     let install_dir = source
         .install_dir
         .as_deref()
-        .map(str::trim)
+        .map(|s| s.trim().trim_matches('"').trim())
         .filter(|s| !s.is_empty())
         .map(Path::new);
 
@@ -160,7 +160,7 @@ fn is_generic_exe_stem(stem: &str) -> bool {
 fn is_binaries_wrapper_dir(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "win64" | "win32" | "x64" | "x86" | "binaries" | "bin" | "release" | "shipping"
+        "win64" | "win32" | "x64" | "x86" | "binaries" | "bin" | "shipping"
     )
 }
 
@@ -234,8 +234,13 @@ fn parse_exe_item(path: &Path) -> ParsedShortcutItem {
     }
 }
 
+fn strip_query_and_fragment(s: &str) -> &str {
+    s.split(['?', '#']).next().unwrap_or(s).trim()
+}
+
 fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
-    let lower = url.trim().to_ascii_lowercase();
+    let trimmed = strip_fragment_keep_query(url.trim());
+    let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return None;
     }
@@ -250,12 +255,11 @@ fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
     }
 
     if lower.starts_with("com.epicgames.launcher://") {
-        let trimmed = url.trim();
         let app_id = trimmed
             .split('/')
             .skip_while(|seg| !seg.eq_ignore_ascii_case("apps"))
             .nth(1)
-            .map(|seg| seg.split('?').next().unwrap_or(seg).trim())
+            .map(strip_query_and_fragment)
             .and_then(|seg| {
                 seg.replace("%3A", ":")
                     .replace("%3a", ":")
@@ -267,7 +271,10 @@ fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
         return Some(("epic".to_string(), app_id));
     }
 
-    if let Some(rest) = lower.strip_prefix("uplay://launch/") {
+    if let Some(rest) = lower
+        .strip_prefix("uplay://launch/")
+        .or_else(|| lower.strip_prefix("upc://launch/"))
+    {
         let id: String = rest
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -275,24 +282,62 @@ fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
         let app_id = if id.is_empty() { None } else { Some(id) };
         return Some(("ubisoft".to_string(), app_id));
     }
-    if lower.starts_with("uplay://") {
+    if lower.starts_with("uplay://") || lower.starts_with("upc://") {
         return Some(("ubisoft".to_string(), None));
     }
 
     if lower.starts_with("goggalaxy://") {
-        let trimmed = url.trim();
         let app_id = trimmed
             .split('/')
             .skip_while(|seg| {
                 !seg.eq_ignore_ascii_case("openGameView") && !seg.eq_ignore_ascii_case("launch")
             })
             .nth(1)
-            .map(|seg| seg.split('?').next().unwrap_or(seg).trim().to_string())
+            .map(|seg| strip_query_and_fragment(seg).to_string())
             .filter(|s| !s.is_empty());
         return Some(("gog".to_string(), app_id));
     }
 
+    if lower.starts_with("ea://")
+        || lower.starts_with("origin2://")
+        || lower.starts_with("eadesktop://")
+    {
+        let app_id = trimmed
+            .split_once('?')
+            .and_then(|(_, q)| {
+                q.split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    if k.eq_ignore_ascii_case("offerIds") || k.eq_ignore_ascii_case("offerId") {
+                        let first = v.split(',').next().unwrap_or(v).trim();
+                        (!first.is_empty()).then(|| first.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+        return Some(("ea".to_string(), app_id));
+    }
+
+    if lower.starts_with("xbox://") || lower.starts_with("ms-windows-store://") {
+        let app_id = trimmed.split_once('?').and_then(|(_, q)| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k.eq_ignore_ascii_case("pfn") || k.eq_ignore_ascii_case("productid") {
+                    let val = v.trim();
+                    (!val.is_empty()).then(|| val.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+        return Some(("xbox".to_string(), app_id));
+    }
+
     Some(("custom".to_string(), None))
+}
+
+fn strip_fragment_keep_query(s: &str) -> &str {
+    s.split('#').next().unwrap_or(s).trim()
 }
 
 fn parse_url_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
@@ -369,13 +414,55 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn decode_ansi_cp1252(bytes: &[u8]) -> String {
+    // Fast path: valid UTF-8 (covers pure ASCII and UTF-8-encoded shortcuts).
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x80 => '\u{20AC}',
+            0x82 => '\u{201A}',
+            0x83 => '\u{0192}',
+            0x84 => '\u{201E}',
+            0x85 => '\u{2026}',
+            0x86 => '\u{2020}',
+            0x87 => '\u{2021}',
+            0x88 => '\u{02C6}',
+            0x89 => '\u{2030}',
+            0x8A => '\u{0160}',
+            0x8B => '\u{2039}',
+            0x8C => '\u{0152}',
+            0x8E => '\u{017D}',
+            0x91 => '\u{2018}',
+            0x92 => '\u{2019}',
+            0x93 => '\u{201C}',
+            0x94 => '\u{201D}',
+            0x95 => '\u{2022}',
+            0x96 => '\u{2013}',
+            0x97 => '\u{2014}',
+            0x98 => '\u{02DC}',
+            0x99 => '\u{2122}',
+            0x9A => '\u{0161}',
+            0x9B => '\u{203A}',
+            0x9C => '\u{0153}',
+            0x9E => '\u{017E}',
+            0x9F => '\u{0178}',
+            other => other as char,
+        };
+        out.push(ch);
+    }
+    out
+}
+
 fn read_cstr_lossy(bytes: &[u8], offset: usize, limit: usize) -> Option<String> {
     if offset >= limit || limit > bytes.len() {
         return None;
     }
     let slice = &bytes[offset..limit];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+    let s = decode_ansi_cp1252(&slice[..end]).trim().to_string();
     if s.is_empty() {
         None
     } else {
@@ -429,7 +516,7 @@ fn read_string_data(bytes: &[u8], cursor: &mut usize, is_unicode: bool) -> Optio
         }
         String::from_utf16_lossy(&u16s).trim().to_string()
     } else {
-        String::from_utf8_lossy(slice).trim().to_string()
+        decode_ansi_cp1252(slice).trim().to_string()
     };
     if s.is_empty() {
         Some(None)
@@ -624,26 +711,50 @@ fn read_lnk_com_overrides(path: &Path, data: &mut LnkData) {
         }
 
         if data.target_path.is_none() {
-            let mut path_buf = vec![0u16; 1024];
-            if link.GetPath(&mut path_buf, std::ptr::null_mut(), 0).is_ok() {
-                if let Some(s) = wide_buf_to_string(&path_buf) {
-                    data.target_path = Some(s);
+            for cap in [1024usize, 4096, 32768] {
+                let mut path_buf = vec![0u16; cap];
+                if link.GetPath(&mut path_buf, std::ptr::null_mut(), 0).is_ok() {
+                    let used = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                    if used + 1 >= cap && cap < 32768 {
+                        continue;
+                    }
+                    if let Some(s) = wide_buf_to_string(&path_buf) {
+                        data.target_path = Some(s);
+                    }
+                    break;
                 }
+                break;
             }
         }
 
-        let mut args_buf = vec![0u16; 4096];
-        if link.GetArguments(&mut args_buf).is_ok() {
-            if let Some(s) = wide_buf_to_string(&args_buf) {
-                data.arguments = Some(s);
+        for cap in [4096usize, 32768] {
+            let mut args_buf = vec![0u16; cap];
+            if link.GetArguments(&mut args_buf).is_ok() {
+                let used = args_buf.iter().position(|&c| c == 0).unwrap_or(args_buf.len());
+                if used + 1 >= cap && cap < 32768 {
+                    continue;
+                }
+                if let Some(s) = wide_buf_to_string(&args_buf) {
+                    data.arguments = Some(s);
+                }
+                break;
             }
+            break;
         }
 
-        let mut wd_buf = vec![0u16; 1024];
-        if link.GetWorkingDirectory(&mut wd_buf).is_ok() {
-            if let Some(s) = wide_buf_to_string(&wd_buf) {
-                data.working_dir = Some(s);
+        for cap in [1024usize, 4096, 32768] {
+            let mut wd_buf = vec![0u16; cap];
+            if link.GetWorkingDirectory(&mut wd_buf).is_ok() {
+                let used = wd_buf.iter().position(|&c| c == 0).unwrap_or(wd_buf.len());
+                if used + 1 >= cap && cap < 32768 {
+                    continue;
+                }
+                if let Some(s) = wide_buf_to_string(&wd_buf) {
+                    data.working_dir = Some(s);
+                }
+                break;
             }
+            break;
         }
     }
 }
@@ -698,7 +809,12 @@ fn parse_lnk_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
 }
 
 fn normalize_path_cmp(raw: &str) -> String {
-    raw.trim().replace('\\', "/").to_ascii_lowercase()
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    let trimmed = s.trim_end_matches('/');
+    trimmed.to_ascii_lowercase()
 }
 
 fn is_junk_dir_name(name: &str) -> bool {
@@ -762,7 +878,9 @@ fn is_junk_exe_name(file_name: &str) -> bool {
         "crashhandler",
         "crashpad",
         "crash_",
-        "report",
+        "reportcrash",
+        "reporter",
+        "reporttool",
         "unitycrashhandler",
         "ue4prereq",
         "ue5prereq",
@@ -860,7 +978,7 @@ fn score_exe_candidate(game_dir: &Path, exe_path: &Path) -> i64 {
             score += 25;
         } else if size >= 5 * 1024 * 1024 {
             score += 18;
-        } else if size >= 1 * 1024 * 1024 {
+        } else if size >= 1024 * 1024 {
             score += 10;
         } else if size >= 256 * 1024 {
             score += 4;
@@ -1042,7 +1160,7 @@ pub fn scan_custom_games_folder(
         }
     }
 
-    results.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    results.sort_by_key(|a| a.title.to_lowercase());
     Ok(results)
 }
 
@@ -1333,5 +1451,55 @@ mod tests {
         assert_eq!(titles, vec!["Crash Bandicoot", "StandaloneGame"]);
         assert_eq!(found[0].launch_target, sub_exe.to_string_lossy());
         assert_eq!(found[1].launch_target, root_exe.to_string_lossy());
+    }
+
+    #[test]
+    fn parses_additional_store_url_schemes_and_strips_fragments() {
+        assert_eq!(
+            parse_url_store_metadata("ea://launch?offerIds=Origin.OFR.123#frag"),
+            Some(("ea".to_string(), Some("Origin.OFR.123".to_string())))
+        );
+        assert_eq!(
+            parse_url_store_metadata("origin2://game/launch?offerIds=OFR.456,OFR.789#top"),
+            Some(("ea".to_string(), Some("OFR.456".to_string())))
+        );
+        assert_eq!(
+            parse_url_store_metadata("eadesktop://launch?offerId=OFR.999"),
+            Some(("ea".to_string(), Some("OFR.999".to_string())))
+        );
+        assert_eq!(
+            parse_url_store_metadata("upc://launch/5092/0#x"),
+            Some(("ubisoft".to_string(), Some("5092".to_string())))
+        );
+        assert_eq!(
+            parse_url_store_metadata("xbox://launch?pfn=Microsoft.Halo_8wekyb3d8bbwe#play"),
+            Some((
+                "xbox".to_string(),
+                Some("Microsoft.Halo_8wekyb3d8bbwe".to_string())
+            ))
+        );
+        assert_eq!(
+            parse_url_store_metadata("ms-windows-store://pdp/?productid=9N94NCGM1Q2N#details"),
+            Some(("xbox".to_string(), Some("9N94NCGM1Q2N".to_string())))
+        );
+        assert_eq!(
+            parse_url_store_metadata("goggalaxy://openGameView/1423049311#tab"),
+            Some(("gog".to_string(), Some("1423049311".to_string())))
+        );
+        assert_eq!(
+            parse_url_store_metadata(
+                "com.epicgames.launcher://apps/ns%3Acat%3AAppName#section"
+            ),
+            Some(("epic".to_string(), Some("AppName".to_string())))
+        );
+        assert_eq!(
+            normalize_path_cmp(r"\\?\C:\Games\Hades\"),
+            "c:/games/hades"
+        );
+        assert_eq!(decode_ansi_cp1252(&[b'C', b'a', b'f', 0xE9]), "Café");
+        assert!(!is_junk_exe_name("ReportGame.exe"));
+        assert!(is_junk_exe_name("Reporter.exe"));
+        assert!(is_junk_exe_name("ReportCrash.exe"));
+        assert!(!is_binaries_wrapper_dir("Release"));
     }
 }

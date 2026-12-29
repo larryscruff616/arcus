@@ -66,6 +66,23 @@ const TITLE_CASE_PREPOSITIONS = new Set([
   'down',
 ]);
 
+const HYPHEN_LOWERCASE_WORDS = new Set([
+  ...TITLE_CASE_PREPOSITIONS,
+  'a',
+  'an',
+  'the',
+  'and',
+  'or',
+  'but',
+  'nor',
+]);
+
+const ORDINAL_RE = /^\d+(?:st|nd|rd|th)$/i;
+
+export function foldDiacritics(s: string): string {
+  return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
 export function toSmartTitleCase(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -88,27 +105,50 @@ export function toSmartTitleCase(raw: string): string {
     const isLastWord = idx === lastWordIdx;
 
     if (token.includes('-')) {
-      parts[idx] = token
-        .split(/(-)/)
-        .map((seg) => {
-          if (seg === '-' || !seg || /[A-Z]/.test(seg)) return seg;
-          return seg.replace(/[a-z]/, (ch) => ch.toUpperCase());
+      const segs = token.split(/(-)/);
+      const wordSegIndices: number[] = [];
+      for (let i = 0; i < segs.length; i++) {
+        if (segs[i] && segs[i] !== '-') wordSegIndices.push(i);
+      }
+      const firstSegIdx = wordSegIndices[0];
+      const lastSegIdx = wordSegIndices[wordSegIndices.length - 1];
+
+      parts[idx] = segs
+        .map((seg, segIdx) => {
+          if (seg === '-' || !seg || /\p{Lu}/u.test(seg)) return seg;
+          const m = seg.match(/^([^\p{L}\d]*)([\p{L}\d]+)([^\p{L}\d]*)$/u);
+          const core = m ? m[2] : seg;
+          if (ORDINAL_RE.test(core)) {
+            return m ? `${m[1]}${core.toLowerCase()}${m[3]}` : seg.toLowerCase();
+          }
+          const coreLower = core.toLowerCase();
+          const isInternal = segIdx !== firstSegIdx && segIdx !== lastSegIdx;
+          if (isInternal && HYPHEN_LOWERCASE_WORDS.has(coreLower)) {
+            return seg;
+          }
+          return seg.replace(/\p{Ll}/u, (ch) => ch.toLocaleUpperCase());
         })
         .join('');
-    } else if (!/[A-Z]/.test(token)) {
-      const m = token.match(/^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$/);
-      const coreLower = m ? m[2].toLowerCase() : token.replace(/[^a-zA-Z]/g, '').toLowerCase();
-      const shouldKeepLower =
-        !isFirstWord &&
-        !isLastWord &&
-        !afterColonOrDash &&
-        TITLE_CASE_PREPOSITIONS.has(coreLower);
-      if (!shouldKeepLower) {
-        parts[idx] = token.replace(/[a-z]/, (ch) => ch.toUpperCase());
+    } else if (!/\p{Lu}/u.test(token)) {
+      const m = token.match(/^([^\p{L}\d]*)([\p{L}\d]+)([^\p{L}\d]*)$/u);
+      const core = m ? m[2] : token.replace(/[^\p{L}\d]/gu, '');
+      if (ORDINAL_RE.test(core)) {
+        parts[idx] = m ? `${m[1]}${core.toLowerCase()}${m[3]}` : token.toLowerCase();
+      } else {
+        const coreLower = core.toLowerCase();
+        const shouldKeepLower =
+          !isFirstWord &&
+          !isLastWord &&
+          !afterColonOrDash &&
+          TITLE_CASE_PREPOSITIONS.has(coreLower);
+        if (!shouldKeepLower) {
+          parts[idx] = token.replace(/\p{Ll}/u, (ch) => ch.toLocaleUpperCase());
+        }
       }
     }
 
-    afterColonOrDash = token.endsWith(':') || token.endsWith('—') || token === '-';
+    afterColonOrDash =
+      token.endsWith(':') || token.endsWith('—') || token.endsWith('–') || token === '-';
   }
 
   return parts.join('');
@@ -656,50 +696,65 @@ export function compareNamesAZ(a: string, b: string): number {
 
 export function sortSeriesFlatAZ(series: Series[]): Series[] {
   const byId = new Set(series.map((s) => s.id));
-  const mains = series
-    .filter((s) => s.parent_series_id === null)
-    .sort((a, b) => compareNamesAZ(a.name, b.name));
-
   const childrenByParent = new Map<string, Series[]>();
-  const orphans: Series[] = [];
+  const roots: Series[] = [];
 
   for (const s of series) {
-    if (s.parent_series_id === null) continue;
-    if (byId.has(s.parent_series_id)) {
+    if (s.parent_series_id !== null && byId.has(s.parent_series_id)) {
       const list = childrenByParent.get(s.parent_series_id) ?? [];
       list.push(s);
       childrenByParent.set(s.parent_series_id, list);
     } else {
-      orphans.push(s);
+      roots.push(s);
     }
   }
 
+  for (const list of childrenByParent.values()) {
+    list.sort((a, b) => compareNamesAZ(a.name, b.name));
+  }
+  roots.sort((a, b) => compareNamesAZ(a.name, b.name));
+
+  const visited = new Set<string>();
   const result: Series[] = [];
-  for (const main of mains) {
-    result.push(main);
-    const children = childrenByParent.get(main.id);
+
+  const visit = (node: Series) => {
+    if (visited.has(node.id)) return;
+    visited.add(node.id);
+    result.push(node);
+    const children = childrenByParent.get(node.id);
     if (children) {
-      children.sort((a, b) => compareNamesAZ(a.name, b.name));
-      result.push(...children);
+      for (const child of children) {
+        visit(child);
+      }
     }
+  };
+
+  for (const root of roots) {
+    visit(root);
   }
 
-  if (orphans.length > 0) {
-    orphans.sort((a, b) => compareNamesAZ(a.name, b.name));
-    result.push(...orphans);
+  // Include any remaining nodes trapped in pure cycles
+  if (visited.size < series.length) {
+    const remaining = series
+      .filter((s) => !visited.has(s.id))
+      .sort((a, b) => compareNamesAZ(a.name, b.name));
+    for (const node of remaining) {
+      visit(node);
+    }
   }
 
   return result;
 }
 
 export function hasActiveLibraryFilters(filters: LibraryFilterState): boolean {
+  const visMode = filters.visibility_mode ?? (filters.show_hidden ? 'both' : 'visible');
   return (
     Boolean(filters.category_id) ||
     filters.favorites_only ||
     !filters.show_installed ||
     !filters.show_uninstalled ||
     filters.controller_mode !== 'both' ||
-    (filters.visibility_mode !== undefined && filters.visibility_mode !== 'visible') ||
+    visMode !== 'visible' ||
     (filters.metadata_filter !== undefined && filters.metadata_filter !== 'all') ||
     filters.sources.length > 0 ||
     filters.platforms.length > 0 ||
@@ -728,7 +783,7 @@ export function doesGameMatchLibraryFilters(
     if (visMode === 'visible' && game.is_hidden) return false;
     if (visMode === 'hidden' && !game.is_hidden) return false;
   }
-  if (filters.metadata_filter === 'missing_cover' && Boolean(game.poster_path)) {
+  if (filters.metadata_filter === 'missing_cover' && Boolean(game.poster_path?.trim())) {
     return false;
   }
   if (
@@ -753,11 +808,11 @@ export function doesGameMatchLibraryFilters(
   ) {
     return false;
   }
-  if (
-    filters.platforms.length > 0 &&
-    !(game.sources ?? []).some((s) => filters.platforms.includes(s.platform_label))
-  ) {
-    return false;
+  if (filters.platforms.length > 0) {
+    const allowedPlatforms = new Set(filters.platforms.map((p) => p.trim().toLowerCase()));
+    if (!(game.sources ?? []).some((s) => allowedPlatforms.has(s.platform_label.trim().toLowerCase()))) {
+      return false;
+    }
   }
   if (
     filters.completion_statuses.length > 0 &&
@@ -776,12 +831,12 @@ export function doesGameMatchLibraryFilters(
       return false;
     }
   }
-  const q = filters.search_query.trim().toLowerCase();
+  const q = foldDiacritics(filters.search_query.trim());
   if (q) {
     const parentSeries = game.series_id ? ctx.seriesById.get(game.series_id) : undefined;
-    const matchTitle = game.title.toLowerCase().includes(q);
-    const matchSeries = parentSeries?.name.toLowerCase().includes(q) ?? false;
-    const matchPlatform = (game.sources ?? []).some((s) => s.platform_label.toLowerCase().includes(q));
+    const matchTitle = foldDiacritics(game.title).includes(q);
+    const matchSeries = parentSeries ? foldDiacritics(parentSeries.name).includes(q) : false;
+    const matchPlatform = (game.sources ?? []).some((s) => foldDiacritics(s.platform_label).includes(q));
     if (!matchTitle && !matchSeries && !matchPlatform) return false;
   }
   return true;
@@ -801,14 +856,17 @@ export function describeActiveLibraryFilters(
   if (filters.favorites_only) {
     labels.push('Favorites');
   }
-  if (!filters.show_installed && filters.show_uninstalled) {
+  if (!filters.show_installed && !filters.show_uninstalled) {
+    labels.push('No install state');
+  } else if (!filters.show_installed && filters.show_uninstalled) {
     labels.push('Uninstalled only');
   } else if (filters.show_installed && !filters.show_uninstalled) {
     labels.push('Installed only');
   }
-  if (filters.visibility_mode === 'hidden') {
+  const visMode = filters.visibility_mode ?? (filters.show_hidden ? 'both' : 'visible');
+  if (visMode === 'hidden') {
     labels.push('Hidden only');
-  } else if (filters.visibility_mode === 'both') {
+  } else if (visMode === 'both') {
     labels.push('Visible + Hidden');
   }
   if (filters.metadata_filter === 'missing_cover') {

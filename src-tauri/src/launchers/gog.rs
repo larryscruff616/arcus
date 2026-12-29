@@ -147,7 +147,9 @@ pub fn install_game(game_id: &str) -> Result<(), String> {
                     let baseline_mtime = lock_file
                         .as_ref()
                         .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-                    let _ = Command::new(&exe).arg("/launchViaAutostart").spawn();
+                    if let Err(e) = Command::new(&exe).arg("/launchViaAutostart").spawn() {
+                        eprintln!("[arcus][gog] failed to start GOG Galaxy autostart: {e}");
+                    }
 
                     let has_lock_dir = lock_file
                         .as_ref()
@@ -177,9 +179,12 @@ pub fn install_game(game_id: &str) -> Result<(), String> {
                     }
                 }
 
-                let _ = Command::new(&exe)
+                if let Err(e) = Command::new(&exe)
                     .args([format!("/gameId={gid}"), "/command=installGame".to_string()])
-                    .spawn();
+                    .spawn()
+                {
+                    eprintln!("[arcus][gog] failed to invoke GOG Galaxy install for '{gid}': {e}");
+                }
             });
             return Ok(());
         }
@@ -213,26 +218,25 @@ fn is_abs_path(raw: &str) -> bool {
 }
 
 fn join_rel(base: &Path, rel: &str) -> PathBuf {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let normalized = rel.replace('\\', "/");
-        let mut out = base.to_path_buf();
-        for part in normalized.split('/') {
-            if !part.is_empty() && part != "." {
-                out.push(part);
-            }
+    let normalized = rel.trim().replace('\\', "/");
+    let mut out = base.to_path_buf();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
         }
-        out
+        if part == ".." {
+            out.pop();
+        } else {
+            out.push(part);
+        }
     }
-    #[cfg(target_os = "windows")]
-    {
-        base.join(rel.trim().trim_start_matches(['\\', '/']))
-    }
+    out
 }
 
 /// Parses the primary `playTasks` entry from a `goggame-{id}.info` JSON document.
 pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Option<GogPlayTask> {
-    let val = serde_json::from_str::<serde_json::Value>(info_json).ok()?;
+    let clean = info_json.trim_start_matches('\u{feff}');
+    let val = serde_json::from_str::<serde_json::Value>(clean).ok()?;
     let tasks = val.get("playTasks")?.as_array()?;
     if tasks.is_empty() {
         return None;
@@ -620,30 +624,42 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
         let token_to_use = match (access_opt, refresh_opt.as_deref()) {
             (Some(tok), _) => Some(tok),
-            (None, Some(rt)) => refresh_gog_token(rt).await.ok(),
+            (None, Some(rt)) => match refresh_gog_token(rt).await {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("[arcus][gog] token refresh failed during scan: {e}");
+                    None
+                }
+            },
             (None, None) => None,
         };
 
         if let Some(tok) = token_to_use {
-            if let Ok(owned) = fetch_owned_games(&tok, refresh_opt.as_deref()).await {
-                for g in owned {
-                    if let Some(ref id) = g.external_app_id {
-                        games_by_id.entry(id.clone()).or_insert(g);
+            match fetch_owned_games(&tok, refresh_opt.as_deref()).await {
+                Ok(owned) => {
+                    for g in owned {
+                        if let Some(ref id) = g.external_app_id {
+                            games_by_id.entry(id.clone()).or_insert(g);
+                        }
                     }
+                }
+                Err(e) => {
+                    eprintln!("[arcus][gog] owned library sync failed (keeping installed games): {e}");
                 }
             }
         }
     }
 
     let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    out.sort_by_key(|a| a.title.to_lowercase());
     Ok(out)
 }
 
 /// Inspects a `goggame-<id>.info` JSON document to determine whether it represents
 /// a playable base game rather than a DLC, expansion, or bonus pack.
 pub fn parse_gog_info_is_base_game(info_json: &str, expected_game_id: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(info_json) else {
+    let clean = info_json.trim_start_matches('\u{feff}');
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) else {
         return false;
     };
 
@@ -723,7 +739,6 @@ pub fn is_gog_dlc_or_non_game(title: &str, game_type: Option<&str>) -> bool {
         "dlc pack",
         "dlc -",
         "- dlc",
-        " dlc",
     ];
     if phrase_patterns.iter().any(|p| {
         if *p == "demo" {
@@ -737,10 +752,10 @@ pub fn is_gog_dlc_or_non_game(title: &str, game_type: Option<&str>) -> bool {
         return true;
     }
 
-    // Token-level checks for short acronyms/words like OST, DLC, Mod.
+    // Token-level checks for short acronyms/words like OST and DLC (avoid "mod" to preserve Garry's Mod).
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "ost" | "dlc" | "mod"))
+        .any(|tok| matches!(tok, "ost" | "dlc"))
 }
 
 /// Resolves and disk-verifies a GOG install candidate directory.
@@ -807,6 +822,30 @@ pub fn resolve_installed_gog_entry(
     Some((exe_path, None))
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_display_icon_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_idx = match trimmed.rsplit_once(',') {
+        Some((path, idx))
+            if idx
+                .trim()
+                .strip_prefix('-')
+                .unwrap_or(idx.trim())
+                .chars()
+                .all(|c| c.is_ascii_digit())
+                && !idx.trim().is_empty() =>
+        {
+            path
+        }
+        _ => trimmed,
+    };
+    let cleaned = without_idx.trim().trim_matches('"').trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
 #[cfg(target_os = "windows")]
 fn scan_installed_registry() -> Vec<DiscoveredGame> {
     use regex::Regex;
@@ -855,8 +894,8 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
                     edition_label: None,
                     platform_label: "PC".to_string(),
                     emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
+                    emulator_profile_id: None,
+                    multi_disc_group_key: None,
                     rom_path: None,
                     install_dir: Some(dir_clean),
                     executable_path: exe_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -939,8 +978,7 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             let exe_path = sub
                 .get_value::<String, _>("DisplayIcon")
                 .ok()
-                .map(|s| s.split(',').next().unwrap_or("").trim().trim_matches('"').to_string())
-                .filter(|s| !s.is_empty());
+                .and_then(|s| parse_display_icon_path(&s));
             consider_entry(game_id, title, install_dir, exe_path, None);
         }
     }
@@ -1000,11 +1038,24 @@ pub fn parse_filtered_products_page(json_str: &str) -> Result<(Vec<DiscoveredGam
         }
         let _ = (&p.slug, &p.url);
         let release_date = p.release_date.and_then(|v| match v {
-            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s),
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(
+                        t.split([' ', 'T'])
+                            .next()
+                            .unwrap_or(t)
+                            .trim()
+                            .to_string(),
+                    )
+                }
+            }
             serde_json::Value::Object(map) => map
                 .get("date")
                 .and_then(|d| d.as_str())
-                .map(|s| s.split(' ').next().unwrap_or(s).to_string())
+                .map(|s| s.trim().split([' ', 'T']).next().unwrap_or(s).to_string())
                 .filter(|s| !s.trim().is_empty()),
             _ => None,
         });
@@ -1058,16 +1109,20 @@ struct GogTokenResponse {
 }
 
 async fn refresh_gog_token(refresh_token: &str) -> Result<String, String> {
+    let auth_gen = credentials::auth_generation("gog");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-    let url = format!(
-        "https://auth.gog.com/token?client_id={GOG_CLIENT_ID}&client_secret={GOG_CLIENT_SECRET}&grant_type=refresh_token&refresh_token={refresh_token}"
-    );
     let resp = client
-        .get(&url)
+        .get("https://auth.gog.com/token")
+        .query(&[
+            ("client_id", GOG_CLIENT_ID),
+            ("client_secret", GOG_CLIENT_SECRET),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ])
         .send()
         .await
         .map_err(|e| format!("GOG token refresh failed: {e}"))?;
@@ -1082,11 +1137,43 @@ async fn refresh_gog_token(refresh_token: &str) -> Result<String, String> {
         .access_token
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "GOG token refresh did not return access_token".to_string())?;
+    if credentials::auth_generation("gog") != auth_gen {
+        return Err("GOG account was disconnected while refreshing token".to_string());
+    }
     let _ = credentials::save_secret("gog_access_token", &new_access);
     if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
         let _ = credentials::save_secret("gog_refresh_token", &new_refresh);
     }
     Ok(new_access)
+}
+
+async fn send_gog_get_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    bearer_token: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    const MAX_ATTEMPTS: u32 = 3;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut req = client.get(url);
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("GOG API request failed: {e}"))?;
+        let status = resp.status();
+        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && attempt + 1 < MAX_ATTEMPTS
+        {
+            let delay_secs = crate::launchers::parse_retry_after_secs(resp.headers())
+                .unwrap_or(1u64 << attempt);
+            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("GOG API request exhausted retry attempts".to_string())
 }
 
 async fn fetch_owned_games(
@@ -1111,39 +1198,34 @@ async fn fetch_owned_games(
         let url = format!(
             "https://www.gog.com/account/getFilteredProducts?hiddenFlag=0&mediaType=1&page={page}&sortBy=title"
         );
-        let resp_res = client.get(&url).bearer_auth(&active_token).send().await;
-        let mut resp = match resp_res {
-            Ok(r) => r,
-            Err(_) => break,
-        };
+        let mut resp = send_gog_get_with_retry(&client, &url, Some(&active_token)).await?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
             if let Some(rt) = refresh_token {
-                refreshed_once = true;
-                if let Ok(new_tok) = refresh_gog_token(rt).await {
-                    active_token = new_tok;
-                    if let Ok(retry) = client.get(&url).bearer_auth(&active_token).send().await {
-                        resp = retry;
-                    } else {
-                        break;
+                match refresh_gog_token(rt).await {
+                    Ok(new_tok) => {
+                        refreshed_once = true;
+                        active_token = new_tok;
+                        resp = send_gog_get_with_retry(&client, &url, Some(&active_token)).await?;
                     }
-                } else {
-                    break;
+                    Err(e) => {
+                        return Err(format!("GOG token refresh failed on page {page}: {e}"));
+                    }
                 }
-            } else {
-                break;
             }
         }
 
         if !resp.status().is_success() {
-            break;
+            return Err(format!(
+                "GOG getFilteredProducts returned HTTP {} on page {page}",
+                resp.status()
+            ));
         }
-        let Ok(text) = resp.text().await else {
-            break;
-        };
-        let Ok((page_games, tp)) = parse_filtered_products_page(&text) else {
-            break;
-        };
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read GOG page {page} response: {e}"))?;
+        let (page_games, tp) = parse_filtered_products_page(&text)?;
         primary_ok = true;
         total_pages = tp.min(MAX_GOG_PAGES);
         collected.extend(page_games);
@@ -1155,22 +1237,22 @@ async fn fetch_owned_games(
     }
 
     // 2) Fallback: embed.gog.com/user/data/games + batched api.gog.com/products?ids=...
-    let mut resp = client
-        .get("https://embed.gog.com/user/data/games")
-        .bearer_auth(&active_token)
-        .send()
-        .await
-        .map_err(|e| format!("GOG owned games request failed: {e}"))?;
+    let mut resp = send_gog_get_with_retry(
+        &client,
+        "https://embed.gog.com/user/data/games",
+        Some(&active_token),
+    )
+    .await?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
         if let Some(rt) = refresh_token {
             active_token = refresh_gog_token(rt).await?;
-            resp = client
-                .get("https://embed.gog.com/user/data/games")
-                .bearer_auth(&active_token)
-                .send()
-                .await
-                .map_err(|e| format!("GOG owned games retry failed: {e}"))?;
+            resp = send_gog_get_with_retry(
+                &client,
+                "https://embed.gog.com/user/data/games",
+                Some(&active_token),
+            )
+            .await?;
         }
     }
 
@@ -1193,15 +1275,17 @@ async fn fetch_owned_games(
             .collect::<Vec<_>>()
             .join(",");
         let batch_url = format!("https://api.gog.com/products?ids={joined}");
-        let Ok(batch_resp) = client.get(&batch_url).send().await else {
-            continue;
-        };
+        let batch_resp = send_gog_get_with_retry(&client, &batch_url, None).await?;
         if !batch_resp.status().is_success() {
-            continue;
+            return Err(format!(
+                "GOG products batch API returned HTTP {}",
+                batch_resp.status()
+            ));
         }
-        let Ok(details) = batch_resp.json::<Vec<GogProductDetail>>().await else {
-            continue;
-        };
+        let details = batch_resp
+            .json::<Vec<GogProductDetail>>()
+            .await
+            .map_err(|e| format!("Failed to parse GOG products batch response: {e}"))?;
         for d in details {
             let Some(id) = d.id else {
                 continue;
@@ -1470,5 +1554,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn display_icon_comma_path_garrys_mod_bom_and_join_rel() {
+        // Papers, Please path containing a comma must not truncate.
+        assert_eq!(
+            parse_display_icon_path(r#""C:\GOG Games\Papers, Please\PapersPlease.exe",0"#),
+            Some(r"C:\GOG Games\Papers, Please\PapersPlease.exe".to_string())
+        );
+        assert_eq!(
+            parse_display_icon_path(r#"C:\GOG Games\Papers, Please\PapersPlease.exe,-1"#),
+            Some(r"C:\GOG Games\Papers, Please\PapersPlease.exe".to_string())
+        );
+        assert_eq!(
+            parse_display_icon_path(r#"C:\GOG Games\Papers, Please\PapersPlease.exe"#),
+            Some(r"C:\GOG Games\Papers, Please\PapersPlease.exe".to_string())
+        );
+
+        // Garry's Mod must NOT be filtered out.
+        assert!(!is_gog_dlc_or_non_game("Garry's Mod", Some("game")));
+        assert!(is_gog_dlc_or_non_game("Some Game DLC", None));
+
+        // BOM stripping in .info JSON
+        let bom_info = "\u{feff}{\"gameId\": \"99\", \"playTasks\": [{\"isPrimary\": true, \"type\": \"FileTask\", \"path\": \"bin\\\\game.exe\"}]}";
+        assert!(parse_gog_info_is_base_game(bom_info, "99"));
+        assert!(parse_gog_primary_play_task(bom_info, Path::new("/gog")).is_some());
+
+        // Plain string releaseDate normalization
+        let page = r#"{"totalPages": 1, "products": [{"id": 1, "title": "Test", "releaseDate": "2020-05-19T00:00:00Z", "isGame": true}]}"#;
+        let (games, _) = parse_filtered_products_page(page).unwrap();
+        assert_eq!(games[0].release_date.as_deref(), Some("2020-05-19"));
+
+        // join_rel collapses `..`
+        assert_eq!(
+            join_rel(Path::new("/games/gog/sub"), r"..\bin\game.exe"),
+            PathBuf::from("/games/gog/bin/game.exe")
+        );
     }
 }

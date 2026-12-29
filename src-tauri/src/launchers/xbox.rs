@@ -61,22 +61,25 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         (HashSet::new(), HashSet::new())
     };
 
-    let mut explicitly_owned_pfns: HashSet<String> = HashSet::new();
+    let mut explicitly_owned_ids: HashSet<String> = HashSet::new();
     let mut mygames_ok = false;
     let owned_games = if include_owned {
         if let (Some(ref xsts), Some(ref uhs), Some(ref xuid)) = (&xsts_opt, &uhs_opt, &xuid_opt) {
-            fetch_owned_games(
-                xsts,
+            let ctx = XboxFetchCtx {
+                xsts_token: xsts,
                 uhs,
                 xuid,
-                msa_opt.as_deref(),
-                &gp_pfns,
-                &gp_product_ids,
-                &mut explicitly_owned_pfns,
-                &mut mygames_ok,
-            )
-            .await
-            .unwrap_or_default()
+                msa_token: msa_opt.as_deref(),
+                gp_pfns: &gp_pfns,
+                gp_product_ids: &gp_product_ids,
+            };
+            match fetch_owned_games(&ctx, &mut explicitly_owned_ids, &mut mygames_ok).await {
+                Ok(games) => games,
+                Err(e) => {
+                    eprintln!("[arcus][xbox] owned library sync failed (keeping installed games): {e}");
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         }
@@ -84,16 +87,18 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         Vec::new()
     };
 
+    let mut installed_by_pfn_lower: HashMap<String, DiscoveredGame> = HashMap::new();
     for game in installed {
         if let Some(ref pfn) = game.external_app_id {
             let pfn_lower = pfn.trim().to_ascii_lowercase();
+            installed_by_pfn_lower.insert(pfn_lower.clone(), game.clone());
             // Only subtract Game Pass titles from locally installed games when
             // pcgafd/mygames succeeded so owned titles are not falsely dropped offline.
             if include_owned
                 && mygames_ok
                 && !gp_pfns.is_empty()
                 && gp_pfns.contains(&pfn_lower)
-                && !explicitly_owned_pfns.contains(&pfn_lower)
+                && !explicitly_owned_ids.contains(&pfn_lower)
             {
                 continue;
             }
@@ -103,12 +108,26 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
     for g in owned_games {
         if let Some(ref id) = g.external_app_id {
-            games_by_id.entry(id.clone()).or_insert(g);
+            if games_by_id.contains_key(id) {
+                continue;
+            }
+            let id_lower = id.trim().to_ascii_lowercase();
+            // If this owned title was previously stripped from `installed` because
+            // mygames matched its productId/storeId rather than its PFN, restore
+            // the installed entry so is_installed / install_dir are preserved.
+            if let Some(inst) = installed_by_pfn_lower.get(&id_lower) {
+                games_by_id.insert(
+                    inst.external_app_id.clone().unwrap_or_else(|| id.clone()),
+                    inst.clone(),
+                );
+            } else {
+                games_by_id.insert(id.clone(), g);
+            }
         }
     }
 
     let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    out.sort_by_key(|a| a.title.to_lowercase());
     Ok(out)
 }
 
@@ -173,12 +192,46 @@ pub fn is_xbox_system_or_runtime_package(name: &str, pfn: &str) -> bool {
         .any(|m| name_l.contains(m) || pfn_l.contains(m))
 }
 
-fn unescape_xml_entities(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+use crate::launchers::unescape_xml_entities;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn strip_xml_comments(xml: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static COMMENT_RE: OnceLock<Regex> = OnceLock::new();
+    COMMENT_RE
+        .get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap())
+        .replace_all(xml, "")
+        .into_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn read_xml_file(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    // Heuristic for BOM-less UTF-16LE (every second byte is 0x00 in ASCII XML header).
+    if bytes.len() >= 4 && bytes[0] == b'<' && bytes[1] == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Parses `<ShellVisuals DefaultDisplayName="...">` from a `MicrosoftGame.config`
@@ -189,10 +242,13 @@ pub fn parse_microsoft_game_config_title(xml: &str) -> Option<String> {
     use std::sync::OnceLock;
 
     static DISPLAY_NAME_RE: OnceLock<Regex> = OnceLock::new();
-    let re = DISPLAY_NAME_RE
-        .get_or_init(|| Regex::new(r#"(?is)<ShellVisuals[^>]*\bDefaultDisplayName="([^"]+)""#).unwrap());
+    let re = DISPLAY_NAME_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<ShellVisuals[^>]*\bDefaultDisplayName\s*=\s*["']([^"']+)["']"#)
+            .unwrap()
+    });
+    let cleaned = strip_xml_comments(xml);
 
-    re.captures(xml)
+    re.captures(&cleaned)
         .and_then(|c| c.get(1))
         .map(|m| unescape_xml_entities(m.as_str().trim()))
         .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("ms-resource:"))
@@ -205,10 +261,12 @@ pub fn parse_microsoft_game_config_app_id(xml: &str) -> Option<String> {
     use std::sync::OnceLock;
 
     static EXEC_ID_RE: OnceLock<Regex> = OnceLock::new();
-    let re = EXEC_ID_RE
-        .get_or_init(|| Regex::new(r#"(?is)<Executable[^>]*\bId="([^"]+)""#).unwrap());
+    let re = EXEC_ID_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<Executable[^>]*\bId\s*=\s*["']([^"']+)["']"#).unwrap()
+    });
+    let cleaned = strip_xml_comments(xml);
 
-    re.captures(xml)
+    re.captures(&cleaned)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
         .filter(|s| !s.is_empty())
@@ -221,10 +279,12 @@ pub fn parse_appx_manifest_app_id(xml: &str) -> Option<String> {
     use std::sync::OnceLock;
 
     static APP_ID_RE: OnceLock<Regex> = OnceLock::new();
-    let re = APP_ID_RE
-        .get_or_init(|| Regex::new(r#"(?is)<Application[^>]*\bId="([^"]+)""#).unwrap());
+    let re = APP_ID_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<Application[^>]*\bId\s*=\s*["']([^"']+)["']"#).unwrap()
+    });
+    let cleaned = strip_xml_comments(xml);
 
-    re.captures(xml)
+    re.captures(&cleaned)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
         .filter(|s| !s.is_empty())
@@ -334,7 +394,7 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             continue;
         }
 
-        let cfg_xml = std::fs::read_to_string(&cfg_path).ok();
+        let cfg_xml = read_xml_file(&cfg_path);
         let config_title = cfg_xml
             .as_deref()
             .and_then(parse_microsoft_game_config_title);
@@ -342,8 +402,8 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             .as_deref()
             .and_then(parse_microsoft_game_config_app_id)
             .or_else(|| {
-                std::fs::read_to_string(dir_path.join("AppxManifest.xml"))
-                    .ok()
+                read_xml_file(&dir_path.join("AppxManifest.xml"))
+                    .or_else(|| read_xml_file(&dir_path.join("Content").join("AppxManifest.xml")))
                     .and_then(|xml| parse_appx_manifest_app_id(&xml))
             })
             .unwrap_or_else(|| "App".to_string());
@@ -578,14 +638,117 @@ async fn fetch_gamepass_pc_exclusions() -> (HashSet<String>, HashSet<String>) {
     (gp_pfns, gp_product_ids)
 }
 
+struct XboxFetchCtx<'a> {
+    xsts_token: &'a str,
+    uhs: &'a str,
+    xuid: &'a str,
+    msa_token: Option<&'a str>,
+    gp_pfns: &'a HashSet<String>,
+    gp_product_ids: &'a HashSet<String>,
+}
+
+async fn refresh_xsts_from_msa(
+    client: &reqwest::Client,
+    msa_token: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let auth_gen = credentials::auth_generation("xbox");
+    let user_body = serde_json::json!({
+        "Properties": {
+            "AuthMethod": "RPS",
+            "SiteName": "user.auth.xboxlive.com",
+            "RpsTicket": msa_token
+        },
+        "RelyingParty": "http://auth.xboxlive.com",
+        "TokenType": "JWT"
+    });
+    let user_resp = client
+        .post("https://user.auth.xboxlive.com/user/authenticate")
+        .header("Accept", "application/json")
+        .json(&user_body)
+        .send()
+        .await
+        .map_err(|e| format!("Xbox user authenticate failed: {e}"))?;
+    if !user_resp.status().is_success() {
+        return Err(format!(
+            "Xbox user authenticate returned HTTP {}",
+            user_resp.status()
+        ));
+    }
+    let user_json: serde_json::Value = user_resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Xbox user token response: {e}"))?;
+    let user_token = user_json
+        .get("Token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Xbox user authenticate response missing Token".to_string())?;
+
+    let xsts_body = serde_json::json!({
+        "Properties": {
+            "SandboxId": "RETAIL",
+            "UserTokens": [user_token]
+        },
+        "RelyingParty": "http://xboxlive.com",
+        "TokenType": "JWT"
+    });
+    let xsts_resp = client
+        .post("https://xsts.auth.xboxlive.com/xsts/authorize")
+        .header("Accept", "application/json")
+        .json(&xsts_body)
+        .send()
+        .await
+        .map_err(|e| format!("Xbox XSTS authorize failed: {e}"))?;
+    if !xsts_resp.status().is_success() {
+        return Err(format!(
+            "Xbox XSTS authorize returned HTTP {}",
+            xsts_resp.status()
+        ));
+    }
+    let xsts_json: serde_json::Value = xsts_resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Xbox XSTS response: {e}"))?;
+    let new_xsts = xsts_json
+        .get("Token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Xbox XSTS response missing Token".to_string())?
+        .to_string();
+    let xui = xsts_json
+        .get("DisplayClaims")
+        .and_then(|d| d.get("xui"))
+        .and_then(|x| x.as_array())
+        .and_then(|arr| arr.first());
+    let new_uhs = xui
+        .and_then(|u| u.get("uhs"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Xbox XSTS response missing uhs".to_string())?
+        .to_string();
+    let new_xuid = xui
+        .and_then(|u| u.get("xid"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .map(String::from);
+
+    if credentials::auth_generation("xbox") != auth_gen {
+        return Err("Xbox account was disconnected while refreshing XSTS token".to_string());
+    }
+    let _ = credentials::save_secret("xbox_xsts_token", &new_xsts);
+    let _ = credentials::save_secret("xbox_uhs", &new_uhs);
+    if let Some(ref x) = new_xuid {
+        let _ = credentials::save_secret("xbox_xuid", x);
+    }
+    Ok((new_xsts, new_uhs, new_xuid))
+}
+
 async fn fetch_owned_games(
-    xsts_token: &str,
-    uhs: &str,
-    xuid: &str,
-    msa_token: Option<&str>,
-    gp_pfns: &HashSet<String>,
-    gp_product_ids: &HashSet<String>,
-    explicitly_owned_pfns: &mut HashSet<String>,
+    ctx: &XboxFetchCtx<'_>,
+    explicitly_owned_ids: &mut HashSet<String>,
     mygames_ok: &mut bool,
 ) -> Result<Vec<DiscoveredGame>, String> {
     let client = reqwest::Client::builder()
@@ -593,15 +756,20 @@ async fn fetch_owned_games(
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-    let xbl_auth = format!("XBL3.0 x={uhs};{xsts_token}");
+    let mut active_xuid = ctx.xuid.trim().to_string();
+    if active_xuid.is_empty() || !active_xuid.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("Invalid Xbox xuid '{active_xuid}'"));
+    }
+    let mut active_xbl_auth = format!("XBL3.0 x={};{}", ctx.uhs, ctx.xsts_token);
+    let mut refreshed_once = false;
 
     // Best-effort query to pcgafd/mygames for explicit ownership/acquisitionType info.
     let mut owned_override_ids: HashSet<String> = HashSet::new();
     let mut mygames_req = client
         .get("https://beige.xboxservices.com/pcgafd/mygames?market=US&language=en-US&appVersion=2605.1001.14.0")
-        .header("x-ms-authorization-social", &xbl_auth)
+        .header("x-ms-authorization-social", &active_xbl_auth)
         .header("Accept", "application/json");
-    if let Some(msa) = msa_token.filter(|s| !s.trim().is_empty()) {
+    if let Some(msa) = ctx.msa_token.filter(|s| !s.trim().is_empty()) {
         mygames_req = mygames_req.header("Authorization", format!("t={msa}"));
     }
     if let Ok(resp) = mygames_req.send().await {
@@ -632,9 +800,7 @@ async fn fetch_owned_games(
                                     .filter(|s| !s.is_empty())
                                 {
                                     owned_override_ids.insert(s.clone());
-                                    if key == "pfn" || key == "packageFamilyName" {
-                                        explicitly_owned_pfns.insert(s);
-                                    }
+                                    explicitly_owned_ids.insert(s);
                                 }
                             }
                         }
@@ -646,16 +812,39 @@ async fn fetch_owned_games(
 
     // Query Xbox Live TitleHub history.
     let url = format!(
-        "https://titlehub.xboxlive.com/users/xuid({xuid})/titles/titlehistory/decoration/detail"
+        "https://titlehub.xboxlive.com/users/xuid({active_xuid})/titles/titlehistory/decoration/detail"
     );
-    let resp = client
+    let mut resp = client
         .get(&url)
         .header("x-xbl-contract-version", "2")
-        .header("Authorization", &xbl_auth)
+        .header("Authorization", &active_xbl_auth)
         .header("Accept-Language", "en-US")
         .send()
         .await
         .map_err(|e| format!("Xbox TitleHub request failed: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
+        if let Some(msa) = ctx.msa_token.filter(|s| !s.trim().is_empty()) {
+            let (new_xsts, new_uhs, new_xuid) = refresh_xsts_from_msa(&client, msa).await?;
+            refreshed_once = true;
+            active_xbl_auth = format!("XBL3.0 x={new_uhs};{new_xsts}");
+            if let Some(x) = new_xuid {
+                active_xuid = x;
+            }
+            let retry_url = format!(
+                "https://titlehub.xboxlive.com/users/xuid({active_xuid})/titles/titlehistory/decoration/detail"
+            );
+            resp = client
+                .get(&retry_url)
+                .header("x-xbl-contract-version", "2")
+                .header("Authorization", &active_xbl_auth)
+                .header("Accept-Language", "en-US")
+                .send()
+                .await
+                .map_err(|e| format!("Xbox TitleHub retry failed: {e}"))?;
+        }
+    }
+    let _ = refreshed_once;
 
     if !resp.status().is_success() {
         return Err(format!("Xbox TitleHub returned HTTP {}", resp.status()));
@@ -708,8 +897,8 @@ async fn fetch_owned_games(
 
     Ok(filter_owned_pc_titles(
         &candidates,
-        gp_pfns,
-        gp_product_ids,
+        ctx.gp_pfns,
+        ctx.gp_product_ids,
         &owned_override_ids,
     ))
 }
@@ -772,6 +961,21 @@ mod tests {
         assert_eq!(
             parse_appx_manifest_app_id(appx_xml).as_deref(),
             Some("ShippingApp")
+        );
+
+        let comment_and_single = r#"<Game><!-- <ShellVisuals DefaultDisplayName="Wrong" /> --><ShellVisuals DefaultDisplayName='Good &#x26; Right' /><ExecutableList><!-- <Executable Id="WrongId" /> --><Executable Id='RealId' /></ExecutableList></Game>"#;
+        assert_eq!(
+            parse_microsoft_game_config_title(comment_and_single).as_deref(),
+            Some("Good & Right")
+        );
+        assert_eq!(
+            parse_microsoft_game_config_app_id(comment_and_single).as_deref(),
+            Some("RealId")
+        );
+        let appx_single = r#"<Package><!-- <Application Id="Bad" /> --><Applications><Application Id='GoodApp' /></Applications></Package>"#;
+        assert_eq!(
+            parse_appx_manifest_app_id(appx_single).as_deref(),
+            Some("GoodApp")
         );
     }
 

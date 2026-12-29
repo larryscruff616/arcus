@@ -35,7 +35,6 @@ export function EditSeriesModal({
     updateSeries,
     deleteSeries,
     unmergeSubSeries,
-    refreshLibrary,
     pushToast,
   } = useArcus();
   const { hoveredCollectionDropId } = useCollectionDropHover();
@@ -47,20 +46,43 @@ export function EditSeriesModal({
   const [posterPath, setPosterPath] = useState<string | null>(target?.poster_path ?? null);
   const [heroPath, setHeroPath] = useState<string | null>(target?.hero_path ?? null);
   const [logoPath, setLogoPath] = useState<string | null>(target?.logo_path ?? null);
+  const [coverFailed, setCoverFailed] = useState(false);
+  const [heroFailed, setHeroFailed] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const [urlInput, setUrlInput] = useState('');
   const [urlTarget, setUrlTarget] = useState<SeriesArtworkKind | null>(null);
   const [mediaSearchKind, setMediaSearchKind] = useState<SeriesArtworkKind | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const saveRef = useRef<() => void>(() => {});
+  const prevTargetPosterRef = useRef<string | null | undefined>(target?.poster_path);
+
+  // Close modal if target series disappears due to a concurrent delete or reload
+  useEffect(() => {
+    if (!target) {
+      onClose();
+    }
+  }, [target, onClose]);
 
   // Keep local artwork previews synced if an external drag-and-drop updates target.poster_path
   useEffect(() => {
-    if (target?.poster_path && target.poster_path !== posterPath) {
-      setPosterPath(target.poster_path);
+    const nextExternal = target?.poster_path ?? null;
+    if (nextExternal !== prevTargetPosterRef.current) {
+      prevTargetPosterRef.current = nextExternal;
+      if (nextExternal && nextExternal !== posterPath) {
+        setPosterPath(nextExternal);
+      }
     }
-  }, [target?.poster_path]);
+  }, [target?.poster_path, posterPath]);
+
+  useEffect(() => {
+    setCoverFailed(false);
+  }, [posterPath]);
+
+  useEffect(() => {
+    setHeroFailed(false);
+  }, [heroPath]);
 
   useEffect(() => {
     setLogoFailed(false);
@@ -79,6 +101,10 @@ export function EditSeriesModal({
           setUrlTarget(null);
           return;
         }
+        if (confirmDelete) {
+          setConfirmDelete(false);
+          return;
+        }
         onClose();
         return;
       }
@@ -93,7 +119,7 @@ export function EditSeriesModal({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, mediaSearchKind, name, urlTarget, onClose]);
+  }, [busy, confirmDelete, mediaSearchKind, name, urlTarget, onClose]);
 
   if (!target) return null;
 
@@ -122,7 +148,7 @@ export function EditSeriesModal({
       setBusy(true);
       const paths = await arcusApi.importArtworkLocal(target.id, kind, file);
       setArtworkPath(kind, paths.full_path);
-      await refreshLibrary();
+      pushToast(`Imported ${label} — save changes to apply`, 'info');
     } catch (err) {
       pushToast(`Artwork import failed: ${String(err)}`, 'error');
     } finally {
@@ -134,13 +160,15 @@ export function EditSeriesModal({
     if (!urlTarget || !urlInput.trim()) return;
     setBusy(true);
     try {
+      const label =
+        urlTarget === 'poster' ? 'cover' : urlTarget === 'hero' ? 'hero backdrop' : 'clear logo';
       const paths = await arcusApi.importArtworkUrl(
         target.id,
         urlTarget,
         urlInput.trim()
       );
       setArtworkPath(urlTarget, paths.full_path);
-      await refreshLibrary();
+      pushToast(`Imported ${label} — save changes to apply`, 'info');
       setUrlTarget(null);
       setUrlInput('');
     } catch (err) {
@@ -153,9 +181,9 @@ export function EditSeriesModal({
   const handleCollage = async () => {
     setBusy(true);
     try {
-      const paths = await arcusApi.generateSeriesCollage(target.id);
-      setPosterPath(paths.full_path || null);
-      await refreshLibrary();
+      const collagePath = await arcusApi.generateSeriesCollage(target.id, true);
+      setPosterPath(collagePath || null);
+      pushToast('2×2 collage generated — save changes to apply', 'info');
     } catch (err) {
       pushToast(`Collage generation failed: ${String(err)}`, 'error');
     } finally {
@@ -164,6 +192,7 @@ export function EditSeriesModal({
   };
 
   const handleSave = async () => {
+    if (busy) return;
     const formattedName = toSmartTitleCase(name) || target.name;
     await updateSeries({
       ...target,
@@ -271,10 +300,11 @@ export function EditSeriesModal({
                     data-collection-drop-id={target.id}
                     className="relative aspect-[264/374] w-[120px] overflow-hidden rounded-none border border-white/15 bg-[#161B26]"
                   >
-                    {coverPreviewUrl ? (
+                    {coverPreviewUrl && !coverFailed ? (
                       <img
                         src={coverPreviewUrl}
                         alt={target.name}
+                        onError={() => setCoverFailed(true)}
                         className="h-full w-full object-cover"
                       />
                     ) : (
@@ -361,10 +391,11 @@ export function EditSeriesModal({
                     </p>
                     <div className="flex flex-wrap items-center gap-3">
                       <div className="h-12 w-24 shrink-0 overflow-hidden rounded-none border border-white/12 bg-[#161B26]">
-                        {heroPreviewUrl ? (
+                        {heroPreviewUrl && !heroFailed ? (
                           <img
                             src={heroPreviewUrl}
                             alt=""
+                            onError={() => setHeroFailed(true)}
                             className="h-full w-full object-cover"
                           />
                         ) : (
@@ -527,34 +558,59 @@ export function EditSeriesModal({
               {isSubCollection && (
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={() => {
                     void unmergeSubSeries(target.id);
                     onClose();
                   }}
-                  className="flex items-center gap-1.5 rounded-none border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[12px] font-medium text-amber-300 hover:bg-amber-500/20"
+                  className="flex items-center gap-1.5 rounded-none border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[12px] font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                 >
                   <Link2Off className="h-3.5 w-3.5" />
                   Unmerge to Top-Level
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  void deleteSeries(target.id);
-                  onClose();
-                }}
-                className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Delete
-              </button>
+              {confirmDelete ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[12px] font-medium text-slate-300 hover:bg-[#232B3D] disabled:opacity-50"
+                  >
+                    Keep
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      void deleteSeries(target.id);
+                      onClose();
+                    }}
+                    className="flex items-center gap-1.5 rounded-none border border-rose-500/50 bg-rose-600/25 px-2.5 py-1.5 text-[12px] font-semibold text-rose-200 hover:bg-rose-600/35 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Confirm Delete
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmDelete(true)}
+                  className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
+              )}
             </div>
 
             <div className="flex gap-2">
               <button
                 type="button"
+                disabled={busy}
                 onClick={onClose}
-                className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D]"
+                className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -672,8 +728,9 @@ export function SimpleNameModal({
           </button>
           <button
             type="button"
+            disabled={!value.trim()}
             onClick={submit}
-            className="rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+            className="rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {confirmLabel}
           </button>

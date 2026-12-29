@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppSettings,
+  ApplyMetadataResult,
   AppUpdateInfo,
   ArtworkCandidates,
   ArtworkKind,
@@ -11,9 +12,11 @@ import type {
   BannerUpdateStatus,
   BlacklistedItem,
   BlacklistGameEntry,
+  BulkSelectedMetadataField,
   BulkSelectedMetadataRequest,
   BulkUpdateGamesRequest,
   Category,
+  CompletionStatus,
   DetectedEmulator,
   Emulator,
   EmulatorPresetDatabase,
@@ -21,6 +24,7 @@ import type {
   FetchedMetadata,
   Game,
   GameSource,
+  GameSourcePatch,
   LauncherType,
   LibraryPayload,
   MetadataSearchResult,
@@ -49,6 +53,8 @@ export const arcusApi = {
   getAppSettings: () => callIpc<AppSettings>('get_app_settings'),
   saveSettings: (settings: AppSettings) =>
     callIpc<void>('save_app_settings', { settings }),
+  patchAppSettings: (patch: Partial<AppSettings>) =>
+    callIpc<AppSettings>('patch_app_settings', { patch }),
 
   // Native dialogs
   pickFile: (title: string, extensions: string[]) =>
@@ -84,10 +90,14 @@ export const arcusApi = {
     callIpc<void>('update_game', { game }),
   updateGameSource: (source: GameSource) =>
     callIpc<void>('update_game_source', { source }),
+  patchGameSource: (sourceId: string, patch: GameSourcePatch) =>
+    callIpc<GameSource>('patch_game_source', { sourceId, patch }),
   bulkUpdateGames: (request: BulkUpdateGamesRequest) =>
     callIpc<void>('bulk_update_games', { request }),
   setGameCategories: (gameId: string, categoryIds: string[]) =>
     callIpc<void>('set_game_categories', { gameId, categoryIds }),
+  setGamesCompletionStatus: (gameIds: string[], completionStatus: CompletionStatus) =>
+    callIpc<void>('set_games_completion_status', { gameIds, status: completionStatus }),
   removeGame: (gameId: string) =>
     callIpc<void>('remove_game', { gameId }),
   removeGamesBatch: (gameIds: string[]) =>
@@ -145,6 +155,8 @@ export const arcusApi = {
     }),
   updateSeries: (series: Series) =>
     callIpc<void>('update_series', { series }),
+  setSeriesPoster: (seriesId: string, posterPath: string | null, manualOverride?: boolean) =>
+    callIpc<void>('set_series_poster', { seriesId, posterPath, manualOverride }),
   deleteSeries: (seriesId: string) =>
     callIpc<void>('delete_series', { seriesId }),
   deleteUnusedSeries: () =>
@@ -230,8 +242,8 @@ export const arcusApi = {
     callIpc<ArtworkPaths>('import_artwork_url', { url, kind, entityId }),
   importArtworkLocal: (entityId: string, kind: ArtworkKind, sourcePath: string) =>
     callIpc<ArtworkPaths>('import_artwork_local', { sourcePath, kind, entityId }),
-  generateSeriesCollage: (seriesId: string) =>
-    callIpc<ArtworkPaths>('generate_series_collage', { seriesId }),
+  generateSeriesCollage: (seriesId: string, previewOnly?: boolean) =>
+    callIpc<string>('generate_series_collage', { seriesId, previewOnly }),
   refetchGameMetadata: (gameId: string) =>
     callIpc<FetchedMetadata>('refetch_game_metadata', { gameId }),
   searchMetadataBySource: (query: string, source: string) =>
@@ -243,17 +255,25 @@ export const arcusApi = {
   applyMetadataSearchResult: (
     gameId: string,
     result: MetadataSearchResult,
-    applyFields = true,
-    applyMedia = true,
-    selectedFields?: string[]
-  ) =>
-    callIpc<Game>('apply_metadata_search_result', {
+    selectedFields?: BulkSelectedMetadataField[],
+    skipEnrich?: boolean
+  ) => {
+    const fieldKeys = selectedFields ?? [];
+    const applyFields = selectedFields
+      ? fieldKeys.some((k) => k !== 'poster' && k !== 'hero' && k !== 'logo')
+      : true;
+    const applyMedia = selectedFields
+      ? fieldKeys.some((k) => k === 'poster' || k === 'hero' || k === 'logo')
+      : true;
+    return callIpc<ApplyMetadataResult>('apply_metadata_search_result', {
       gameId,
       result,
       applyFields,
       applyMedia,
       selectedFields,
-    }),
+      skipEnrich,
+    });
+  },
   bulkUpdateMetadata: (
     targetKind: 'store' | 'platform',
     targetValue: string,
@@ -336,4 +356,6 @@ export const arcusApi = {
     callIpc<AppUpdateInfo>('check_app_update'),
   installAppUpdate: (downloadUrl: string) =>
     callIpc<void>('install_app_update', { downloadUrl }),
+  ackShutdownFlush: () =>
+    callIpc<void>('ack_shutdown_flush'),
 };

@@ -22,7 +22,12 @@ import {
 import { useArcusCore, useArcusSync, useArcusToasts } from '../store/ArcusStore';
 import { arcusApi, isTauriRuntime } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
-import { formatRelativeDate, LAUNCHER_LABELS, STORE_LAUNCHERS } from '../lib/format';
+import {
+  foldDiacritics,
+  formatRelativeDate,
+  LAUNCHER_LABELS,
+  STORE_LAUNCHERS,
+} from '../lib/format';
 import type {
   CompletionStatus,
   ControllerFilterMode,
@@ -109,6 +114,7 @@ export function Header() {
     settings,
     appUpdate,
     devMode,
+    activeModal,
     settingsModalOpen,
     updateFilters,
     resetFilters,
@@ -128,8 +134,11 @@ export function Header() {
   const [activeSubmenu, setActiveSubmenu] = useState<FilterSubmenuKey | null>(null);
   const [sortOpen, setSortOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [addBusy, setAddBusy] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
+  const [activeResultIndex, setActiveResultIndex] = useState(-1);
+  const [failedSearchThumbs, setFailedSearchThumbs] = useState<Set<string>>(() => new Set());
   const [isMaximized, setIsMaximized] = useState(false);
 
   const filtersRef = useRef<HTMLDivElement>(null);
@@ -137,6 +146,11 @@ export function Header() {
   const addRef = useRef<HTMLDivElement>(null);
   const syncRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLDivElement>(null);
+  const addBusyRef = useRef(false);
+  const activeModalRef = useRef(activeModal);
+  activeModalRef.current = activeModal;
+  const settingsModalOpenRef = useRef(settingsModalOpen);
+  settingsModalOpenRef.current = settingsModalOpen;
 
   const closeAllMenus = useCallback(() => {
     setFiltersOpen(false);
@@ -145,6 +159,7 @@ export function Header() {
     setAddOpen(false);
     setSyncOpen(false);
     setSearchFocused(false);
+    setActiveResultIndex(-1);
   }, []);
 
   useEffect(() => {
@@ -236,7 +251,10 @@ export function Header() {
   };
 
   const handleImportShortcut = async () => {
+    if (addBusyRef.current) return;
     setAddOpen(false);
+    addBusyRef.current = true;
+    setAddBusy(true);
     try {
       const picked = await arcusApi.pickFiles('Select Shortcut(s) or Executable(s)', [
         'lnk',
@@ -244,7 +262,9 @@ export function Header() {
         'exe',
       ]);
       if (picked.length === 0) return;
+      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
       const items = await arcusApi.parseShortcuts(picked);
+      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
       if (items.length > 0) {
         setActiveModal({ type: 'shortcut_import', items });
       } else {
@@ -252,15 +272,23 @@ export function Header() {
       }
     } catch (err) {
       pushToast(`Failed to import shortcut: ${String(err)}`, 'error');
+    } finally {
+      addBusyRef.current = false;
+      setAddBusy(false);
     }
   };
 
   const handleScanCustomFolder = async () => {
+    if (addBusyRef.current) return;
     setAddOpen(false);
+    addBusyRef.current = true;
+    setAddBusy(true);
     try {
       const folder = await arcusApi.pickFolder('Select Folder to Scan for PC Games');
       if (!folder) return;
+      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
       const items = await arcusApi.scanCustomGamesFolder(folder);
+      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
       if (items.length > 0) {
         setActiveModal({ type: 'shortcut_import', items });
       } else {
@@ -268,6 +296,9 @@ export function Header() {
       }
     } catch (err) {
       pushToast(`Failed to scan folder: ${String(err)}`, 'error');
+    } finally {
+      addBusyRef.current = false;
+      setAddBusy(false);
     }
   };
 
@@ -337,28 +368,46 @@ export function Header() {
     SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
 
   const searchResults = useMemo(() => {
-    const q = filters.search_query.trim().toLowerCase();
+    const q = foldDiacritics(filters.search_query.trim());
     if (!q) return { matchedSeries: [], matchedGames: [] };
     const matchedSeries = series
-      .filter((s) => s.name.toLowerCase().includes(q))
+      .filter((s) => foldDiacritics(s.name).includes(q))
       .slice(0, 4);
     const matchedGames = games
       .filter((g) => {
         if (visibilityMode === 'visible' && g.is_hidden) return false;
         if (visibilityMode === 'hidden' && !g.is_hidden) return false;
         return (
-          g.title.toLowerCase().includes(q) ||
-          (g.sources ?? []).some((s) => s.platform_label.toLowerCase().includes(q))
+          foldDiacritics(g.title).includes(q) ||
+          (g.sources ?? []).some((s) => foldDiacritics(s.platform_label).includes(q))
         );
       })
       .slice(0, 6);
     return { matchedSeries, matchedGames };
   }, [filters.search_query, games, series, visibilityMode]);
 
+  const flatSearchResults = useMemo(
+    () => [
+      ...searchResults.matchedSeries.map((s) => ({ kind: 'series' as const, id: s.id })),
+      ...searchResults.matchedGames.map((g) => ({ kind: 'game' as const, id: g.id })),
+    ],
+    [searchResults]
+  );
+
+  useEffect(() => {
+    setActiveResultIndex(-1);
+  }, [filters.search_query, searchFocused]);
+
   const showSearchDropdown =
     searchFocused &&
     filters.search_query.trim().length > 0 &&
     (searchResults.matchedSeries.length > 0 || searchResults.matchedGames.length > 0);
+
+  const emulatorRomCount = useMemo(
+    () =>
+      games.filter((g) => (g.sources ?? []).some((s) => s.launcher_type === 'emulator')).length,
+    [games]
+  );
 
   const activeStoreStatus = useMemo(() => {
     if (!syncStatus.is_syncing) return null;
@@ -372,7 +421,8 @@ export function Header() {
     const store = activeStoreStatus?.store ?? syncStatus.active_store;
     if (!store || store === 'all') return 'Syncing Library';
     if (store === 'emulator') return 'Scanning ROMs';
-    return `Syncing ${LAUNCHER_LABELS[store] ?? store}`;
+    const label = (LAUNCHER_LABELS as Record<string, string>)[store] ?? store;
+    return `Syncing ${label}`;
   })();
 
   const activePhaseLabel = (() => {
@@ -881,6 +931,8 @@ export function Header() {
             <div ref={filtersRef} className="relative flex shrink-0 items-center">
               <button
                 type="button"
+                disabled={isCollectionsActive}
+                title={isCollectionsActive ? 'Filters apply to Library view' : undefined}
                 onClick={() => {
                   setFiltersOpen((prev) => {
                     const next = !prev;
@@ -892,7 +944,9 @@ export function Header() {
                   setSyncOpen(false);
                 }}
                 className={`flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-none border px-2.5 text-xs font-medium transition-colors ${
-                  filtersOpen || activeFilterCount > 0
+                  isCollectionsActive
+                    ? 'cursor-not-allowed border-white/10 bg-[#161B26] text-slate-500 opacity-50'
+                    : filtersOpen || activeFilterCount > 0
                     ? 'border-[#06C8C8]/60 bg-[#06C8C8]/12 text-[#2DD4BF]'
                     : 'border-white/10 bg-[#161B26] text-slate-200 hover:border-white/20 hover:text-white'
                 }`}
@@ -902,7 +956,7 @@ export function Header() {
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
 
-              {activeFilterCount > 0 && (
+              {activeFilterCount > 0 && !isCollectionsActive && (
                 <button
                   type="button"
                   onClick={() => {
@@ -917,7 +971,7 @@ export function Header() {
                 </button>
               )}
 
-              {filtersOpen && (
+              {filtersOpen && !isCollectionsActive && (
                 <div className="absolute top-full left-0 z-40 mt-1 w-60 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
                   {filterRows.map((row) => {
                     const isSubOpen = activeSubmenu === row.key;
@@ -961,6 +1015,8 @@ export function Header() {
             <div ref={sortRef} className="relative shrink-0">
               <button
                 type="button"
+                disabled={isCollectionsActive}
+                title={isCollectionsActive ? 'Sort applies to Library view' : undefined}
                 onClick={() => {
                   setSortOpen((prev) => !prev);
                   setFiltersOpen(false);
@@ -969,7 +1025,9 @@ export function Header() {
                   setSyncOpen(false);
                 }}
                 className={`flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-none border px-2.5 text-xs font-medium transition-colors ${
-                  sortOpen
+                  isCollectionsActive
+                    ? 'cursor-not-allowed border-white/10 bg-[#161B26] text-slate-500 opacity-50'
+                    : sortOpen
                     ? 'border-[#06C8C8]/60 bg-[#06C8C8]/12 text-[#2DD4BF]'
                     : 'border-white/10 bg-[#161B26] text-slate-200 hover:border-white/20 hover:text-white'
                 }`}
@@ -980,7 +1038,7 @@ export function Header() {
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
 
-              {sortOpen && (
+              {sortOpen && !isCollectionsActive && (
                 <div className="absolute top-full left-0 z-40 mt-1 w-52 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
                   {SORT_OPTIONS.map((opt) => {
                     const active = filters.sort_by === opt.value;
@@ -1034,35 +1092,78 @@ export function Header() {
                 <button
                   type="button"
                   onClick={() => setActiveModal({ type: 'missing_files' })}
+                  title="Missing Files"
+                  aria-label="Missing Files"
                   className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-none border border-amber-400/30 bg-[#161B26] px-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/15"
                 >
                   <AlertTriangle className="h-3 w-3 shrink-0" />
-                  <span>Missing Files</span>
+                  <span className="hidden xl:inline">Missing Files</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveModal({ type: 'duplicate_finder' })}
+                  title="Duplicates"
+                  aria-label="Duplicates"
                   className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-none border border-amber-400/30 bg-[#161B26] px-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/15"
                 >
                   <CopyCheck className="h-3 w-3 shrink-0" />
-                  <span>Duplicates</span>
+                  <span className="hidden xl:inline">Duplicates</span>
                 </button>
               </div>
             )}
           </div>
 
           {/* Right: Search + Add dropdown + Sync dropdown + Settings */}
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
             {/* Search */}
-            <div ref={searchRef} className="relative w-44 lg:w-60">
+            <div ref={searchRef} className="relative min-w-0 flex-1 max-w-60">
               <div className="flex h-7 w-full items-center gap-1.5 rounded-none border border-white/10 bg-[#0B0D12] px-2 transition-colors focus-within:border-[#06C8C8]/60">
                 <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 <input
                   type="text"
                   data-search-input="true"
+                  role="combobox"
+                  aria-expanded={showSearchDropdown}
+                  aria-controls="header-search-listbox"
+                  aria-autocomplete="list"
+                  aria-activedescendant={
+                    showSearchDropdown && activeResultIndex >= 0 && flatSearchResults[activeResultIndex]
+                      ? `header-search-opt-${flatSearchResults[activeResultIndex].kind}-${flatSearchResults[activeResultIndex].id}`
+                      : undefined
+                  }
                   value={filters.search_query}
                   onFocus={() => setSearchFocused(true)}
                   onChange={(e) => updateFilters({ search_query: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (!showSearchDropdown || flatSearchResults.length === 0) return;
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setActiveResultIndex((prev) =>
+                        prev < flatSearchResults.length - 1 ? prev + 1 : 0
+                      );
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setActiveResultIndex((prev) =>
+                        prev > 0 ? prev - 1 : flatSearchResults.length - 1
+                      );
+                    } else if (e.key === 'Enter' && activeResultIndex >= 0) {
+                      const chosen = flatSearchResults[activeResultIndex];
+                      if (!chosen) return;
+                      e.preventDefault();
+                      if (chosen.kind === 'series') {
+                        navigateSeriesHub(
+                          chosen.id,
+                          undefined,
+                          undefined,
+                          visibilityMode !== 'visible'
+                        );
+                      } else {
+                        navigateGameDetail(chosen.id);
+                      }
+                      setSearchFocused(false);
+                      setActiveResultIndex(-1);
+                    }
+                  }}
                   placeholder="Search..."
                   className="w-full min-w-0 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
                 />
@@ -1079,31 +1180,50 @@ export function Header() {
               </div>
 
               {showSearchDropdown && (
-                <div className="absolute top-full right-0 z-40 mt-1 w-72 overflow-hidden rounded-none border border-white/10 bg-[#161B26] shadow-2xl">
+                <div
+                  id="header-search-listbox"
+                  role="listbox"
+                  className="absolute top-full right-0 z-40 mt-1 w-72 overflow-hidden rounded-none border border-white/10 bg-[#161B26] shadow-2xl"
+                >
                   {searchResults.matchedSeries.length > 0 && (
                     <div className="border-b border-white/[0.06] p-1">
                       <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                         Collections
                       </div>
-                      {searchResults.matchedSeries.map((s) => (
-                        <button
-                          key={s.id}
-                          type="button"
-                          onClick={() => {
-                            navigateSeriesHub(s.id);
-                            setSearchFocused(false);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-none px-2 py-1.5 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06]"
-                        >
-                          <Layers className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
-                          <span className="truncate font-medium">{s.name}</span>
-                          {s.parent_series_id && (
-                            <span className="ml-auto rounded-none bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
-                              Sub-Collection
-                            </span>
-                          )}
-                        </button>
-                      ))}
+                      {searchResults.matchedSeries.map((s, idx) => {
+                        const isActive = activeResultIndex === idx;
+                        return (
+                          <button
+                            key={s.id}
+                            id={`header-search-opt-series-${s.id}`}
+                            role="option"
+                            aria-selected={isActive}
+                            type="button"
+                            onMouseEnter={() => setActiveResultIndex(idx)}
+                            onClick={() => {
+                              navigateSeriesHub(
+                                s.id,
+                                undefined,
+                                undefined,
+                                visibilityMode !== 'visible'
+                              );
+                              setSearchFocused(false);
+                              setActiveResultIndex(-1);
+                            }}
+                            className={`flex w-full items-center gap-2 rounded-none px-2 py-1.5 text-left text-xs text-slate-200 transition-colors ${
+                              isActive ? 'bg-white/[0.1] text-white' : 'hover:bg-white/[0.06]'
+                            }`}
+                          >
+                            <Layers className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                            <span className="truncate font-medium">{s.name}</span>
+                            {s.parent_series_id && (
+                              <span className="ml-auto rounded-none bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
+                                Sub-Collection
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                   {searchResults.matchedGames.length > 0 && (
@@ -1111,39 +1231,61 @@ export function Header() {
                       <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                         Games
                       </div>
-                      {searchResults.matchedGames.map((g) => (
-                        <button
-                          key={g.id}
-                          type="button"
-                          onClick={() => {
-                            navigateGameDetail(g.id);
-                            setSearchFocused(false);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-none px-2 py-1 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06]"
-                        >
-                          <div className="h-7 w-5 shrink-0 overflow-hidden rounded-none bg-[#0B0D12]">
-                            {g.poster_path && (
-                              <img
-                                src={toAssetUrl(g.poster_path)}
-                                alt=""
-                                className="h-full w-full object-cover"
-                              />
-                            )}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate font-medium">{g.title}</p>
-                            <p className="truncate text-[10px] text-slate-400">
-                              {g.release_date?.slice(0, 4) ?? '—'} •{' '}
-                              {g.sources?.[0]?.platform_label ?? 'PC'}
-                            </p>
-                          </div>
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-none ${
-                              isGameInstalled(g) ? 'bg-[#06C8C8]' : 'bg-slate-600'
+                      {searchResults.matchedGames.map((g, gIdx) => {
+                        const flatIdx = searchResults.matchedSeries.length + gIdx;
+                        const isActive = activeResultIndex === flatIdx;
+                        const defaultSrc = g.sources?.find((s) => s.is_default) ?? g.sources?.[0];
+                        const year = g.release_date?.slice(0, 4) ?? '';
+                        const plat = defaultSrc?.platform_label?.trim() ?? '';
+                        const subtitle = [year, plat].filter(Boolean).join(' • ') || '—';
+                        const posterPath = g.poster_path;
+                        const thumbFailed = posterPath ? failedSearchThumbs.has(posterPath) : true;
+                        return (
+                          <button
+                            key={g.id}
+                            id={`header-search-opt-game-${g.id}`}
+                            role="option"
+                            aria-selected={isActive}
+                            type="button"
+                            onMouseEnter={() => setActiveResultIndex(flatIdx)}
+                            onClick={() => {
+                              navigateGameDetail(g.id);
+                              setSearchFocused(false);
+                              setActiveResultIndex(-1);
+                            }}
+                            className={`flex w-full items-center gap-2 rounded-none px-2 py-1 text-left text-xs text-slate-200 transition-colors ${
+                              isActive ? 'bg-white/[0.1] text-white' : 'hover:bg-white/[0.06]'
                             }`}
-                          />
-                        </button>
-                      ))}
+                          >
+                            <div className="h-7 w-5 shrink-0 overflow-hidden rounded-none bg-[#0B0D12]">
+                              {posterPath && !thumbFailed && (
+                                <img
+                                  src={toAssetUrl(posterPath)}
+                                  alt=""
+                                  onError={() =>
+                                    setFailedSearchThumbs((prev) => {
+                                      if (prev.has(posterPath)) return prev;
+                                      const next = new Set(prev);
+                                      next.add(posterPath);
+                                      return next;
+                                    })
+                                  }
+                                  className="h-full w-full object-cover"
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-medium">{g.title}</p>
+                              <p className="truncate text-[10px] text-slate-400">{subtitle}</p>
+                            </div>
+                            <span
+                              className={`h-1.5 w-1.5 shrink-0 rounded-none ${
+                                isGameInstalled(g) ? 'bg-[#06C8C8]' : 'bg-slate-600'
+                              }`}
+                            />
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1188,16 +1330,18 @@ export function Header() {
                   </button>
                   <button
                     type="button"
+                    disabled={addBusy}
                     onClick={() => void handleImportShortcut()}
-                    className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white"
+                    className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Link2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                     <span>Import Shortcut(s)</span>
                   </button>
                   <button
                     type="button"
+                    disabled={addBusy}
                     onClick={() => void handleScanCustomFolder()}
-                    className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white"
+                    className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <FolderSearch className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                     <span>Scan Folder for PC Games</span>
@@ -1281,9 +1425,9 @@ export function Header() {
                                 {LAUNCHER_LABELS[store]}
                               </p>
                               <p className="truncate text-[10px] text-slate-500">
-                                {cfg.connected
-                                  ? `${cfg.last_game_count} games • ${formatRelativeDate(cfg.last_synced_at)}`
-                                  : cfg.enabled
+                                {cfg?.connected
+                                  ? `${cfg.last_game_count ?? 0} games • ${formatRelativeDate(cfg.last_synced_at)}`
+                                  : cfg?.enabled
                                   ? 'Enabled • local scan'
                                   : 'Not connected'}
                               </p>
@@ -1312,7 +1456,7 @@ export function Header() {
                             Emulator ROMs
                           </p>
                           <p className="truncate text-[10px] text-slate-500">
-                            {syncStatus.stores.emulator?.game_count ?? 0} ROMs •{' '}
+                            {emulatorRomCount} ROM{emulatorRomCount === 1 ? '' : 's'} •{' '}
                             {formatRelativeDate(syncStatus.stores.emulator?.last_synced_at)}
                           </p>
                         </div>

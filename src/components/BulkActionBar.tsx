@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useArcus, useArcusCore } from '../store/ArcusStore';
+import { useArcusCore } from '../store/ArcusStore';
 import type { CompletionStatus } from '../types/arcus';
 import { sortSeriesFlatAZ, STATUS_LABELS } from '../lib/format';
 import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
@@ -22,8 +22,8 @@ const COMPLETION_STATUS_OPTIONS: CompletionStatus[] = [
 ];
 
 export function BulkActionBar() {
-  const { games } = useArcusCore();
   const {
+    games,
     selectedKeys,
     selectedGameIds,
     clearSelection,
@@ -34,7 +34,7 @@ export function BulkActionBar() {
     toggleHideGame,
     requestRemoveGames,
     setActiveModal,
-  } = useArcus();
+  } = useArcusCore();
 
   const [openMenu, setOpenMenu] = useState<'none' | 'series' | 'status'>('none');
   const barRef = useRef<HTMLDivElement>(null);
@@ -194,9 +194,20 @@ export function BulkActionBar() {
                 key={st}
                 type="button"
                 onClick={() => {
-                  void bulkUpdateGames({ game_ids: selectedGameIds, completion_status: st });
-                  clearSelection();
                   setOpenMenu('none');
+                  void (async () => {
+                    try {
+                      const ok: unknown = await bulkUpdateGames({
+                        game_ids: selectedGameIds,
+                        completion_status: st,
+                      });
+                      if (ok !== false) {
+                        clearSelection();
+                      }
+                    } catch {
+                      // Store surfaces the error toast.
+                    }
+                  })();
                 }}
                 className="flex w-full whitespace-nowrap rounded-none px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-white/6"
               >

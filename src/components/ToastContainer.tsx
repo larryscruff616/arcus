@@ -22,6 +22,7 @@ export function ToastContainer() {
         return (
           <div
             key={toast.id}
+            role={toast.tone === 'error' ? 'alert' : 'status'}
             className="arcus-animate-in pointer-events-auto flex w-80 items-start gap-2.5 rounded-none border border-white/12 bg-[#161B26]/95 p-3.5 shadow-2xl backdrop-blur"
           >
             {icon}

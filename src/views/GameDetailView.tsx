@@ -94,6 +94,8 @@ export function GameDetailView({ gameId }: { gameId: string }) {
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
+  const [failedHeroSrc, setFailedHeroSrc] = useState<string | null>(null);
+  const [failedCoverSrc, setFailedCoverSrc] = useState<string | null>(null);
   const [wikiBusy, setWikiBusy] = useState(false);
   const [refreshingMeta, setRefreshingMeta] = useState(false);
 
@@ -108,8 +110,11 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     setSelectedSourceId(defaultSource?.id ?? '');
     setPlayMenuOpen(false);
     setMoreMenuOpen(false);
+  }, [gameId, defaultSource?.id]);
+
+  useEffect(() => {
     setLogoFailed(false);
-  }, [gameId, defaultSource?.id, logoSrc]);
+  }, [logoSrc]);
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
@@ -282,10 +287,11 @@ export function GameDetailView({ gameId }: { gameId: string }) {
       <div className="relative">
         {/* Full-bleed atmospheric backdrop */}
         <div className="pointer-events-none absolute inset-x-0 top-0 h-[440px] overflow-hidden">
-          {heroSrc ? (
+          {heroSrc && failedHeroSrc !== heroSrc ? (
             <img
               src={heroSrc}
               alt=""
+              onError={() => setFailedHeroSrc(heroSrc)}
               className="h-full w-full object-cover object-center opacity-55"
             />
           ) : (
@@ -312,10 +318,11 @@ export function GameDetailView({ gameId }: { gameId: string }) {
           <div className="flex flex-col gap-7 md:flex-row md:items-end">
             {/* Sharp 0px cover poster (NOT a collection drop target) */}
             <div className="aspect-[264/374] w-48 shrink-0 overflow-hidden rounded-none border border-white/15 bg-[#161B26] shadow-2xl">
-              {coverSrc ? (
+              {coverSrc && failedCoverSrc !== coverSrc ? (
                 <img
                   src={coverSrc}
                   alt={game.title}
+                  onError={() => setFailedCoverSrc(coverSrc)}
                   className="h-full w-full object-cover"
                 />
               ) : (

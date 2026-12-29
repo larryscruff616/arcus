@@ -62,16 +62,23 @@ pub fn clean_game_title(title: &str) -> String {
     static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
 
     let region_re = REGION_RE.get_or_init(|| {
-        Regex::new(r"(?i)\s*(\[[^\]]*\]|\((?:usa|europe|japan|world|pal|ntsc|rev\s*\d+|disc\s*\d+)\))")
-            .unwrap()
+        Regex::new(concat!(
+            r"(?i)\s*(\[[^\]]*\]|\((?:",
+            r"usa|europe|japan|world|pal|ntsc(?:-[jue])?|",
+            r"(?:en|fr|de|es|it|ja|pt|ru|zh|ko)(?:,(?:en|fr|de|es|it|ja|pt|ru|zh|ko))*|",
+            r"rev\s*[\w.]+|dis[ck]\s*\d+|beta\s*\d*|demo|proto(?:type)?|",
+            r"v?\d+\.\d+(?:\.\d+)?[a-z]?",
+            r")\))"
+        ))
+        .unwrap()
     });
     let edition_re = EDITION_RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\s*[-:]?\s*\b(?:",
             r"game of the year edition|goty edition|goty|",
             r"definitive edition|complete edition|enhanced edition|",
-            r"deluxe edition|ultimate edition|standard edition|",
-            r"special edition|gold edition|director'?s cut",
+            r"digital deluxe edition|deluxe edition|ultimate edition|standard edition|",
+            r"collector'?s edition|special edition|gold edition|director'?s cut",
             r")\b\s*$"
         ))
         .unwrap()
@@ -143,11 +150,18 @@ pub fn fold_diacritics(s: &str) -> String {
     out
 }
 
-/// Folds diacritics, strips trademark symbols and apostrophes, and collapses
-/// special punctuation into clean single spaces for fallback provider searches.
+/// Folds diacritics, strips trademark symbols and apostrophes, keeps dotted
+/// acronyms intact (`"S.T.A.L.K.E.R."` -> `"STALKER"`), and collapses special
+/// punctuation into clean single spaces for fallback provider searches.
 pub fn simplify_search_query(raw: &str) -> String {
+    static ACRONYM_RE: OnceLock<Regex> = OnceLock::new();
+    let acronym_re = ACRONYM_RE.get_or_init(|| Regex::new(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?").unwrap());
+
     let stripped = strip_trademark_symbols(raw);
-    let folded = fold_diacritics(&stripped);
+    let collapsed_acronyms = acronym_re.replace_all(&stripped, |caps: &regex::Captures| {
+        caps[0].replace('.', "")
+    });
+    let folded = fold_diacritics(&collapsed_acronyms);
     let mut out = String::with_capacity(folded.len());
     let mut prev_space = true;
     for c in folded.chars() {
@@ -168,9 +182,14 @@ pub fn simplify_search_query(raw: &str) -> String {
 fn normalize_exact_title(raw: &str) -> String {
     static REGION_DUMP_RE: OnceLock<Regex> = OnceLock::new();
     let region_dump_re = REGION_DUMP_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\s*(?:\[[^\]]*\]|\((?:usa|europe|japan|world|pal|ntsc(?:-[ju])?|rev\s*[\da-z.]+|disc\s*\d+)[^)]*\))",
-        )
+        Regex::new(concat!(
+            r"(?i)\s*(?:\[[^\]]*\]|\((?:",
+            r"usa|europe|japan|world|pal|ntsc(?:-[jue])?|",
+            r"(?:en|fr|de|es|it|ja|pt|ru|zh|ko)(?:,(?:en|fr|de|es|it|ja|pt|ru|zh|ko))*|",
+            r"rev\s*[\da-z.]+|dis[ck]\s*\d+|beta\s*\d*|demo|proto(?:type)?|",
+            r"(?:19|20)\d{2}",
+            r")[^)]*\))"
+        ))
         .unwrap()
     });
 
@@ -198,13 +217,58 @@ fn normalize_exact_title(raw: &str) -> String {
     out.trim().to_string()
 }
 
+fn canonicalize_numerals_for_match(normalized: &str) -> String {
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(idx, tok)| {
+            if *tok == "x" {
+                return (*tok).to_string();
+            }
+            if *tok == "i" {
+                let prev = idx.checked_sub(1).and_then(|i| tokens.get(i)).copied();
+                let is_pronoun = idx == 0
+                    || matches!(
+                        prev,
+                        Some("and" | "or" | "with" | "to" | "for" | "am" | "if" | "that" | "when" | "as" | "like" | "than" | "but" | "so")
+                    );
+                if is_pronoun {
+                    return (*tok).to_string();
+                }
+            }
+            let is_roman = matches!(
+                *tok,
+                "i" | "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix"
+                    | "xi" | "xii" | "xiii" | "xiv" | "xv" | "xvi" | "xvii"
+                    | "xviii" | "xix" | "xx" | "xxi" | "xxii" | "xxiii" | "xxiv"
+                    | "xxv" | "xxvi" | "xxvii" | "xxviii" | "xxix" | "xxx"
+            );
+            let is_arabic = !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit());
+            if is_roman || is_arabic {
+                if let Some(n) = crate::smart_match::parse_canonical_number(tok) {
+                    return n.to_string();
+                }
+            }
+            (*tok).to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Returns `true` when `candidate` is an exact normalized title match for
 /// `query` (stripping trademark symbols and region/dump tags only, never
-/// subtitles, sequel numbers, or edition names).
+/// subtitles or edition names), with Roman↔Arabic numeral fallback.
 pub fn is_title_match(query: &str, candidate: &str) -> bool {
     let a = normalize_exact_title(query);
     let b = normalize_exact_title(candidate);
-    !a.is_empty() && !b.is_empty() && a == b
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    canonicalize_numerals_for_match(&a) == canonicalize_numerals_for_match(&b)
 }
 
 #[allow(dead_code)]
@@ -310,13 +374,11 @@ pub fn normalize_release_date_iso(raw: &str) -> Option<String> {
         Regex::new(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:$|[T\s])").unwrap()
     });
     if let Some(cap) = ymd_re.captures(s) {
-        let y: u32 = cap[1].parse().ok()?;
+        let y: i32 = cap[1].parse().ok()?;
         let m: u32 = cap[2].parse().ok()?;
         let d: u32 = cap[3].parse().ok()?;
-        if (1..=12).contains(&m) && (1..=31).contains(&d) {
-            return Some(format!("{y:04}-{m:02}-{d:02}"));
-        }
-        return None;
+        let date = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
+        return Some(date.format("%Y-%m-%d").to_string());
     }
 
     let mdy_re = MDY_RE.get_or_init(|| {
@@ -325,11 +387,9 @@ pub fn normalize_release_date_iso(raw: &str) -> Option<String> {
     if let Some(cap) = mdy_re.captures(s) {
         let m = parse_month_name(&cap[1])?;
         let d: u32 = cap[2].parse().ok()?;
-        let y: u32 = cap[3].parse().ok()?;
-        if (1..=31).contains(&d) {
-            return Some(format!("{y:04}-{m:02}-{d:02}"));
-        }
-        return None;
+        let y: i32 = cap[3].parse().ok()?;
+        let date = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
+        return Some(date.format("%Y-%m-%d").to_string());
     }
 
     let dmy_re = DMY_RE.get_or_init(|| {
@@ -338,11 +398,9 @@ pub fn normalize_release_date_iso(raw: &str) -> Option<String> {
     if let Some(cap) = dmy_re.captures(s) {
         let d: u32 = cap[1].parse().ok()?;
         let m = parse_month_name(&cap[2])?;
-        let y: u32 = cap[3].parse().ok()?;
-        if (1..=31).contains(&d) {
-            return Some(format!("{y:04}-{m:02}-{d:02}"));
-        }
-        return None;
+        let y: i32 = cap[3].parse().ok()?;
+        let date = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
+        return Some(date.format("%Y-%m-%d").to_string());
     }
 
     None
@@ -630,6 +688,7 @@ async fn fetch_artwork_by_source_with_ids(
     source: &str,
     steam_app_id: Option<&str>,
     gog_product_id: Option<&str>,
+    allow_steam_fallback_for_sgdb: bool,
 ) -> Result<ArtworkCandidates, String> {
     if source.trim().eq_ignore_ascii_case("gog") {
         if let Some(pid) = gog_product_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -638,7 +697,20 @@ async fn fetch_artwork_by_source_with_ids(
             }
         }
     }
+    if source.trim().eq_ignore_ascii_case("steamgriddb") && !allow_steam_fallback_for_sgdb {
+        if let Ok(Some(api_key)) = credentials::get_secret("steamgriddb_api_key") {
+            let key = api_key.trim();
+            if !key.is_empty() {
+                return fetch_sgdb_with_key(key, cleaned_title, steam_app_id).await;
+            }
+        }
+        return Ok(ArtworkCandidates::default());
+    }
     fetch_artwork_by_source(cleaned_title, source, steam_app_id).await
+}
+
+fn is_steam_cdn_url(url: &str) -> bool {
+    url.contains("cdn.cloudflare.steamstatic.com/steam/apps/")
 }
 
 async fn fetch_game_metadata_with_route_and_art(
@@ -688,8 +760,13 @@ async fn fetch_game_metadata_with_route_and_art(
         merge_missing(&mut meta, pm, is_rom);
     }
 
+    let has_verified_poster = meta
+        .steam_poster_url
+        .as_deref()
+        .map(|u| !u.is_empty() && (!is_steam_cdn_url(u) || primary_key == "steam"))
+        .unwrap_or(false);
     let has_core_and_poster = (meta.description.is_some() || meta.release_date.is_some())
-        && meta.steam_poster_url.is_some();
+        && has_verified_poster;
 
     if !has_core_and_poster {
         if let Some(ref fb_key) = fb_key_opt {
@@ -720,13 +797,19 @@ async fn fetch_game_metadata_with_route_and_art(
         &logo_provider,
         Some(primary_key.as_str()),
     );
+    let allow_sgdb_steam_fallback = primary_key == "steam" || primary_key == "steam_store";
     for provider in providers_to_fetch {
         if fetched_art.contains_key(&provider) {
             continue;
         }
-        if let Ok(candidates) =
-            fetch_artwork_by_source_with_ids(&cleaned, &provider, steam_app_id, gog_product_id)
-                .await
+        if let Ok(candidates) = fetch_artwork_by_source_with_ids(
+            &cleaned,
+            &provider,
+            steam_app_id,
+            gog_product_id,
+            allow_sgdb_steam_fallback,
+        )
+        .await
         {
             fetched_art.insert(provider, candidates);
         }
@@ -788,7 +871,14 @@ async fn fetch_game_metadata_with_route_and_art(
     // Cross-check PCGamingWiki whenever controller support is not confirmed as "controller"
     // (matches fetch_game_metadata so Steam "km_only" defaults still get PCGW verification).
     if !is_rom && meta.controller_support.as_deref() != Some("controller") {
-        if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
+        if let Ok(Some(support)) = fetch_pcgw_controller_support_with_ids(
+            &cleaned,
+            release_year,
+            steam_app_id,
+            gog_product_id,
+        )
+        .await
+        {
             meta.controller_support = Some(support);
         }
     }
@@ -1094,11 +1184,11 @@ fn twitch_token_cache() -> &'static tokio::sync::Mutex<Option<CachedTwitchToken>
     CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-async fn invalidate_twitch_token(client_id: &str) {
+async fn invalidate_twitch_token(client_id: &str, failed_token: &str) {
     let mut guard = twitch_token_cache().lock().await;
     if guard
         .as_ref()
-        .map(|t| t.client_id == client_id)
+        .map(|t| t.client_id == client_id && t.access_token == failed_token)
         .unwrap_or(false)
     {
         *guard = None;
@@ -1106,15 +1196,18 @@ async fn invalidate_twitch_token(client_id: &str) {
 }
 
 async fn fetch_twitch_token(client_id: &str, client_secret: &str) -> Result<String, String> {
-    let mut guard = twitch_token_cache().lock().await;
-    let now = std::time::Instant::now();
     let refresh_margin = std::time::Duration::from_secs(60);
-    if let Some(cached) = guard.as_ref() {
-        if cached.client_id == client_id && cached.expires_at > now + refresh_margin {
-            return Ok(cached.access_token.clone());
+    {
+        let guard = twitch_token_cache().lock().await;
+        let now = std::time::Instant::now();
+        if let Some(cached) = guard.as_ref() {
+            if cached.client_id == client_id && cached.expires_at > now + refresh_margin {
+                return Ok(cached.access_token.clone());
+            }
         }
     }
 
+    // Drop the cache mutex across the HTTP request so concurrent callers aren't blocked.
     let client = http_client()?;
     let resp = client
         .post("https://id.twitch.tv/oauth2/token")
@@ -1135,23 +1228,37 @@ async fn fetch_twitch_token(client_id: &str, client_secret: &str) -> Result<Stri
         .await
         .map_err(|e| format!("Failed to parse Twitch token response: {e}"))?;
     let ttl_secs = body.expires_in.unwrap_or(3600);
+    let expires_at = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(ttl_secs))
+        .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(3600));
     let token = body.access_token;
+
+    let mut guard = twitch_token_cache().lock().await;
     *guard = Some(CachedTwitchToken {
         client_id: client_id.to_string(),
         access_token: token.clone(),
-        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
+        expires_at,
     });
     Ok(token)
 }
 
 fn parse_retry_after_capped(headers: &reqwest::header::HeaderMap, fallback_ms: u64) -> std::time::Duration {
     let max_delay = std::time::Duration::from_secs(5);
-    if let Some(secs) = headers
+    if let Some(raw) = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(str::trim)
     {
-        return std::time::Duration::from_secs(secs).min(max_delay);
+        if let Ok(secs) = raw.parse::<u64>() {
+            return std::time::Duration::from_secs(secs).min(max_delay);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+            let delta = dt.with_timezone(&Utc).signed_duration_since(Utc::now());
+            if let Ok(std_dur) = delta.to_std() {
+                return std_dur.min(max_delay);
+            }
+            return std::time::Duration::ZERO;
+        }
     }
     std::time::Duration::from_millis(fallback_ms).min(max_delay)
 }
@@ -1181,7 +1288,7 @@ async fn post_igdb_games_with_retry(
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_on_401 {
             refreshed_on_401 = true;
-            invalidate_twitch_token(client_id).await;
+            invalidate_twitch_token(client_id, &token).await;
             token = fetch_twitch_token(client_id, client_secret).await?;
             continue;
         }
@@ -1279,6 +1386,29 @@ struct IgdbCompanyName {
     name: Option<String>,
 }
 
+fn extract_igdb_franchise(g: &IgdbGame) -> (Option<String>, Option<String>) {
+    if let Some(c) = g.collection.as_ref() {
+        if let Some(name) = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return (Some(name.to_string()), Some(format!("igdb_col_{}", c.id)));
+        }
+    }
+    if let Some(cols) = g.collections.as_ref() {
+        for c in cols {
+            if let Some(name) = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return (Some(name.to_string()), Some(format!("igdb_col_{}", c.id)));
+            }
+        }
+    }
+    if let Some(frs) = g.franchises.as_ref() {
+        for f in frs {
+            if let Some(name) = f.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return (Some(name.to_string()), Some(format!("igdb_fr_{}", f.id)));
+            }
+        }
+    }
+    (None, None)
+}
+
 async fn fetch_from_igdb(
     client_id: &str,
     client_secret: &str,
@@ -1289,7 +1419,7 @@ async fn fetch_from_igdb(
     let run_query = |search_term: &str| {
         let escaped = search_term.replace('"', "\\\"");
         let query = format!(
-            r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 25;"#
+            r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 50;"#
         );
         let client = client.clone();
         async move {
@@ -1322,23 +1452,7 @@ async fn fetch_from_igdb(
         .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
         .unwrap_or((None, None));
 
-    let (franchise_name, external_franchise_id) = g
-        .collection
-        .as_ref()
-        .and_then(|c| c.name.clone().map(|n| (Some(n), Some(format!("igdb_col_{}", c.id)))))
-        .or_else(|| {
-            g.collections
-                .as_ref()
-                .and_then(|cs| cs.first())
-                .and_then(|c| c.name.clone().map(|n| (Some(n), Some(format!("igdb_col_{}", c.id)))))
-        })
-        .or_else(|| {
-            g.franchises
-                .as_ref()
-                .and_then(|fs| fs.first())
-                .and_then(|f| f.name.clone().map(|n| (Some(n), Some(format!("igdb_fr_{}", f.id)))))
-        })
-        .unwrap_or((None, None));
+    let (franchise_name, external_franchise_id) = extract_igdb_franchise(g);
 
     let mut developer = None;
     let mut publisher = None;
@@ -1355,7 +1469,13 @@ async fn fetch_from_igdb(
 
     let mut art = ArtworkCandidates::default();
     let mut cover_url = None;
-    if let Some(img_id) = g.cover.as_ref().and_then(|c| c.image_id.as_deref()) {
+    if let Some(img_id) = g
+        .cover
+        .as_ref()
+        .and_then(|c| c.image_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let full = format!("https://images.igdb.com/igdb/image/upload/t_cover_big_2x/{img_id}.jpg");
         let thumb = format!("https://images.igdb.com/igdb/image/upload/t_cover_big/{img_id}.jpg");
         cover_url = Some(full.clone());
@@ -1372,7 +1492,12 @@ async fn fetch_from_igdb(
     for list in [&g.artworks, &g.screenshots] {
         if let Some(imgs) = list {
             for img in imgs.iter().take(6) {
-                if let Some(img_id) = img.image_id.as_deref() {
+                if let Some(img_id) = img
+                    .image_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let full =
                         format!("https://images.igdb.com/igdb/image/upload/t_1080p/{img_id}.jpg");
                     let thumb = format!(
@@ -1415,11 +1540,43 @@ async fn fetch_from_igdb(
     Ok(Some((meta, art)))
 }
 
+fn igdb_completeness_score(g: &IgdbGame) -> u8 {
+    let has_cover = g
+        .cover
+        .as_ref()
+        .and_then(|c| c.image_id.as_deref())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_summary = g
+        .summary
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let (fr, _) = extract_igdb_franchise(g);
+    let has_companies = g
+        .involved_companies
+        .as_ref()
+        .map(|cs| {
+            cs.iter().any(|ic| {
+                ic.company
+                    .as_ref()
+                    .and_then(|c| c.name.as_deref())
+                    .map(|n| !n.trim().is_empty())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    (has_cover as u8) + (has_summary as u8) + (fr.is_some() as u8) + (has_companies as u8)
+}
+
 fn pick_best_igdb_game(games: &[IgdbGame], _release_year: Option<i32>) -> Option<&IgdbGame> {
     games.iter().min_by_key(|g| {
+        let missing_date = g.first_release_date.is_none();
         (
+            g.version_parent.is_some() && missing_date,
             g.first_release_date.unwrap_or(i64::MAX),
             g.version_parent.is_some(),
+            std::cmp::Reverse(igdb_completeness_score(g)),
         )
     })
 }
@@ -1431,14 +1588,14 @@ fn pick_best_igdb_game(games: &[IgdbGame], _release_year: Option<i32>) -> Option
 pub fn parse_launchbox_search_results(html: &str) -> Vec<String> {
     static RESULT_RE: OnceLock<Regex> = OnceLock::new();
     let re = RESULT_RE
-        .get_or_init(|| Regex::new(r#"href="(/games/details/\d+[^"]*)""#).unwrap());
+        .get_or_init(|| Regex::new(r#"href="(/games/details/(\d+)[^"]*)""#).unwrap());
     let mut urls = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for cap in re.captures_iter(html) {
-        if let Some(m) = cap.get(1) {
-            let path = m.as_str();
-            let full = format!("https://gamesdb.launchbox-app.com{path}");
-            if !urls.contains(&full) {
-                urls.push(full);
+        if let (Some(m), Some(id_m)) = (cap.get(1), cap.get(2)) {
+            if seen_ids.insert(id_m.as_str().to_string()) {
+                let path = m.as_str();
+                urls.push(format!("https://gamesdb.launchbox-app.com{path}"));
             }
         }
     }
@@ -1446,9 +1603,20 @@ pub fn parse_launchbox_search_results(html: &str) -> Vec<String> {
 }
 
 fn strip_html_tags(raw: &str) -> String {
+    static SCRIPT_STYLE_RE: OnceLock<Regex> = OnceLock::new();
+    static BLOCK_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").unwrap());
-    let stripped = re.replace_all(raw, " ");
+
+    let script_style_re = SCRIPT_STYLE_RE
+        .get_or_init(|| Regex::new(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>").unwrap());
+    let block_tag_re = BLOCK_TAG_RE.get_or_init(|| {
+        Regex::new(r"(?i)</?(?:br|hr|p|div|li|ul|ol|tr|td|th|table|h[1-6]|blockquote|section|article)\b[^>]*>").unwrap()
+    });
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").unwrap());
+
+    let no_scripts = script_style_re.replace_all(raw, " ");
+    let with_block_spaces = block_tag_re.replace_all(&no_scripts, " ");
+    let stripped = tag_re.replace_all(&with_block_spaces, "");
     html_unescape(&stripped)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1456,13 +1624,38 @@ fn strip_html_tags(raw: &str) -> String {
 }
 
 fn html_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&nbsp;", " ")
+    static ENTITY_RE: OnceLock<Regex> = OnceLock::new();
+    let entity_re =
+        ENTITY_RE.get_or_init(|| Regex::new(r"&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos|nbsp));").unwrap());
+    entity_re
+        .replace_all(s, |caps: &regex::Captures| {
+            if let Some(hex) = caps.get(1) {
+                if let Ok(code) = u32::from_str_radix(hex.as_str(), 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        return ch.to_string();
+                    }
+                }
+            } else if let Some(dec) = caps.get(2) {
+                if let Ok(code) = dec.as_str().parse::<u32>() {
+                    if let Some(ch) = char::from_u32(code) {
+                        return ch.to_string();
+                    }
+                }
+            } else if let Some(named) = caps.get(3) {
+                return match named.as_str() {
+                    "amp" => "&",
+                    "lt" => "<",
+                    "gt" => ">",
+                    "quot" => "\"",
+                    "apos" => "'",
+                    "nbsp" => " ",
+                    other => other,
+                }
+                .to_string();
+            }
+            caps[0].to_string()
+        })
+        .into_owned()
 }
 
 pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetadata, ArtworkCandidates) {
@@ -1564,7 +1757,11 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
             if !art.heroes.iter().any(|c| c.url == cand.url) {
                 art.heroes.push(cand);
             }
-        } else if alt.contains("box - front") || alt.contains("box front") || alt.contains("cover") {
+        } else if (alt.contains("box - front") || alt.contains("box front") || alt.contains("cover"))
+            && !alt.contains("back cover")
+            && !alt.contains("box - back")
+            && !alt.contains("box back")
+        {
             if !art.posters.iter().any(|c| c.url == cand.url) {
                 art.posters.push(cand);
             }
@@ -1599,6 +1796,37 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
     (meta, art)
 }
 
+async fn get_with_429_retry(
+    client: &reqwest::Client,
+    url: &str,
+    bearer_auth: Option<&str>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    const BACKOFF_MS: [u64; 2] = [500, 1200];
+    let mut attempt = 0usize;
+    loop {
+        let mut req = client.get(url);
+        if let Some(key) = bearer_auth {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < BACKOFF_MS.len() {
+            let delay = parse_retry_after_capped(resp.headers(), BACKOFF_MS[attempt]);
+            attempt += 1;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
+fn metadata_completeness_score(m: &FetchedMetadata) -> u8 {
+    (m.steam_poster_url.is_some() as u8)
+        + (m.description.is_some() as u8)
+        + (m.franchise_name.is_some() as u8)
+        + (m.developer.is_some() as u8)
+        + (m.publisher.is_some() as u8)
+}
+
 async fn fetch_from_launchbox(
     title: &str,
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
@@ -1608,9 +1836,7 @@ async fn fetch_from_launchbox(
         let search_url = format!("https://gamesdb.launchbox-app.com/games/results/{encoded}");
         let client = client.clone();
         async move {
-            let resp = client
-                .get(&search_url)
-                .send()
+            let resp = get_with_429_retry(&client, &search_url, None)
                 .await
                 .map_err(|e| format!("LaunchBox search failed: {e}"))?;
 
@@ -1622,26 +1848,47 @@ async fn fetch_from_launchbox(
                 .text()
                 .await
                 .map_err(|e| format!("Failed to read LaunchBox search HTML: {e}"))?;
-            let candidates = parse_launchbox_search_results(&html);
+            let candidates: Vec<String> = parse_launchbox_search_results(&html)
+                .into_iter()
+                .take(12)
+                .collect();
+
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            let mut join_set = tokio::task::JoinSet::new();
+            let target_title = title.to_string();
+            for detail_url in candidates {
+                let permit_sem = std::sync::Arc::clone(&sem);
+                let client_clone = client.clone();
+                let target_clone = target_title.clone();
+                join_set.spawn(async move {
+                    let Ok(_permit) = permit_sem.acquire_owned().await else {
+                        return None;
+                    };
+                    let detail_resp = get_with_429_retry(&client_clone, &detail_url, None)
+                        .await
+                        .ok()?;
+                    if !detail_resp.status().is_success() {
+                        return None;
+                    }
+                    let detail_html = detail_resp.text().await.ok()?;
+                    let (meta, art) = parse_launchbox_detail_page(&detail_html, &detail_url);
+                    if meta
+                        .title
+                        .as_deref()
+                        .map(|t| is_title_match(&target_clone, t))
+                        .unwrap_or(false)
+                    {
+                        Some((meta, art))
+                    } else {
+                        None
+                    }
+                });
+            }
+
             let mut matches: Vec<(FetchedMetadata, ArtworkCandidates)> = Vec::new();
-            for detail_url in candidates.into_iter().take(5) {
-                let Ok(detail_resp) = client.get(&detail_url).send().await else {
-                    continue;
-                };
-                if !detail_resp.status().is_success() {
-                    continue;
-                }
-                let Ok(detail_html) = detail_resp.text().await else {
-                    continue;
-                };
-                let (meta, art) = parse_launchbox_detail_page(&detail_html, &detail_url);
-                if meta
-                    .title
-                    .as_deref()
-                    .map(|t| is_title_match(title, t))
-                    .unwrap_or(false)
-                {
-                    matches.push((meta, art));
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(Some(item)) = res {
+                    matches.push(item);
                 }
             }
 
@@ -1651,7 +1898,11 @@ async fn fetch_from_launchbox(
                     .as_deref()
                     .and_then(normalize_release_date_iso)
                     .unwrap_or_else(|| "9999-99-99".to_string());
-                (m.release_year.unwrap_or(i32::MAX), date_key)
+                (
+                    m.release_year.unwrap_or(i32::MAX),
+                    date_key,
+                    std::cmp::Reverse(metadata_completeness_score(m)),
+                )
             }))
         }
     };
@@ -1771,16 +2022,35 @@ pub fn parse_gog_productcard_data(html: &str) -> Option<serde_json::Value> {
 }
 
 fn normalize_gog_img(s: &str) -> String {
-    if s.starts_with("//") {
+    let base = if s.starts_with("//") {
         format!("https:{s}")
     } else {
         s.to_string()
-    }
+    };
+    base.replace("_{formatter}", "")
+        .replace("{formatter}", "ggvgm")
+        .replace("{ext}", "jpg")
 }
 
 fn is_rejected_gog_icon_url(u: &str) -> bool {
     let lower = u.to_ascii_lowercase();
-    lower.contains("_sbicon") || lower.contains("menu_notification_av")
+    lower.contains("_sbicon")
+        || lower.contains("menu_notification_av")
+        || lower.contains("_icon.")
+        || lower.contains("_icon_")
+        || lower.contains("/icon/")
+}
+
+fn extract_gog_game_store_url(product_card_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(product_card_url.trim()).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    let game_pos = segments.iter().position(|seg| *seg == "game")?;
+    let slug = segments.get(game_pos + 1).copied().filter(|s| !s.is_empty())?;
+    let rest: Vec<&str> = segments[game_pos..].iter().copied().filter(|s| !s.is_empty()).collect();
+    if rest.len() < 2 || slug.is_empty() {
+        return None;
+    }
+    Some(format!("https://www.gog.com/en/{}", rest.join("/")))
 }
 
 async fn fetch_gog_product_details(
@@ -1932,9 +2202,7 @@ async fn fetch_gog_product_details(
 
     // 5. Scrape GOG store page productcardData for vertical boxArtImage, cropped hero, and missing fields.
     if let Some(product_card_url) = dv.pointer("/links/product_card").and_then(|v| v.as_str()) {
-        if let Some(game_idx) = product_card_url.find("game/") {
-            let game_path = &product_card_url[game_idx..];
-            let store_url = format!("https://www.gog.com/en/{game_path}");
+        if let Some(store_url) = extract_gog_game_store_url(product_card_url) {
             if let Ok(sr) = client
                 .get(&store_url)
                 .header("Cookie", "gog_lc=US_USD_en-US")
@@ -2171,10 +2439,17 @@ async fn fetch_from_gog(
                                 .unwrap_or(false)
                         })
                         .min_by_key(|p| {
-                            p.get("releaseDate")
+                            let is_pack = p
+                                .get("productType")
+                                .and_then(|v| v.as_str())
+                                .map(|t| !t.eq_ignore_ascii_case("game"))
+                                .unwrap_or(false);
+                            let date_key = p
+                                .get("releaseDate")
                                 .and_then(|v| v.as_str())
                                 .and_then(normalize_release_date_iso)
-                                .unwrap_or_else(|| "9999-99-99".to_string())
+                                .unwrap_or_else(|| "9999-99-99".to_string());
+                            (is_pack, date_key)
                         })
                         .cloned()
                 }))
@@ -2451,6 +2726,11 @@ async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>,
     let Some(data) = entry.get("data") else {
         return Ok(None);
     };
+    if let Some(app_type) = data.get("type").and_then(|v| v.as_str()) {
+        if !app_type.eq_ignore_ascii_case("game") {
+            return Ok(None);
+        }
+    }
 
     let controller_support = Some(parse_steam_controller_support(data));
 
@@ -2466,6 +2746,39 @@ async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>,
         .map(|s| s.replace("%CDN_HOST_MEDIA_SSL%", "steamcdn-a.akamaihd.net"))
         .map(|s| strip_html_tags(&s))
         .filter(|s| !s.is_empty());
+
+    let poster_candidate = format!(
+        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900_2x.jpg"
+    );
+    let hero_candidate = format!(
+        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
+    );
+    let logo_candidate = format!(
+        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/logo.png"
+    );
+
+    let verify_url = |url: String| {
+        let client = client.clone();
+        async move {
+            let ok = client
+                .head(&url)
+                .timeout(std::time::Duration::from_secs(3))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if ok {
+                Some(url)
+            } else {
+                None
+            }
+        }
+    };
+    let (steam_poster_url, steam_hero_url, steam_logo_url) = tokio::join!(
+        verify_url(poster_candidate),
+        verify_url(hero_candidate),
+        verify_url(logo_candidate),
+    );
 
     Ok(Some(FetchedMetadata {
         title: data.get("name").and_then(|v| v.as_str()).map(String::from),
@@ -2490,15 +2803,9 @@ async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>,
         is_non_numbered_mainline: false,
         source: "steam".to_string(),
         external_id: Some(app_id.to_string()),
-        steam_poster_url: Some(format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900_2x.jpg"
-        )),
-        steam_hero_url: Some(format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
-        )),
-        steam_logo_url: Some(format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/logo.png"
-        )),
+        steam_poster_url,
+        steam_hero_url,
+        steam_logo_url,
         icon_url: None,
     }))
 }
@@ -2541,32 +2848,61 @@ struct SgdbAsset {
     height: Option<u32>,
 }
 
+fn is_portrait_candidate(c: &ArtworkCandidate) -> bool {
+    match (c.width, c.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => h > w,
+        _ => false,
+    }
+}
+
 async fn fetch_sgdb_endpoint_assets(
     client: &reqwest::Client,
     api_key: &str,
-    endpoint: String,
+    endpoint_base: String,
     limit: usize,
 ) -> Vec<ArtworkCandidate> {
-    let resp = client.get(endpoint).bearer_auth(api_key).send().await;
-    match resp {
-        Ok(r) if r.status().is_success() => r
+    let mut out = Vec::new();
+    let max_pages = 2usize;
+    let sep = if endpoint_base.contains('?') { '&' } else { '?' };
+    for page in 0..max_pages {
+        if out.len() >= limit {
+            break;
+        }
+        let url = format!("{endpoint_base}{sep}types=static&humor=false&epilepsy=false&page={page}");
+        let resp = get_with_429_retry(client, &url, Some(api_key)).await;
+        let Ok(r) = resp else {
+            break;
+        };
+        if !r.status().is_success() {
+            break;
+        }
+        let page_items = r
             .json::<SgdbAssetResponse>()
             .await
             .ok()
             .and_then(|b| b.data)
-            .unwrap_or_default()
-            .into_iter()
-            .take(limit)
-            .map(|a| ArtworkCandidate {
+            .unwrap_or_default();
+        if page_items.is_empty() {
+            break;
+        }
+        let got_count = page_items.len();
+        for a in page_items {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(ArtworkCandidate {
                 url: a.url,
                 thumb_url: a.thumb,
                 width: a.width,
                 height: a.height,
                 source: "steamgriddb".to_string(),
-            })
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
+            });
+        }
+        if got_count < 50 {
+            break;
+        }
     }
+    out
 }
 
 async fn fetch_sgdb_assets_for_game_id(
@@ -2579,7 +2915,7 @@ async fn fetch_sgdb_assets_for_game_id(
             client,
             api_key,
             format!(
-                "https://www.steamgriddb.com/api/v2/grids/game/{game_id}?dimensions=600x900,342x482,660x930&limit=50"
+                "https://www.steamgriddb.com/api/v2/grids/game/{game_id}?dimensions=600x900,342x482,660x930"
             ),
             50,
         )
@@ -2588,10 +2924,13 @@ async fn fetch_sgdb_assets_for_game_id(
             fetch_sgdb_endpoint_assets(
                 client,
                 api_key,
-                format!("https://www.steamgriddb.com/api/v2/grids/game/{game_id}?limit=50"),
+                format!("https://www.steamgriddb.com/api/v2/grids/game/{game_id}"),
                 50,
             )
             .await
+            .into_iter()
+            .filter(is_portrait_candidate)
+            .collect()
         } else {
             primary
         }
@@ -2602,13 +2941,13 @@ async fn fetch_sgdb_assets_for_game_id(
         fetch_sgdb_endpoint_assets(
             client,
             api_key,
-            format!("https://www.steamgriddb.com/api/v2/heroes/game/{game_id}?limit=30"),
+            format!("https://www.steamgriddb.com/api/v2/heroes/game/{game_id}"),
             30,
         ),
         fetch_sgdb_endpoint_assets(
             client,
             api_key,
-            format!("https://www.steamgriddb.com/api/v2/logos/game/{game_id}?limit=30"),
+            format!("https://www.steamgriddb.com/api/v2/logos/game/{game_id}"),
             30,
         ),
     );
@@ -2635,16 +2974,40 @@ pub async fn fetch_steamgriddb_artwork_by_game_id(
     Ok(fetch_sgdb_assets_for_game_id(&client, api_key.trim(), trimmed).await)
 }
 
-fn select_sgdb_match_id(cleaned_query: &str, results: &[SgdbGame]) -> Option<u64> {
-    results
+fn select_sgdb_match_id_with_year(
+    cleaned_query: &str,
+    results: &[SgdbGame],
+    release_year: Option<i32>,
+) -> Option<u64> {
+    let mut matches: Vec<&SgdbGame> = results
         .iter()
-        .find(|g| {
+        .filter(|g| {
             g.name
                 .as_deref()
                 .map(|n| is_title_match(cleaned_query, n))
                 .unwrap_or(false)
         })
-        .map(|g| g.id)
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    if let Some(target_year) = release_year {
+        if let Some(exact_year) = matches.iter().find(|g| {
+            g.release_date
+                .filter(|&ts| ts > 0)
+                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                .map(|dt| dt.year() == target_year)
+                .unwrap_or(false)
+        }) {
+            return Some(exact_year.id);
+        }
+    }
+    matches.sort_by_key(|g| g.release_date.filter(|&ts| ts > 0).unwrap_or(i64::MAX));
+    matches.first().map(|g| g.id)
+}
+
+fn select_sgdb_match_id(cleaned_query: &str, results: &[SgdbGame]) -> Option<u64> {
+    select_sgdb_match_id_with_year(cleaned_query, results, None)
 }
 
 async fn fetch_sgdb_with_key(
@@ -2653,13 +3016,17 @@ async fn fetch_sgdb_with_key(
     steam_app_id: Option<&str>,
 ) -> Result<ArtworkCandidates, String> {
     let client = http_client()?;
-    let game_id = if let Some(sid) = steam_app_id.filter(|s| !s.trim().is_empty()) {
-        let resp = client
-            .get(format!("https://www.steamgriddb.com/api/v2/games/steam/{sid}"))
-            .bearer_auth(api_key)
-            .send()
-            .await
-            .ok();
+    let game_id = if let Some(sid) = steam_app_id
+        .map(str::trim)
+        .filter(|s| is_ascii_digits(s))
+    {
+        let resp = get_with_429_retry(
+            &client,
+            &format!("https://www.steamgriddb.com/api/v2/games/steam/{sid}"),
+            Some(api_key),
+        )
+        .await
+        .ok();
         if let Some(r) = resp.filter(|r| r.status().is_success()) {
             r.json::<serde_json::Value>()
                 .await
@@ -2676,15 +3043,17 @@ async fn fetch_sgdb_with_key(
         Some(id) => id,
         None => {
             let cleaned = clean_game_title(title);
+            if cleaned.trim().is_empty() {
+                return Ok(ArtworkCandidates::default());
+            }
             let encoded = percent_encode(&cleaned.replace('/', " "));
-            let resp = client
-                .get(format!(
-                    "https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"
-                ))
-                .bearer_auth(api_key)
-                .send()
-                .await
-                .map_err(|e| format!("SteamGridDB search failed: {e}"))?;
+            let resp = get_with_429_retry(
+                &client,
+                &format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"),
+                Some(api_key),
+            )
+            .await
+            .map_err(|e| format!("SteamGridDB search failed: {e}"))?;
             if !resp.status().is_success() {
                 return Err(format!(
                     "SteamGridDB search returned HTTP {}",
@@ -2713,7 +3082,15 @@ async fn fetch_sgdb_with_key(
 // Wikidata (Keyless Franchise Lookup — P179)
 // ---------------------------------------------------------------------------
 
+fn is_valid_wikidata_qid(qid: &str) -> bool {
+    let mut chars = qid.chars();
+    matches!(chars.next(), Some('Q')) && chars.clone().count() > 0 && chars.all(|c| c.is_ascii_digit())
+}
+
 async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, String> {
+    if title.trim().is_empty() {
+        return Ok(None);
+    }
     let client = http_client()?;
     let resp = client
         .get("https://www.wikidata.org/w/api.php")
@@ -2722,7 +3099,7 @@ async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, 
             ("search", title),
             ("language", "en"),
             ("format", "json"),
-            ("limit", "3"),
+            ("limit", "10"),
         ])
         .send()
         .await
@@ -2745,7 +3122,7 @@ async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, 
         if !desc.contains("video game") {
             continue;
         }
-        let Some(qid) = item.get("id").and_then(|i| i.as_str()) else {
+        let Some(qid) = item.get("id").and_then(|i| i.as_str()).filter(|q| is_valid_wikidata_qid(q)) else {
             continue;
         };
         let entity_url = format!("https://www.wikidata.org/wiki/Special:EntityData/{qid}.json");
@@ -2758,6 +3135,7 @@ async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, 
         if let Some(series_qid) = ev
             .pointer(&format!("/entities/{qid}/claims/P179/0/mainsnak/datavalue/value/id"))
             .and_then(|v| v.as_str())
+            .filter(|q| is_valid_wikidata_qid(q))
         {
             let series_url =
                 format!("https://www.wikidata.org/wiki/Special:EntityData/{series_qid}.json");
@@ -2816,21 +3194,32 @@ async fn query_pcgw_controller_exact(
     client: &reqwest::Client,
     page_name: &str,
 ) -> Result<Option<String>, String> {
-    let escaped = page_name.replace('\'', "''");
+    let escaped = escape_cargo_value(page_name);
     let where_clause = format!("_pageName='{escaped}'");
-    let resp = client
-        .get("https://www.pcgamingwiki.com/w/api.php")
-        .query(&[
-            ("action", "cargoquery"),
-            ("tables", "Input"),
-            ("fields", "Full_controller_support,Controller_support"),
-            ("where", &where_clause),
-            ("format", "json"),
-            ("limit", "1"),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("PCGamingWiki request failed: {e}"))?;
+    const BACKOFF_MS: [u64; 2] = [500, 1200];
+    let mut attempt = 0usize;
+    let resp = loop {
+        let r = client
+            .get("https://www.pcgamingwiki.com/w/api.php")
+            .query(&[
+                ("action", "cargoquery"),
+                ("tables", "Input"),
+                ("fields", "Full_controller_support,Controller_support"),
+                ("where", &where_clause),
+                ("format", "json"),
+                ("limit", "1"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("PCGamingWiki request failed: {e}"))?;
+        if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < BACKOFF_MS.len() {
+            let delay = parse_retry_after_capped(r.headers(), BACKOFF_MS[attempt]);
+            attempt += 1;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        break r;
+    };
 
     if !resp.status().is_success() {
         return Ok(None);
@@ -2846,7 +3235,79 @@ async fn query_pcgw_controller_exact(
     Ok(parse_pcgw_controller_row(row))
 }
 
-async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, String> {
+async fn resolve_pcgamingwiki_page_name(
+    client: &reqwest::Client,
+    title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(sid) = steam_app_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
+        let escaped = escape_cargo_value(sid);
+        let where_clause = format!("Steam_AppID HOLDS '{escaped}'");
+        if let Some(page) = query_pcgw_infobox_where(client, &where_clause, release_year).await? {
+            return Ok(Some(page));
+        }
+    }
+    if let Some(gid) = gog_product_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
+        let escaped = escape_cargo_value(gid);
+        let where_clause = format!("GOGcom_ID HOLDS '{escaped}'");
+        if let Some(page) = query_pcgw_infobox_where(client, &where_clause, release_year).await? {
+            return Ok(Some(page));
+        }
+    }
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        return Ok(None);
+    }
+    let escaped = escape_cargo_value(trimmed_title);
+    if let Some(page) =
+        query_pcgw_infobox_where(client, &format!("_pageName='{escaped}'"), release_year).await?
+    {
+        return Ok(Some(page));
+    }
+    let cleaned = clean_game_title(trimmed_title);
+    if !cleaned.is_empty() && cleaned != trimmed_title {
+        let escaped_clean = escape_cargo_value(&cleaned);
+        if let Some(page) =
+            query_pcgw_infobox_where(client, &format!("_pageName='{escaped_clean}'"), release_year)
+                .await?
+        {
+            return Ok(Some(page));
+        }
+    }
+    let search_query = if cleaned.is_empty() {
+        trimmed_title
+    } else {
+        cleaned.as_str()
+    };
+    let resp = client
+        .get("https://www.pcgamingwiki.com/w/api.php")
+        .query(&[
+            ("action", "query"),
+            ("list", "search"),
+            ("srsearch", search_query),
+            ("srlimit", "10"),
+            ("format", "json"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("PCGamingWiki search failed: {e}"))?;
+    if resp.status().is_success() {
+        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(results) = val.pointer("/query/search").and_then(|v| v.as_array()) {
+            return Ok(select_pcgw_search_match(trimmed_title, results, release_year));
+        }
+    }
+    Ok(None)
+}
+
+async fn fetch_pcgw_controller_support_with_ids(
+    title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+) -> Result<Option<String>, String> {
     let client = http_client()?;
     if let Some(res) = query_pcgw_controller_exact(&client, title).await? {
         return Ok(Some(res));
@@ -2854,10 +3315,25 @@ async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, St
 
     let base_title = clean_game_title(title);
     if !base_title.is_empty() && base_title != title.trim() {
-        return query_pcgw_controller_exact(&client, &base_title).await;
+        if let Some(res) = query_pcgw_controller_exact(&client, &base_title).await? {
+            return Ok(Some(res));
+        }
+    }
+
+    if let Some(page_name) =
+        resolve_pcgamingwiki_page_name(&client, title, release_year, steam_app_id, gog_product_id)
+            .await?
+    {
+        if page_name != title.trim() && page_name != base_title {
+            return query_pcgw_controller_exact(&client, &page_name).await;
+        }
     }
 
     Ok(None)
+}
+
+async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, String> {
+    fetch_pcgw_controller_support_with_ids(title, None, None, None).await
 }
 
 fn escape_cargo_value(value: &str) -> String {
@@ -2981,19 +3457,30 @@ async fn query_pcgw_infobox_where(
     where_clause: &str,
     release_year: Option<i32>,
 ) -> Result<Option<String>, String> {
-    let resp = client
-        .get("https://www.pcgamingwiki.com/w/api.php")
-        .query(&[
-            ("action", "cargoquery"),
-            ("tables", "Infobox_game"),
-            ("fields", "_pageName=Page,Released"),
-            ("where", where_clause),
-            ("format", "json"),
-            ("limit", "10"),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("PCGamingWiki Cargo request failed: {e}"))?;
+    const BACKOFF_MS: [u64; 2] = [500, 1200];
+    let mut attempt = 0usize;
+    let resp = loop {
+        let r = client
+            .get("https://www.pcgamingwiki.com/w/api.php")
+            .query(&[
+                ("action", "cargoquery"),
+                ("tables", "Infobox_game"),
+                ("fields", "_pageName=Page,Released"),
+                ("where", where_clause),
+                ("format", "json"),
+                ("limit", "10"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("PCGamingWiki Cargo request failed: {e}"))?;
+        if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < BACKOFF_MS.len() {
+            let delay = parse_retry_after_capped(r.headers(), BACKOFF_MS[attempt]);
+            attempt += 1;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        break r;
+    };
 
     if !resp.status().is_success() {
         return Ok(None);
@@ -3015,87 +3502,26 @@ pub async fn resolve_pcgamingwiki_url(
     gog_product_id: Option<&str>,
 ) -> Result<Option<String>, String> {
     let client = http_client()?;
-
-    // 1. Cargo Infobox_game by Steam_AppID
-    if let Some(sid) = steam_app_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
-        let escaped = escape_cargo_value(sid);
-        let where_clause = format!("Steam_AppID HOLDS '{escaped}'");
-        if let Some(page) = query_pcgw_infobox_where(&client, &where_clause, release_year).await? {
-            if let Some(url) = format_pcgw_wiki_url(&page) {
-                return Ok(Some(url));
-            }
-        }
-    }
-
-    // 2. Cargo Infobox_game by GOGcom_ID
-    if let Some(gid) = gog_product_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
-        let escaped = escape_cargo_value(gid);
-        let where_clause = format!("GOGcom_ID HOLDS '{escaped}'");
-        if let Some(page) = query_pcgw_infobox_where(&client, &where_clause, release_year).await? {
-            if let Some(url) = format_pcgw_wiki_url(&page) {
-                return Ok(Some(url));
-            }
-        }
-    }
-
-    // 3. Cargo Infobox_game by exact _pageName
-    let trimmed_title = title.trim();
-    if !trimmed_title.is_empty() {
-        let escaped = escape_cargo_value(trimmed_title);
-        let where_clause = format!("_pageName='{escaped}'");
-        if let Some(page) = query_pcgw_infobox_where(&client, &where_clause, release_year).await? {
-            if let Some(url) = format_pcgw_wiki_url(&page) {
-                return Ok(Some(url));
-            }
-        }
-
-        let cleaned = clean_game_title(trimmed_title);
-        if !cleaned.is_empty() && cleaned != trimmed_title {
-            let escaped_clean = escape_cargo_value(&cleaned);
-            let where_clean = format!("_pageName='{escaped_clean}'");
-            if let Some(page) = query_pcgw_infobox_where(&client, &where_clean, release_year).await?
-            {
-                if let Some(url) = format_pcgw_wiki_url(&page) {
-                    return Ok(Some(url));
-                }
-            }
-        }
-
-        // 4. Fallback MediaWiki search matching normalized title exactly
-        let search_query = if cleaned.is_empty() {
-            trimmed_title
-        } else {
-            cleaned.as_str()
-        };
-        let resp = client
-            .get("https://www.pcgamingwiki.com/w/api.php")
-            .query(&[
-                ("action", "query"),
-                ("list", "search"),
-                ("srsearch", search_query),
-                ("srlimit", "10"),
-                ("format", "json"),
-            ])
-            .send()
-            .await
-            .map_err(|e| format!("PCGamingWiki search failed: {e}"))?;
-
-        if resp.status().is_success() {
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            if let Some(results) = val.pointer("/query/search").and_then(|v| v.as_array()) {
-                if let Some(page) = select_pcgw_search_match(trimmed_title, results, release_year) {
-                    return Ok(format_pcgw_wiki_url(&page));
-                }
-            }
-        }
-    }
-
-    Ok(None)
+    let page =
+        resolve_pcgamingwiki_page_name(&client, title, release_year, steam_app_id, gog_product_id)
+            .await?;
+    Ok(page.and_then(|p| format_pcgw_wiki_url(&p)))
 }
 
 // ---------------------------------------------------------------------------
 // Interactive Metadata Search & Enrichment (per-source picker)
 // ---------------------------------------------------------------------------
+
+fn contains_whole_phrase(haystack: &str, needle: &str) -> bool {
+    let hay_tokens: Vec<&str> = haystack.split_whitespace().collect();
+    let needle_tokens: Vec<&str> = needle.split_whitespace().collect();
+    if needle_tokens.is_empty() || needle_tokens.len() > hay_tokens.len() {
+        return false;
+    }
+    hay_tokens
+        .windows(needle_tokens.len())
+        .any(|window| window == needle_tokens.as_slice())
+}
 
 /// Deterministically ranks interactive search results so exact matches and
 /// base games from earlier releases surface above sequels, spin-offs, and editions.
@@ -3119,22 +3545,23 @@ fn rank_search_results(
             .unwrap_or(false)
         {
             1
-        } else if norm_title.contains(&norm_query) {
+        } else if contains_whole_phrase(&norm_title, &norm_query) {
             2
         } else {
             3
         };
         let is_variant = is_variant_ids.contains(&r.external_id);
-        let year = r
+        let parsed_year = r
             .release_year
-            .or_else(|| r.release_date.as_deref().and_then(extract_year_from_str))
-            .unwrap_or(i32::MAX);
+            .or_else(|| r.release_date.as_deref().and_then(extract_year_from_str));
+        let missing_year = parsed_year.is_none();
+        let year = parsed_year.unwrap_or(i32::MAX);
         let date = r
             .release_date
             .as_deref()
             .unwrap_or("9999-99-99")
             .to_string();
-        (tier, is_variant, year, date, r.title.to_lowercase())
+        (tier, is_variant, missing_year, year, date, r.title.to_lowercase())
     });
 }
 
@@ -3213,38 +3640,7 @@ async fn search_metadata_by_source_once(
                         .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
                         .unwrap_or((None, None));
                     let franchise_options = collect_igdb_franchise_options(&g);
-                    let (mut franchise_name, external_franchise_id) = g
-                        .collection
-                        .as_ref()
-                        .and_then(|c| {
-                            c.name
-                                .clone()
-                                .map(|n| (Some(n), Some(format!("igdb_col_{}", c.id))))
-                        })
-                        .or_else(|| {
-                            g.collections
-                                .as_ref()
-                                .and_then(|cs| cs.first())
-                                .and_then(|c| {
-                                    c.name
-                                        .clone()
-                                        .map(|n| (Some(n), Some(format!("igdb_col_{}", c.id))))
-                                })
-                        })
-                        .or_else(|| {
-                            g.franchises
-                                .as_ref()
-                                .and_then(|fs| fs.first())
-                                .and_then(|f| {
-                                    f.name
-                                        .clone()
-                                        .map(|n| (Some(n), Some(format!("igdb_fr_{}", f.id))))
-                                })
-                        })
-                        .unwrap_or((None, None));
-                    if franchise_name.is_none() {
-                        franchise_name = franchise_options.first().cloned();
-                    }
+                    let (franchise_name, external_franchise_id) = extract_igdb_franchise(&g);
                     let mut developer = None;
                     let mut publisher = None;
                     if let Some(companies) = &g.involved_companies {
@@ -3261,6 +3657,8 @@ async fn search_metadata_by_source_once(
                         .cover
                         .as_ref()
                         .and_then(|c| c.image_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(|img_id| {
                             (
                                 Some(format!(
@@ -3278,6 +3676,8 @@ async fn search_metadata_by_source_once(
                         .and_then(|a| a.first())
                         .or_else(|| g.screenshots.as_ref().and_then(|s| s.first()))
                         .and_then(|img| img.image_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(|img_id| {
                             format!(
                                 "https://images.igdb.com/igdb/image/upload/t_1080p/{img_id}.jpg"
@@ -3426,11 +3826,6 @@ async fn search_metadata_by_source_once(
                 .filter_map(|item| {
                     let app_id = item.get("id")?.as_u64()?.to_string();
                     let title = item.get("name")?.as_str()?.to_string();
-                    let tiny_image = item
-                        .get("tiny_image")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
                     Some(MetadataSearchResult {
                         source: "steam".to_string(),
                         external_id: app_id.clone(),
@@ -3448,8 +3843,7 @@ async fn search_metadata_by_source_once(
                         )),
                         cover_thumb_url: Some(format!(
                             "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900.jpg"
-                        ))
-                        .or(tiny_image),
+                        )),
                         hero_url: Some(format!(
                             "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
                         )),
@@ -3484,6 +3878,7 @@ async fn search_metadata_by_source_once(
                 .into_iter()
                 .take(25)
                 .collect();
+            let total_urls = urls.len();
 
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
             let mut join_set = tokio::task::JoinSet::new();
@@ -3494,7 +3889,9 @@ async fn search_metadata_by_source_once(
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return None;
                     };
-                    let detail_resp = client_clone.get(&detail_url).send().await.ok()?;
+                    let detail_resp = get_with_429_retry(&client_clone, &detail_url, None)
+                        .await
+                        .ok()?;
                     if !detail_resp.status().is_success() {
                         return None;
                     }
@@ -3534,6 +3931,9 @@ async fn search_metadata_by_source_once(
                     results.push(item);
                 }
             }
+            if total_urls > 0 && results.is_empty() {
+                return Err("LaunchBox detail requests failed for all search results".to_string());
+            }
             results.sort_by_key(|(idx, _)| *idx);
             Ok(results.into_iter().map(|(_, r)| r).collect())
         }
@@ -3547,14 +3947,13 @@ async fn search_metadata_by_source_once(
                 })?;
             let client = http_client()?;
             let encoded = percent_encode(&trimmed.replace('/', " "));
-            let resp = client
-                .get(format!(
-                    "https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"
-                ))
-                .bearer_auth(api_key.trim())
-                .send()
-                .await
-                .map_err(|e| format!("SteamGridDB search failed: {e}"))?;
+            let resp = get_with_429_retry(
+                &client,
+                &format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"),
+                Some(api_key.trim()),
+            )
+            .await
+            .map_err(|e| format!("SteamGridDB search failed: {e}"))?;
             if !resp.status().is_success() {
                 return Err(format!("SteamGridDB returned HTTP {}", resp.status()));
             }
@@ -3578,16 +3977,16 @@ async fn search_metadata_by_source_once(
                     let mut cover_thumb_url = None;
                     let preview_urls = [
                         format!(
-                            "https://www.steamgriddb.com/api/v2/grids/game/{}?dimensions=600x900,342x482,660x930&limit=1",
+                            "https://www.steamgriddb.com/api/v2/grids/game/{}?dimensions=600x900,342x482,660x930&types=static&humor=false&epilepsy=false&limit=1",
                             g.id
                         ),
                         format!(
-                            "https://www.steamgriddb.com/api/v2/grids/game/{}?limit=1",
+                            "https://www.steamgriddb.com/api/v2/grids/game/{}?types=static&humor=false&epilepsy=false&limit=1",
                             g.id
                         ),
                     ];
                     for url in preview_urls {
-                        if let Ok(gr) = client_clone.get(url).bearer_auth(&key).send().await {
+                        if let Ok(gr) = get_with_429_retry(&client_clone, &url, Some(&key)).await {
                             if gr.status().is_success() {
                                 if let Ok(assets) = gr.json::<SgdbAssetResponse>().await {
                                     if let Some(first) =
@@ -3602,17 +4001,19 @@ async fn search_metadata_by_source_once(
                             }
                         }
                     }
-                    let release_year = g
+                    let (release_date, release_year) = g
                         .release_date
+                        .filter(|&ts| ts > 0)
                         .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-                        .map(|dt| dt.year());
+                        .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
+                        .unwrap_or((None, None));
                     Some((
                         idx,
                         MetadataSearchResult {
                             source: "steamgriddb".to_string(),
                             external_id: g.id.to_string(),
                             title: g.name.unwrap_or_default(),
-                            release_date: None,
+                            release_date,
                             release_year,
                             developer: None,
                             publisher: None,
@@ -3649,124 +4050,163 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
     let mut enriched = result.clone();
     match result.source.trim().to_ascii_lowercase().as_str() {
         "steam" => {
-            if let Ok(Some(meta)) = fetch_steam_appdetails(&result.external_id).await {
-                if enriched.description.is_none() {
-                    enriched.description = meta.description;
-                }
-                if enriched.release_date.is_none() {
-                    enriched.release_date = meta.release_date;
-                }
-                if enriched.release_year.is_none() {
-                    enriched.release_year = meta.release_year;
-                }
-                if enriched.developer.is_none() {
-                    enriched.developer = meta.developer;
-                }
-                if enriched.publisher.is_none() {
-                    enriched.publisher = meta.publisher;
-                }
-                if enriched.controller_support.is_none() {
-                    enriched.controller_support = meta.controller_support;
-                }
-                if enriched.cover_url.is_none() {
-                    enriched.cover_url = meta.steam_poster_url;
-                }
-                if enriched.hero_url.is_none() {
-                    enriched.hero_url = meta.steam_hero_url;
-                }
-                if enriched.logo_url.is_none() {
-                    enriched.logo_url = meta.steam_logo_url;
+            let sid = result.external_id.trim();
+            if is_ascii_digits(sid) {
+                if let Ok(Some(meta)) = fetch_steam_appdetails(sid).await {
+                    if enriched.description.is_none() {
+                        enriched.description = meta.description;
+                    }
+                    if enriched.release_date.is_none() {
+                        enriched.release_date = meta.release_date;
+                    }
+                    if enriched.release_year.is_none() {
+                        enriched.release_year = meta.release_year;
+                    }
+                    if enriched.developer.is_none() {
+                        enriched.developer = meta.developer;
+                    }
+                    if enriched.publisher.is_none() {
+                        enriched.publisher = meta.publisher;
+                    }
+                    if enriched.controller_support.is_none() {
+                        enriched.controller_support = meta.controller_support;
+                    }
+                    if enriched.cover_url.is_none() {
+                        enriched.cover_url = meta.steam_poster_url;
+                    }
+                    if enriched.hero_url.is_none() {
+                        enriched.hero_url = meta.steam_hero_url;
+                    }
+                    if enriched.logo_url.is_none() {
+                        enriched.logo_url = meta.steam_logo_url;
+                    }
                 }
             }
         }
         "gog" => {
-            if let Ok(Some((meta, art))) = fetch_gog_product_details(&result.external_id).await {
-                if enriched.description.is_none() {
-                    enriched.description = meta.description;
+            let pid = result.external_id.trim();
+            if is_ascii_digits(pid) {
+                if let Ok(Some((meta, art))) = fetch_gog_product_details(pid).await {
+                    if enriched.description.is_none() {
+                        enriched.description = meta.description;
+                    }
+                    if enriched.release_date.is_none() {
+                        enriched.release_date = meta.release_date;
+                    }
+                    if enriched.release_year.is_none() {
+                        enriched.release_year = meta.release_year;
+                    }
+                    if enriched.developer.is_none() {
+                        enriched.developer = meta.developer;
+                    }
+                    if enriched.publisher.is_none() {
+                        enriched.publisher = meta.publisher;
+                    }
+                    if enriched.controller_support.is_none() {
+                        enriched.controller_support = meta.controller_support;
+                    }
+                    if enriched.franchise_name.is_none() {
+                        enriched.franchise_name = meta.franchise_name;
+                    }
+                    if let Some(p) = art.posters.first() {
+                        enriched.cover_url = Some(p.url.clone());
+                    } else if enriched.cover_url.is_none() {
+                        enriched.cover_url = meta.steam_poster_url;
+                    }
+                    if enriched.hero_url.is_none() {
+                        enriched.hero_url =
+                            art.heroes.first().map(|c| c.url.clone()).or(meta.steam_hero_url);
+                    }
+                    if enriched.logo_url.is_none() {
+                        enriched.logo_url =
+                            art.logos.first().map(|c| c.url.clone()).or(meta.steam_logo_url);
+                    }
+                    enriched.icon_url = None;
                 }
-                if enriched.release_date.is_none() {
-                    enriched.release_date = meta.release_date;
-                }
-                if enriched.release_year.is_none() {
-                    enriched.release_year = meta.release_year;
-                }
-                if enriched.developer.is_none() {
-                    enriched.developer = meta.developer;
-                }
-                if enriched.publisher.is_none() {
-                    enriched.publisher = meta.publisher;
-                }
-                if enriched.controller_support.is_none() {
-                    enriched.controller_support = meta.controller_support;
-                }
-                if enriched.franchise_name.is_none() {
-                    enriched.franchise_name = meta.franchise_name;
-                }
-                if let Some(p) = art.posters.first() {
-                    enriched.cover_url = Some(p.url.clone());
-                } else if enriched.cover_url.is_none() {
-                    enriched.cover_url = meta.steam_poster_url;
-                }
-                if enriched.hero_url.is_none() {
-                    enriched.hero_url = art.heroes.first().map(|c| c.url.clone()).or(meta.steam_hero_url);
-                }
-                if enriched.logo_url.is_none() {
-                    enriched.logo_url = art.logos.first().map(|c| c.url.clone()).or(meta.steam_logo_url);
-                }
-                enriched.icon_url = None;
             }
         }
         "steamgriddb" => {
-            if let Ok(Some(api_key)) = credentials::get_secret("steamgriddb_api_key") {
-                let key = api_key.trim();
-                if !key.is_empty() {
-                    if let Ok(client) = http_client() {
-                        let gid = &result.external_id;
-                        let fetch_first = |endpoint: String| async {
-                            let r = client.get(endpoint).bearer_auth(key).send().await.ok()?;
-                            if !r.status().is_success() {
-                                return None;
-                            }
-                            r.json::<SgdbAssetResponse>()
-                                .await
-                                .ok()
-                                .and_then(|b| b.data)
-                                .and_then(|d| d.into_iter().next())
-                                .map(|a| a.url)
-                        };
-                        let fetch_cover = async {
-                            let primary = fetch_first(format!(
-                                "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,342x482,660x930"
-                            ))
-                            .await;
-                            if primary.is_some() {
-                                primary
-                            } else {
-                                fetch_first(format!(
-                                    "https://www.steamgriddb.com/api/v2/grids/game/{gid}"
+            let gid = result.external_id.trim();
+            if is_ascii_digits(gid) {
+                if let Ok(Some(api_key)) = credentials::get_secret("steamgriddb_api_key") {
+                    let key = api_key.trim();
+                    if !key.is_empty() {
+                        if let Ok(client) = http_client() {
+                            let fetch_first = |endpoint: String| {
+                                let client = client.clone();
+                                let key = key.to_string();
+                                async move {
+                                    let r = get_with_429_retry(&client, &endpoint, Some(&key))
+                                        .await
+                                        .ok()?;
+                                    if !r.status().is_success() {
+                                        return None;
+                                    }
+                                    r.json::<SgdbAssetResponse>()
+                                        .await
+                                        .ok()
+                                        .and_then(|b| b.data)
+                                        .and_then(|d| d.into_iter().next())
+                                        .map(|a| a.url)
+                                }
+                            };
+                            let fetch_first_portrait = |endpoint: String| {
+                                let client = client.clone();
+                                let key = key.to_string();
+                                async move {
+                                    let r = get_with_429_retry(&client, &endpoint, Some(&key))
+                                        .await
+                                        .ok()?;
+                                    if !r.status().is_success() {
+                                        return None;
+                                    }
+                                    r.json::<SgdbAssetResponse>()
+                                        .await
+                                        .ok()
+                                        .and_then(|b| b.data)
+                                        .and_then(|d| {
+                                            d.into_iter().find(|a| match (a.width, a.height) {
+                                                (Some(w), Some(h)) if w > 0 && h > 0 => h > w,
+                                                _ => false,
+                                            })
+                                        })
+                                        .map(|a| a.url)
+                                }
+                            };
+                            let fetch_cover = async {
+                                let primary = fetch_first(format!(
+                                    "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,342x482,660x930&types=static&humor=false&epilepsy=false&limit=1"
                                 ))
-                                .await
+                                .await;
+                                if primary.is_some() {
+                                    primary
+                                } else {
+                                    fetch_first_portrait(format!(
+                                        "https://www.steamgriddb.com/api/v2/grids/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
+                                    ))
+                                    .await
+                                }
+                            };
+                            let (cover, hero, logo) = tokio::join!(
+                                fetch_cover,
+                                fetch_first(format!(
+                                    "https://www.steamgriddb.com/api/v2/heroes/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
+                                )),
+                                fetch_first(format!(
+                                    "https://www.steamgriddb.com/api/v2/logos/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
+                                ))
+                            );
+                            if enriched.cover_url.is_none() {
+                                enriched.cover_url = cover;
                             }
-                        };
-                        let (cover, hero, logo) = tokio::join!(
-                            fetch_cover,
-                            fetch_first(format!(
-                                "https://www.steamgriddb.com/api/v2/heroes/game/{gid}"
-                            )),
-                            fetch_first(format!(
-                                "https://www.steamgriddb.com/api/v2/logos/game/{gid}"
-                            ))
-                        );
-                        if enriched.cover_url.is_none() {
-                            enriched.cover_url = cover;
+                            if enriched.hero_url.is_none() {
+                                enriched.hero_url = hero;
+                            }
+                            if enriched.logo_url.is_none() {
+                                enriched.logo_url = logo;
+                            }
+                            enriched.icon_url = None;
                         }
-                        if enriched.hero_url.is_none() {
-                            enriched.hero_url = hero;
-                        }
-                        if enriched.logo_url.is_none() {
-                            enriched.logo_url = logo;
-                        }
-                        enriched.icon_url = None;
                     }
                 }
             }
@@ -3842,6 +4282,15 @@ pub async fn fetch_selected_source_metadata(
     need_artwork: bool,
 ) -> Result<(FetchedMetadata, ArtworkCandidates), String> {
     let cleaned = clean_game_title(title);
+    if cleaned.trim().is_empty() {
+        return Ok((
+            FetchedMetadata {
+                source: source.trim().to_ascii_lowercase(),
+                ..Default::default()
+            },
+            ArtworkCandidates::default(),
+        ));
+    }
 
     match source.trim().to_ascii_lowercase().as_str() {
         "default" => {
@@ -3917,22 +4366,37 @@ pub async fn fetch_selected_source_metadata(
                 fetch_steam_appdetails(sid).await?
             } else {
                 let candidates = search_metadata_by_source(&cleaned, "steam").await?;
-                let best = candidates
+                let exact_matches: Vec<_> = candidates
                     .into_iter()
                     .filter(|c| is_title_match(&cleaned, &c.title))
-                    .min_by_key(|c| {
-                        let date_key = c
-                            .release_date
-                            .as_deref()
-                            .and_then(normalize_release_date_iso)
-                            .unwrap_or_else(|| "9999-99-99".to_string());
-                        (c.release_year.unwrap_or(i32::MAX), date_key)
-                    });
-                if let Some(best) = best {
-                    fetch_steam_appdetails(&best.external_id).await?
-                } else {
-                    None
+                    .take(3)
+                    .collect();
+                let mut fetched: Vec<FetchedMetadata> = Vec::new();
+                for cand in exact_matches {
+                    if let Ok(Some(meta)) = fetch_steam_appdetails(&cand.external_id).await {
+                        fetched.push(meta);
+                    }
                 }
+                fetched.into_iter().min_by_key(|m| {
+                    let year_mismatch = match (release_year, m.release_year) {
+                        (Some(want), Some(got)) => (want - got).abs(),
+                        _ => i32::MAX / 2,
+                    };
+                    let date_key = m
+                        .release_date
+                        .as_deref()
+                        .and_then(normalize_release_date_iso)
+                        .unwrap_or_else(|| "9999-99-99".to_string());
+                    (
+                        if release_year.is_some() {
+                            year_mismatch
+                        } else {
+                            0
+                        },
+                        m.release_year.unwrap_or(i32::MAX),
+                        date_key,
+                    )
+                })
             };
             match details {
                 Some(meta) => {
@@ -4709,5 +5173,186 @@ mod tests {
             },
         ];
         assert_eq!(select_sgdb_match_id("Hades", &matching_sgdb), Some(2002));
+    }
+
+    #[test]
+    fn validates_calendar_dates_in_normalize_release_date_iso() {
+        assert_eq!(normalize_release_date_iso("2024-02-29"), Some("2024-02-29".to_string()));
+        assert_eq!(normalize_release_date_iso("2023-02-29"), None);
+        assert_eq!(normalize_release_date_iso("2024-02-31"), None);
+        assert_eq!(normalize_release_date_iso("2024-04-31"), None);
+        assert_eq!(normalize_release_date_iso("April 31, 2024"), None);
+        assert_eq!(normalize_release_date_iso("29 Feb 2023"), None);
+    }
+
+    #[test]
+    fn html_unescape_and_strip_html_tags_handle_entities_and_blocks() {
+        assert_eq!(html_unescape("It&#8217;s &#x2019;cool&#x2019; &amp; &apos;ok&apos;"), "It\u{2019}s \u{2019}cool\u{2019} & 'ok'");
+        let raw = r#"<style>body{color:red}</style><script>alert(1)</script><p><b>S</b>uper<br>Mario</p>"#;
+        assert_eq!(strip_html_tags(raw), "Super Mario");
+    }
+
+    #[test]
+    fn is_title_match_supports_roman_arabic_and_year_tags() {
+        assert!(is_title_match("DOOM 2", "DOOM II"));
+        assert!(is_title_match("Final Fantasy 7", "Final Fantasy VII"));
+        assert!(is_title_match("Resident Evil 2", "Resident Evil 2 (2019)"));
+        assert!(!is_title_match("DOOM 2", "DOOM III"));
+        assert!(!is_title_match("God of War", "God of War II"));
+        assert_eq!(simplify_search_query("S.T.A.L.K.E.R.: Shadow of Chernobyl"), "STALKER Shadow of Chernobyl");
+        assert_eq!(
+            clean_game_title("Game (Rev A) (En,Fr,De) (Beta) (Demo) (NTSC-U) - Digital Deluxe Edition"),
+            "Game"
+        );
+    }
+
+    #[test]
+    fn gog_game_store_url_requires_segment_boundary() {
+        assert_eq!(
+            extract_gog_game_store_url("https://www.gog.com/en/game/the_witcher_3"),
+            Some("https://www.gog.com/en/game/the_witcher_3".to_string())
+        );
+        assert_eq!(
+            extract_gog_game_store_url("https://www.gog.com/endgame/foo"),
+            None
+        );
+        assert_eq!(extract_gog_game_store_url("not-a-url"), None);
+        assert_eq!(
+            normalize_gog_img("//images.gog-statics.com/abc_{formatter}.{ext}"),
+            "https://images.gog-statics.com/abc.jpg"
+        );
+        assert!(is_rejected_gog_icon_url("https://images.gog-statics.com/game_icon.png"));
+    }
+
+    #[test]
+    fn igdb_empty_franchise_falls_through_to_valid_collection_or_franchise() {
+        let g = IgdbGame {
+            id: 7,
+            name: Some("Test Game".to_string()),
+            summary: None,
+            first_release_date: None,
+            version_parent: None,
+            collection: Some(IgdbNamed {
+                id: 1,
+                name: Some("   ".to_string()),
+            }),
+            collections: Some(vec![
+                IgdbNamed {
+                    id: 2,
+                    name: Some("".to_string()),
+                },
+                IgdbNamed {
+                    id: 3,
+                    name: Some("Valid Collection".to_string()),
+                },
+            ]),
+            franchises: Some(vec![IgdbNamed {
+                id: 9,
+                name: Some("Valid Franchise".to_string()),
+            }]),
+            involved_companies: None,
+            cover: None,
+            artworks: None,
+            screenshots: None,
+        };
+        assert_eq!(
+            extract_igdb_franchise(&g),
+            (Some("Valid Collection".to_string()), Some("igdb_col_3".to_string()))
+        );
+    }
+
+    #[test]
+    fn sgdb_portrait_filter_and_year_selection() {
+        let portrait = ArtworkCandidate {
+            url: "https://example.com/p.jpg".to_string(),
+            thumb_url: None,
+            width: Some(600),
+            height: Some(900),
+            source: "steamgriddb".to_string(),
+        };
+        let landscape = ArtworkCandidate {
+            url: "https://example.com/l.jpg".to_string(),
+            thumb_url: None,
+            width: Some(920),
+            height: Some(430),
+            source: "steamgriddb".to_string(),
+        };
+        let unknown = ArtworkCandidate {
+            url: "https://example.com/u.jpg".to_string(),
+            thumb_url: None,
+            width: None,
+            height: None,
+            source: "steamgriddb".to_string(),
+        };
+        assert!(is_portrait_candidate(&portrait));
+        assert!(!is_portrait_candidate(&landscape));
+        assert!(!is_portrait_candidate(&unknown));
+
+        let sgdb_games = vec![
+            SgdbGame {
+                id: 10,
+                name: Some("Resident Evil 2".to_string()),
+                release_date: Some(1_548_374_400), // 2019
+            },
+            SgdbGame {
+                id: 20,
+                name: Some("Resident Evil 2".to_string()),
+                release_date: Some(885_340_800), // 1998
+            },
+        ];
+        assert_eq!(select_sgdb_match_id_with_year("Resident Evil 2", &sgdb_games, Some(2019)), Some(10));
+        assert_eq!(select_sgdb_match_id_with_year("Resident Evil 2", &sgdb_games, None), Some(20));
+    }
+
+    #[test]
+    fn rank_search_results_tier2_uses_word_boundaries() {
+        let make = |id: &str, title: &str, year: Option<i32>| MetadataSearchResult {
+            source: "igdb".to_string(),
+            external_id: id.to_string(),
+            title: title.to_string(),
+            release_date: None,
+            release_year: year,
+            developer: None,
+            publisher: None,
+            description: None,
+            franchise_name: None,
+            external_franchise_id: None,
+            controller_support: None,
+            cover_url: None,
+            cover_thumb_url: None,
+            hero_url: None,
+            logo_url: None,
+            icon_url: None,
+            franchise_options: Vec::new(),
+        };
+
+        let mut results = vec![
+            make("witcher", "The Witcher 3", Some(2015)),
+            make("take_it", "Take It Easy", Some(2020)),
+            make("exact", "It", Some(2017)),
+        ];
+        rank_search_results("It", &mut results, &std::collections::HashSet::new());
+        let ids: Vec<&str> = results.iter().map(|r| r.external_id.as_str()).collect();
+        assert_eq!(ids, vec!["exact", "take_it", "witcher"]);
+    }
+
+    #[test]
+    fn launchbox_dedups_by_numeric_id_and_excludes_back_cover() {
+        let html = r#"
+            <a href="/games/details/12345-hollow-knight">A</a>
+            <a href="/games/details/12345-hollow-knight-alt">B</a>
+            <a href="/games/details/67890-other">C</a>
+        "#;
+        let urls = parse_launchbox_search_results(html);
+        assert_eq!(urls.len(), 2);
+
+        let detail = r#"
+            <h1>Test Game</h1>
+            <img alt="Test Game - Back Cover" src="https://images.launchbox-app.com/back.jpg" />
+            <img alt="Test Game - Box - Front" src="https://images.launchbox-app.com/front.jpg" />
+        "#;
+        let (_meta, art) = parse_launchbox_detail_page(detail, "https://gamesdb.launchbox-app.com/games/details/1");
+        assert_eq!(art.posters.len(), 1);
+        assert_eq!(art.posters[0].url, "https://images.launchbox-app.com/front.jpg");
     }
 }

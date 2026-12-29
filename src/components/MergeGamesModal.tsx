@@ -43,6 +43,24 @@ export function MergeGamesModal({
   });
 
   const [submitting, setSubmitting] = useState(false);
+  const [failedPosters, setFailedPosters] = useState<Set<string>>(() => new Set());
+
+  // Backfill labels if new sources arrive while the modal is open
+  useEffect(() => {
+    setSourceLabels((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const game of targetGames) {
+        for (const src of game.sources ?? []) {
+          if (!(src.id in next)) {
+            next[src.id] = src.edition_label?.trim() || game.title;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [targetGames]);
 
   useEffect(() => {
     if (targetGames.length === 0) return;
@@ -73,7 +91,7 @@ export function MergeGamesModal({
 
     setSubmitting(true);
     try {
-      await mergeGames(primaryId, secondaryIds, sourceLabels);
+      await mergeGames(primaryId, secondaryIds, sourceLabels).catch(() => {});
       onClose();
     } finally {
       setSubmitting(false);
@@ -138,8 +156,9 @@ export function MergeGamesModal({
                 >
                   <button
                     type="button"
+                    disabled={submitting}
                     onClick={() => setPrimaryId(game.id)}
-                    className="flex w-full items-center gap-3 px-3 py-2 text-left"
+                    className="flex w-full items-center gap-3 px-3 py-2 text-left disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <span
                       className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-none border ${
@@ -150,10 +169,17 @@ export function MergeGamesModal({
                     </span>
 
                     <div className="aspect-[264/374] w-8 shrink-0 overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-                      {posterUrl ? (
+                      {posterUrl && !failedPosters.has(game.id) ? (
                         <img
                           src={posterUrl}
                           alt={game.title}
+                          onError={() =>
+                            setFailedPosters((prev) => {
+                              const next = new Set(prev);
+                              next.add(game.id);
+                              return next;
+                            })
+                          }
                           className="h-full w-full object-contain"
                         />
                       ) : (
@@ -217,6 +243,7 @@ export function MergeGamesModal({
                               </span>
                               <input
                                 type="text"
+                                disabled={submitting}
                                 value={sourceLabels[src.id] ?? ''}
                                 onChange={(e) =>
                                   setSourceLabels((prev) => ({
@@ -225,7 +252,7 @@ export function MergeGamesModal({
                                   }))
                                 }
                                 placeholder={game.title}
-                                className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-0.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+                                className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-0.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8] disabled:opacity-50"
                               />
                             </label>
                           </div>

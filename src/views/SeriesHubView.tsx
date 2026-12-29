@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { useArcusCore, useArcusContextMenu, useCollectionDropHover } from '../store/ArcusStore';
 import { toAssetUrl } from '../lib/artwork';
-import type { Game, LibraryFilterState, SeriesSortMode } from '../types/arcus';
+import type { Game, LibraryFilterState, Series, SeriesSortMode } from '../types/arcus';
 import {
   DEFAULT_GENERATIONS,
   compareNamesAZ,
@@ -25,6 +25,8 @@ import {
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
 
 type HubSortOption = SeriesSortMode | 'recently_played';
+
+const EMPTY_SERIES: Series[] = [];
 
 function BackToTopButton({
   visible,
@@ -63,10 +65,23 @@ function CollectionDropPoster({
 }) {
   const { hoveredCollectionDropId } = useCollectionDropHover();
   const isDropHovered = hoveredCollectionDropId === seriesId;
+  const [failedUrls, setFailedUrls] = useState<Set<string>>(() => new Set());
+  const markFailed = (url: string) =>
+    setFailedUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
   const coverUrl = posterPath ? toAssetUrl(posterPath) : undefined;
+  const validCoverUrl = coverUrl && !failedUrls.has(coverUrl) ? coverUrl : undefined;
   const collageUrls = useMemo(
-    () => fallbackPosters.slice(0, 4).map((p) => toAssetUrl(p)).filter(Boolean) as string[],
-    [fallbackPosters]
+    () =>
+      fallbackPosters
+        .map((p) => toAssetUrl(p))
+        .filter((u): u is string => Boolean(u) && !failedUrls.has(u!))
+        .slice(0, 4),
+    [fallbackPosters, failedUrls]
   );
 
   return (
@@ -80,8 +95,13 @@ function CollectionDropPoster({
 
       {/* Main sharp 0px poster frame */}
       <div className="relative aspect-[264/374] w-full overflow-hidden rounded-none border border-white/15 bg-[#161B26] shadow-2xl">
-        {coverUrl ? (
-          <img src={coverUrl} alt={name} className="h-full w-full object-cover" />
+        {validCoverUrl ? (
+          <img
+            src={validCoverUrl}
+            alt={name}
+            onError={() => markFailed(validCoverUrl)}
+            className="h-full w-full object-cover"
+          />
         ) : collageUrls.length >= 4 ? (
           <div className="grid h-full w-full grid-cols-2 grid-rows-2">
             {collageUrls.map((src, idx) => (
@@ -89,12 +109,18 @@ function CollectionDropPoster({
                 key={`${src}-${idx}`}
                 src={src}
                 alt=""
+                onError={() => markFailed(src)}
                 className="h-full w-full object-cover"
               />
             ))}
           </div>
         ) : collageUrls.length > 0 ? (
-          <img src={collageUrls[0]} alt={name} className="h-full w-full object-cover" />
+          <img
+            src={collageUrls[0]}
+            alt={name}
+            onError={() => markFailed(collageUrls[0])}
+            className="h-full w-full object-cover"
+          />
         ) : (
           <div className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-slate-300">
             {name}
@@ -114,6 +140,7 @@ function CollectionDropPoster({
 
 export function SeriesListView() {
   const {
+    games,
     series,
     settings,
     selectedKeys,
@@ -125,7 +152,8 @@ export function SeriesListView() {
     clearPendingViewScrollRestore,
     isGameInstalled,
     getSeriesMembers,
-    getSubSeries,
+    seriesListShowHidden,
+    setSeriesListShowHidden,
     requestRemoveGames,
     navigateSeriesHub,
     toggleSelectKey,
@@ -136,7 +164,9 @@ export function SeriesListView() {
     setActiveModal,
   } = useArcusCore();
   const { contextMenu, openSeriesContextMenu } = useArcusContextMenu();
-  const [showHidden, setShowHidden] = useState(false);
+  const showHidden = seriesListShowHidden;
+  const setShowHidden = (val: boolean | ((prev: boolean) => boolean)) =>
+    setSeriesListShowHidden(typeof val === 'function' ? val(seriesListShowHidden) : val);
   const [showBackToTop, setShowBackToTop] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(
@@ -205,16 +235,75 @@ export function SeriesListView() {
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
+  const childrenByParentId = useMemo(() => {
+    const map = new Map<string, Series[]>();
+    for (const s of series) {
+      if (!s.parent_series_id) continue;
+      let list = map.get(s.parent_series_id);
+      if (!list) {
+        list = [];
+        map.set(s.parent_series_id, list);
+      }
+      list.push(s);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.sort_position - b.sort_position || compareNamesAZ(a.name, b.name));
+    }
+    return map;
+  }, [series]);
+
+  const gamesBySeriesId = useMemo(() => {
+    const map = new Map<string, Game[]>();
+    for (const g of games) {
+      if (!g.series_id) continue;
+      let list = map.get(g.series_id);
+      if (!list) {
+        list = [];
+        map.set(g.series_id, list);
+      }
+      list.push(g);
+    }
+    return map;
+  }, [games]);
+
+  const topSeriesCount = useMemo(
+    () => series.filter((s) => s.parent_series_id === null).length,
+    [series]
+  );
+
   const visibleSeriesEntries = useMemo(() => {
+    const collectMembers = (rootId: string, includeSub: boolean): Game[] => {
+      if (!includeSub) return gamesBySeriesId.get(rootId) ?? [];
+      const visited = new Set<string>();
+      const queue = [rootId];
+      const out: Game[] = [];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        const direct = gamesBySeriesId.get(cur);
+        if (direct) {
+          for (const g of direct) out.push(g);
+        }
+        const children = childrenByParentId.get(cur);
+        if (children) {
+          for (const c of children) {
+            if (!visited.has(c.id)) queue.push(c.id);
+          }
+        }
+      }
+      return out;
+    };
+
     return series
       .filter((s) => s.parent_series_id === null)
       .sort((a, b) => compareNamesAZ(a.name, b.name))
       .map((s) => {
-        const rawMembers = getSeriesMembers(s.id, true);
+        const rawMembers = collectMembers(s.id, true);
         const visibleMembers = showHidden
           ? rawMembers
           : rawMembers.filter((g) => !g.is_hidden);
-        const directMembers = getSeriesMembers(s.id, false);
+        const directMembers = collectMembers(s.id, false);
         const visibleDirectPosters = directMembers
           .filter((g) => showHidden || !g.is_hidden)
           .map((g) => g.poster_path)
@@ -240,7 +329,7 @@ export function SeriesListView() {
         }
         return true;
       });
-  }, [series, showHidden, getSeriesMembers]);
+  }, [series, gamesBySeriesId, childrenByParentId, showHidden]);
 
   const visibleSeriesKeys = useMemo(
     () => visibleSeriesEntries.map(({ s }) => `series:${s.id}`),
@@ -372,10 +461,29 @@ export function SeriesListView() {
       {visibleSeriesEntries.length === 0 ? (
         <div className="flex h-64 items-center justify-center rounded-none border border-dashed border-white/10 p-8 text-center">
           <div>
-            <p className="text-sm font-semibold text-slate-200">No Collections Yet</p>
-            <p className="mt-1 text-xs text-slate-500">
-              Sync a store to auto-group franchises, or create a collection manually.
-            </p>
+            {!showHidden && topSeriesCount > 0 ? (
+              <>
+                <p className="text-sm font-semibold text-slate-200">All Collections Are Hidden</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Enable Show Hidden to view hidden collections and their games.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowHidden(true)}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3.5 py-1.5 text-xs font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  Show Hidden
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-semibold text-slate-200">No Collections Yet</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Sync a store to auto-group franchises, or create a collection manually.
+                </p>
+              </>
+            )}
           </div>
         </div>
       ) : (
@@ -393,7 +501,7 @@ export function SeriesListView() {
               <SeriesPosterCard
                 key={s.id}
                 seriesItem={s}
-                subSeries={getSubSeries(s.id)}
+                subSeries={childrenByParentId.get(s.id) ?? EMPTY_SERIES}
                 posters={posters}
                 badgeText={String(visibleMembers.length)}
                 subtitle={`${visibleMembers.length} game${visibleMembers.length === 1 ? '' : 's'}`}
@@ -417,7 +525,7 @@ export function SeriesListView() {
                   } else if (selectedKeys.length > 0) {
                     clearSelection();
                   } else {
-                    navigateSeriesHub(s.id);
+                    navigateSeriesHub(s.id, undefined, undefined, showHidden);
                   }
                 }}
                 onContextMenu={(e) => {
@@ -449,6 +557,7 @@ export function SeriesHubView({
   libraryFilters?: LibraryFilterState | null;
 }) {
   const {
+    games,
     series,
     categories,
     settings,
@@ -497,7 +606,23 @@ export function SeriesHubView({
   );
   const [showBackToTop, setShowBackToTop] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
+  const [failedHeroSrc, setFailedHeroSrc] = useState<string | null>(null);
+  const [unmergingSubId, setUnmergingSubId] = useState<string | null>(null);
   const [localSortOverride, setLocalSortOverride] = useState<'recently_played' | null>(null);
+
+  const gamesBySeriesId = useMemo(() => {
+    const map = new Map<string, Game[]>();
+    for (const g of games) {
+      if (!g.series_id) continue;
+      let list = map.get(g.series_id);
+      if (!list) {
+        list = [];
+        map.set(g.series_id, list);
+      }
+      list.push(g);
+    }
+    return map;
+  }, [games]);
 
   useEffect(() => {
     setLocalSortOverride(null);
@@ -702,17 +827,16 @@ export function SeriesHubView({
     return null;
   }, [currentSeries?.hero_path, directMembers, allMembers, rawDirectMembers, rawAllMembers]);
 
-  const fallbackPosters = useMemo(() => {
-    const visible = allMembers.map((g) => g.poster_path).filter(Boolean) as string[];
-    if (visible.length > 0) return visible;
-    return rawAllMembers.map((g) => g.poster_path).filter(Boolean) as string[];
-  }, [allMembers, rawAllMembers]);
+  const fallbackPosters = useMemo(
+    () => allMembers.map((g) => g.poster_path).filter(Boolean) as string[],
+    [allMembers]
+  );
 
   const visibleSubSeriesEntries = useMemo(() => {
     const hasCustomSubOrder = Boolean(currentSeries?.custom_sub_order);
     return subSeriesList
       .map((sub) => {
-        const rawSubGames = getSeriesMembers(sub.id, false);
+        const rawSubGames = gamesBySeriesId.get(sub.id) ?? [];
         const scopedSubGames = libraryFilters
           ? rawSubGames.filter((g) => doesGameMatchLibraryFilters(g, libraryFilters, filterMatchCtx))
           : allowedCategoryGameIds
@@ -746,8 +870,8 @@ export function SeriesHubView({
       });
   }, [
     subSeriesList,
+    gamesBySeriesId,
     currentSeries?.custom_sub_order,
-    getSeriesMembers,
     libraryFilters,
     filterMatchCtx,
     allowedCategoryGameIds,
@@ -757,17 +881,13 @@ export function SeriesHubView({
 
   const buildFullSubOrder = (): string[] => {
     const hasCustomSubOrder = Boolean(currentSeries?.custom_sub_order);
-    const visibleIds = visibleSubSeriesEntries.map((e) => e.sub.id);
-    const visibleSet = new Set(visibleIds);
-    const hiddenRest = [...subSeriesList]
-      .filter((s) => !visibleSet.has(s.id))
+    return [...subSeriesList]
       .sort((a, b) =>
         hasCustomSubOrder
           ? a.sort_position - b.sort_position || compareNamesAZ(a.name, b.name)
           : compareNamesAZ(a.name, b.name)
       )
       .map((s) => s.id);
-    return [...visibleIds, ...hiddenRest];
   };
 
   const moveSubSeriesOrder = (draggedId: string, targetId: string) => {
@@ -915,8 +1035,19 @@ export function SeriesHubView({
 
   if (!currentSeries) {
     return (
-      <div className="flex flex-1 items-center justify-center bg-[#0E1015] text-sm text-slate-400">
-        Collection not found.
+      <div className="flex flex-1 flex-col items-center justify-center gap-4 bg-[#0E1015] p-8 text-center">
+        <p className="text-sm text-slate-400">Collection not found.</p>
+        <button
+          type="button"
+          onClick={() => {
+            if (canGoBack) goBack();
+            else navigateSeriesList();
+          }}
+          className="inline-flex items-center gap-1.5 rounded-none border border-white/15 bg-[#161B26] px-3.5 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:border-[#06C8C8]/60 hover:text-white"
+        >
+          <ArrowLeft className="h-3.5 w-3.5 text-[#2DD4BF]" />
+          <span>{canGoBack ? 'Back' : 'Collections'}</span>
+        </button>
       </div>
     );
   }
@@ -974,11 +1105,12 @@ export function SeriesHubView({
     >
       {/* Hero Header (integrated breadcrumb + translucent controls over hero, no separate bar above) */}
       <div className="relative overflow-hidden border-b border-white/[0.06]">
-        {heroSrc ? (
+        {heroSrc && failedHeroSrc !== heroSrc ? (
           <>
             <img
               src={heroSrc}
               alt=""
+              onError={() => setFailedHeroSrc(heroSrc)}
               className="pointer-events-none absolute inset-0 h-full w-full object-cover object-center opacity-50"
             />
             <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0E1015] via-[#0E1015]/60 to-[#0E1015]/35" />
@@ -1013,7 +1145,9 @@ export function SeriesHubView({
               <>
                 <button
                   type="button"
-                  onClick={() => navigateSeriesHub(parentSeries.id, categoryId, libraryFilters)}
+                  onClick={() =>
+                    navigateSeriesHub(parentSeries.id, categoryId, libraryFilters, showHidden)
+                  }
                   className="rounded-none border border-white/10 bg-[#0E1015]/45 px-2 py-1 text-slate-200 backdrop-blur-sm transition-colors hover:border-white/25 hover:text-white"
                 >
                   {toSmartTitleCase(parentSeries.name) || parentSeries.name}
@@ -1184,7 +1318,32 @@ export function SeriesHubView({
 
             {mainGames.length === 0 ? (
               <div className="rounded-none border border-dashed border-white/10 p-10 text-center text-xs text-slate-500">
-                No games directly in this collection yet. Drag games here or use Edit Game → Collection.
+                {hasActiveFilterScope && rawDirectMembers.length > 0 ? (
+                  <>
+                    <p className="text-slate-300">No games in this collection match the active filters.</p>
+                    <button
+                      type="button"
+                      onClick={() => clearSeriesHubCategory()}
+                      className="mt-3 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/15 px-3 py-1 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/25"
+                    >
+                      Show all games
+                    </button>
+                  </>
+                ) : !showHidden && rawDirectMembers.some((g) => g.is_hidden) ? (
+                  <>
+                    <p className="text-slate-300">All games directly in this collection are hidden.</p>
+                    <button
+                      type="button"
+                      onClick={() => setShowHidden(true)}
+                      className="mt-3 inline-flex items-center gap-1.5 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/15 px-3 py-1 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/25"
+                    >
+                      <Eye className="h-3 w-3" />
+                      Show Hidden
+                    </button>
+                  </>
+                ) : (
+                  'No games directly in this collection yet. Drag games here or use Edit Game → Collection.'
+                )}
               </div>
             ) : (
               <div
@@ -1261,8 +1420,11 @@ export function SeriesHubView({
                 key={sub.id}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={() => {
-                  if (draggedGameId) {
-                    if (!getSeriesMembers(sub.id, false).some((g) => g.id === draggedGameId)) {
+                  if (draggedSubId && draggedSubId !== sub.id) {
+                    moveSubSeriesOrder(draggedSubId, sub.id);
+                    setDraggedSubId(null);
+                  } else if (draggedGameId) {
+                    if (!(gamesBySeriesId.get(sub.id) ?? []).some((g) => g.id === draggedGameId)) {
                       void moveGamesToSeries([draggedGameId], sub.id);
                     }
                     setDraggedGameId(null);
@@ -1288,7 +1450,7 @@ export function SeriesHubView({
                       moveSubSeriesOrder(draggedSubId, sub.id);
                     } else if (draggedGameId) {
                       e.stopPropagation();
-                      if (!getSeriesMembers(sub.id, false).some((g) => g.id === draggedGameId)) {
+                      if (!(gamesBySeriesId.get(sub.id) ?? []).some((g) => g.id === draggedGameId)) {
                         void moveGamesToSeries([draggedGameId], sub.id);
                       }
                       setDraggedGameId(null);
@@ -1337,10 +1499,17 @@ export function SeriesHubView({
                     )}
                     <button
                       type="button"
-                      onClick={() => void unmergeSubSeries(sub.id)}
-                      className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[11px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
+                      disabled={unmergingSubId !== null}
+                      onClick={() => {
+                        if (unmergingSubId !== null) return;
+                        setUnmergingSubId(sub.id);
+                        void unmergeSubSeries(sub.id).finally(() => {
+                          setUnmergingSubId((curr) => (curr === sub.id ? null : curr));
+                        });
+                      }}
+                      className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[11px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-[#2DD4BF] disabled:cursor-not-allowed disabled:opacity-45"
                     >
-                      Unmerge
+                      {unmergingSubId === sub.id ? 'Unmerging...' : 'Unmerge'}
                     </button>
                   </div>
                 </div>

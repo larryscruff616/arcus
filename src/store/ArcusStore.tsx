@@ -519,6 +519,75 @@ function writeStartupCache(snapshot: StartupCacheSnapshot): void {
   }
 }
 
+interface NavState {
+  entries: NavEntry[];
+  index: number;
+}
+
+/** Cycle-safe BFS collecting rootId and all descendant series IDs (FE2-03). */
+function collectSeriesSubtreeIds(rootId: string, allSeries: Series[]): Set<string> {
+  const childrenByParent = new Map<string, string[]>();
+  for (const s of allSeries) {
+    if (s.parent_series_id) {
+      const list = childrenByParent.get(s.parent_series_id);
+      if (list) list.push(s.id);
+      else childrenByParent.set(s.parent_series_id, [s.id]);
+    }
+  }
+  const visited = new Set<string>([rootId]);
+  const queue: string[] = [rootId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const kids = childrenByParent.get(current);
+    if (!kids) continue;
+    for (const kid of kids) {
+      if (!visited.has(kid)) {
+        visited.add(kid);
+        queue.push(kid);
+      }
+    }
+  }
+  return visited;
+}
+
+/** Shallowly merge settings patches, preserving sibling store keys (CONF-01). */
+function mergeSettingsPatch(
+  base: Partial<AppSettings>,
+  incoming: Partial<AppSettings>
+): Partial<AppSettings> {
+  const merged: Partial<AppSettings> = { ...base, ...incoming };
+  if (base.stores && incoming.stores) {
+    const stores = { ...base.stores } as Record<string, Record<string, unknown>>;
+    for (const [k, v] of Object.entries(incoming.stores)) {
+      stores[k] = {
+        ...(stores[k] ?? {}),
+        ...(v as unknown as Record<string, unknown>),
+      };
+    }
+    merged.stores = stores as unknown as AppSettings['stores'];
+  }
+  return merged;
+}
+
+/** Apply a partial settings patch onto a full AppSettings snapshot safely (CONF-01). */
+function applySettingsPatch(
+  current: AppSettings,
+  patch: Partial<AppSettings>
+): AppSettings {
+  const next: AppSettings = { ...current, ...patch };
+  if (patch.stores) {
+    const stores = { ...current.stores } as Record<string, Record<string, unknown>>;
+    for (const [k, v] of Object.entries(patch.stores)) {
+      stores[k] = {
+        ...(stores[k] ?? {}),
+        ...(v as unknown as Record<string, unknown>),
+      };
+    }
+    next.stores = stores as unknown as AppSettings['stores'];
+  }
+  return next;
+}
+
 interface SyncContextValue {
   syncStatus: SyncStatus;
   triggerSync: (target: LauncherType | 'all', includeOwned?: boolean) => Promise<void>;
@@ -546,7 +615,11 @@ interface BannerSettingsContextValue {
 
 interface ToastsContextValue {
   toasts: ToastMessage[];
-  pushToast: (message: string, tone?: ToastMessage['tone']) => void;
+  pushToast: (
+    message: string,
+    tone?: ToastMessage['tone'],
+    options?: { silent?: boolean }
+  ) => void;
   dismissToast: (id: string) => void;
 }
 
@@ -568,6 +641,8 @@ interface ArcusCoreContextValue {
   seriesHubFilters: LibraryFilterState | null;
   seriesHubShowHidden: boolean;
   setSeriesHubShowHidden: (show: boolean) => void;
+  seriesListShowHidden: boolean;
+  setSeriesListShowHidden: (show: boolean) => void;
   isPreviousViewSeriesHub: (seriesId: string, parentSeriesId?: string | null) => boolean;
   activeSettingsTab: SettingsTab;
   setActiveSettingsTab: (tab: SettingsTab) => void;
@@ -592,7 +667,8 @@ interface ArcusCoreContextValue {
   navigateSeriesHub: (
     seriesId: string,
     categoryId?: string | null,
-    filterSnapshot?: LibraryFilterState | null
+    filterSnapshot?: LibraryFilterState | null,
+    showHidden?: boolean
   ) => void;
   clearSeriesHubCategory: () => void;
   navigateGameDetail: (gameId: string) => void;
@@ -677,6 +753,9 @@ interface ArcusCoreContextValue {
   reorderSubSeries: (parentSeriesId: string, orderedSubIds: string[]) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  updateSettingsNow: (patch: Partial<AppSettings>) => Promise<AppSettings>;
+  cancelPendingSaves: () => void;
+  registerBeforeExitFlush: (fn: () => Promise<void>) => () => void;
   toggleStoreEnabled: (store: StoreLauncherType, enabled: boolean) => Promise<void>;
   connectStore: (store: StoreLauncherType) => Promise<void>;
   disconnectStore: (store: StoreLauncherType) => Promise<void>;
@@ -722,24 +801,29 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState(initialCache === null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Navigation history stack
-  const [history, setHistory] = useState<NavEntry[]>([
-    {
-      view: 'library',
-      selectedGameId: null,
-      selectedSeriesId: null,
-      activeSettingsTab: 'general',
-      libraryScrollTop: 0,
-    },
-  ]);
-  const [historyIndex, setHistoryIndex] = useState(0);
+  // Navigation history stack (consolidated atomically — FE2-06)
+  const [navState, setNavState] = useState<NavState>({
+    entries: [
+      {
+        view: 'library',
+        selectedGameId: null,
+        selectedSeriesId: null,
+        activeSettingsTab: 'general',
+        libraryScrollTop: 0,
+      },
+    ],
+    index: 0,
+  });
+  const navStateRef = useRef<NavState>(navState);
+  navStateRef.current = navState;
+  const [seriesListShowHidden, setSeriesListShowHidden] = useState(false);
   const libraryScrollTopRef = useRef(0);
   const [pendingLibraryScrollRestore, setPendingLibraryScrollRestore] = useState<number | null>(null);
   const viewScrollTopRef = useRef(0);
   const [pendingViewScrollRestore, setPendingViewScrollRestore] =
     useState<PendingViewScrollRestore | null>(null);
 
-  const currentNav = history[historyIndex] ?? history[0];
+  const currentNav = navState.entries[navState.index] ?? navState.entries[0];
   const activeView = currentNav.view;
   const selectedGameId = currentNav.selectedGameId;
   const selectedSeriesId = currentNav.selectedSeriesId;
@@ -825,8 +909,10 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
   const filterSaveTimerRef = useRef<number | null>(null);
   const settingsSaveTimerRef = useRef<number | null>(null);
-  const pendingSettingsToSaveRef = useRef<AppSettings | null>(null);
+  const pendingSettingsPatchRef = useRef<Partial<AppSettings> | null>(null);
   const settingsSaveInFlightRef = useRef<Promise<void> | null>(null);
+  const beforeExitCallbacksRef = useRef<Set<() => Promise<void>>>(new Set());
+  const mutationVersionRef = useRef<number>(0);
   const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null || settingsModalOpen;
   const hasOpenModalRef = useRef<boolean>(hasOpenModal);
   hasOpenModalRef.current = hasOpenModal;
@@ -841,14 +927,21 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     }
   }, [hasOpenModal]);
 
-  const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'info') => {
-    if (tone === 'success' || tone === 'info') return;
-    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, tone === 'error' ? 5500 : 3200);
-  }, []);
+  const pushToast = useCallback(
+    (
+      message: string,
+      tone: ToastMessage['tone'] = 'info',
+      options?: { silent?: boolean }
+    ) => {
+      if (options?.silent) return;
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, tone === 'error' ? 5500 : 3200);
+    },
+    []
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -868,7 +961,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       try {
         do {
           refreshQueuedRef.current = false;
+          const startVersion = mutationVersionRef.current;
           const payload = await arcusApi.loadLibrary();
+          // Discard stale snapshot if an optimistic local mutation committed mid-flight (CONF-14)
+          if (mutationVersionRef.current !== startVersion) {
+            refreshQueuedRef.current = true;
+            continue;
+          }
           const normGames = (payload.games ?? []).map(normalizeGame);
           const nextSeries = payload.series ?? [];
           const nextCategories = payload.categories ?? [];
@@ -880,10 +979,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           setEmulators(payload.emulators ?? []);
           setBlacklist(payload.blacklist ?? []);
           const normSettings = normalizeSettings(payload.settings);
-          setSettings(normSettings);
-          settingsRef.current = normSettings;
-          if (!hasHydratedFiltersRef.current && !normSettings.saved_library_filters_json) {
-            setFilters((f) => ({ ...f, view_mode: normSettings.library_view_mode }));
+          const mergedSettings = pendingSettingsPatchRef.current
+            ? applySettingsPatch(normSettings, pendingSettingsPatchRef.current)
+            : normSettings;
+          setSettings(mergedSettings);
+          settingsRef.current = mergedSettings;
+          if (!hasHydratedFiltersRef.current && !mergedSettings.saved_library_filters_json) {
+            setFilters((f) => ({ ...f, view_mode: mergedSettings.library_view_mode }));
           }
           setSettingsLoadedFromBackend(true);
           if (payload.sync_status) {
@@ -895,7 +997,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
             series: nextSeries,
             categories: nextCategories,
             category_items: nextCategoryItems,
-            settings: normSettings,
+            settings: mergedSettings,
             bannerManifest: bannerManifestRef.current,
           });
         } while (refreshQueuedRef.current);
@@ -915,42 +1017,56 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   }, [pushToast]);
 
   const enqueueSettingsSave = useCallback(
-    (snapshot: AppSettings) => {
-      pendingSettingsToSaveRef.current = snapshot;
-      if (!isTauriRuntime()) return;
-      if (settingsSaveInFlightRef.current) return;
+    (patch: Partial<AppSettings>): Promise<void> => {
+      pendingSettingsPatchRef.current = pendingSettingsPatchRef.current
+        ? mergeSettingsPatch(pendingSettingsPatchRef.current, patch)
+        : { ...patch };
+      if (!isTauriRuntime()) return Promise.resolve();
+      if (settingsSaveInFlightRef.current) return settingsSaveInFlightRef.current;
       const drain = async () => {
         try {
-          while (pendingSettingsToSaveRef.current !== null) {
-            const nextSnapshot = pendingSettingsToSaveRef.current;
-            pendingSettingsToSaveRef.current = null;
-            await arcusApi.saveSettings(nextSnapshot);
+          while (pendingSettingsPatchRef.current !== null) {
+            const nextPatch = pendingSettingsPatchRef.current;
+            pendingSettingsPatchRef.current = null;
+            const saved = await arcusApi.patchAppSettings(nextPatch);
+            const norm = normalizeSettings(saved);
+            const finalSettings = pendingSettingsPatchRef.current
+              ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
+              : norm;
+            settingsRef.current = finalSettings;
+            setSettings(finalSettings);
           }
         } catch (err) {
           pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
         } finally {
           settingsSaveInFlightRef.current = null;
-          if (pendingSettingsToSaveRef.current !== null) {
+          if (pendingSettingsPatchRef.current !== null) {
             void drain();
           }
         }
       };
-      settingsSaveInFlightRef.current = drain();
+      const promise = drain();
+      settingsSaveInFlightRef.current = promise;
+      return promise;
     },
     [pushToast]
   );
 
   const scheduleSettingsSave = useCallback(
-    (snapshot: AppSettings) => {
-      pendingSettingsToSaveRef.current = snapshot;
+    (patch: Partial<AppSettings>) => {
+      pendingSettingsPatchRef.current = pendingSettingsPatchRef.current
+        ? mergeSettingsPatch(pendingSettingsPatchRef.current, patch)
+        : { ...patch };
       if (!isTauriRuntime()) return;
       if (settingsSaveTimerRef.current !== null) {
         window.clearTimeout(settingsSaveTimerRef.current);
       }
       settingsSaveTimerRef.current = window.setTimeout(() => {
         settingsSaveTimerRef.current = null;
-        if (pendingSettingsToSaveRef.current !== null) {
-          enqueueSettingsSave(pendingSettingsToSaveRef.current);
+        if (pendingSettingsPatchRef.current !== null) {
+          const toFlush = pendingSettingsPatchRef.current;
+          pendingSettingsPatchRef.current = null;
+          void enqueueSettingsSave(toFlush);
         }
       }, 120);
     },
@@ -962,10 +1078,46 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       window.clearTimeout(settingsSaveTimerRef.current);
       settingsSaveTimerRef.current = null;
     }
-    if (pendingSettingsToSaveRef.current !== null) {
-      enqueueSettingsSave(pendingSettingsToSaveRef.current);
+    if (pendingSettingsPatchRef.current !== null) {
+      const toFlush = pendingSettingsPatchRef.current;
+      pendingSettingsPatchRef.current = null;
+      void enqueueSettingsSave(toFlush);
     }
   }, [enqueueSettingsSave]);
+
+  const flushPendingSettingsSaveAsync = useCallback(async () => {
+    if (settingsSaveTimerRef.current !== null) {
+      window.clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = null;
+    }
+    if (pendingSettingsPatchRef.current !== null) {
+      const toFlush = pendingSettingsPatchRef.current;
+      pendingSettingsPatchRef.current = null;
+      await enqueueSettingsSave(toFlush);
+    } else if (settingsSaveInFlightRef.current) {
+      await settingsSaveInFlightRef.current;
+    }
+  }, [enqueueSettingsSave]);
+
+  const cancelPendingSaves = useCallback(() => {
+    if (settingsSaveTimerRef.current !== null) {
+      window.clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = null;
+    }
+    if (filterSaveTimerRef.current !== null) {
+      window.clearTimeout(filterSaveTimerRef.current);
+      filterSaveTimerRef.current = null;
+    }
+    pendingSettingsPatchRef.current = null;
+    lastSavedFiltersJsonRef.current = buildPersistedFiltersJson(filtersRef.current);
+  }, []);
+
+  const registerBeforeExitFlush = useCallback((fn: () => Promise<void>) => {
+    beforeExitCallbacksRef.current.add(fn);
+    return () => {
+      beforeExitCallbacksRef.current.delete(fn);
+    };
+  }, []);
 
   const flushPendingFilterSave = useCallback(() => {
     if (filterSaveTimerRef.current !== null) {
@@ -976,21 +1128,16 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     const latestJson = buildPersistedFiltersJson(filtersRef.current);
     if (latestJson === lastSavedFiltersJsonRef.current) return;
     lastSavedFiltersJsonRef.current = latestJson;
-    const updatedSettings: AppSettings = {
+    settingsRef.current = {
       ...settingsRef.current,
       saved_library_filters_json: latestJson,
     };
-    settingsRef.current = updatedSettings;
     setSettings((prev) =>
       prev.saved_library_filters_json === latestJson
         ? prev
         : { ...prev, saved_library_filters_json: latestJson }
     );
-    if (settingsSaveTimerRef.current !== null) {
-      window.clearTimeout(settingsSaveTimerRef.current);
-      settingsSaveTimerRef.current = null;
-    }
-    enqueueSettingsSave(updatedSettings);
+    void enqueueSettingsSave({ saved_library_filters_json: latestJson });
   }, [enqueueSettingsSave]);
 
   // Hydrate persisted library filters ONCE after settings & generations have loaded
@@ -1053,11 +1200,15 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     const flushAllPending = () => {
       flushPendingFilterSave();
       flushPendingSettingsSave();
+      for (const fn of beforeExitCallbacksRef.current) {
+        void fn().catch(() => {});
+      }
     };
     window.addEventListener('beforeunload', flushAllPending);
 
     let cancelled = false;
     let unlistenClose: (() => void) | undefined;
+    let unlistenFlush: (() => void) | undefined;
     if (isTauriRuntime()) {
       void getCurrentWindow()
         .onCloseRequested(() => {
@@ -1068,14 +1219,29 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           else unlistenClose = fn;
         })
         .catch(() => {});
+
+      void listen('arcus-flush-before-exit', async () => {
+        flushPendingFilterSave();
+        await Promise.allSettled([
+          flushPendingSettingsSaveAsync(),
+          ...Array.from(beforeExitCallbacksRef.current, (fn) => fn()),
+        ]);
+        await arcusApi.ackShutdownFlush().catch(() => {});
+      })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenFlush = fn;
+        })
+        .catch(() => {});
     }
 
     return () => {
       cancelled = true;
       window.removeEventListener('beforeunload', flushAllPending);
       if (unlistenClose) unlistenClose();
+      if (unlistenFlush) unlistenFlush();
     };
-  }, [flushPendingFilterSave, flushPendingSettingsSave]);
+  }, [flushPendingFilterSave, flushPendingSettingsSave, flushPendingSettingsSaveAsync]);
 
   const refreshBannerManifest = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -1173,7 +1339,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       const payload = event.payload;
       setSyncStatus((prev) => {
         const nextStores = { ...prev.stores, [payload.store]: payload };
-        const runningEntry = Object.values(nextStores).find((s) => s.is_running);
+        const runningEntry = Object.values(nextStores).find(
+          (s) => s.is_running || s.phase === 'cancelling'
+        );
         const isSyncing = Boolean(runningEntry);
         return {
           is_syncing: isSyncing,
@@ -1227,8 +1395,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   // Helper to push a new history entry while capturing current scroll position
   const pushNav = useCallback(
     (next: Omit<NavEntry, 'libraryScrollTop' | 'scrollTop'>) => {
-      setHistory((prev) => {
-        const sliced = prev.slice(0, historyIndex + 1);
+      setNavState((prev) => {
+        const sliced = prev.entries.slice(0, prev.index + 1);
         const current = sliced[sliced.length - 1];
         if (current) {
           sliced[sliced.length - 1] =
@@ -1241,9 +1409,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           libraryScrollTop: next.view === 'library' ? 0 : libraryScrollTopRef.current,
           scrollTop: 0,
         };
-        return [...sliced.slice(-49), entry];
+        const entries = [...sliced.slice(-49), entry];
+        return { entries, index: entries.length - 1 };
       });
-      setHistoryIndex((i) => Math.min(49, i + 1));
       if (
         next.view !== activeViewRef.current ||
         next.selectedSeriesId !== selectedSeriesIdRef.current
@@ -1254,29 +1422,32 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         lastSelectionActionRef.current = 'select';
       }
     },
-    [historyIndex]
+    []
   );
 
-  const canGoBack = historyIndex > 0;
-  const canGoForward = historyIndex < history.length - 1;
+  const canGoBack = navState.index > 0;
+  const canGoForward = navState.index < navState.entries.length - 1;
 
   const goBack = useCallback(() => {
-    if (historyIndex <= 0) return;
-    const targetIdx = historyIndex - 1;
-    const target = history[targetIdx];
-    const outgoing = history[historyIndex];
-    if (outgoing) {
-      setHistory((prev) =>
-        prev.map((entry, idx) =>
-          idx === historyIndex
-            ? outgoing.view === 'library'
-              ? { ...entry, libraryScrollTop: libraryScrollTopRef.current }
-              : { ...entry, scrollTop: viewScrollTopRef.current }
-            : entry
-        )
-      );
-    }
-    setHistoryIndex(targetIdx);
+    const { entries, index } = navStateRef.current;
+    if (index <= 0) return;
+    const targetIdx = index - 1;
+    const target = entries[targetIdx];
+    const outgoing = entries[index];
+    setNavState((prev) => {
+      if (prev.index <= 0) return prev;
+      const out = prev.entries[prev.index];
+      const nextEntries = out
+        ? prev.entries.map((entry, idx) =>
+            idx === prev.index
+              ? out.view === 'library'
+                ? { ...entry, libraryScrollTop: libraryScrollTopRef.current }
+                : { ...entry, scrollTop: viewScrollTopRef.current }
+              : entry
+          )
+        : prev.entries;
+      return { entries: nextEntries, index: prev.index - 1 };
+    });
     if (
       target &&
       outgoing &&
@@ -1300,25 +1471,28 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         scrollTop: target.scrollTop ?? 0,
       });
     }
-  }, [history, historyIndex]);
+  }, []);
 
   const goForward = useCallback(() => {
-    if (historyIndex >= history.length - 1) return;
-    const targetIdx = historyIndex + 1;
-    const target = history[targetIdx];
-    const outgoing = history[historyIndex];
-    if (outgoing) {
-      setHistory((prev) =>
-        prev.map((entry, idx) =>
-          idx === historyIndex
-            ? outgoing.view === 'library'
-              ? { ...entry, libraryScrollTop: libraryScrollTopRef.current }
-              : { ...entry, scrollTop: viewScrollTopRef.current }
-            : entry
-        )
-      );
-    }
-    setHistoryIndex(targetIdx);
+    const { entries, index } = navStateRef.current;
+    if (index >= entries.length - 1) return;
+    const targetIdx = index + 1;
+    const target = entries[targetIdx];
+    const outgoing = entries[index];
+    setNavState((prev) => {
+      if (prev.index >= prev.entries.length - 1) return prev;
+      const out = prev.entries[prev.index];
+      const nextEntries = out
+        ? prev.entries.map((entry, idx) =>
+            idx === prev.index
+              ? out.view === 'library'
+                ? { ...entry, libraryScrollTop: libraryScrollTopRef.current }
+                : { ...entry, scrollTop: viewScrollTopRef.current }
+              : entry
+          )
+        : prev.entries;
+      return { entries: nextEntries, index: prev.index + 1 };
+    });
     if (
       target &&
       outgoing &&
@@ -1342,7 +1516,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         scrollTop: target.scrollTop ?? 0,
       });
     }
-  }, [history, historyIndex]);
+  }, []);
 
   const clearPendingLibraryScrollRestore = useCallback(() => {
     setPendingLibraryScrollRestore(null);
@@ -1389,16 +1563,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     };
   }, [goBack, goForward]);
 
-  const setActiveSettingsTab = useCallback(
-    (tab: SettingsTab) => {
-      setHistory((prev) =>
-        prev.map((entry, idx) =>
-          idx === historyIndex ? { ...entry, activeSettingsTab: tab } : entry
-        )
-      );
-    },
-    [historyIndex]
-  );
+  const setActiveSettingsTab = useCallback((tab: SettingsTab) => {
+    setNavState((prev) => ({
+      ...prev,
+      entries: prev.entries.map((entry, idx) =>
+        idx === prev.index ? { ...entry, activeSettingsTab: tab } : entry
+      ),
+    }));
+  }, []);
 
   const navigateLibrary = useCallback(
     (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => {
@@ -1420,13 +1592,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           favorites_only: opts.favoritesOnly !== undefined ? opts.favoritesOnly : prev.favorites_only,
         }));
       }
-      if (activeView !== 'library') {
+      if (activeViewRef.current !== 'library') {
         if (filterViewChanged) {
           setPendingLibraryScrollRestore(null);
           libraryScrollTopRef.current = 0;
         } else {
-          const lastLib = [...history]
-            .slice(0, historyIndex)
+          const { entries, index } = navStateRef.current;
+          const lastLib = [...entries]
+            .slice(0, index)
             .reverse()
             .find((h) => h.view === 'library');
           if (lastLib) {
@@ -1444,13 +1617,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         libraryScrollTopRef.current = 0;
       }
     },
-    [activeView, activeSettingsTab, history, historyIndex, pushNav]
+    [activeSettingsTab, pushNav]
   );
 
   const navigateSeriesList = useCallback(() => {
-    if (activeView === 'series') return;
-    const lastSeries = [...history]
-      .slice(0, historyIndex + 1)
+    if (activeViewRef.current === 'series') return;
+    const { entries, index } = navStateRef.current;
+    const lastSeries = [...entries]
+      .slice(0, index + 1)
       .reverse()
       .find((h) => h.view === 'series');
     if (lastSeries && (lastSeries.scrollTop ?? 0) > 0) {
@@ -1461,22 +1635,25 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       });
     }
     pushNav({ view: 'series', selectedGameId: null, selectedSeriesId: null, activeSettingsTab });
-  }, [activeView, activeSettingsTab, history, historyIndex, pushNav]);
+  }, [activeSettingsTab, pushNav]);
 
   const navigateSeriesHub = useCallback(
     (
       seriesId: string,
       categoryId?: string | null,
-      filterSnapshot?: LibraryFilterState | null
+      filterSnapshot?: LibraryFilterState | null,
+      showHidden?: boolean
     ) => {
+      const { entries, index } = navStateRef.current;
       if (
-        activeView === 'game_detail' &&
+        activeViewRef.current === 'game_detail' &&
         categoryId === undefined &&
-        filterSnapshot === undefined
+        filterSnapshot === undefined &&
+        showHidden === undefined
       ) {
         let prev: NavEntry | undefined;
-        for (let i = historyIndex - 1; i >= 0; i -= 1) {
-          const entry = history[i];
+        for (let i = index - 1; i >= 0; i -= 1) {
+          const entry = entries[i];
           if (entry && entry.view !== 'game_detail') {
             prev = entry;
             break;
@@ -1517,45 +1694,45 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         selectedSeriesId: seriesId,
         seriesHubCategoryId: categoryId ?? null,
         seriesHubFilters: filterSnapshot ?? null,
-        seriesHubShowHidden: Boolean(filterSnapshot?.show_hidden),
+        seriesHubShowHidden:
+          showHidden !== undefined ? showHidden : Boolean(filterSnapshot?.show_hidden),
         activeSettingsTab,
       });
     },
-    [activeView, activeSettingsTab, history, historyIndex, pushNav]
+    [activeSettingsTab, pushNav]
   );
 
   const clearSeriesHubCategory = useCallback(() => {
-    setHistory((prev) =>
-      prev.map((entry, idx) =>
-        idx === historyIndex
+    setNavState((prev) => ({
+      ...prev,
+      entries: prev.entries.map((entry, idx) =>
+        idx === prev.index
           ? { ...entry, seriesHubCategoryId: null, seriesHubFilters: null }
           : entry
-      )
-    );
-  }, [historyIndex]);
+      ),
+    }));
+  }, []);
 
-  const setSeriesHubShowHidden = useCallback(
-    (show: boolean) => {
-      setHistory((prev) =>
-        prev.map((entry, idx) =>
-          idx === historyIndex ? { ...entry, seriesHubShowHidden: show } : entry
-        )
-      );
-    },
-    [historyIndex]
-  );
+  const setSeriesHubShowHidden = useCallback((show: boolean) => {
+    setNavState((prev) => ({
+      ...prev,
+      entries: prev.entries.map((entry, idx) =>
+        idx === prev.index ? { ...entry, seriesHubShowHidden: show } : entry
+      ),
+    }));
+  }, []);
 
   const isPreviousViewSeriesHub = useCallback(
     (seriesId: string, parentSeriesId?: string | null) => {
-      if (historyIndex <= 0) return false;
-      const prev = history[historyIndex - 1];
+      if (navState.index <= 0) return false;
+      const prev = navState.entries[navState.index - 1];
       if (!prev || prev.view !== 'series_hub') return false;
       return (
         prev.selectedSeriesId === seriesId ||
         Boolean(parentSeriesId && prev.selectedSeriesId === parentSeriesId)
       );
     },
-    [history, historyIndex]
+    [navState]
   );
 
   const navigateGameDetail = useCallback(
@@ -1612,7 +1789,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         next.show_hidden =
           patch.visibility_mode === 'hidden' || patch.visibility_mode === 'both';
       } else if (patch.show_hidden !== undefined) {
-        next.visibility_mode = patch.show_hidden ? 'both' : 'visible';
+        if (patch.show_hidden) {
+          next.visibility_mode = prev.visibility_mode === 'hidden' ? 'hidden' : 'both';
+        } else {
+          next.visibility_mode = 'visible';
+        }
       }
       return next;
     });
@@ -1644,12 +1825,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const getSeriesMembers = useCallback(
     (seriesId: string, includeSubSeries = true): Game[] => {
-      const ids = new Set<string>([seriesId]);
-      if (includeSubSeries) {
-        for (const s of series) {
-          if (s.parent_series_id === seriesId) ids.add(s.id);
-        }
-      }
+      const ids = includeSubSeries
+        ? collectSeriesSubtreeIds(seriesId, series)
+        : new Set<string>([seriesId]);
       return games
         .filter((g) => g.series_id && ids.has(g.series_id))
         .sort((a, b) => a.series_position - b.series_position || a.sort_title.localeCompare(b.sort_title));
@@ -1819,7 +1997,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         pushToast(`Updated ${req.game_ids.length} game${req.game_ids.length === 1 ? '' : 's'}`, 'success');
       } catch (err) {
         pushToast(`Bulk update failed: ${errMessage(err)}`, 'error');
-        throw err;
       }
     },
     [refreshLibrary, pushToast]
@@ -1837,7 +2014,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         await refreshLibrary();
       } catch (err) {
         pushToast(`Failed to merge games: ${errMessage(err)}`, 'error');
-        throw err;
       }
     },
     [clearSelection, refreshLibrary, pushToast]
@@ -1868,7 +2044,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         );
       } catch (err) {
         pushToast(`Metadata update failed: ${errMessage(err)}`, 'error');
-        throw err;
       }
     },
     [refreshLibrary, pushToast]
@@ -1895,7 +2070,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         return status;
       } catch (err) {
         pushToast(`Bulk metadata update failed: ${errMessage(err)}`, 'error');
-        throw err;
+        return null;
       }
     },
     [refreshLibrary, pushToast]
@@ -1910,10 +2085,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     async (gameId: string, status: CompletionStatus) => {
       const target = gamesRef.current.find((g) => g.id === gameId);
       if (!target) return;
-      const updated = { ...target, completion_status: status };
-      setGames((prev) => prev.map((g) => (g.id === gameId ? updated : g)));
+      mutationVersionRef.current += 1;
+      setGames((prev) =>
+        prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g))
+      );
       try {
-        await arcusApi.updateGame(updated);
+        await arcusApi.setGamesCompletionStatus([gameId], status);
       } catch (err) {
         await refreshLibrary();
         pushToast(`Failed to update status: ${errMessage(err)}`, 'error');
@@ -1926,6 +2103,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     async (gameIds: string[], hidden: boolean) => {
       if (gameIds.length === 0) return;
       const idSet = new Set(gameIds);
+      mutationVersionRef.current += 1;
       setGames((prev) =>
         prev.map((g) => (idSet.has(g.id) ? { ...g, is_hidden: hidden } : g))
       );
@@ -1946,12 +2124,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const hideSeries = useCallback(
     async (seriesId: string, hidden: boolean) => {
-      const ids = new Set<string>([seriesId]);
-      for (const s of seriesRef.current) {
-        if (s.parent_series_id === seriesId) {
-          ids.add(s.id);
-        }
-      }
+      const ids = collectSeriesSubtreeIds(seriesId, seriesRef.current);
       const memberIds = gamesRef.current
         .filter((g) => g.series_id && ids.has(g.series_id))
         .map((g) => g.id);
@@ -1989,6 +2162,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         : [];
 
       // Immediate optimistic UI update
+      mutationVersionRef.current += 1;
       setRemoveConfirm(null);
       clearSelection();
       setGames((prev) => prev.filter((g) => !idSet.has(g.id)));
@@ -2091,7 +2265,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         name: toSmartTitleCase(updated.name),
         is_manual_override: true,
       };
-      setSeries((prev) => prev.map((s) => (s.id === updated.id ? nextSeries : s)));
+      mutationVersionRef.current += 1;
+      setSeries((prev) =>
+        prev
+          .map((s) => (s.id === updated.id ? nextSeries : s))
+          .sort((a, b) => compareNamesAZ(a.name, b.name))
+      );
       pushToast(`Updated "${nextSeries.name}"`, 'success');
       try {
         await arcusApi.updateSeries(nextSeries);
@@ -2105,6 +2284,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const deleteSeries = useCallback(
     async (seriesId: string) => {
+      mutationVersionRef.current += 1;
       setSeries((prev) => prev.filter((s) => s.id !== seriesId));
       setGames((prev) =>
         prev.map((g) => (g.series_id === seriesId ? { ...g, series_id: null } : g))
@@ -2161,6 +2341,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       const dest = targetSeriesId
         ? seriesRef.current.find((s) => s.id === targetSeriesId)?.name ?? 'Collection'
         : 'Standalone';
+      mutationVersionRef.current += 1;
       setGames((prev) =>
         prev.map((g) =>
           idSet.has(g.id)
@@ -2206,6 +2387,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       if (orderedSubIds.length === 0) return;
       const posMap = new Map<string, number>();
       orderedSubIds.forEach((id, idx) => posMap.set(id, idx));
+      mutationVersionRef.current += 1;
       setSeries((prev) =>
         prev.map((s) => {
           const nextPos = posMap.get(s.id);
@@ -2231,36 +2413,72 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const updateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
-      const nextSavedFilters =
-        patch.saved_library_filters_json !== undefined
-          ? patch.saved_library_filters_json
-          : lastSavedFiltersJsonRef.current ?? settingsRef.current.saved_library_filters_json;
       if (patch.saved_library_filters_json !== undefined) {
         lastSavedFiltersJsonRef.current = patch.saved_library_filters_json;
       }
-      const next: AppSettings = {
-        ...settingsRef.current,
-        ...patch,
-        saved_library_filters_json: nextSavedFilters,
-      };
+      const next = applySettingsPatch(settingsRef.current, patch);
       settingsRef.current = next;
       setSettings(next);
       if (patch.library_view_mode) {
         setFilters((f) => ({ ...f, view_mode: patch.library_view_mode! }));
       }
-      scheduleSettingsSave(next);
+      scheduleSettingsSave(patch);
     },
     [scheduleSettingsSave]
   );
 
+  const updateSettingsNow = useCallback(
+    async (patch: Partial<AppSettings>): Promise<AppSettings> => {
+      if (patch.saved_library_filters_json !== undefined) {
+        lastSavedFiltersJsonRef.current = patch.saved_library_filters_json;
+      }
+      const next = applySettingsPatch(settingsRef.current, patch);
+      settingsRef.current = next;
+      setSettings(next);
+      if (patch.library_view_mode) {
+        setFilters((f) => ({ ...f, view_mode: patch.library_view_mode! }));
+      }
+      if (settingsSaveTimerRef.current !== null) {
+        window.clearTimeout(settingsSaveTimerRef.current);
+        settingsSaveTimerRef.current = null;
+      }
+      pendingSettingsPatchRef.current = pendingSettingsPatchRef.current
+        ? mergeSettingsPatch(pendingSettingsPatchRef.current, patch)
+        : { ...patch };
+      if (!isTauriRuntime()) {
+        pendingSettingsPatchRef.current = null;
+        return settingsRef.current;
+      }
+      if (settingsSaveInFlightRef.current) {
+        await settingsSaveInFlightRef.current.catch(() => {});
+      }
+      const mergedPatch = pendingSettingsPatchRef.current;
+      pendingSettingsPatchRef.current = null;
+      if (!mergedPatch) {
+        return settingsRef.current;
+      }
+      try {
+        const saved = await arcusApi.patchAppSettings(mergedPatch);
+        const norm = normalizeSettings(saved);
+        const finalSettings = pendingSettingsPatchRef.current
+          ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
+          : norm;
+        settingsRef.current = finalSettings;
+        setSettings(finalSettings);
+        return finalSettings;
+      } catch (err) {
+        pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
+        throw err;
+      }
+    },
+    [pushToast]
+  );
+
   const toggleStoreEnabled = useCallback(
     async (store: StoreLauncherType, enabled: boolean) => {
-      const currentStores = settingsRef.current.stores;
-      const nextStores = {
-        ...currentStores,
-        [store]: { ...currentStores[store], enabled },
-      };
-      await updateSettings({ stores: nextStores });
+      await updateSettings({
+        stores: { [store]: { enabled } } as unknown as AppSettings['stores'],
+      });
     },
     [updateSettings]
   );
@@ -2315,28 +2533,50 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       }));
 
       try {
-        await arcusApi.syncStore(target, includeOwned);
+        await flushPendingSettingsSaveAsync();
+        const result = await arcusApi.syncStore(target, includeOwned);
         await refreshLibrary();
+        const wasCancelled = Array.isArray(result)
+          ? result.some((s) => s.phase === 'cancelled')
+          : result?.phase === 'cancelled';
         setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
-        pushToast(
-          target === 'all'
-            ? 'Library sync complete'
-            : `${LAUNCHER_LABELS[target]} sync complete`,
-          'success'
-        );
+        if (wasCancelled) {
+          pushToast('Sync cancelled', 'info');
+        } else {
+          pushToast(
+            target === 'all'
+              ? 'Library sync complete'
+              : `${LAUNCHER_LABELS[target]} sync complete`,
+            'success'
+          );
+        }
       } catch (err) {
         setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
         pushToast(`Sync failed: ${errMessage(err)}`, 'error');
       }
     },
-    [refreshLibrary, pushToast]
+    [flushPendingSettingsSaveAsync, refreshLibrary, pushToast]
   );
 
   const cancelSync = useCallback(async () => {
     try {
       await arcusApi.cancelSync();
-      setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
-      pushToast('Sync cancelled', 'info');
+      // Keep is_syncing true with phase 'cancelling' until terminal 'cancelled' event arrives (CONF-06)
+      setSyncStatus((prev) => {
+        if (!prev.is_syncing) return prev;
+        const nextStores = { ...prev.stores };
+        for (const key of Object.keys(nextStores)) {
+          if (nextStores[key].is_running) {
+            nextStores[key] = { ...nextStores[key], phase: 'cancelling', is_running: true };
+          }
+        }
+        return {
+          ...prev,
+          is_syncing: true,
+          stores: nextStores,
+        };
+      });
+      pushToast('Cancelling sync…', 'info');
     } catch (err) {
       pushToast(`Failed to cancel sync: ${errMessage(err)}`, 'error');
     }
@@ -2346,13 +2586,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     async (gameId: string, sourceId?: string) => {
       const game = gamesRef.current.find((g) => g.id === gameId);
       try {
+        await flushPendingSettingsSaveAsync();
         await arcusApi.launchGame(gameId, sourceId);
         pushToast(`Launching ${game?.title ?? 'game'}`, 'success');
       } catch (err) {
         pushToast(`Launch failed: ${errMessage(err)}`, 'error');
       }
     },
-    [pushToast]
+    [flushPendingSettingsSaveAsync, pushToast]
   );
 
   const installGame = useCallback(
@@ -2518,6 +2759,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       seriesHubFilters,
       seriesHubShowHidden,
       setSeriesHubShowHidden,
+      seriesListShowHidden,
+      setSeriesListShowHidden,
       isPreviousViewSeriesHub,
       activeSettingsTab,
       setActiveSettingsTab,
@@ -2598,6 +2841,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       reorderGameInSeries,
       reorderSubSeries,
       updateSettings,
+      updateSettingsNow,
+      cancelPendingSaves,
+      registerBeforeExitFlush,
       toggleStoreEnabled,
       connectStore,
       disconnectStore,
@@ -2619,6 +2865,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       seriesHubFilters,
       seriesHubShowHidden,
       setSeriesHubShowHidden,
+      seriesListShowHidden,
       isPreviousViewSeriesHub,
       activeSettingsTab,
       setActiveSettingsTab,
@@ -2696,6 +2943,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       reorderGameInSeries,
       reorderSubSeries,
       updateSettings,
+      updateSettingsNow,
+      cancelPendingSaves,
+      registerBeforeExitFlush,
       toggleStoreEnabled,
       connectStore,
       disconnectStore,

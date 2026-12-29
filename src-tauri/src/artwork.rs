@@ -15,7 +15,11 @@ use chrono::Utc;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImage, RgbaImage};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 pub const MAX_ARTWORK_BYTES: usize = 15 * 1024 * 1024; // 15 MB
@@ -40,11 +44,28 @@ pub fn ensure_cache_dirs() -> Result<(PathBuf, PathBuf), String> {
 }
 
 fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid artwork output path: {}", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artwork.webp");
+    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
+    if let Err(e) = img.save_with_format(&tmp_path, image::ImageFormat::WebP) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to save WebP image to {}: {}", path.display(), e));
     }
-    img.save_with_format(path, image::ImageFormat::WebP)
-        .map_err(|e| format!("Failed to save WebP image to {}: {}", path.display(), e))
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically move WebP image to {}: {}",
+            path.display(),
+            e
+        ));
+    }
+    Ok(())
 }
 
 fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPaths, String> {
@@ -142,6 +163,102 @@ pub fn import_artwork_from_local_file(
     save_two_tier(img, kind, &stem)
 }
 
+fn decode_image_with_limits(bytes: &[u8]) -> Result<DynamicImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to detect image format: {}", e))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024); // 128 MB
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("Failed to decode image: {}", e))
+}
+
+fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ipv4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+fn validate_parsed_artwork_url(parsed: &reqwest::Url) -> Result<(), String> {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http:// and https:// artwork URLs are allowed".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("Artwork URL is missing a host".to_string());
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return Err("Refusing to download artwork from localhost".to_string());
+    }
+    let bare_host = host_lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host_lower);
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err(format!(
+                "Refusing to download artwork from private or loopback IP: {ip}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_artwork_url(url: &str) -> Result<reqwest::Url, String> {
+    let trimmed = url.trim();
+    let scheme_lower = trimmed.to_ascii_lowercase();
+    if !scheme_lower.starts_with("http://") && !scheme_lower.starts_with("https://") {
+        return Err("Only http:// and https:// artwork URLs are allowed".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid artwork URL: {}", e))?;
+    validate_parsed_artwork_url(&parsed)?;
+    Ok(parsed)
+}
+
+fn build_artwork_http_client() -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading artwork");
+        }
+        if let Err(msg) = validate_parsed_artwork_url(attempt.url()) {
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 /// Downloads artwork from an HTTP/HTTPS URL (max 15 MB), verifies image decoding,
 /// and saves to the two-tier local WebP cache.
 pub async fn import_artwork_from_url(
@@ -149,18 +266,11 @@ pub async fn import_artwork_from_url(
     kind: &str,
     entity_id: &str,
 ) -> Result<ArtworkPaths, String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err("Only http:// and https:// artwork URLs are allowed".to_string());
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let parsed = validate_artwork_url(url)?;
+    let client = build_artwork_http_client()?;
 
     let mut resp = client
-        .get(trimmed)
+        .get(parsed)
         .send()
         .await
         .map_err(|e| format!("Failed to download artwork: {}", e))?;
@@ -203,18 +313,11 @@ pub async fn import_auto_poster_from_url(
     url: &str,
     entity_id: &str,
 ) -> Result<ArtworkPaths, String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err("Only http:// and https:// artwork URLs are allowed".to_string());
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let parsed = validate_artwork_url(url)?;
+    let client = build_artwork_http_client()?;
 
     let mut resp = client
-        .get(trimmed)
+        .get(parsed)
         .send()
         .await
         .map_err(|e| format!("Failed to download poster: {}", e))?;
@@ -261,8 +364,12 @@ pub fn composite_collage_poster(
     let valid_imgs: Vec<DynamicImage> = poster_paths
         .iter()
         .filter_map(|p| {
+            let meta = std::fs::metadata(p).ok()?;
+            if meta.len() as usize > MAX_ARTWORK_BYTES {
+                return None;
+            }
             let bytes = std::fs::read(p).ok()?;
-            image::load_from_memory(&bytes).ok()
+            decode_image_with_limits(&bytes).ok()
         })
         .take(4)
         .collect();
@@ -442,17 +549,54 @@ pub fn load_banner_manifest(manifest_path: &Path) -> Result<BannerManifest, Stri
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct RawBannerManifestSummary {
+    source_url: String,
+    repo_commit: String,
+    default_region: String,
+    platform_count: usize,
+    banner_count: usize,
+}
+
+type BannerSummaryCacheKey = (PathBuf, Option<SystemTime>, u64);
+
+fn banner_summary_cache() -> &'static Mutex<HashMap<BannerSummaryCacheKey, BannerManifestSummary>> {
+    static CACHE: OnceLock<Mutex<HashMap<BannerSummaryCacheKey, BannerManifestSummary>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn load_banner_summary(manifest_path: &Path) -> Option<BannerManifestSummary> {
+    let meta = std::fs::metadata(manifest_path).ok()?;
+    let cache_key = (
+        manifest_path.to_path_buf(),
+        meta.modified().ok(),
+        meta.len(),
+    );
+    if let Some(cached) = banner_summary_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        return Some(cached);
+    }
+
     let raw_str = std::fs::read_to_string(manifest_path).ok()?;
-    let raw: RawBannerManifest = serde_json::from_str(&raw_str).ok()?;
-    Some(BannerManifestSummary {
+    let raw: RawBannerManifestSummary = serde_json::from_str(&raw_str).ok()?;
+    let summary = BannerManifestSummary {
         version: raw.repo_commit[..raw.repo_commit.len().min(7)].to_string(),
         source: raw.source_url,
         repo_commit: raw.repo_commit,
         platform_count: raw.platform_count,
         banner_count: raw.banner_count,
         default_region: raw.default_region,
-    })
+    };
+    banner_summary_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, summary.clone());
+    Some(summary)
 }
 
 pub async fn check_banner_depot_updates(manifest_path: &Path) -> BannerUpdateStatus {
@@ -708,5 +852,27 @@ mod tests {
         let _ = std::fs::remove_file(&paths.full_path);
         let _ = std::fs::remove_file(&paths.thumb_path);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_artwork_url_scheme_and_ssrf_guard() {
+        assert!(validate_artwork_url("https://images.igdb.com/cover.jpg").is_ok());
+        assert!(validate_artwork_url("HTTPS://IMAGES.IGDB.COM/cover.jpg").is_ok());
+        assert!(validate_artwork_url("Http://example.com/poster.png").is_ok());
+
+        assert!(validate_artwork_url("file:///etc/passwd").is_err());
+        assert!(validate_artwork_url("ftp://example.com/a.png").is_err());
+        assert!(validate_artwork_url("http://localhost/cover.png").is_err());
+        assert!(validate_artwork_url("https://sub.localhost/cover.png").is_err());
+        assert!(validate_artwork_url("http://127.0.0.1/cover.png").is_err());
+        assert!(validate_artwork_url("http://10.0.0.5/cover.png").is_err());
+        assert!(validate_artwork_url("http://172.16.1.2/cover.png").is_err());
+        assert!(validate_artwork_url("http://192.168.1.10/cover.png").is_err());
+        assert!(validate_artwork_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_artwork_url("http://0.0.0.0/cover.png").is_err());
+        assert!(validate_artwork_url("http://[::1]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[fc00::1]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[fe80::1]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[::ffff:127.0.0.1]/cover.png").is_err());
     }
 }

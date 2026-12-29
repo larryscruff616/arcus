@@ -4,10 +4,26 @@ use std::collections::HashMap;
 /// Normalizes controller support to the two canonical v0.2.0 values:
 /// `"controller"` (full/partial/any controller support) or `"km_only"` (Keyboard & Mouse default).
 pub fn normalize_controller_support(raw: Option<&str>) -> String {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("controller") | Some("full") | Some("partial") => "controller".to_string(),
-        _ => "km_only".to_string(),
+    let Some(s) = raw.map(|v| v.trim().to_ascii_lowercase()) else {
+        return "km_only".to_string();
+    };
+    if s.is_empty()
+        || s == "km_only"
+        || s == "none"
+        || s == "no"
+        || s.contains("no controller")
+        || s.contains("no gamepad")
+        || s.contains("unsupported")
+    {
+        return "km_only".to_string();
     }
+    if matches!(s.as_str(), "controller" | "gamepad" | "full" | "partial")
+        || s.contains("controller")
+        || s.contains("gamepad")
+    {
+        return "controller".to_string();
+    }
+    "km_only".to_string()
 }
 
 /// Helper so `Option<Option<T>>` distinguishes:
@@ -110,6 +126,26 @@ pub struct GameSource {
     pub install_size_bytes: Option<i64>,
     #[serde(default)]
     pub skip_launcher_override: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GameSourcePatch {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub edition_label: Option<Option<String>>,
+    #[serde(default)]
+    pub platform_label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub emulator_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub emulator_profile_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub skip_launcher_override: Option<Option<bool>>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub launch_args: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub executable_path: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,6 +450,36 @@ pub fn default_generations() -> Vec<GenerationRule> {
     ]
 }
 
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn is_valid_ymd(y: i32, m: u32, d: u32) -> bool {
+    if y < 1 || !(1..=12).contains(&m) || d < 1 {
+        return false;
+    }
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    d <= max_day
+}
+
+fn parse_ascii_uint<T: std::str::FromStr>(slice: &str) -> Option<T> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    slice.parse().ok()
+}
+
 /// Parses a date string into `(year, month, day)`.
 /// Supports:
 /// - `YYYY-MM-DD` (including ISO timestamps prefix like `2020-11-10T12:00:00Z`)
@@ -429,28 +495,37 @@ pub fn parse_date_to_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     if s.len() >= 10 {
         let bytes = s.as_bytes();
         if bytes[4] == b'-' && bytes[7] == b'-' {
-            let y: i32 = s.get(0..4)?.parse().ok()?;
-            let m: u32 = s.get(5..7)?.parse().ok()?;
-            let d: u32 = s.get(8..10)?.parse().ok()?;
-            if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                return Some((y, m, d));
+            // Allow exact date or ISO/SQL timestamp separator at index 10.
+            if s.len() == 10 || matches!(bytes[10], b'T' | b't' | b' ') {
+                let y: i32 = parse_ascii_uint(s.get(0..4)?)?;
+                let m: u32 = parse_ascii_uint(s.get(5..7)?)?;
+                let d: u32 = parse_ascii_uint(s.get(8..10)?)?;
+                if is_valid_ymd(y, m, d) {
+                    return Some((y, m, d));
+                }
             }
+            return None;
         }
-        // DD/MM/YYYY
+        // DD/MM/YYYY (exact 10 chars)
         if bytes[2] == b'/' && bytes[5] == b'/' {
-            let d: u32 = s.get(0..2)?.parse().ok()?;
-            let m: u32 = s.get(3..5)?.parse().ok()?;
-            let y: i32 = s.get(6..10)?.parse().ok()?;
-            if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                return Some((y, m, d));
+            if s.len() == 10 {
+                let d: u32 = parse_ascii_uint(s.get(0..2)?)?;
+                let m: u32 = parse_ascii_uint(s.get(3..5)?)?;
+                let y: i32 = parse_ascii_uint(s.get(6..10)?)?;
+                if is_valid_ymd(y, m, d) {
+                    return Some((y, m, d));
+                }
             }
+            return None;
         }
     }
 
     // YYYY (year-only)
-    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
-        let y: i32 = s.parse().ok()?;
-        return Some((y, 1, 1));
+    if s.len() == 4 {
+        let y: i32 = parse_ascii_uint(s)?;
+        if is_valid_ymd(y, 1, 1) {
+            return Some((y, 1, 1));
+        }
     }
 
     None
@@ -1093,9 +1168,41 @@ pub struct BulkUpdateGamesRequest {
 pub struct BulkSelectedMetadataRequest {
     pub game_ids: Vec<String>,
     pub source: String, // "default" | "gog" | "steam" | "igdb" | "launchbox" | "steamgriddb"
-    pub fields: Vec<String>, // "title"|"release_date"|"developer"|"publisher"|"franchise"|"controller_support"|"description"|"poster"|"hero"|"logo"|"icon"
+    pub fields: Vec<String>, // "title"|"release_date"|"developer"|"publisher"|"franchise"|"controller_support"|"description"|"poster"|"hero"|"logo"
     #[serde(default = "default_true")]
     pub overwrite_existing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyMetadataResult {
+    pub game: Game,
+    pub applied_fields: Vec<String>,
+    pub failed_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmulatorPresetDatabase {
+    pub source: String,
+    pub repo_commit: String,
+    pub emulator_count: usize,
+    pub emulators: Vec<EmulatorPresetEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmulatorPresetEntry {
+    pub id: String,
+    pub name: String,
+    pub website: Option<String>,
+    #[serde(default)]
+    pub exe_patterns: Vec<String>,
+    #[serde(default)]
+    pub product_name_hints: Vec<String>,
+    pub default_args: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub file_extensions: Vec<String>,
+    pub update_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1199,5 +1306,32 @@ mod tests {
         assert_eq!(layout.sources_order, vec!["gog", "steam", "epic", "ea", "xbox", "ubisoft", "emulator"]);
         assert!(layout.show_categories_section);
         assert!(layout.show_sources_section);
+    }
+
+    #[test]
+    fn parse_date_to_ymd_rejects_invalid_dates() {
+        assert_eq!(parse_date_to_ymd("1995-02-31"), None);
+        assert_eq!(parse_date_to_ymd("2021-02-29"), None);
+        assert_eq!(parse_date_to_ymd("2020-02-29"), Some((2020, 2, 29)));
+        assert_eq!(parse_date_to_ymd("2020-04-31"), None);
+        assert_eq!(parse_date_to_ymd("0000"), None);
+        assert_eq!(parse_date_to_ymd("0000-01-01"), None);
+        assert_eq!(parse_date_to_ymd("+020-01-01"), None);
+        assert_eq!(parse_date_to_ymd("2020-11-10foo"), None);
+        assert_eq!(parse_date_to_ymd("10/11/2020foo"), None);
+        assert_eq!(parse_date_to_ymd("31/02/1995"), None);
+    }
+
+    #[test]
+    fn normalize_controller_support_phrases() {
+        assert_eq!(normalize_controller_support(Some("Full Controller Support")), "controller");
+        assert_eq!(normalize_controller_support(Some("Partial Controller Support")), "controller");
+        assert_eq!(normalize_controller_support(Some("gamepad")), "controller");
+        assert_eq!(normalize_controller_support(Some("full")), "controller");
+        assert_eq!(normalize_controller_support(Some("partial")), "controller");
+        assert_eq!(normalize_controller_support(Some("No controller support")), "km_only");
+        assert_eq!(normalize_controller_support(Some("km_only")), "km_only");
+        assert_eq!(normalize_controller_support(Some("none")), "km_only");
+        assert_eq!(normalize_controller_support(None), "km_only");
     }
 }

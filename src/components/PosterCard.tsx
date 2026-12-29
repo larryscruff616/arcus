@@ -7,6 +7,7 @@ import {
   compareNamesAZ,
   getCoverAspectClass,
   LAUNCHER_LABELS,
+  parseDDMMYYYYToIso,
   resolveSmartCoverFitClass,
 } from '../lib/format';
 import {
@@ -18,8 +19,8 @@ import {
 
 function sortGamesByReleaseDate(list: Game[]): Game[] {
   return [...list].sort((a, b) => {
-    const da = a.release_date?.trim() ?? '';
-    const db = b.release_date?.trim() ?? '';
+    const da = a.release_date ? parseDDMMYYYYToIso(a.release_date) : null;
+    const db = b.release_date ? parseDDMMYYYYToIso(b.release_date) : null;
     if (da && db) {
       const cmp = da.localeCompare(db);
       if (cmp !== 0) return cmp;
@@ -28,9 +29,7 @@ function sortGamesByReleaseDate(list: Game[]): Game[] {
     } else if (!da && db) {
       return 1;
     }
-    return (a.sort_title || a.title).localeCompare(b.sort_title || b.title, undefined, {
-      sensitivity: 'base',
-    });
+    return compareNamesAZ(a.sort_title || a.title, b.sort_title || b.title);
   });
 }
 
@@ -45,14 +44,11 @@ interface ThumbImgProps {
 function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: ThumbImgProps) {
   const thumbUrl = toThumbAssetUrl(path);
   const fullUrl = toAssetUrl(path);
-  const [failedThumb, setFailedThumb] = useState(false);
+  const [failedThumbPath, setFailedThumbPath] = useState<string | null>(null);
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const imgRef = useRef<HTMLImageElement | null>(null);
 
-  useEffect(() => {
-    setFailedThumb(false);
-  }, [path]);
-
+  const failedThumb = Boolean(path && failedThumbPath === path);
   const src = failedThumb ? fullUrl : thumbUrl ?? fullUrl;
 
   useEffect(() => {
@@ -87,8 +83,8 @@ function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: Thum
         }
       }}
       onError={() => {
-        if (!failedThumb && thumbUrl && fullUrl && thumbUrl !== fullUrl) {
-          setFailedThumb(true);
+        if (path && failedThumbPath !== path && thumbUrl && fullUrl && thumbUrl !== fullUrl) {
+          setFailedThumbPath(path);
         }
       }}
     />
@@ -170,6 +166,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [failedBannerUrl, setFailedBannerUrl] = useState<string | null>(null);
   const playBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -181,20 +178,44 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     if (!menuOpen || rawPlayGames.length === 0) {
       return [] as { id: string; label: string | null; games: Game[] }[];
     }
-    const orderedSubs = [...(subSeries ?? [])].sort((a, b) =>
-      seriesItem.custom_sub_order
-        ? a.sort_position - b.sort_position || compareNamesAZ(a.name, b.name)
-        : compareNamesAZ(a.name, b.name)
-    );
+    const seriesList = subSeries ?? [];
+    const seriesById = new Map(seriesList.map((s) => [s.id, s]));
+    const orderedSubs = seriesList
+      .filter(
+        (s) =>
+          !s.parent_series_id ||
+          s.parent_series_id === seriesItem.id ||
+          !seriesById.has(s.parent_series_id)
+      )
+      .sort((a, b) =>
+        seriesItem.custom_sub_order
+          ? a.sort_position - b.sort_position || compareNamesAZ(a.name, b.name)
+          : compareNamesAZ(a.name, b.name)
+      );
     const subIdSet = new Set(orderedSubs.map((s) => s.id));
+    const resolveBucketId = (seriesId: string | null | undefined): string | null => {
+      if (!seriesId) return null;
+      let cur: string | null | undefined = seriesId;
+      const visited = new Set<string>();
+      while (cur && !visited.has(cur)) {
+        visited.add(cur);
+        if (subIdSet.has(cur)) return cur;
+        const node = seriesById.get(cur);
+        if (!node || !node.parent_series_id) break;
+        if (node.parent_series_id === seriesItem.id) return cur;
+        cur = node.parent_series_id;
+      }
+      return null;
+    };
     const subBuckets = new Map<string, Game[]>();
     const mainBucket: Game[] = [];
 
     for (const g of rawPlayGames) {
-      if (g.series_id && subIdSet.has(g.series_id)) {
-        const list = subBuckets.get(g.series_id) ?? [];
+      const bucketId = resolveBucketId(g.series_id);
+      if (bucketId) {
+        const list = subBuckets.get(bucketId) ?? [];
         list.push(g);
-        subBuckets.set(g.series_id, list);
+        subBuckets.set(bucketId, list);
       } else {
         mainBucket.push(g);
       }
@@ -228,7 +249,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     }
     sections.push(...nonEmptySubs);
     return sections;
-  }, [menuOpen, rawPlayGames, subSeries, seriesItem.custom_sub_order]);
+  }, [menuOpen, rawPlayGames, subSeries, seriesItem.id, seriesItem.custom_sub_order]);
 
   useLayoutEffect(() => {
     if (!menuOpen || !playBtnRef.current) {
@@ -279,6 +300,9 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     const handleBlur = () => {
       setMenuOpen(false);
     };
+    const handleResize = () => {
+      setMenuOpen(false);
+    };
     const handleScroll = (e: Event) => {
       const target = e.target as Node | null;
       if (menuRef.current && target && menuRef.current.contains(target)) return;
@@ -288,11 +312,13 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('blur', handleBlur);
+    window.addEventListener('resize', handleResize);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('resize', handleResize);
       window.removeEventListener('scroll', handleScroll, true);
     };
   }, [menuOpen]);
@@ -307,7 +333,8 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
         customPlatformBanners
       )
     : undefined;
-  const collagePaths = posters.filter((p) => Boolean(p)).slice(0, 4);
+  const showBanner = Boolean(bannerUrl && failedBannerUrl !== bannerUrl);
+  const collagePaths = posters.filter((p) => p.trim().length > 0).slice(0, 4);
   const customPosterPath = seriesItem.poster_path;
   const shouldDim = !installed && dimUninstalledGames;
   const dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
@@ -346,7 +373,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               : ''
           }`}
         >
-          {bannerUrl && (
+          {showBanner && bannerUrl && (
             <div className="w-full shrink-0 bg-[#0E1015]">
               <img
                 src={bannerUrl}
@@ -354,6 +381,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                 loading="eager"
                 decoding="async"
                 className={`block aspect-[6/1] w-full object-cover ${dimClass}`}
+                onError={() => setFailedBannerUrl(bannerUrl)}
               />
             </div>
           )}
@@ -390,7 +418,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                 alt={seriesItem.name}
                 coverFitMode={coverFitMode}
                 coverAspectRatio={coverAspectRatio}
-                className={`h-full w-full ${dimClass}`}
+                className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`}
               />
             ) : (
               <div
@@ -399,9 +427,6 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                 {seriesItem.name}
               </div>
             )}
-
-            {/* Isolated drag-over target overlay for collections only */}
-            <CollectionDropOverlay seriesId={seriesItem.id} />
 
             {/* Multi-select checkmark badge */}
             {selected && (
@@ -422,10 +447,12 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
             {(hasPlayMenu || onEdit) && (
               <div
                 className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/30 to-transparent pb-2 pt-6 transition-opacity duration-150 ${
-                  menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                  menuOpen
+                    ? 'pointer-events-auto opacity-100'
+                    : 'opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
                 }`}
               >
-                <div className="pointer-events-auto flex items-center gap-2.5">
+                <div className="flex items-center gap-2.5">
                   {hasPlayMenu && (
                     <button
                       ref={playBtnRef}
@@ -476,11 +503,15 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               </button>
             )}
           </div>
+
+          {/* Isolated drag-over target overlay aligned with data-collection-drop-id bounds */}
+          <CollectionDropOverlay seriesId={seriesItem.id} />
         </div>
       </div>
 
       <div className="mt-2 px-0.5">
         <p
+          title={seriesItem.name}
           className={`truncate text-[13px] font-medium ${
             shouldDim ? 'text-slate-400' : 'text-slate-100 group-hover:text-white'
           }`}
@@ -488,7 +519,9 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
           {seriesItem.name}
         </p>
         {showCollectionGameCount && subtitle && (
-          <p className="truncate text-[11px] leading-4 text-slate-400">{subtitle}</p>
+          <p title={subtitle} className="truncate text-[11px] leading-4 text-slate-400">
+            {subtitle}
+          </p>
         )}
       </div>
 
@@ -528,14 +561,19 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                   <div className="flex flex-col gap-0.5">
                     {section.games.map((g) => {
                       const gameInstalled = checkGameInstalled(g);
+                      const canAct = gameInstalled
+                        ? Boolean(onPlayGame)
+                        : Boolean(onInstallGame);
                       return (
                         <button
                           key={g.id}
                           type="button"
                           role="menuitem"
+                          disabled={!canAct}
                           title={g.title}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (!canAct) return;
                             setMenuOpen(false);
                             if (gameInstalled) {
                               onPlayGame?.(g.id);
@@ -543,7 +581,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                               onInstallGame?.(g.id);
                             }
                           }}
-                          className="flex w-full items-start gap-2 rounded-none px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                          className="flex w-full items-start gap-2 rounded-none px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                         >
                           {gameInstalled ? (
                             <Play className="mt-[2px] h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
@@ -621,6 +659,7 @@ export const GamePosterCard = memo(function GamePosterCard({
 
   const [gamePlayMenuOpen, setGamePlayMenuOpen] = useState(false);
   const [gamePlayMenuPos, setGamePlayMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [failedBannerUrl, setFailedBannerUrl] = useState<string | null>(null);
   const gamePlayBtnRef = useRef<HTMLButtonElement | null>(null);
   const gamePlayMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -675,6 +714,9 @@ export const GamePosterCard = memo(function GamePosterCard({
     const handleBlur = () => {
       setGamePlayMenuOpen(false);
     };
+    const handleResize = () => {
+      setGamePlayMenuOpen(false);
+    };
     const handleScroll = (e: Event) => {
       const target = e.target as Node | null;
       if (gamePlayMenuRef.current && target && gamePlayMenuRef.current.contains(target)) return;
@@ -684,18 +726,22 @@ export const GamePosterCard = memo(function GamePosterCard({
     document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('blur', handleBlur);
+    window.addEventListener('resize', handleResize);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('resize', handleResize);
       window.removeEventListener('scroll', handleScroll, true);
     };
   }, [gamePlayMenuOpen]);
 
   const aspectClass = getCoverAspectClass(coverAspectRatio);
 
-  const platformLabel = game.sources?.[0]?.platform_label ?? 'PC';
+  const defaultSource =
+    mergedSources.find((s) => s.is_default) ?? mergedSources[0];
+  const platformLabel = defaultSource?.platform_label?.trim() || 'PC';
   const bannerUrl = showPlatformBanners
     ? resolveGameBannerUrl(
         bannerManifest,
@@ -704,6 +750,7 @@ export const GamePosterCard = memo(function GamePosterCard({
         customPlatformBanners
       )
     : undefined;
+  const showBanner = Boolean(bannerUrl && failedBannerUrl !== bannerUrl);
   const shouldDim = !installed && dimUninstalledGames;
   const dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
 
@@ -729,7 +776,7 @@ export const GamePosterCard = memo(function GamePosterCard({
           }`}
         >
           {/* Real Banner Depot WebP Platform Banner stacked above cover art (6:1 ratio) */}
-          {bannerUrl && (
+          {showBanner && bannerUrl && (
             <div className="w-full shrink-0 bg-[#0E1015]">
               <img
                 src={bannerUrl}
@@ -737,6 +784,7 @@ export const GamePosterCard = memo(function GamePosterCard({
                 loading="eager"
                 decoding="async"
                 className={`block aspect-[6/1] w-full object-cover ${dimClass}`}
+                onError={() => setFailedBannerUrl(bannerUrl)}
               />
             </div>
           )}
@@ -776,10 +824,12 @@ export const GamePosterCard = memo(function GamePosterCard({
             {/* Hover Play/Install + Edit bottom-center action strip */}
             <div
               className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/30 to-transparent pb-2 pt-6 transition-opacity duration-150 ${
-                gamePlayMenuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                gamePlayMenuOpen
+                  ? 'pointer-events-auto opacity-100'
+                  : 'opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
               }`}
             >
-              <div className="pointer-events-auto flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5">
                 <button
                   ref={gamePlayBtnRef}
                   type="button"
@@ -828,13 +878,18 @@ export const GamePosterCard = memo(function GamePosterCard({
 
       <div className="mt-2 px-0.5">
         <p
+          title={game.title}
           className={`truncate text-[13px] font-medium ${
             shouldDim ? 'text-slate-400' : 'text-slate-100 group-hover:text-white'
           }`}
         >
           {game.title}
         </p>
-        {subtitle && <p className="truncate text-[11px] text-slate-500">{subtitle}</p>}
+        {subtitle && (
+          <p title={subtitle} className="truncate text-[11px] text-slate-500">
+            {subtitle}
+          </p>
+        )}
       </div>
 
       {gamePlayMenuOpen &&
@@ -858,17 +913,24 @@ export const GamePosterCard = memo(function GamePosterCard({
             </div>
             <div className="mt-1 flex flex-col gap-0.5">
               {mergedSources.map((src) => {
+                const launcherLabel = LAUNCHER_LABELS[src.launcher_type] ?? src.launcher_type;
+                const srcPlatform = src.platform_label?.trim();
                 const label =
                   src.edition_label?.trim() ||
-                  `${LAUNCHER_LABELS[src.launcher_type]} (${src.platform_label})`;
+                  (srcPlatform ? `${launcherLabel} (${srcPlatform})` : launcherLabel);
+                const canAct = src.is_installed
+                  ? Boolean(onPlaySource)
+                  : Boolean(onInstallSource);
                 return (
                   <button
                     key={src.id}
                     type="button"
                     role="menuitem"
+                    disabled={!canAct}
                     title={label}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (!canAct) return;
                       setGamePlayMenuOpen(false);
                       if (src.is_installed) {
                         onPlaySource?.(src.id);
@@ -876,7 +938,7 @@ export const GamePosterCard = memo(function GamePosterCard({
                         onInstallSource?.(src.id);
                       }
                     }}
-                    className="flex w-full items-start gap-2 rounded-none px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                    className="flex w-full items-start gap-2 rounded-none px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                   >
                     {src.is_installed ? (
                       <Play className="mt-[2px] h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />

@@ -262,7 +262,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             VALUES ('delete', old.rowid, old.id, old.title, COALESCE(old.description, ''), COALESCE(old.developer, ''), COALESCE(old.publisher, ''));
         END;
 
-        CREATE TRIGGER IF NOT EXISTS games_fts_au AFTER UPDATE ON games BEGIN
+        CREATE TRIGGER IF NOT EXISTS games_fts_au AFTER UPDATE OF title, description, developer, publisher ON games BEGIN
             INSERT INTO games_fts(games_fts, rowid, id, title, description, developer, publisher)
             VALUES ('delete', old.rowid, old.id, old.title, COALESCE(old.description, ''), COALESCE(old.developer, ''), COALESCE(old.publisher, ''));
             INSERT INTO games_fts(rowid, id, title, description, developer, publisher)
@@ -283,6 +283,20 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| format!("Failed to create v0.4.0 indexes: {}", e))?;
+    if has_column(conn, "game_sources", "emulator_id") {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sources_emulator ON game_sources(emulator_id)",
+            [],
+        )
+        .map_err(|e| format!("Failed to create idx_sources_emulator: {}", e))?;
+    }
+    if has_column(conn, "games", "franchise") {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_games_franchise_norm ON games(lower(trim(COALESCE(franchise, ''))))",
+            [],
+        )
+        .map_err(|e| format!("Failed to create idx_games_franchise_norm: {}", e))?;
+    }
 
     migrate_v0_3_store_reset(conn)?;
     migrate_v0_4_cleanup(conn)?;
@@ -505,7 +519,8 @@ fn migrate_v0_12_strip_trademarks(conn: &Connection) -> Result<(), String> {
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?;
-        rows.filter_map(|r| r.ok()).collect()
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
     };
 
     for (id, title, sort_title) in game_rows {
@@ -532,7 +547,8 @@ fn migrate_v0_12_strip_trademarks(conn: &Connection) -> Result<(), String> {
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?;
-        rows.filter_map(|r| r.ok()).collect()
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
     };
 
     for (id, name, sort_title) in series_rows {
@@ -661,9 +677,7 @@ fn migrate_split_cross_source_games_v1(conn: &Connection) -> Result<(), String> 
         return Ok(());
     }
 
-    let generation_rules = get_app_settings(conn)
-        .map(|s| s.generations)
-        .unwrap_or_else(|_| crate::models::default_generations());
+    let generation_rules = load_generation_rules(conn);
 
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| format!("Failed to begin split cross-source migration: {e}"))?;
@@ -676,25 +690,77 @@ fn migrate_split_cross_source_games_v1(conn: &Connection) -> Result<(), String> 
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
-            let mut ids = Vec::new();
-            for r in rows {
-                ids.push(r.map_err(|e| e.to_string())?);
-            }
-            ids
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
         };
 
         let now = now_iso();
         for game_id in merged_game_ids {
-            let parent: Option<(String, String, i32, Option<String>, Option<String>)> = conn
+            let parent: Option<(
+                String,
+                String,
+                i32,
+                Option<String>,
+                Option<String>,
+                i32,
+                Option<String>,
+                Option<String>,
+                String,
+                i32,
+                Option<String>,
+                i32,
+                i32,
+                Option<String>,
+                i32,
+            )> = conn
                 .query_row(
-                    "SELECT title, sort_title, is_hidden, series_id, franchise FROM games WHERE id = ?1",
+                    "SELECT title, sort_title, is_hidden, series_id, franchise,
+                            series_position, developer, publisher, completion_status,
+                            is_favorite, last_played_at, is_series_manual_override,
+                            is_franchise_locked, generation_id, is_generation_manual_override
+                     FROM games WHERE id = ?1",
                     params![game_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                            r.get(13)?,
+                            r.get(14)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
 
-            let Some((title, sort_title, is_hidden, series_id, franchise)) = parent else {
+            let Some((
+                title,
+                sort_title,
+                is_hidden,
+                series_id,
+                franchise,
+                series_position,
+                developer,
+                publisher,
+                completion_status,
+                is_favorite,
+                last_played_at,
+                is_series_manual_override,
+                is_franchise_locked,
+                parent_generation_id,
+                is_generation_manual_override,
+            )) = parent
+            else {
                 continue;
             };
 
@@ -710,11 +776,8 @@ fn migrate_split_cross_source_games_v1(conn: &Connection) -> Result<(), String> 
                 let rows = stmt
                     .query_map(params![game_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .map_err(|e| e.to_string())?;
-                let mut list = Vec::new();
-                for r in rows {
-                    list.push(r.map_err(|e| e.to_string())?);
-                }
-                list
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
             };
 
             if sources.len() <= 1 {
@@ -732,42 +795,66 @@ fn migrate_split_cross_source_games_v1(conn: &Connection) -> Result<(), String> 
                 let new_game_id = Uuid::new_v4().to_string();
                 let is_rom = launcher_type == "emulator";
                 let controller = if is_rom { "controller" } else { "km_only" };
-                let gen_id = compute_game_generation(
-                    is_rom,
-                    platform_label,
-                    None,
-                    &generation_rules,
-                );
+                let gen_id = if is_rom {
+                    compute_game_generation(true, platform_label, None, &generation_rules)
+                } else {
+                    parent_generation_id.clone()
+                };
+                let gen_override = if is_rom {
+                    0
+                } else {
+                    is_generation_manual_override
+                };
 
                 conn.execute(
                     "INSERT INTO games (
                         id, title, sort_title, description, release_date,
+                        developer, publisher,
                         controller_support, completion_status, is_favorite, is_hidden,
                         poster_path, hero_path, logo_path, icon_path,
-                        added_at, series_id, is_series_manual_override,
+                        added_at, last_played_at, series_id, series_position, is_series_manual_override,
                         franchise, is_franchise_locked,
                         generation_id, is_generation_manual_override
                      ) VALUES (
                         ?1, ?2, ?3, NULL, NULL,
-                        ?4, 'unplayed', 0, ?5,
+                        ?4, ?5,
+                        ?6, ?7, ?8, ?9,
                         NULL, NULL, NULL, NULL,
-                        ?6, ?7, 0,
-                        ?8, 0,
-                        ?9, 0
+                        ?10, ?11, ?12, ?13, ?14,
+                        ?15, ?16,
+                        ?17, ?18
                      )",
                     params![
                         new_game_id,
                         title,
                         sort_title,
+                        developer,
+                        publisher,
                         controller,
+                        completion_status,
+                        is_favorite,
                         is_hidden,
                         now,
+                        last_played_at,
                         series_id,
+                        series_position,
+                        is_series_manual_override,
                         franchise,
+                        is_franchise_locked,
                         gen_id,
+                        gen_override,
                     ],
                 )
                 .map_err(|e| format!("Failed to insert split game row: {e}"))?;
+
+                if has_table(conn, "category_items") {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO category_items (category_id, game_id, position)
+                         SELECT category_id, ?1, position FROM category_items WHERE game_id = ?2",
+                        params![new_game_id, game_id],
+                    )
+                    .map_err(|e| format!("Failed to copy category_items for split game: {e}"))?;
+                }
 
                 conn.execute(
                     "UPDATE game_sources SET game_id = ?1, is_default = 1 WHERE id = ?2",
@@ -936,36 +1023,58 @@ fn migrate_v0_11_repair_corrupted_rom_titles(conn: &Connection) -> Result<(), St
         let mapped = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?;
-        mapped.filter_map(|r| r.ok()).collect()
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
     };
 
-    for (game_id, current_title, rom_path) in rows {
-        let Some(raw_stem) = Path::new(&rom_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-        else {
-            continue;
-        };
-        let legacy = clean_rom_title_legacy(raw_stem);
-        let repaired = crate::launchers::emulators::clean_rom_title(raw_stem);
-        if !repaired.is_empty()
-            && legacy != repaired
-            && current_title.trim().eq_ignore_ascii_case(legacy.trim())
-        {
-            let sort_title = make_sort_title(&repaired);
-            conn.execute(
-                "UPDATE games SET title = ?2, sort_title = ?3 WHERE id = ?1",
-                params![game_id, repaired, sort_title],
-            )
-            .map_err(|e| format!("Failed to repair ROM title for {game_id}: {e}"))?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin v0.11 ROM title migration: {e}"))?;
+    let tx_res: Result<(), String> = (|| {
+        let mut updated_games = std::collections::HashSet::new();
+        for (game_id, current_title, rom_path) in rows {
+            if updated_games.contains(&game_id) {
+                continue;
+            }
+            let Some(raw_stem) = Path::new(&rom_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+            else {
+                continue;
+            };
+            let legacy = clean_rom_title_legacy(raw_stem);
+            let repaired = crate::launchers::emulators::clean_rom_title(raw_stem);
+            if !repaired.is_empty()
+                && legacy != repaired
+                && current_title.trim().eq_ignore_ascii_case(legacy.trim())
+            {
+                let sort_title = make_sort_title(&repaired);
+                conn.execute(
+                    "UPDATE games SET title = ?2, sort_title = ?3 WHERE id = ?1",
+                    params![game_id, repaired, sort_title],
+                )
+                .map_err(|e| format!("Failed to repair ROM title for {game_id}: {e}"))?;
+                updated_games.insert(game_id);
+            }
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_11_repair_corrupted_rom_titles', 'true')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match tx_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit v0.11 ROM title migration: {e}"))?;
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
         }
     }
-
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_11_repair_corrupted_rom_titles', 'true')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -1134,13 +1243,20 @@ fn migrate_v0_13_emulator_args(conn: &Connection) -> Result<(), String> {
                     r#""{rom_path}""# => Some(r#"-f "{rom_path}""#),
                     _ => None,
                 },
-                "retroarch" if trimmed.to_ascii_lowercase().contains("4do_libretro.dll") => {
-                    Some(r#"-f "{rom_path}""#)
-                }
                 _ => None,
             };
 
-            if let Some(updated_args) = new_args {
+            let owned_4do_args: Option<String> = if key == "retroarch"
+                && trimmed.to_ascii_lowercase().contains("4do_libretro.dll")
+                && !trimmed.starts_with("-f ")
+                && !trimmed.to_ascii_lowercase().contains("--fullscreen")
+            {
+                Some(format!("-f {trimmed}"))
+            } else {
+                None
+            };
+
+            if let Some(updated_args) = new_args.map(str::to_string).or(owned_4do_args) {
                 conn.execute(
                     "UPDATE emulators SET launch_args_template = ?2 WHERE id = ?1",
                     params![id, updated_args],
@@ -1173,7 +1289,9 @@ fn migrate_v0_13_emulator_args(conn: &Connection) -> Result<(), String> {
                 let mapped = stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .map_err(|e| e.to_string())?;
-                mapped.filter_map(|r| r.ok()).collect()
+                mapped
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
             };
 
             for (plat_id, emu_id, tmpl_opt) in platforms {
@@ -1184,9 +1302,10 @@ fn migrate_v0_13_emulator_args(conn: &Connection) -> Result<(), String> {
                     continue;
                 };
                 let trimmed = tmpl.trim();
-                if trimmed.starts_with("-L ")
-                    && !trimmed.starts_with("-f ")
-                    && !trimmed.contains("--fullscreen")
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("-l ")
+                    && !lower.starts_with("-f ")
+                    && !lower.contains("--fullscreen")
                 {
                     let updated = format!("-f {trimmed}");
                     conn.execute(
@@ -1247,14 +1366,12 @@ fn migrate_v0_13_repair_multi_platform_rom_labels(conn: &Connection) -> Result<(
         && has_column(conn, "games", "generation_id")
         && has_column(conn, "games", "is_generation_manual_override")
     {
-        let generation_rules = get_app_settings(conn)
-            .map(|s| s.generations)
-            .unwrap_or_else(|_| crate::models::default_generations());
+        let generation_rules = load_generation_rules(conn);
 
-        let rows: Vec<(String, String, String, String)> = {
+        let rows: Vec<(String, String, String, String, i32)> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, game_id, platform_label, rom_path
+                    "SELECT id, game_id, platform_label, rom_path, is_default
                      FROM game_sources
                      WHERE launcher_type = 'emulator'
                        AND rom_path IS NOT NULL
@@ -1262,31 +1379,73 @@ fn migrate_v0_13_repair_multi_platform_rom_labels(conn: &Connection) -> Result<(
                 )
                 .map_err(|e| e.to_string())?;
             let mapped = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .map_err(|e| e.to_string())?;
-            mapped.filter_map(|r| r.ok()).collect()
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
         };
 
-        for (source_id, game_id, current_platform, rom_path) in rows {
-            let inferred = crate::launchers::emulators::infer_platform_from_rom_path(
-                Path::new(&rom_path),
-                &current_platform,
-            );
-            if inferred != current_platform {
-                conn.execute(
-                    "UPDATE game_sources SET platform_label = ?2 WHERE id = ?1",
-                    params![source_id, inferred],
-                )
-                .map_err(|e| format!("Failed to update platform_label for {source_id}: {e}"))?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Failed to begin v0.13 ROM label migration: {e}"))?;
+        let tx_res: Result<(), String> = (|| {
+            for (source_id, game_id, current_platform, rom_path, is_default) in rows {
+                let path = Path::new(&rom_path);
+                // Avoid synchronous ZIP archive disk I/O during schema initialization.
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                {
+                    continue;
+                }
+                let inferred = crate::launchers::emulators::infer_platform_from_rom_path(
+                    path,
+                    &current_platform,
+                );
+                if inferred != current_platform {
+                    conn.execute(
+                        "UPDATE game_sources SET platform_label = ?2 WHERE id = ?1",
+                        params![source_id, inferred],
+                    )
+                    .map_err(|e| format!("Failed to update platform_label for {source_id}: {e}"))?;
 
-                let gen_id = compute_game_generation(true, &inferred, None, &generation_rules);
-                conn.execute(
-                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
-                    params![game_id, gen_id],
-                )
-                .map_err(|e| format!("Failed to update generation_id for {game_id}: {e}"))?;
+                    let is_sole_source: bool = conn
+                        .query_row(
+                            "SELECT COUNT(*) = 1 FROM game_sources WHERE game_id = ?1",
+                            params![game_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if is_default != 0 || is_sole_source {
+                        let gen_id =
+                            compute_game_generation(true, &inferred, None, &generation_rules);
+                        conn.execute(
+                            "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                            params![game_id, gen_id],
+                        )
+                        .map_err(|e| format!("Failed to update generation_id for {game_id}: {e}"))?;
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_13_repair_multi_platform_rom_labels', 'true')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")
+                    .map_err(|e| format!("Failed to commit v0.13 ROM label migration: {e}"))?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
             }
         }
+        return Ok(());
     }
 
     conn.execute(
@@ -1421,13 +1580,148 @@ fn migrate_v0_14_1_updates(conn: &Connection) -> Result<(), String> {
     }
 
     if has_table(conn, "categories") {
-        conn.execute(
-            "DELETE FROM categories
-             WHERE LOWER(TRIM(name)) = 'dropped'
-                OR (is_smart_filter != 0 AND LOWER(COALESCE(filter_rules_json, '')) LIKE '%\"dropped\"%')",
-            [],
-        )
-        .map_err(|e| format!("Failed to remove legacy Dropped smart category: {e}"))?;
+        let mut deleted_cat_ids: Vec<String> = Vec::new();
+        let cats: Vec<(String, String, i32, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, name, is_smart_filter, filter_rules_json FROM categories")
+                .map_err(|e| format!("Failed to read categories: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| format!("Failed to query categories: {e}"))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        for (cat_id, name, is_smart, rules_json) in cats {
+            let name_is_dropped = name.trim().eq_ignore_ascii_case("dropped");
+            if is_smart == 0 {
+                if name_is_dropped {
+                    conn.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])
+                        .map_err(|e| format!("Failed to remove legacy Dropped category: {e}"))?;
+                    deleted_cat_ids.push(cat_id);
+                }
+                continue;
+            }
+
+            if let Some(raw_rules) = rules_json {
+                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_rules) {
+                    let mut changed = false;
+                    let mut is_empty = false;
+
+                    // Support array of rules: ["unplayed", "dropped"]
+                    if let Some(arr) = val.as_array_mut() {
+                        let before = arr.len();
+                        arr.retain(|item| {
+                            item.as_str()
+                                .map(|s| !s.trim().eq_ignore_ascii_case("dropped"))
+                                .unwrap_or(true)
+                        });
+                        if arr.len() != before {
+                            changed = true;
+                        }
+                        is_empty = arr.is_empty();
+                    } else if let Some(obj) = val.as_object_mut() {
+                        // Support object shape with status / completion_status / statuses arrays or string
+                        for key in ["completion_status", "status", "statuses"] {
+                            match obj.get_mut(key) {
+                                Some(serde_json::Value::String(s))
+                                    if s.trim().eq_ignore_ascii_case("dropped") =>
+                                {
+                                    obj.remove(key);
+                                    changed = true;
+                                }
+                                Some(serde_json::Value::Array(arr)) => {
+                                    let before = arr.len();
+                                    arr.retain(|item| {
+                                        item.as_str()
+                                            .map(|s| !s.trim().eq_ignore_ascii_case("dropped"))
+                                            .unwrap_or(true)
+                                    });
+                                    if arr.len() != before {
+                                        changed = true;
+                                    }
+                                    if arr.is_empty() {
+                                        obj.remove(key);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        is_empty = obj.is_empty();
+                    }
+
+                    if changed {
+                        if is_empty {
+                            conn.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])
+                                .map_err(|e| {
+                                    format!("Failed to remove legacy Dropped smart category: {e}")
+                                })?;
+                            deleted_cat_ids.push(cat_id);
+                        } else {
+                            let updated = serde_json::to_string(&val)
+                                .map_err(|e| format!("Failed to serialize smart category rules: {e}"))?;
+                            conn.execute(
+                                "UPDATE categories SET filter_rules_json = ?2 WHERE id = ?1",
+                                params![cat_id, updated],
+                            )
+                            .map_err(|e| {
+                                format!("Failed to update smart category rules for {cat_id}: {e}")
+                            })?;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if name_is_dropped {
+                conn.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])
+                    .map_err(|e| format!("Failed to remove legacy Dropped smart category: {e}"))?;
+                deleted_cat_ids.push(cat_id);
+            }
+        }
+
+        if !deleted_cat_ids.is_empty() {
+            let raw_settings: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(json_str) = raw_settings {
+                if let Ok(mut settings_val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                    let mut pruned = false;
+                    if let Some(layout) = settings_val
+                        .get_mut("sidebar_layout")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        for (_k, v) in layout.iter_mut() {
+                            if let Some(arr) = v.as_array_mut() {
+                                let before = arr.len();
+                                arr.retain(|item| {
+                                    item.as_str()
+                                        .map(|s| !deleted_cat_ids.iter().any(|id| id == s))
+                                        .unwrap_or(true)
+                                });
+                                if arr.len() != before {
+                                    pruned = true;
+                                }
+                            }
+                        }
+                    }
+                    if pruned {
+                        let updated = serde_json::to_string(&settings_val)
+                            .map_err(|e| format!("Failed to serialize pruned app_settings: {e}"))?;
+                        conn.execute(
+                            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                            params![updated],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
     }
 
     if has_table(conn, "emulators") && has_column(conn, "emulators", "launch_args_template") {
@@ -1504,33 +1798,46 @@ fn migrate_v0_4_cleanup(conn: &Connection) -> Result<(), String> {
         != 0;
 
     if has_matches {
-        if conn
-            .execute(
-                "DELETE FROM games WHERE lower(title) LIKE 'xbox360backwardcompat%'",
-                [],
-            )
-            .is_err()
-        {
-            // Older/partial DBs may have an un-synced FTS5 index; rebuild and retry once.
-            let _ = conn.execute("INSERT INTO games_fts(games_fts) VALUES('rebuild')", []);
-            conn.execute(
-                "DELETE FROM games WHERE lower(title) LIKE 'xbox360backwardcompat%'",
-                [],
-            )
-            .map_err(|e| format!("Failed v0.4.0 title cleanup: {}", e))?;
-        }
-
-        conn.execute(
-            "DELETE FROM games
+        let del_title = "DELETE FROM games WHERE lower(title) LIKE 'xbox360backwardcompat%'";
+        let del_source = "DELETE FROM games
              WHERE id IN (
                  SELECT game_id FROM game_sources
                  GROUP BY game_id
                  HAVING COUNT(*) = 1
                     AND MAX(CASE WHEN lower(COALESCE(external_app_id, '')) LIKE '%xbox360backwardcompat%' THEN 1 ELSE 0 END) = 1
-             )",
-            [],
-        )
-        .map_err(|e| format!("Failed v0.4.0 source cleanup: {}", e))?;
+             )";
+
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Failed to begin v0.4.0 cleanup transaction: {e}"))?;
+        let tx_res: Result<(), String> = (|| {
+            if conn.execute(del_title, []).is_err() {
+                let _ = conn.execute("INSERT INTO games_fts(games_fts) VALUES('rebuild')", []);
+                conn.execute(del_title, [])
+                    .map_err(|e| format!("Failed v0.4.0 title cleanup: {}", e))?;
+            }
+            if conn.execute(del_source, []).is_err() {
+                let _ = conn.execute("INSERT INTO games_fts(games_fts) VALUES('rebuild')", []);
+                conn.execute(del_source, [])
+                    .map_err(|e| format!("Failed v0.4.0 source cleanup: {}", e))?;
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_4_cleanup', 'true')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")
+                    .map_err(|e| format!("Failed to commit v0.4.0 cleanup transaction: {e}"))?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        return Ok(());
     }
 
     conn.execute(
@@ -1616,25 +1923,45 @@ fn migrate_v0_5_updates(conn: &Connection) -> Result<(), String> {
     let sub_groups: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
     drop(stmt);
 
-    for (sub_id, parent_id) in sub_groups {
-        conn.execute(
-            "UPDATE games SET series_id = ?1 WHERE series_id = ?2",
-            params![parent_id, sub_id],
-        )
-        .map_err(|e| format!("Failed to move games out of auto sub-collection {sub_id}: {e}"))?;
-        conn.execute("DELETE FROM series WHERE id = ?1", params![sub_id])
-            .map_err(|e| format!("Failed to delete auto sub-collection {sub_id}: {e}"))?;
-    }
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin v0.5.0 updates transaction: {e}"))?;
+    let tx_res: Result<(), String> = (|| {
+        for (sub_id, parent_id) in sub_groups {
+            conn.execute(
+                "UPDATE series SET parent_series_id = ?1 WHERE parent_series_id = ?2",
+                params![parent_id, sub_id],
+            )
+            .map_err(|e| format!("Failed to reparent sub-collections of {sub_id}: {e}"))?;
+            conn.execute(
+                "UPDATE games SET series_id = ?1 WHERE series_id = ?2",
+                params![parent_id, sub_id],
+            )
+            .map_err(|e| format!("Failed to move games out of auto sub-collection {sub_id}: {e}"))?;
+            conn.execute("DELETE FROM series WHERE id = ?1", params![sub_id])
+                .map_err(|e| format!("Failed to delete auto sub-collection {sub_id}: {e}"))?;
+        }
 
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_5_updates', 'true')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_5_updates', 'true')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match tx_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit v0.5.0 updates transaction: {e}"))?;
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
 
     Ok(())
 }
@@ -1665,15 +1992,9 @@ fn migrate_v0_6_updates(conn: &Connection) -> Result<(), String> {
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(1))
             .map_err(|e| e.to_string())?;
-        rows.filter_map(|r| r.ok()).collect()
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
     };
-    if gs_cols.iter().any(|c| c.eq_ignore_ascii_case("is_installed")) {
-        conn.execute(
-            "UPDATE game_sources SET is_installed = 1 WHERE launcher_type = 'emulator'",
-            [],
-        )
-        .map_err(|e| format!("Failed to mark emulator sources installed: {e}"))?;
-    }
 
     // 2. Find GOG games with stale circular icon posters (guard minimal legacy schemas)
     let games_cols: Vec<String> = {
@@ -1720,49 +2041,70 @@ fn migrate_v0_6_updates(conn: &Connection) -> Result<(), String> {
         }
     }
 
-    let mut repaired_ids: Vec<String> = Vec::new();
-    for (game_id, poster_path, metadata_json) in gog_rows {
-        let stale_meta = metadata_json
-            .as_deref()
-            .map(|m| {
-                let lower = m.to_ascii_lowercase();
-                lower.contains("_sbicon")
-                    || lower.contains("menu_notification_av")
-                    || lower.contains("sidebaricon")
-                    || lower.contains("_100.")
-                    || lower.contains("_196.")
-                    || lower.contains("_60.")
-            })
-            .unwrap_or(false);
-        let stale_file =
-            stale_meta || crate::artwork::is_likely_circular_icon_file(Path::new(&poster_path));
-        if stale_file {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin v0.6.0 updates transaction: {e}"))?;
+    let tx_res: Result<(), String> = (|| {
+        if gs_cols.iter().any(|c| c.eq_ignore_ascii_case("is_installed")) {
             conn.execute(
-                "UPDATE games SET poster_path = NULL WHERE id = ?1",
-                params![game_id],
+                "UPDATE game_sources SET is_installed = 1 WHERE launcher_type = 'emulator'",
+                [],
             )
-            .map_err(|e| format!("Failed to clear stale GOG poster for {game_id}: {e}"))?;
-            repaired_ids.push(game_id);
+            .map_err(|e| format!("Failed to mark emulator sources installed: {e}"))?;
         }
-    }
 
-    // 3. Queue repaired GOG game IDs for background metadata/cover repair
-    if !repaired_ids.is_empty() {
-        let json = serde_json::to_string(&repaired_ids)
-            .map_err(|e| format!("Failed to serialize pending_gog_poster_repair: {e}"))?;
+        let mut repaired_ids: Vec<String> = Vec::new();
+        for (game_id, _poster_path, metadata_json) in gog_rows {
+            let stale_meta = metadata_json
+                .as_deref()
+                .map(|m| {
+                    let lower = m.to_ascii_lowercase();
+                    lower.contains("_sbicon")
+                        || lower.contains("menu_notification_av")
+                        || lower.contains("sidebaricon")
+                        || lower.contains("_100.")
+                        || lower.contains("_196.")
+                        || lower.contains("_60.")
+                })
+                .unwrap_or(false);
+            if stale_meta {
+                conn.execute(
+                    "UPDATE games SET poster_path = NULL WHERE id = ?1",
+                    params![game_id],
+                )
+                .map_err(|e| format!("Failed to clear stale GOG poster for {game_id}: {e}"))?;
+                repaired_ids.push(game_id);
+            }
+        }
+
+        // 3. Queue repaired GOG game IDs for background metadata/cover repair
+        if !repaired_ids.is_empty() {
+            let json = serde_json::to_string(&repaired_ids)
+                .map_err(|e| format!("Failed to serialize pending_gog_poster_repair: {e}"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('pending_gog_poster_repair', ?1)",
+                params![json],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // 4. Mark migration complete
         conn.execute(
-            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('pending_gog_poster_repair', ?1)",
-            params![json],
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_6_updates', 'true')",
+            [],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match tx_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit v0.6.0 updates transaction: {e}"))?;
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
     }
-
-    // 4. Mark migration complete
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_6_updates', 'true')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -1770,7 +2112,7 @@ fn migrate_v0_6_updates(conn: &Connection) -> Result<(), String> {
 /// One-time v0.7.0 migration:
 /// 1. Backfills `games.franchise` from `metadata_json`'s `"franchise_name"` when `franchise IS NULL`.
 /// 2. Appends `"Neo Geo CD"` and `"SNK Neo Geo CD"` to saved `gen-4` generation rule if missing.
-/// 3. Seeds 15 default Smart Categories (skipping any whose `lower(trim(name))` already exists).
+/// 3. Seeds 14 default Smart Categories (skipping any whose `lower(trim(name))` already exists).
 fn migrate_v0_7_updates(conn: &Connection) -> Result<(), String> {
     let already_migrated: Option<String> = conn
         .query_row(
@@ -1806,8 +2148,8 @@ fn migrate_v0_7_updates(conn: &Connection) -> Result<(), String> {
         let rows: Vec<(String, String)> = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
         drop(stmt);
 
         for (game_id, meta_json) in rows {
@@ -2085,8 +2427,8 @@ pub fn list_store_game_ids_missing_poster(
     Ok(out)
 }
 
-/// Reads and clears the `pending_gog_poster_repair` game ID list from `app_settings`.
-pub fn take_pending_gog_poster_repair(conn: &Connection) -> Result<Vec<String>, String> {
+/// Reads the `pending_gog_poster_repair` game ID list from `app_settings` without deleting it.
+pub fn peek_pending_gog_poster_repair(conn: &Connection) -> Result<Vec<String>, String> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT value_json FROM app_settings WHERE key = 'pending_gog_poster_repair'",
@@ -2095,17 +2437,30 @@ pub fn take_pending_gog_poster_repair(conn: &Connection) -> Result<Vec<String>, 
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    if raw.is_none() {
-        return Ok(Vec::new());
-    }
+    let ids: Vec<String> = raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Ok(ids)
+}
+
+/// Deletes the `pending_gog_poster_repair` key from `app_settings`.
+pub fn clear_pending_gog_poster_repair(conn: &Connection) -> Result<(), String> {
     conn.execute(
         "DELETE FROM app_settings WHERE key = 'pending_gog_poster_repair'",
         [],
     )
     .map_err(|e| e.to_string())?;
-    let ids: Vec<String> = raw
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    Ok(())
+}
+
+/// Reads and clears the `pending_gog_poster_repair` game ID list from `app_settings`.
+pub fn take_pending_gog_poster_repair(conn: &Connection) -> Result<Vec<String>, String> {
+    let ids = peek_pending_gog_poster_repair(conn)?;
+    if !ids.is_empty() {
+        clear_pending_gog_poster_repair(conn)?;
+    } else {
+        let _ = clear_pending_gog_poster_repair(conn);
+    }
     Ok(ids)
 }
 
@@ -2134,22 +2489,43 @@ fn migrate_v0_3_store_reset(conn: &Connection) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     if let Some(json) = raw_settings {
-        let mut settings: AppSettings =
-            serde_json::from_str(&json).unwrap_or_else(|_| AppSettings::default());
-        for store in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
-            let entry = settings
-                .stores
-                .entry(store.to_string())
-                .or_default();
-            let game_count = *counts.get(store).unwrap_or(&0);
-            entry.connected = false;
-            entry.last_synced_at = None;
-            entry.last_game_count = 0;
-            if game_count == 0 && !crate::credentials::is_store_connected(store) {
-                entry.enabled = false;
+        if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&json) {
+            if let Some(obj) = root.as_object_mut() {
+                let stores_val = obj
+                    .entry("stores".to_string())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if let Some(stores_map) = stores_val.as_object_mut() {
+                    for store in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+                        let entry = stores_map
+                            .entry(store.to_string())
+                            .or_insert_with(|| {
+                                serde_json::json!({
+                                    "enabled": false,
+                                    "connected": false,
+                                    "last_synced_at": null,
+                                    "last_game_count": 0
+                                })
+                            });
+                        if let Some(e_obj) = entry.as_object_mut() {
+                            let game_count = *counts.get(store).unwrap_or(&0);
+                            e_obj.insert("connected".to_string(), serde_json::Value::Bool(false));
+                            e_obj.insert("last_synced_at".to_string(), serde_json::Value::Null);
+                            e_obj.insert("last_game_count".to_string(), serde_json::json!(0));
+                            if game_count == 0 && !crate::credentials::is_store_connected(store) {
+                                e_obj.insert("enabled".to_string(), serde_json::Value::Bool(false));
+                            }
+                        }
+                    }
+                }
+                if let Ok(updated) = serde_json::to_string(&root) {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                        params![updated],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
         }
-        save_app_settings(conn, &settings)?;
     }
 
     // Remove stale sync_state rows for stores with 0 real games in game_sources.
@@ -2360,8 +2736,14 @@ pub fn create_series(
     sort_mode: Option<&str>,
     is_manual_override: bool,
 ) -> Result<Series, String> {
-    let id = Uuid::new_v4().to_string();
     let clean_name = sanitize_title(name);
+    if clean_name.is_empty() {
+        return Err("Series name cannot be empty".to_string());
+    }
+    let parent_series_id = parent_series_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let id = Uuid::new_v4().to_string();
     let final_name = if parent_series_id.is_none() {
         ensure_collection_suffix(&clean_name)
     } else {
@@ -2413,56 +2795,100 @@ pub fn create_series(
 
 pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
     let clean_name = sanitize_title(&series.name);
+    if clean_name.is_empty() {
+        return Err("Series name cannot be empty".to_string());
+    }
+    let parent_series_id = series
+        .parent_series_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let clean_sort_raw = sanitize_title(&series.sort_title);
     let clean_sort = if clean_sort_raw.is_empty() {
         make_sort_title(&clean_name)
     } else {
         clean_sort_raw
     };
-    conn.execute(
-        "UPDATE series SET
-            parent_series_id = ?2,
-            name = ?3,
-            sort_title = ?4,
-            overview = ?5,
-            display_mode = ?6,
-            sort_mode = ?7,
-            sort_position = ?8,
-            poster_path = ?9,
-            hero_path = ?10,
-            logo_path = ?11,
-            external_franchise_id = ?12,
-            is_manual_override = ?13,
-            collapse_in_library = ?14,
-            custom_sub_order = ?15
-         WHERE id = ?1",
-        params![
-            series.id,
-            series.parent_series_id,
-            clean_name,
-            clean_sort,
-            series.overview,
-            series.display_mode,
-            series.sort_mode,
-            series.sort_position,
-            series.poster_path,
-            series.hero_path,
-            series.logo_path,
-            series.external_franchise_id,
-            if series.is_manual_override { 1 } else { 0 },
-            if series.collapse_in_library { 1 } else { 0 },
-            if series.custom_sub_order { 1 } else { 0 },
-        ],
-    )
-    .map_err(|e| format!("Failed to update series: {}", e))?;
+    let affected = conn
+        .execute(
+            "UPDATE series SET
+                parent_series_id = ?2,
+                name = ?3,
+                sort_title = ?4,
+                overview = ?5,
+                display_mode = ?6,
+                sort_mode = ?7,
+                sort_position = ?8,
+                poster_path = ?9,
+                hero_path = ?10,
+                logo_path = ?11,
+                external_franchise_id = ?12,
+                is_manual_override = ?13,
+                collapse_in_library = ?14,
+                custom_sub_order = ?15
+             WHERE id = ?1",
+            params![
+                series.id,
+                parent_series_id,
+                clean_name,
+                clean_sort,
+                series.overview,
+                series.display_mode,
+                series.sort_mode,
+                series.sort_position,
+                series.poster_path,
+                series.hero_path,
+                series.logo_path,
+                series.external_franchise_id,
+                if series.is_manual_override { 1 } else { 0 },
+                if series.collapse_in_library { 1 } else { 0 },
+                if series.custom_sub_order { 1 } else { 0 },
+            ],
+        )
+        .map_err(|e| format!("Failed to update series: {}", e))?;
+    if affected == 0 {
+        return Err(format!("Series not found: {}", series.id));
+    }
+    Ok(())
+}
+
+/// Updates only `poster_path` (and optionally `is_manual_override`) for a series (CONF-13).
+pub fn set_series_poster(
+    conn: &Connection,
+    series_id: &str,
+    poster_path: Option<&str>,
+    manual_override: bool,
+) -> Result<(), String> {
+    let affected = conn
+        .execute(
+            "UPDATE series SET poster_path = ?2, is_manual_override = CASE WHEN ?3 THEN 1 ELSE is_manual_override END WHERE id = ?1",
+            params![series_id, poster_path, manual_override],
+        )
+        .map_err(|e| format!("Failed to update series poster: {}", e))?;
+    if affected == 0 {
+        return Err(format!("Series not found: {}", series_id));
+    }
     Ok(())
 }
 
 /// Promotes a Sub-Series out of its parent Main Series into an independent top-level Series card.
 pub fn unmerge_sub_series(conn: &Connection, series_id: &str) -> Result<(), String> {
+    let current_name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM series WHERE id = ?1",
+            params![series_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to load sub-series: {}", e))?;
+    let Some(name) = current_name else {
+        return Err(format!("Series not found: {}", series_id));
+    };
+    let next_name = ensure_collection_suffix(&sanitize_title(&name));
+    let next_sort = make_sort_title(&next_name);
     conn.execute(
-        "UPDATE series SET parent_series_id = NULL, is_manual_override = 1 WHERE id = ?1",
-        params![series_id],
+        "UPDATE series SET parent_series_id = NULL, name = ?2, sort_title = ?3, is_manual_override = 1 WHERE id = ?1",
+        params![series_id, next_name, next_sort],
     )
     .map_err(|e| format!("Failed to unmerge sub-series: {}", e))?;
     Ok(())
@@ -2479,8 +2905,12 @@ pub fn delete_series(conn: &Connection, series_id: &str) -> Result<(), String> {
         params![series_id],
     )
     .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM series WHERE id = ?1", params![series_id])
+    let affected = conn
+        .execute("DELETE FROM series WHERE id = ?1", params![series_id])
         .map_err(|e| format!("Failed to delete series: {}", e))?;
+    if affected == 0 {
+        return Err(format!("Series not found: {}", series_id));
+    }
     Ok(())
 }
 
@@ -2510,7 +2940,8 @@ pub fn delete_unused_series(conn: &Connection) -> Result<usize, String> {
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
         };
 
         let mut deleted_count: usize = 0;
@@ -2523,7 +2954,8 @@ pub fn delete_unused_series(conn: &Connection) -> Result<usize, String> {
                 let rows = stmt
                     .query_map(params![top_id], |r| r.get::<_, String>(0))
                     .map_err(|e| e.to_string())?;
-                rows.filter_map(|r| r.ok()).collect()
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
             };
 
             for child_id in child_ids {
@@ -2560,7 +2992,8 @@ pub fn delete_unused_series(conn: &Connection) -> Result<usize, String> {
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
         };
 
         for sub_id in empty_sub_ids {
@@ -2592,10 +3025,14 @@ pub fn get_series_member_posters(
 ) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT g.poster_path
+            "WITH RECURSIVE descendants(id) AS (
+                 SELECT id FROM series WHERE id = ?1
+                 UNION
+                 SELECT s.id FROM series s JOIN descendants d ON s.parent_series_id = d.id
+             )
+             SELECT g.poster_path
              FROM games g
-             LEFT JOIN series s ON g.series_id = s.id
-             WHERE (g.series_id = ?1 OR s.parent_series_id = ?1)
+             WHERE g.series_id IN (SELECT id FROM descendants)
                AND g.poster_path IS NOT NULL
                AND g.poster_path != ''
              ORDER BY g.release_date ASC, g.series_position ASC
@@ -2745,7 +3182,7 @@ fn normalize_edition_tag(val: Option<&str>) -> Option<String> {
 
 fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
     let raw_controller: Option<String> = row.get(9)?;
-    let raw_extra_gens: Option<String> = row.get(25).unwrap_or(None);
+    let raw_extra_gens: Option<String> = row.get(25)?;
     Ok(Game {
         id: row.get(0)?,
         series_id: row.get(1)?,
@@ -2763,17 +3200,17 @@ fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
         poster_path: row.get(13)?,
         hero_path: row.get(14)?,
         logo_path: row.get(15)?,
-        icon_path: row.get(22).unwrap_or(None),
+        icon_path: row.get(22)?,
         metadata_json: row.get(16)?,
         added_at: row.get(17)?,
         is_series_manual_override: row.get::<_, i32>(18)? != 0,
         last_played_at: row.get(19)?,
         generation_id: row.get(20)?,
-        is_generation_manual_override: row.get::<_, i32>(21).unwrap_or(0) != 0,
-        franchise: row.get(23).unwrap_or(None),
-        is_franchise_locked: row.get::<_, i32>(24).unwrap_or(0) != 0,
+        is_generation_manual_override: row.get::<_, i32>(21)? != 0,
+        franchise: row.get(23)?,
+        is_franchise_locked: row.get::<_, i32>(24)? != 0,
         extra_generation_ids: parse_extra_generation_ids(raw_extra_gens),
-        edition_tag: row.get(26).unwrap_or(None),
+        edition_tag: row.get(26)?,
         sources: None,
     })
 }
@@ -3040,6 +3477,17 @@ pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Res
             }
             if let Some(ref cat_ids) = req.category_ids_add {
                 for cid in cat_ids {
+                    let is_smart: Option<i32> = conn
+                        .query_row(
+                            "SELECT is_smart_filter FROM categories WHERE id = ?1",
+                            params![cid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    if is_smart == Some(1) {
+                        return Err(format!("Cannot manually assign games to smart filter category: {cid}"));
+                    }
                     let pos: i32 = conn
                         .query_row(
                             "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
@@ -3125,21 +3573,23 @@ pub fn blacklist_games_batch(
             .prepare("DELETE FROM games WHERE id = ?1")
             .map_err(|e| e.to_string())?;
         for entry in items {
+            let norm_source = entry.source_type.trim().to_ascii_lowercase();
+            let norm_ident = entry.identifier.trim().to_string();
+            if norm_source.is_empty() || norm_ident.is_empty() {
+                return Err(format!(
+                    "Cannot blacklist game {} with blank source_type or identifier",
+                    entry.game_id
+                ));
+            }
             let id = Uuid::new_v4().to_string();
-            ins.execute(params![
-                id,
-                entry.source_type,
-                entry.identifier,
-                entry.title,
-                added_at
-            ])
-            .map_err(|e| e.to_string())?;
+            ins.execute(params![id, norm_source, norm_ident, entry.title, added_at])
+                .map_err(|e| e.to_string())?;
             del.execute(params![entry.game_id])
                 .map_err(|e| format!("Failed to delete game {}: {}", entry.game_id, e))?;
             created.push(BlacklistedItem {
                 id,
-                source_type: entry.source_type.clone(),
-                identifier: entry.identifier.clone(),
+                source_type: norm_source,
+                identifier: norm_ident,
                 title: entry.title.clone(),
                 added_at: added_at.clone(),
             });
@@ -3335,6 +3785,18 @@ pub fn set_games_completion_status(
     Ok(())
 }
 
+fn normalize_external_app_id_for_lookup(launcher_type: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(launcher_type, "emulator" | "xbox") {
+        Some(trimmed.replace('/', "\\").to_lowercase())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Looks up an existing emulator game in the same folder whose ROM stem cleans
 /// to the same title as `discovered.title`, returning `Some(game_id)` if found
 /// and backfilling `edition_label` on the existing source when empty.
@@ -3347,6 +3809,13 @@ fn find_existing_multi_disc_game(
         return Ok(None);
     };
     let install_dir = discovered.install_dir.as_deref().unwrap_or("");
+    let target_lower = clean_title.to_lowercase();
+    let group_key_lower = discovered
+        .multi_disc_group_key
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
     let rows: Vec<(String, String, Option<String>, Option<String>)> = {
         let mut stmt = conn
             .prepare(
@@ -3356,7 +3825,7 @@ fn find_existing_multi_disc_game(
                  WHERE gs.launcher_type = 'emulator'
                    AND gs.emulator_id = ?1
                    AND LOWER(COALESCE(gs.install_dir, '')) = LOWER(?2)
-                   AND (LOWER(g.title) = LOWER(?3) OR gs.rom_path IS NOT NULL)",
+                   AND (LOWER(g.title) = LOWER(?3) OR gs.rom_path LIKE '%(%' OR gs.rom_path LIKE '%Disc%' OR gs.rom_path LIKE '%Disk%')",
             )
             .map_err(|e| e.to_string())?;
         let mapped = stmt
@@ -3369,17 +3838,24 @@ fn find_existing_multi_disc_game(
                 ))
             })
             .map_err(|e| e.to_string())?;
-        mapped.filter_map(|r| r.ok()).collect()
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
     };
 
     for (src_id, game_id, rom_path, existing_label) in rows {
         let Some(ref rp) = rom_path else { continue };
-        let Some(stem) = Path::new(rp).file_stem().and_then(|s| s.to_str()) else {
+        let file_name = rp.rsplit(['/', '\\']).next().unwrap_or(rp.as_str());
+        let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
         let existing_clean = crate::launchers::emulators::clean_rom_title(stem);
         let existing_title_sanitized = sanitize_title(&existing_clean);
-        if existing_title_sanitized.eq_ignore_ascii_case(clean_title)
+        let existing_lower = existing_title_sanitized.to_lowercase();
+        let key_matches = group_key_lower
+            .as_deref()
+            .is_some_and(|gk| existing_lower == gk || format!("{}|{}", emu_id.to_lowercase(), existing_lower) == gk);
+        if (existing_lower == target_lower || key_matches)
             && crate::launchers::emulators::has_disc_marker(stem)
         {
             if existing_label
@@ -3410,9 +3886,12 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
     } else {
         discovered.launcher_type.as_str()
     };
-    let identifier = discovered
+    let clean_ext_id = discovered
         .external_app_id
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let identifier = clean_ext_id
         .or(discovered.rom_path.as_deref())
         .unwrap_or(discovered.title.as_str());
 
@@ -3421,17 +3900,34 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
     }
 
     // 1. Check exact existing source match
-    let existing_source_game: Option<(String, String, String)> = if let Some(ext_id) = &discovered.external_app_id {
-        conn.query_row(
-            "SELECT id, game_id, platform_label FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
-            params![discovered.launcher_type, ext_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
+    let existing_source_game: Option<(String, String, String)> = if let Some(ext_id) = clean_ext_id {
+        if matches!(discovered.launcher_type.as_str(), "emulator" | "xbox") {
+            let norm = normalize_external_app_id_for_lookup(&discovered.launcher_type, ext_id)
+                .unwrap_or_default();
+            conn.query_row(
+                "SELECT id, game_id, platform_label FROM game_sources
+                 WHERE launcher_type = ?1
+                   AND LOWER(REPLACE(COALESCE(external_app_id, ''), '/', '\\')) = ?2
+                 LIMIT 1",
+                params![discovered.launcher_type, norm],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.query_row(
+                "SELECT id, game_id, platform_label FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
+                params![discovered.launcher_type, ext_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        }
     } else if let Some(rom) = &discovered.rom_path {
         conn.query_row(
-            "SELECT id, game_id, platform_label FROM game_sources WHERE rom_path = ?1 LIMIT 1",
+            "SELECT id, game_id, platform_label FROM game_sources
+             WHERE launcher_type = 'emulator' AND LOWER(REPLACE(COALESCE(rom_path, ''), '/', '\\')) = LOWER(REPLACE(?1, '/', '\\'))
+             LIMIT 1",
             params![rom],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -3479,9 +3975,7 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
         .map_err(|e| e.to_string())?;
 
         if platform_changed {
-            let generation_rules = get_app_settings(conn)
-                .map(|s| s.generations)
-                .unwrap_or_else(|_| crate::models::default_generations());
+            let generation_rules = load_generation_rules(conn);
             if let Some(gen_id) = compute_game_generation(
                 true,
                 &discovered.platform_label,
@@ -3519,9 +4013,7 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
         } else {
             normalize_controller_support(discovered.controller_support.as_deref())
         };
-        let generation_rules = get_app_settings(conn)
-            .map(|s| s.generations)
-            .unwrap_or_else(|_| crate::models::default_generations());
+        let generation_rules = load_generation_rules(conn);
         let is_rom = discovered.launcher_type == "emulator";
         let gen_id = compute_game_generation(
             is_rom,
@@ -3636,9 +4128,12 @@ pub fn upsert_discovered_games_batch(
         } else {
             d.launcher_type.as_str()
         };
-        let identifier = d
+        let clean_ext_id = d
             .external_app_id
             .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let identifier = clean_ext_id
             .or(d.rom_path.as_deref())
             .unwrap_or(d.title.as_str());
 
@@ -3647,17 +4142,34 @@ pub fn upsert_discovered_games_batch(
         }
 
         // 1. Check exact existing source match
-        let existing_source_game: Option<(String, String, String)> = if let Some(ext_id) = &d.external_app_id {
-            tx.query_row(
-                "SELECT id, game_id, platform_label FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
-                params![d.launcher_type, ext_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
+        let existing_source_game: Option<(String, String, String)> = if let Some(ext_id) = clean_ext_id {
+            if matches!(d.launcher_type.as_str(), "emulator" | "xbox") {
+                let norm = normalize_external_app_id_for_lookup(&d.launcher_type, ext_id)
+                    .unwrap_or_default();
+                tx.query_row(
+                    "SELECT id, game_id, platform_label FROM game_sources
+                     WHERE launcher_type = ?1
+                       AND LOWER(REPLACE(COALESCE(external_app_id, ''), '/', '\\')) = ?2
+                     LIMIT 1",
+                    params![d.launcher_type, norm],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            } else {
+                tx.query_row(
+                    "SELECT id, game_id, platform_label FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
+                    params![d.launcher_type, ext_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            }
         } else if let Some(rom) = &d.rom_path {
             tx.query_row(
-                "SELECT id, game_id, platform_label FROM game_sources WHERE rom_path = ?1 LIMIT 1",
+                "SELECT id, game_id, platform_label FROM game_sources
+                 WHERE launcher_type = 'emulator' AND LOWER(REPLACE(COALESCE(rom_path, ''), '/', '\\')) = LOWER(REPLACE(?1, '/', '\\'))
+                 LIMIT 1",
                 params![rom],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -3878,7 +4390,7 @@ pub fn list_recently_played_games(conn: &Connection, limit: usize) -> Result<Vec
                     last_played_at, generation_id, is_generation_manual_override, icon_path,
                     franchise, is_franchise_locked, extra_generation_ids, edition_tag
              FROM games
-             WHERE last_played_at IS NOT NULL
+             WHERE last_played_at IS NOT NULL AND is_hidden = 0
              ORDER BY last_played_at DESC
              LIMIT ?1",
         )
@@ -4072,7 +4584,7 @@ pub fn list_all_sources(conn: &Connection) -> Result<Vec<GameSource>, String> {
                     emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
                     launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
                     emulator_profile_id
-             FROM game_sources ORDER BY is_default DESC, is_installed DESC, COALESCE(edition_label, rom_path, id) ASC",
+             FROM game_sources",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -4093,7 +4605,7 @@ pub fn list_sources_for_game(conn: &Connection, game_id: &str) -> Result<Vec<Gam
                     emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
                     launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
                     emulator_profile_id
-             FROM game_sources WHERE game_id = ?1 ORDER BY is_default DESC, is_installed DESC, COALESCE(edition_label, rom_path, id) ASC",
+             FROM game_sources WHERE game_id = ?1",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -4266,18 +4778,20 @@ pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), 
             "UPDATE game_sources SET
                 edition_label = ?2,
                 platform_label = ?3,
-                launch_uri = ?4,
-                install_uri = ?5,
-                launch_args = ?6,
-                executable_path = ?7,
-                is_default = ?8,
-                skip_launcher_override = ?9,
-                emulator_profile_id = ?10
+                emulator_id = ?4,
+                launch_uri = ?5,
+                install_uri = ?6,
+                launch_args = ?7,
+                executable_path = ?8,
+                is_default = ?9,
+                skip_launcher_override = ?10,
+                emulator_profile_id = ?11
              WHERE id = ?1",
             params![
                 source.id,
                 source.edition_label,
                 source.platform_label,
+                source.emulator_id,
                 source.launch_uri,
                 source.install_uri,
                 source.launch_args,
@@ -4294,6 +4808,128 @@ pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), 
         Ok(()) => {
             conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
             Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+/// Applies a partial update to a `game_sources` row inside `BEGIN IMMEDIATE` (CONF-09).
+/// Only fields explicitly present on `patch` are modified. When `platform_label` changes,
+/// recomputes `games.generation_id` if the game does not have `is_generation_manual_override = 1`.
+pub fn patch_game_source(
+    conn: &Connection,
+    source_id: &str,
+    patch: &crate::models::GameSourcePatch,
+) -> Result<GameSource, String> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin patch_game_source transaction: {e}"))?;
+
+    let result = (|| -> Result<GameSource, String> {
+        let mut src = get_game_source(conn, source_id)?
+            .ok_or_else(|| format!("Game source not found: {source_id}"))?;
+
+        let prev_platform = src.platform_label.clone();
+
+        if let Some(ref val) = patch.edition_label {
+            src.edition_label = val.clone();
+        }
+        if let Some(ref val) = patch.platform_label {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                src.platform_label = trimmed.to_string();
+            }
+        }
+        if let Some(ref val) = patch.emulator_id {
+            src.emulator_id = val.clone();
+        }
+        if let Some(ref val) = patch.emulator_profile_id {
+            src.emulator_profile_id = val.clone();
+        }
+        if let Some(ref val) = patch.skip_launcher_override {
+            src.skip_launcher_override = *val;
+        }
+        if let Some(val) = patch.is_default {
+            src.is_default = val;
+        }
+        if let Some(ref val) = patch.launch_args {
+            src.launch_args = val.clone();
+        }
+        if let Some(ref val) = patch.executable_path {
+            src.executable_path = val.clone();
+        }
+
+        if src.is_default {
+            conn.execute(
+                "UPDATE game_sources SET is_default = 0 WHERE game_id = ?1 AND id != ?2",
+                params![src.game_id, src.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let skip_override: Option<i32> = src.skip_launcher_override.map(|v| if v { 1 } else { 0 });
+        conn.execute(
+            "UPDATE game_sources SET
+                edition_label = ?2,
+                platform_label = ?3,
+                emulator_id = ?4,
+                emulator_profile_id = ?5,
+                skip_launcher_override = ?6,
+                is_default = ?7,
+                launch_args = ?8,
+                executable_path = ?9
+             WHERE id = ?1",
+            params![
+                src.id,
+                src.edition_label,
+                src.platform_label,
+                src.emulator_id,
+                src.emulator_profile_id,
+                skip_override,
+                if src.is_default { 1 } else { 0 },
+                src.launch_args,
+                src.executable_path,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if src.platform_label != prev_platform {
+            let game_meta: Option<(i32, Option<String>)> = conn
+                .query_row(
+                    "SELECT is_generation_manual_override, release_date FROM games WHERE id = ?1",
+                    params![src.game_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((is_manual, release_date)) = game_meta {
+                if is_manual == 0 {
+                    let rules = load_generation_rules(conn);
+                    let is_rom = src.launcher_type == "emulator";
+                    let gen_id = compute_game_generation(
+                        is_rom,
+                        &src.platform_label,
+                        release_date.as_deref(),
+                        &rules,
+                    );
+                    conn.execute(
+                        "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                        params![src.game_id, gen_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        Ok(src)
+    })();
+
+    match result {
+        Ok(src) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(src)
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -4409,12 +5045,30 @@ pub fn merge_games(
                 .map_err(|e| e.to_string())?;
             }
 
-            conn.execute(
-                "INSERT OR IGNORE INTO category_items (category_id, game_id, position)
-                 SELECT category_id, ?1, position FROM category_items WHERE game_id = ?2",
-                params![primary_game_id, sec_id],
-            )
-            .map_err(|e| e.to_string())?;
+            let sec_cats: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT category_id FROM category_items WHERE game_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![sec_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
+            };
+            for cid in sec_cats {
+                let pos: i32 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                conn.execute(
+                    "INSERT OR IGNORE INTO category_items (category_id, game_id, position) VALUES (?1, ?2, ?3)",
+                    params![cid, primary_game_id, pos],
+                )
+                .map_err(|e| e.to_string())?;
+            }
 
             conn.execute("DELETE FROM games WHERE id = ?1", params![sec_id])
                 .map_err(|e| e.to_string())?;
@@ -4511,7 +5165,7 @@ pub fn split_game_source(conn: &Connection, source_id: &str) -> Result<String, S
              WHERE id = (
                  SELECT id FROM game_sources
                  WHERE game_id = ?1
-                 ORDER BY is_default DESC, is_installed DESC
+                 ORDER BY is_default DESC, is_installed DESC, id ASC
                  LIMIT 1
              )",
             params![parent_game_id],
@@ -4544,25 +5198,34 @@ pub fn update_source_install_state(
     executable_path: Option<&str>,
     launch_args: Option<&str>,
 ) -> Result<bool, String> {
-    let current: Option<(i32, Option<String>, Option<String>, Option<String>)> = conn
+    let current: Option<(i32, Option<String>, Option<String>, Option<String>, Option<i64>)> = conn
         .query_row(
-            "SELECT is_installed, install_dir, executable_path, launch_args
+            "SELECT is_installed, install_dir, executable_path, launch_args, install_size_bytes
              FROM game_sources WHERE id = ?1",
             params![source_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let Some((cur_installed_int, cur_dir, cur_exe, cur_args)) = current else {
+    let Some((cur_installed_int, cur_dir, cur_exe, cur_args, cur_size)) = current else {
         return Ok(false);
     };
     let cur_installed = cur_installed_int != 0;
 
     if is_installed {
-        let next_dir = install_dir.or(cur_dir.as_deref());
-        let next_exe = executable_path.or(cur_exe.as_deref());
-        let next_args = launch_args.or(cur_args.as_deref());
+        let next_dir = install_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cur_dir.as_deref());
+        let next_exe = executable_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cur_exe.as_deref());
+        let next_args = launch_args
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cur_args.as_deref());
 
         if cur_installed
             && next_dir == cur_dir.as_deref()
@@ -4581,13 +5244,13 @@ pub fn update_source_install_state(
         .map_err(|e| e.to_string())?;
         Ok(true)
     } else {
-        if !cur_installed && cur_dir.is_none() && cur_exe.is_none() {
+        if !cur_installed && cur_dir.is_none() && cur_exe.is_none() && cur_size.is_none() {
             return Ok(false);
         }
 
         conn.execute(
             "UPDATE game_sources
-             SET is_installed = 0, install_dir = NULL, executable_path = NULL
+             SET is_installed = 0, install_dir = NULL, executable_path = NULL, install_size_bytes = NULL
              WHERE id = ?1",
             params![source_id],
         )
@@ -4650,13 +5313,17 @@ pub fn create_category(
     filter_rules_json: Option<&str>,
     pin_to_home: bool,
 ) -> Result<Category, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Category name cannot be empty".to_string());
+    }
     let id = Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO categories (id, name, is_smart_filter, filter_rules_json, pin_to_home)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             id,
-            name,
+            trimmed,
             if is_smart_filter { 1 } else { 0 },
             filter_rules_json,
             if pin_to_home { 1 } else { 0 },
@@ -4665,7 +5332,7 @@ pub fn create_category(
     .map_err(|e| format!("Failed to create category: {}", e))?;
     Ok(Category {
         id,
-        name: name.to_string(),
+        name: trimmed.to_string(),
         is_smart_filter,
         filter_rules_json: filter_rules_json.map(|s| s.to_string()),
         pin_to_home,
@@ -4674,24 +5341,54 @@ pub fn create_category(
 }
 
 pub fn update_category(conn: &Connection, category: &Category) -> Result<(), String> {
-    conn.execute(
-        "UPDATE categories SET name = ?2, is_smart_filter = ?3, filter_rules_json = ?4, pin_to_home = ?5, poster_path = ?6 WHERE id = ?1",
-        params![
-            category.id,
-            category.name,
-            if category.is_smart_filter { 1 } else { 0 },
-            category.filter_rules_json,
-            if category.pin_to_home { 1 } else { 0 },
-            category.poster_path,
-        ],
-    )
-    .map_err(|e| e.to_string())?;
+    let trimmed = category.name.trim();
+    if trimmed.is_empty() {
+        return Err("Category name cannot be empty".to_string());
+    }
+    let affected = conn
+        .execute(
+            "UPDATE categories SET name = ?2, is_smart_filter = ?3, filter_rules_json = ?4, pin_to_home = ?5, poster_path = ?6 WHERE id = ?1",
+            params![
+                category.id,
+                trimmed,
+                if category.is_smart_filter { 1 } else { 0 },
+                category.filter_rules_json,
+                if category.pin_to_home { 1 } else { 0 },
+                category.poster_path,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    if affected == 0 {
+        return Err(format!("Category not found: {}", category.id));
+    }
+    Ok(())
+}
+
+/// Updates only `poster_path` for a category (CONF-13).
+pub fn set_category_poster(
+    conn: &Connection,
+    category_id: &str,
+    poster_path: Option<&str>,
+) -> Result<(), String> {
+    let affected = conn
+        .execute(
+            "UPDATE categories SET poster_path = ?2 WHERE id = ?1",
+            params![category_id, poster_path],
+        )
+        .map_err(|e| format!("Failed to update category poster: {}", e))?;
+    if affected == 0 {
+        return Err(format!("Category not found: {}", category_id));
+    }
     Ok(())
 }
 
 pub fn delete_category(conn: &Connection, category_id: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM categories WHERE id = ?1", params![category_id])
+    let affected = conn
+        .execute("DELETE FROM categories WHERE id = ?1", params![category_id])
         .map_err(|e| e.to_string())?;
+    if affected == 0 {
+        return Err(format!("Category not found: {}", category_id));
+    }
     Ok(())
 }
 
@@ -4728,6 +5425,19 @@ fn set_game_categories_inner(
     game_id: &str,
     category_ids: &[String],
 ) -> Result<(), String> {
+    for cid in category_ids {
+        let is_smart: Option<i32> = conn
+            .query_row(
+                "SELECT is_smart_filter FROM categories WHERE id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if is_smart == Some(1) {
+            return Err(format!("Cannot manually assign games to smart filter category: {cid}"));
+        }
+    }
     conn.execute("DELETE FROM category_items WHERE game_id = ?1", params![game_id])
         .map_err(|e| e.to_string())?;
     for cid in category_ids {
@@ -4909,11 +5619,21 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
             )
             .map_err(|e| e.to_string())?;
             for p in platforms {
-                let pid = if p.id.is_empty() {
+                let mut pid = if p.id.trim().is_empty() {
                     Uuid::new_v4().to_string()
                 } else {
-                    p.id.clone()
+                    p.id.trim().to_string()
                 };
+                let owned_by_other: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM emulator_platforms WHERE id = ?1 AND emulator_id != ?2)",
+                        params![pid, emu_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if owned_by_other {
+                    pid = Uuid::new_v4().to_string();
+                }
                 conn.execute(
                     "INSERT INTO emulator_platforms (
                         id, emulator_id, platform_name, rom_folders_json, scan_subfolders,
@@ -4989,18 +5709,23 @@ pub fn add_blacklisted_item(
     identifier: &str,
     title: &str,
 ) -> Result<BlacklistedItem, String> {
+    let norm_source = source_type.trim().to_ascii_lowercase();
+    let norm_ident = identifier.trim().to_string();
+    if norm_source.is_empty() || norm_ident.is_empty() {
+        return Err("Blacklist source_type and identifier cannot be empty".to_string());
+    }
     let id = Uuid::new_v4().to_string();
     let added_at = now_iso();
     conn.execute(
         "INSERT OR REPLACE INTO blacklisted_items (id, source_type, identifier, title, added_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, source_type, identifier, title, added_at],
+        params![id, norm_source, norm_ident, title, added_at],
     )
     .map_err(|e| e.to_string())?;
     Ok(BlacklistedItem {
         id,
-        source_type: source_type.to_string(),
-        identifier: identifier.to_string(),
+        source_type: norm_source,
+        identifier: norm_ident,
         title: title.to_string(),
         added_at,
     })
@@ -5050,6 +5775,31 @@ pub fn count_games_per_launcher(conn: &Connection) -> Result<HashMap<String, i32
     Ok(map)
 }
 
+/// Pure DB-only helper returning generation rules without querying OS Credential Manager (DB2-19).
+pub fn load_generation_rules(conn: &Connection) -> Vec<GenerationRule> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(json) = raw {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
+            if let Some(gen_val) = val.get("generations") {
+                if let Ok(rules) = serde_json::from_value::<Vec<GenerationRule>>(gen_val.clone()) {
+                    if !rules.is_empty() {
+                        return rules;
+                    }
+                }
+            }
+        }
+    }
+    crate::models::default_generations()
+}
+
 pub fn get_app_settings(conn: &Connection) -> Result<AppSettings, String> {
     let raw: Option<String> = conn
         .query_row(
@@ -5085,6 +5835,97 @@ pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<()
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Atomically merges only the top-level keys present in `patch` into the stored `AppSettings` JSON (CONF-01).
+/// - When `patch` contains `stores`, merges per-store `enabled` without overwriting backend-owned
+///   `connected`, `last_synced_at`, or `last_game_count`.
+/// - Never overwrites `custom_platform_banners` unless explicitly present in `patch`.
+pub fn patch_app_settings(
+    conn: &Connection,
+    patch: &serde_json::Value,
+) -> Result<AppSettings, String> {
+    let patch_obj = patch
+        .as_object()
+        .ok_or_else(|| "Settings patch must be a JSON object".to_string())?;
+
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin patch_app_settings transaction: {e}"))?;
+
+    let result = (|| -> Result<(), String> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let mut base_val: serde_json::Value = match raw {
+            Some(ref json) => serde_json::from_str(json)
+                .unwrap_or_else(|_| serde_json::to_value(AppSettings::default()).unwrap_or_default()),
+            None => serde_json::to_value(AppSettings::default()).unwrap_or_default(),
+        };
+
+        let base_obj = base_val
+            .as_object_mut()
+            .ok_or_else(|| "Stored app_settings is not a JSON object".to_string())?;
+
+        for (k, v) in patch_obj {
+            if k == "stores" {
+                if let Some(patch_stores) = v.as_object() {
+                    let base_stores_val = base_obj
+                        .entry("stores".to_string())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if let Some(base_stores) = base_stores_val.as_object_mut() {
+                        for (store_key, store_patch_val) in patch_stores {
+                            if let Some(store_patch_obj) = store_patch_val.as_object() {
+                                if let Some(enabled_val) = store_patch_obj.get("enabled") {
+                                    let entry = base_stores
+                                        .entry(store_key.clone())
+                                        .or_insert_with(|| {
+                                            serde_json::json!({
+                                                "enabled": false,
+                                                "connected": false,
+                                                "last_synced_at": null,
+                                                "last_game_count": 0
+                                            })
+                                        });
+                                    if let Some(entry_obj) = entry.as_object_mut() {
+                                        entry_obj.insert("enabled".to_string(), enabled_val.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        }
+
+        let serialized = serde_json::to_string(&base_val)
+            .map_err(|e| format!("Failed to serialize patched app_settings: {e}"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![serialized],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit patch_app_settings transaction: {e}"))?;
+            get_app_settings(conn)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 pub fn get_sync_status(conn: &Connection) -> Result<SyncStatus, String> {
@@ -5129,43 +5970,57 @@ pub fn save_store_sync_status(conn: &Connection, status: &StoreSyncStatus) -> Re
 /// Resets any sync_state entries left in a running state after a crash or forced exit.
 /// Returns the number of rows reset.
 pub fn reset_stale_sync_states(conn: &Connection) -> Result<usize, String> {
-    let entries: Vec<(String, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT store, status_json FROM sync_state")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r.map_err(|e| e.to_string())?);
-        }
-        list
-    };
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin reset_stale_sync_states transaction: {e}"))?;
 
-    let mut reset_count = 0usize;
-    for (store, json) in entries {
-        if let Ok(mut status) = serde_json::from_str::<StoreSyncStatus>(&json) {
-            let phase_is_active = matches!(
-                status.phase.as_str(),
-                "scanning_installed" | "syncing_owned" | "fetching_metadata" | "running" | "scanning" | "syncing" | "fetching"
-            );
-            if status.is_running || phase_is_active {
-                status.is_running = false;
-                if phase_is_active {
-                    status.phase = "idle".to_string();
-                }
-                let updated = serde_json::to_string(&status).map_err(|e| e.to_string())?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO sync_state (store, status_json) VALUES (?1, ?2)",
-                    params![store, updated],
-                )
+    let result = (|| -> Result<usize, String> {
+        let entries: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT store, status_json FROM sync_state")
                 .map_err(|e| e.to_string())?;
-                reset_count += 1;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        let mut reset_count = 0usize;
+        for (store, json) in entries {
+            if let Ok(mut status) = serde_json::from_str::<StoreSyncStatus>(&json) {
+                let phase_is_active = matches!(
+                    status.phase.as_str(),
+                    "scanning_installed" | "syncing_owned" | "fetching_metadata" | "running" | "scanning" | "syncing" | "fetching" | "cancelling"
+                );
+                if status.is_running || phase_is_active {
+                    status.is_running = false;
+                    if phase_is_active {
+                        status.phase = "idle".to_string();
+                    }
+                    let updated = serde_json::to_string(&status).map_err(|e| e.to_string())?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sync_state (store, status_json) VALUES (?1, ?2)",
+                        params![store, updated],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    reset_count += 1;
+                }
             }
         }
+        Ok(reset_count)
+    })();
+
+    match result {
+        Ok(count) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit reset_stale_sync_states transaction: {e}"))?;
+            Ok(count)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
     }
-    Ok(reset_count)
 }
 
 // ---------------------------------------------------------------------------
@@ -5196,41 +6051,120 @@ pub fn assign_game_to_franchise_collection(
         .map_err(|e| format!("Failed to begin franchise collection transaction: {}", e))?;
 
     let result = (|| -> Result<Option<String>, String> {
-        let suffixed = ensure_collection_suffix(trimmed);
+        let game_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM games WHERE id = ?1)",
+                params![game_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !game_exists {
+            return Err(format!("Game not found: {game_id}"));
+        }
+
+        let clean_franchise = sanitize_title(trimmed);
+        if clean_franchise.is_empty() {
+            return Ok(None);
+        }
+        let suffixed = ensure_collection_suffix(&clean_franchise);
         let existing: Option<String> = conn
             .query_row(
                 "SELECT id FROM series
                  WHERE (lower(trim(name)) = lower(trim(?1)) OR lower(trim(name)) = lower(trim(?2)))
                    AND parent_series_id IS NULL
                  LIMIT 1",
-                params![trimmed, suffixed],
+                params![clean_franchise, suffixed],
                 |r| r.get(0),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let match_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM games
-                 WHERE id = ?2 OR lower(trim(COALESCE(franchise, ''))) = lower(trim(?1))",
-                params![trimmed, game_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        // Count matching games using both raw and sanitized franchise names.
+        let all_franchise_games: Vec<(String, Option<String>, Option<String>, i32)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, franchise, series_id, is_series_manual_override
+                     FROM games
+                     WHERE id = ?1 OR (franchise IS NOT NULL AND trim(franchise) != '')",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![game_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+        let target_lower = clean_franchise.to_lowercase();
+        let matching_ids: Vec<(String, Option<String>, i32)> = all_franchise_games
+            .into_iter()
+            .filter(|(id, fr, _, _)| {
+                id == game_id
+                    || fr
+                        .as_deref()
+                        .map(|s| sanitize_title(s).to_lowercase() == target_lower)
+                        .unwrap_or(false)
+            })
+            .map(|(id, _, sid, manual)| (id, sid, manual))
+            .collect();
 
         let series_id = match existing {
             Some(id) => id,
-            None if match_count >= 2 => create_series(conn, &suffixed, None, None, None, false)?.id,
+            None if matching_ids.len() >= 2 => {
+                create_series(conn, &suffixed, None, None, None, false)?.id
+            }
             None => return Ok(None),
         };
 
-        conn.execute(
-            "UPDATE games SET series_id = ?2
-             WHERE (id = ?3 OR lower(trim(COALESCE(franchise, ''))) = lower(trim(?1)))
-               AND is_series_manual_override = 0",
-            params![trimmed, series_id, game_id],
-        )
-        .map_err(|e| format!("Failed to assign game(s) to franchise collection: {}", e))?;
+        // Collect all descendant sub-collection IDs under series_id so we never flatten them.
+        let descendants: std::collections::HashSet<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "WITH RECURSIVE d(id) AS (
+                         SELECT id FROM series WHERE id = ?1
+                         UNION
+                         SELECT s.id FROM series s JOIN d ON s.parent_series_id = d.id
+                     )
+                     SELECT id FROM d",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![series_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        let mut next_pos: i32 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(series_position), -1) + 1 FROM games WHERE series_id = ?1",
+                params![series_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        for (mid, cur_sid, is_manual) in matching_ids {
+            if is_manual != 0 {
+                continue;
+            }
+            // Only assign the target game or peers that are unassigned (never rip games out of sub-collections).
+            let already_in_family = cur_sid
+                .as_deref()
+                .is_some_and(|sid| descendants.contains(sid));
+            if already_in_family {
+                continue;
+            }
+            if mid != game_id && cur_sid.is_some() {
+                continue;
+            }
+            conn.execute(
+                "UPDATE games SET series_id = ?2, series_position = ?3 WHERE id = ?1 AND is_series_manual_override = 0",
+                params![mid, series_id, next_pos],
+            )
+            .map_err(|e| format!("Failed to assign game(s) to franchise collection: {}", e))?;
+            next_pos += 1;
+        }
 
         let current_series_id: Option<String> = conn
             .query_row(
@@ -5265,6 +6199,25 @@ pub fn assign_game_to_franchise_collection(
 // ---------------------------------------------------------------------------
 // Backup & Restore (SQLite file copy)
 // ---------------------------------------------------------------------------
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    if let (Some(ap), Some(af), Some(bp), Some(bf)) =
+        (a.parent(), a.file_name(), b.parent(), b.file_name())
+    {
+        if af == bf {
+            if let (Ok(cap), Ok(cbp)) = (std::fs::canonicalize(ap), std::fs::canonicalize(bp)) {
+                return cap == cbp;
+            }
+        }
+    }
+    false
+}
 
 fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
@@ -5307,6 +6260,9 @@ pub fn backup_database(src_path: &Path, dest_path: &Path) -> Result<u64, String>
     if !src_path.exists() {
         return Err(format!("Database file not found: {}", src_path.display()));
     }
+    if paths_refer_to_same_file(src_path, dest_path) {
+        return Err("Backup destination cannot be the same file as the live database".to_string());
+    }
     let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -5339,6 +6295,9 @@ pub fn backup_database(src_path: &Path, dest_path: &Path) -> Result<u64, String>
 pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String> {
     if !src_path.exists() {
         return Err(format!("Backup file not found: {}", src_path.display()));
+    }
+    if paths_refer_to_same_file(src_path, dest_path) {
+        return Err("Restore source cannot be the same file as the destination database".to_string());
     }
     let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
@@ -5485,7 +6444,8 @@ pub fn list_auto_backups(backup_dir: &Path) -> Result<Vec<AutoBackupEntry>, Stri
     let mut entries = Vec::new();
     let rd = std::fs::read_dir(backup_dir)
         .map_err(|e| format!("Failed to read backup directory: {e}"))?;
-    for entry in rd.flatten() {
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| format!("Failed to read backup directory entry: {e}"))?;
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -5514,6 +6474,11 @@ pub fn list_auto_backups(backup_dir: &Path) -> Result<Vec<AutoBackupEntry>, Stri
     Ok(entries)
 }
 
+fn auto_backup_mutex() -> &'static std::sync::Mutex<()> {
+    static GUARD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GUARD.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// Creates a daily SQLite backup `arcus-auto-YYYY-MM-DD.db` in `backup_dir`
 /// using `VACUUM INTO` (via a temp file for atomic replacement) and prunes oldest
 /// `arcus-auto-*.db` files so at most `keep` remain.
@@ -5524,6 +6489,9 @@ pub fn run_daily_auto_backup(
     keep: usize,
     force: bool,
 ) -> Result<Option<AutoBackupEntry>, String> {
+    let _guard = auto_backup_mutex()
+        .lock()
+        .map_err(|_| "Auto-backup lock poisoned".to_string())?;
     if keep == 0 {
         return Ok(None);
     }
@@ -7901,7 +8869,7 @@ mod tests {
         let ra_args: String = conn
             .query_row("SELECT launch_args_template FROM emulators WHERE id = 'ra-1'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ra_args, r#"-f "{rom_path}""#);
+        assert_eq!(ra_args, r#"-f -L ".\cores\4do_libretro.dll" "{rom_path}""#);
 
         let shadps4_args: String = conn
             .query_row("SELECT launch_args_template FROM emulators WHERE id = 'shadps4-1'", [], |r| r.get(0))
@@ -8464,5 +9432,379 @@ mod tests {
             .query_row("SELECT launch_args_template FROM emulators WHERE id = 'vita3k'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(vita_args_again, "-r \"{title_id}\"");
+    }
+
+    #[test]
+    fn multi_disc_unicode_and_group_key_db2_01() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('pcsx2', 'PCSX2', 'pcsx2.exe', '\"{rom_path}\"', '[\".iso\"]', 'pcsx2', 0)",
+            [],
+        )
+        .unwrap();
+        let d1 = DiscoveredGame {
+            title: "Ōkami".to_string(),
+            launcher_type: "emulator".to_string(),
+            external_app_id: Some("C:\\roms\\Ōkami (Disc 1).iso".to_string()),
+            edition_label: None,
+            platform_label: "PlayStation 2".to_string(),
+            emulator_id: Some("pcsx2".to_string()),
+            emulator_profile_id: None,
+            rom_path: Some("C:\\roms\\Ōkami (Disc 1).iso".to_string()),
+            install_dir: Some("C:\\roms".to_string()),
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("controller".to_string()),
+            multi_disc_group_key: Some("pcsx2|ōkami".to_string()),
+        };
+        let d2 = DiscoveredGame {
+            title: "ōkami".to_string(),
+            external_app_id: Some("C:\\roms\\Ōkami (Disc 2).iso".to_string()),
+            rom_path: Some("C:\\roms\\Ōkami (Disc 2).iso".to_string()),
+            edition_label: Some("Disc 2".to_string()),
+            ..d1.clone()
+        };
+        let g1 = upsert_discovered_game(&conn, &d1).unwrap().unwrap();
+        let g2 = upsert_discovered_game(&conn, &d2).unwrap().unwrap();
+        assert_eq!(g1, g2);
+        assert_eq!(list_sources_for_game(&conn, &g1).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn upsert_case_insensitive_rom_and_blank_id_db2_02() {
+        let conn = open_in_memory().unwrap();
+        let g1 = DiscoveredGame {
+            title: "Halo".to_string(),
+            launcher_type: "xbox".to_string(),
+            external_app_id: Some("Microsoft.HaloInfinite_8wekyb3d8bbwe".to_string()),
+            edition_label: None,
+            platform_label: "PC".to_string(),
+            emulator_id: None,
+            emulator_profile_id: None,
+            rom_path: None,
+            install_dir: None,
+            executable_path: None,
+            launch_uri: None,
+            install_uri: None,
+            launch_args: None,
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: None,
+            multi_disc_group_key: None,
+        };
+        let g1_lower = DiscoveredGame {
+            external_app_id: Some("microsoft.haloinfinite_8wekyb3d8bbwe".to_string()),
+            ..g1.clone()
+        };
+        let id1 = upsert_discovered_game(&conn, &g1).unwrap().unwrap();
+        let id2 = upsert_discovered_game(&conn, &g1_lower).unwrap().unwrap();
+        assert_eq!(id1, id2);
+
+        // Blank external_app_id should not collide with another blank external_app_id game.
+        let b1 = DiscoveredGame {
+            title: "Game A".to_string(),
+            external_app_id: Some("   ".to_string()),
+            ..g1.clone()
+        };
+        let b2 = DiscoveredGame {
+            title: "Game B".to_string(),
+            external_app_id: Some("".to_string()),
+            ..g1
+        };
+        let bid1 = upsert_discovered_game(&conn, &b1).unwrap().unwrap();
+        let bid2 = upsert_discovered_game(&conn, &b2).unwrap().unwrap();
+        assert_ne!(bid1, bid2);
+    }
+
+    #[test]
+    fn backup_database_rejects_same_path_db2_03() {
+        let dir = std::env::temp_dir().join(format!("arcus_db2_03_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("arcus.db");
+        let conn = Connection::open(&db_file).unwrap();
+        init_schema(&conn).unwrap();
+        drop(conn);
+
+        let err = backup_database(&db_file, &db_file).unwrap_err();
+        assert!(err.contains("same file"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_v0_13_4do_preserves_core_flag_db2_04() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('ra-3do', 'RetroArch', 'C:\\retroarch.exe', '-L \".\\cores\\4do_libretro.dll\" \"{rom_path}\"', '[\".iso\"]', 'retroarch', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_13_emulator_args'",
+            [],
+        )
+        .unwrap();
+        migrate_v0_13_emulator_args(&conn).unwrap();
+
+        let args: String = conn
+            .query_row(
+                "SELECT launch_args_template FROM emulators WHERE id = 'ra-3do'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(args.contains("4do_libretro.dll"), "lost -L core flag: {args}");
+        assert!(args.starts_with("-f "), "missing -f prefix: {args}");
+    }
+
+    #[test]
+    fn franchise_assignment_preserves_subcollections_and_sanitizes_tm_db2_07_08() {
+        let conn = open_in_memory().unwrap();
+        let top = create_series(&conn, "BioShock", None, None, None, false).unwrap();
+        let sub = create_series(&conn, "Infinite Era", Some(&top.id), None, None, false).unwrap();
+
+        let g1 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "BioShock Infinite".into(),
+                executable_path: "/g/bsi.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: Some(sub.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE games SET franchise = 'BioShock™' WHERE id = ?1",
+            params![g1.id],
+        )
+        .unwrap();
+
+        let g2 = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "BioShock".into(),
+                executable_path: "/g/bs1.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+                launcher_type: None,
+                external_app_id: None,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE games SET franchise = 'BioShock' WHERE id = ?1",
+            params![g2.id],
+        )
+        .unwrap();
+
+        let assigned = assign_game_to_franchise_collection(&conn, &g2.id, "BioShock™")
+            .unwrap()
+            .unwrap();
+        // Should reuse existing "BioShock Collection", not create a duplicate.
+        assert_eq!(assigned, top.id);
+        // g1 must remain inside its sub-collection!
+        let g1_after = get_game(&conn, &g1.id).unwrap().unwrap();
+        assert_eq!(g1_after.series_id.as_deref(), Some(sub.id.as_str()));
+        assert_eq!(list_series(&conn).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recently_played_excludes_hidden_db2_12() {
+        let conn = open_in_memory().unwrap();
+        let g_vis = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Visible".into(),
+                executable_path: "/g/vis.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+                launcher_type: None,
+                external_app_id: None,
+            },
+        )
+        .unwrap();
+        let g_hid = create_manual_game(
+            &conn,
+            &CreateManualGameRequest {
+                title: "Hidden".into(),
+                executable_path: "/g/hid.exe".into(),
+                launch_args: None,
+                working_dir: None,
+                platform_label: Some("PC".into()),
+                series_id: None,
+                launcher_type: None,
+                external_app_id: None,
+            },
+        )
+        .unwrap();
+        record_game_launched(&conn, &g_vis.id).unwrap();
+        record_game_launched(&conn, &g_hid.id).unwrap();
+        conn.execute("UPDATE games SET is_hidden = 1 WHERE id = ?1", params![g_hid.id])
+            .unwrap();
+
+        let recent = list_recently_played_games(&conn, 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, g_vis.id);
+    }
+
+    #[test]
+    fn save_emulator_avoids_pk_collision_across_emulators_db2_15() {
+        let conn = open_in_memory().unwrap();
+        let p = EmulatorPlatform {
+            id: "shared-plat-id".into(),
+            emulator_id: "emu-a".into(),
+            platform_name: "SNES".into(),
+            rom_folders_json: "[]".into(),
+            scan_subfolders: false,
+            group_multi_disc: false,
+            exclude_patterns_json: "[]".into(),
+            profile_name: None,
+            launch_args_template: None,
+            file_extensions_json: None,
+        };
+        let emu_a = Emulator {
+            id: "emu-a".into(),
+            name: "Emu A".into(),
+            executable_path: "a.exe".into(),
+            working_dir: None,
+            launch_args_template: "\"{rom_path}\"".into(),
+            file_extensions_json: "[]".into(),
+            preset_id: None,
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: Some(vec![p.clone()]),
+        };
+        let emu_b = Emulator {
+            id: "emu-b".into(),
+            name: "Emu B".into(),
+            executable_path: "b.exe".into(),
+            platforms: Some(vec![EmulatorPlatform {
+                emulator_id: "emu-b".into(),
+                ..p
+            }]),
+            ..emu_a.clone()
+        };
+        save_emulator(&conn, &emu_a).unwrap();
+        let saved_b = save_emulator(&conn, &emu_b).unwrap();
+        let b_plats = saved_b.platforms.unwrap();
+        assert_eq!(b_plats.len(), 1);
+        assert_ne!(b_plats[0].id, "shared-plat-id");
+    }
+
+    #[test]
+    fn migrate_v0_14_1_strips_dropped_from_combined_smart_category_db2_21() {
+        let conn = open_in_memory().unwrap();
+        let cat = create_category(
+            &conn,
+            "Backlog",
+            true,
+            Some(r#"["unplayed","dropped"]"#),
+            false,
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_14_1_updates'",
+            [],
+        )
+        .unwrap();
+        migrate_v0_14_1_updates(&conn).unwrap();
+
+        let rules: String = conn
+            .query_row(
+                "SELECT filter_rules_json FROM categories WHERE id = ?1",
+                params![cat.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rules, r#"["unplayed"]"#);
+    }
+
+    #[test]
+    fn patch_app_settings_preserves_backend_owned_keys_conf_01() {
+        let conn = open_in_memory().unwrap();
+        let mut s = AppSettings::default();
+        s.custom_platform_banners.insert("SNES".into(), "custom.webp".into());
+        let st = s.stores.entry("steam".into()).or_default();
+        st.enabled = false;
+        st.last_synced_at = Some("2026-01-01T00:00:00Z".into());
+        save_app_settings(&conn, &s).unwrap();
+
+        let patched = patch_app_settings(
+            &conn,
+            &serde_json::json!({
+                "stores": { "steam": { "enabled": true } }
+            }),
+        )
+        .unwrap();
+        assert!(patched.stores["steam"].enabled);
+        assert_eq!(
+            patched.custom_platform_banners.get("SNES").map(String::as_str),
+            Some("custom.webp")
+        );
+    }
+
+    #[test]
+    fn patch_game_source_updates_only_supplied_fields_and_generation_conf_09() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
+             VALUES ('emu-1', 'Emu 1', 'e1.exe', '\"{rom_path}\"', '[\".sfc\"]', NULL, 0),
+                    ('emu-2', 'Emu 2', 'e2.exe', '\"{rom_path}\"', '[\".iso\"]', NULL, 0)",
+            [],
+        )
+        .unwrap();
+        let d = DiscoveredGame {
+            title: "Chrono Trigger".into(),
+            launcher_type: "emulator".into(),
+            external_app_id: Some("C:\\roms\\ct.sfc".into()),
+            edition_label: Some("USA".into()),
+            platform_label: "SNES".into(),
+            emulator_id: Some("emu-1".into()),
+            emulator_profile_id: None,
+            rom_path: Some("C:\\roms\\ct.sfc".into()),
+            install_dir: Some("C:\\roms".into()),
+            executable_path: Some("C:\\emu\\snes.exe".into()),
+            launch_uri: None,
+            install_uri: None,
+            launch_args: Some("-f".into()),
+            is_installed: true,
+            install_size_bytes: None,
+            release_date: None,
+            controller_support: Some("controller".into()),
+            multi_disc_group_key: None,
+        };
+        let gid = upsert_discovered_game(&conn, &d).unwrap().unwrap();
+        let src = list_sources_for_game(&conn, &gid).unwrap().remove(0);
+
+        let patch: crate::models::GameSourcePatch = serde_json::from_value(serde_json::json!({
+            "emulator_id": "emu-2",
+            "platform_label": "PlayStation 2"
+        }))
+        .unwrap();
+        let updated = patch_game_source(&conn, &src.id, &patch).unwrap();
+        assert_eq!(updated.emulator_id.as_deref(), Some("emu-2"));
+        assert_eq!(updated.platform_label, "PlayStation 2");
+        // Untouched fields preserved
+        assert_eq!(updated.edition_label.as_deref(), Some("USA"));
+        assert_eq!(updated.launch_args.as_deref(), Some("-f"));
+        // Generation recomputed from SNES (gen-4) -> PS2 (gen-6)
+        let g_after = get_game(&conn, &gid).unwrap().unwrap();
+        assert_eq!(g_after.generation_id.as_deref(), Some("gen-6"));
     }
 }

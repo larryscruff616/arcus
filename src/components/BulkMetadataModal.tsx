@@ -58,6 +58,7 @@ export function BulkMetadataModal({
 
   const bulkStatus = syncStatus.stores['bulk_selected'];
   const running = Boolean(submitting || bulkStatus?.is_running);
+  const anotherJobRunning = syncStatus.is_syncing && !bulkStatus?.is_running;
   const isArtworkOnlySource = source === 'steamgriddb';
 
   const progressCurrent = bulkStatus?.progress_current ?? 0;
@@ -107,7 +108,7 @@ export function BulkMetadataModal({
   };
 
   const handleSubmit = useCallback(async () => {
-    if (running || selectedFields.length === 0) return;
+    if (running || anotherJobRunning || selectedFields.length === 0) return;
     setSubmitting(true);
     try {
       const res = await bulkUpdateSelectedMetadata({
@@ -115,14 +116,23 @@ export function BulkMetadataModal({
         source,
         fields: selectedFields,
         overwrite_existing: overwriteExisting,
-      });
+      }).catch(() => null);
       if (res && res.phase === 'complete') {
         onClose();
       }
     } finally {
       setSubmitting(false);
     }
-  }, [bulkUpdateSelectedMetadata, gameIds, onClose, overwriteExisting, running, selectedFields, source]);
+  }, [
+    anotherJobRunning,
+    bulkUpdateSelectedMetadata,
+    gameIds,
+    onClose,
+    overwriteExisting,
+    running,
+    selectedFields,
+    source,
+  ]);
 
   return (
     <div
@@ -300,6 +310,12 @@ export function BulkMetadataModal({
           </div>
 
           {/* Progress */}
+          {anotherJobRunning && !running && (
+            <div className="rounded-none border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+              Another sync or metadata job is currently running. Wait for it to finish before
+              starting a new search.
+            </div>
+          )}
           {running && (
             <div className="space-y-1.5 rounded-none border border-[#06C8C8]/25 bg-[#06C8C8]/8 p-3">
               <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -344,7 +360,7 @@ export function BulkMetadataModal({
           )}
           <button
             type="button"
-            disabled={selectedFields.length === 0 || running}
+            disabled={selectedFields.length === 0 || running || anotherJobRunning}
             onClick={() => void handleSubmit()}
             className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
           >

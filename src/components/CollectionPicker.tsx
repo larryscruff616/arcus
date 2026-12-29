@@ -63,7 +63,13 @@ export function CollectionPicker({
 
   const exactMatch = useMemo(() => {
     if (!normalizedQuery) return undefined;
-    return items.find((item) => item.label.trim().toLowerCase() === normalizedQuery);
+    const withCollectionSuffix = normalizedQuery.endsWith(' collection')
+      ? normalizedQuery
+      : `${normalizedQuery} collection`;
+    return items.find((item) => {
+      const normalizedLabel = item.label.trim().toLowerCase();
+      return normalizedLabel === normalizedQuery || normalizedLabel === withCollectionSuffix;
+    });
   }, [items, normalizedQuery]);
 
   const filteredItems = useMemo(() => {

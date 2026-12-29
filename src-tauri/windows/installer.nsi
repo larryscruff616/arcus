@@ -1,3 +1,5 @@
+; Vendored from @tauri-apps/cli 2.x (locked at 2.13.1) solely for ArcusPageReinstall.
+; Re-diff against upstream installer.nsi when upgrading @tauri-apps/cli.
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -681,6 +683,7 @@ Section Uninstall
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    RmDir /r "$LOCALAPPDATA\${PRODUCTNAME}"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

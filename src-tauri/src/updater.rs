@@ -64,6 +64,9 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     lat > curr
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const MAX_UPDATER_BYTES: usize = 250 * 1024 * 1024; // 250 MB
+
 fn select_installer_asset(assets: &[GitHubAsset]) -> Option<String> {
     // 1) Prefer NSIS *_x64-setup.exe installer first
     if let Some(nsis) = assets
@@ -72,11 +75,11 @@ fn select_installer_asset(assets: &[GitHubAsset]) -> Option<String> {
     {
         return Some(nsis.browser_download_url.clone());
     }
-    // 2) Then any .exe installer
-    if let Some(exe) = assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-    {
+    // 2) Then any .exe whose name indicates an installer (setup/installer)
+    if let Some(exe) = assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
+    }) {
         return Some(exe.browser_download_url.clone());
     }
     // 3) Fallback to .msi installer
@@ -141,6 +144,9 @@ fn is_allowed_redirect_url(url: &reqwest::Url) -> bool {
     if url.scheme() != "https" {
         return false;
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -150,7 +156,8 @@ fn is_allowed_redirect_url(url: &reqwest::Url) -> bool {
 }
 
 fn extract_installer_filename(download_url: &str) -> String {
-    let without_query = download_url.split('?').next().unwrap_or(download_url);
+    let without_frag = download_url.split('#').next().unwrap_or(download_url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let candidate = without_query
         .rsplit('/')
         .next()
@@ -195,6 +202,8 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
 
     #[cfg(target_os = "windows")]
     {
+        use std::io::Write;
+
         let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("Too many redirects while downloading update");
@@ -216,7 +225,7 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
-        let resp = client
+        let mut resp = client
             .get(download_url)
             .send()
             .await
@@ -229,23 +238,66 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
             ));
         }
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed to read update installer bytes: {}", e))?;
-
-        if bytes.is_empty() {
-            return Err("Downloaded update installer is empty.".to_string());
+        if let Some(len) = resp.content_length() {
+            if len > MAX_UPDATER_BYTES as u64 {
+                return Err(format!(
+                    "Update installer exceeds maximum allowed size of {} MB.",
+                    MAX_UPDATER_BYTES / (1024 * 1024)
+                ));
+            }
         }
 
-        let dest_path = std::env::temp_dir().join(&filename);
-        std::fs::write(&dest_path, &bytes)
-            .map_err(|e| format!("Failed to save update installer to temp dir: {}", e))?;
+        let unique_name = format!("{}-{}", uuid::Uuid::new_v4(), filename);
+        let dest_path = std::env::temp_dir().join(&unique_name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest_path)
+            .map_err(|e| format!("Failed to create temp file for update installer: {}", e))?;
+
+        let mut total_bytes: usize = 0;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    total_bytes = total_bytes.saturating_add(chunk.len());
+                    if total_bytes > MAX_UPDATER_BYTES {
+                        drop(file);
+                        let _ = std::fs::remove_file(&dest_path);
+                        return Err(format!(
+                            "Update installer exceeds maximum allowed size of {} MB.",
+                            MAX_UPDATER_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    if let Err(e) = file.write_all(&chunk) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&dest_path);
+                        return Err(format!("Failed to write update installer bytes: {}", e));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&dest_path);
+                    return Err(format!("Failed to read update installer bytes: {}", e));
+                }
+            }
+        }
+        if let Err(e) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(format!("Failed to flush update installer file: {}", e));
+        }
+        drop(file);
+
+        if total_bytes == 0 {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err("Downloaded update installer is empty.".to_string());
+        }
 
         let lower = filename.to_ascii_lowercase();
         if lower.ends_with(".exe") {
             std::process::Command::new(&dest_path)
-                .args(["/P", "/UPDATE"])
+                .args(["/P", "/UPDATE", "/R"])
                 .spawn()
                 .map_err(|e| format!("Failed to launch NSIS installer: {}", e))?;
         } else if lower.ends_with(".msi") {
@@ -255,6 +307,7 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
                 .spawn()
                 .map_err(|e| format!("Failed to launch MSI installer: {}", e))?;
         } else {
+            let _ = std::fs::remove_file(&dest_path);
             return Err(format!("Unsupported installer file type: {}", filename));
         }
 
@@ -311,6 +364,28 @@ mod tests {
         assert!(!is_allowed_redirect_url(
             &reqwest::Url::parse("https://evil.example.com/foo/bar.exe").unwrap()
         ));
+        assert!(!is_allowed_redirect_url(
+            &reqwest::Url::parse("https://user@github.com/foo/bar.exe").unwrap()
+        ));
+        assert!(!is_allowed_redirect_url(
+            &reqwest::Url::parse("https://user:pass@objects.githubusercontent.com/foo/bar.exe").unwrap()
+        ));
+    }
+
+    #[test]
+    fn strips_fragment_and_query_from_installer_filename() {
+        assert_eq!(
+            extract_installer_filename(
+                "https://github.com/larryscruff616/arcus/releases/download/v1.0.0/Arcus_1.0.0_x64-setup.exe?token=abc#section"
+            ),
+            "Arcus_1.0.0_x64-setup.exe"
+        );
+        assert_eq!(
+            extract_installer_filename(
+                "https://github.com/larryscruff616/arcus/releases/download/v1.0.0/Arcus_1.0.0_x64-setup.exe#frag"
+            ),
+            "Arcus_1.0.0_x64-setup.exe"
+        );
     }
 
     #[test]
@@ -326,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn prefers_nsis_setup_exe_then_any_exe_then_msi() {
+    fn prefers_nsis_setup_exe_then_installer_exe_then_msi() {
         let assets = vec![
             GitHubAsset {
                 name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
@@ -346,20 +421,42 @@ mod tests {
             Some("https://github.com/larryscruff616/arcus/nsis-exe")
         );
 
-        let exe_and_msi = vec![
+        let installer_exe_and_msi = vec![
+            GitHubAsset {
+                name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
+                browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
+            },
+            GitHubAsset {
+                name: "Arcus_0.4.0_Installer.exe".to_string(),
+                browser_download_url: "https://github.com/larryscruff616/arcus/installer-exe".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_installer_asset(&installer_exe_and_msi).as_deref(),
+            Some("https://github.com/larryscruff616/arcus/installer-exe")
+        );
+
+        // Portable/unrelated .exe must not be selected over .msi for NSIS /P /UPDATE /R.
+        let portable_and_msi = vec![
             GitHubAsset {
                 name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
             },
             GitHubAsset {
                 name: "Arcus_0.4.0_portable.exe".to_string(),
-                browser_download_url: "https://github.com/larryscruff616/arcus/other-exe".to_string(),
+                browser_download_url: "https://github.com/larryscruff616/arcus/portable-exe".to_string(),
             },
         ];
         assert_eq!(
-            select_installer_asset(&exe_and_msi).as_deref(),
-            Some("https://github.com/larryscruff616/arcus/other-exe")
+            select_installer_asset(&portable_and_msi).as_deref(),
+            Some("https://github.com/larryscruff616/arcus/msi")
         );
+
+        let portable_only = vec![GitHubAsset {
+            name: "Arcus_0.4.0_portable.exe".to_string(),
+            browser_download_url: "https://github.com/larryscruff616/arcus/portable-exe".to_string(),
+        }];
+        assert_eq!(select_installer_asset(&portable_only), None);
 
         let msi_only = vec![GitHubAsset {
             name: "Arcus_0.4.0_x64_en-US.msi".to_string(),

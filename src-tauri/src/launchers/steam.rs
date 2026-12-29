@@ -46,11 +46,13 @@ impl VdfValue {
     }
 }
 
+const MAX_VDF_DEPTH: usize = 64;
+
 /// Parses a Valve KeyValues (VDF or ACF) text document.
 pub fn parse_vdf(input: &str) -> VdfValue {
     let tokens = tokenize_vdf(input);
     let mut idx = 0;
-    let map = parse_vdf_map(&tokens, &mut idx);
+    let map = parse_vdf_map(&tokens, &mut idx, 0);
     VdfValue::Map(map)
 }
 
@@ -109,8 +111,9 @@ fn tokenize_vdf(input: &str) -> Vec<Token> {
                 }
                 if i < chars.len() {
                     i += 1; // consume closing quote
+                    tokens.push(Token::Str(s));
                 }
-                tokens.push(Token::Str(s));
+                // Unclosed quote at EOF is rejected rather than emitting a truncated token.
             }
             _ => {
                 // Unquoted token (rare, but supported by Valve's parser).
@@ -121,6 +124,9 @@ fn tokenize_vdf(input: &str) -> Vec<Token> {
                     && chars[i] != '}'
                     && chars[i] != '"'
                 {
+                    if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                        break;
+                    }
                     s.push(chars[i]);
                     i += 1;
                 }
@@ -134,7 +140,23 @@ fn tokenize_vdf(input: &str) -> Vec<Token> {
     tokens
 }
 
-fn parse_vdf_map(tokens: &[Token], idx: &mut usize) -> HashMap<String, VdfValue> {
+fn skip_vdf_block(tokens: &[Token], idx: &mut usize) {
+    let mut depth = 1usize;
+    while *idx < tokens.len() && depth > 0 {
+        match &tokens[*idx] {
+            Token::LBrace => depth += 1,
+            Token::RBrace => depth -= 1,
+            Token::Str(_) => {}
+        }
+        *idx += 1;
+    }
+}
+
+fn parse_vdf_map(tokens: &[Token], idx: &mut usize, depth: usize) -> HashMap<String, VdfValue> {
+    if depth >= MAX_VDF_DEPTH {
+        skip_vdf_block(tokens, idx);
+        return HashMap::new();
+    }
     let mut map = HashMap::new();
     while *idx < tokens.len() {
         match &tokens[*idx] {
@@ -151,8 +173,10 @@ fn parse_vdf_map(tokens: &[Token], idx: &mut usize) -> HashMap<String, VdfValue>
                 match &tokens[*idx] {
                     Token::LBrace => {
                         *idx += 1;
-                        let nested = parse_vdf_map(tokens, idx);
-                        map.insert(key, VdfValue::Map(nested));
+                        let nested = parse_vdf_map(tokens, idx, depth + 1);
+                        if depth + 1 < MAX_VDF_DEPTH {
+                            map.insert(key, VdfValue::Map(nested));
+                        }
                     }
                     Token::Str(val) => {
                         map.insert(key, VdfValue::Str(val.clone()));
@@ -165,7 +189,7 @@ fn parse_vdf_map(tokens: &[Token], idx: &mut usize) -> HashMap<String, VdfValue>
             }
             Token::LBrace => {
                 *idx += 1;
-                let _ = parse_vdf_map(tokens, idx);
+                let _ = parse_vdf_map(tokens, idx, depth + 1);
             }
         }
     }
@@ -263,8 +287,6 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
         "bonus content",
         "digital deluxe upgrade",
         "dlc - ",
-        " dlc",
-        " beta",
         "(beta)",
         "- beta",
     ];
@@ -274,7 +296,7 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
 
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest" | "test"))
+        .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest" | "test" | "beta"))
 }
 
 /// Parses a single `appmanifest_*.acf` file into a `DiscoveredGame`, skipping
@@ -351,12 +373,21 @@ pub fn scan_installed_local() -> Vec<DiscoveredGame> {
 
     for steam_root in detect_steam_roots() {
         let steamapps = steam_root.join("steamapps");
+        let normalize_root = |p: &Path| -> String {
+            p.to_string_lossy()
+                .trim()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        };
+        let mut seen_roots = HashSet::new();
+        seen_roots.insert(normalize_root(&steam_root));
         let mut library_roots = vec![steam_root.clone()];
 
         let lib_vdf = steamapps.join("libraryfolders.vdf");
         if let Ok(content) = std::fs::read_to_string(&lib_vdf) {
             for lib in parse_library_folders(&content) {
-                if !library_roots.contains(&lib) {
+                if seen_roots.insert(normalize_root(&lib)) {
                     library_roots.push(lib);
                 }
             }
@@ -584,7 +615,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     }
 
     let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    out.sort_by_key(|a| a.title.to_lowercase());
     Ok(out)
 }
 
@@ -673,13 +704,7 @@ pub fn parse_steam_login_secure(raw: &str) -> Option<(String, String)> {
 }
 
 fn unescape_html_attr(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    crate::launchers::unescape_xml_entities(s)
 }
 
 /// Parses owned games from a Steam Community `/games/?tab=all` HTML page.
@@ -733,7 +758,9 @@ fn extract_games_from_json_array(
                 v.as_str().map(|s| s.trim().to_string())
             }
         });
-        let Some(app_id) = app_id_opt.filter(|s| !s.is_empty()) else {
+        let Some(app_id) =
+            app_id_opt.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        else {
             continue;
         };
         let title = item
@@ -772,11 +799,15 @@ async fn fetch_owned_games_with_token(
     access_token: &str,
     steam_id: &str,
 ) -> Result<Vec<DiscoveredGame>, String> {
-    let url = format!(
-        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?access_token={}&steamid={}&include_appinfo=1&include_played_free_games=1&include_free_sub=1&format=json",
-        access_token, steam_id
-    );
-    fetch_owned_games_from_url(&url).await
+    let params = [
+        ("access_token", access_token),
+        ("steamid", steam_id),
+        ("include_appinfo", "1"),
+        ("include_played_free_games", "1"),
+        ("include_free_sub", "1"),
+        ("format", "json"),
+    ];
+    fetch_owned_games_with_query(&params).await
 }
 
 async fn fetch_owned_games_with_cookie(
@@ -786,7 +817,7 @@ async fn fetch_owned_games_with_cookie(
     let url = format!("https://steamcommunity.com/profiles/{steam_id}/games/?tab=all");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Arcus-Launcher/0.3")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Arcus-Launcher/0.14")
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
@@ -812,21 +843,27 @@ async fn fetch_owned_games_with_cookie(
 }
 
 async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<DiscoveredGame>, String> {
-    let url = format!(
-        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={}&steamid={}&include_appinfo=1&include_played_free_games=1&format=json",
-        api_key, steam_id
-    );
-    fetch_owned_games_from_url(&url).await
+    let params = [
+        ("key", api_key),
+        ("steamid", steam_id),
+        ("include_appinfo", "1"),
+        ("include_played_free_games", "1"),
+        ("format", "json"),
+    ];
+    fetch_owned_games_with_query(&params).await
 }
 
-async fn fetch_owned_games_from_url(url: &str) -> Result<Vec<DiscoveredGame>, String> {
+async fn fetch_owned_games_with_query(
+    params: &[(&str, &str)],
+) -> Result<Vec<DiscoveredGame>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
     let resp = client
-        .get(url)
+        .get("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/")
+        .query(params)
         .send()
         .await
         .map_err(|e| format!("Steam GetOwnedGames request failed: {e}"))?;
@@ -1095,5 +1132,40 @@ mod tests {
         }
         "#;
         assert!(parse_app_manifest(downloading_big_acf, Path::new("D:\\Steam\\steamapps")).is_none());
+    }
+
+    #[test]
+    fn vdf_depth_cap_unclosed_quote_and_comment_break() {
+        // Deeply nested VDF beyond MAX_VDF_DEPTH must not stack overflow.
+        let mut deep = String::new();
+        for i in 0..(MAX_VDF_DEPTH + 40) {
+            deep.push_str(&format!("\"k{i}\" {{ "));
+        }
+        deep.push_str("\"leaf\" \"val\" ");
+        for _ in 0..(MAX_VDF_DEPTH + 40) {
+            deep.push_str("} ");
+        }
+        let parsed = parse_vdf(&deep);
+        assert!(parsed.get_ci("k0").is_some());
+
+        // Unclosed quote at EOF must be rejected.
+        let unclosed = "\"AppState\" { \"appid\" \"123\" \"name\" \"Broken";
+        let vdf = parse_vdf(unclosed);
+        assert_eq!(vdf.get_ci("AppState").and_then(|s| s.get_str_ci("name")), None);
+
+        // Unquoted token must stop before `//` comment.
+        let commented = "\"k\" val//comment\n\"k2\" \"ok\"";
+        let vdf2 = parse_vdf(commented);
+        assert_eq!(vdf2.get_str_ci("k"), Some("val"));
+        assert_eq!(vdf2.get_str_ci("k2"), Some("ok"));
+
+        // Non-numeric appid must be skipped, and hex HTML entities must decode.
+        let html = r#"<script>var rgGames = [{"appid": "abc123", "name": "Bad"}, {"appid": "42", "name": "Good"}];</script>"#;
+        let games = parse_steamcommunity_games_html(html);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].external_app_id.as_deref(), Some("42"));
+        assert_eq!(unescape_html_attr("A &#x26; B &#39;C&#39;"), "A & B 'C'");
+        assert!(is_steam_non_game("999", "Foo-Beta"));
+        assert!(!is_steam_non_game("999", "Bethesda Pinball"));
     }
 }

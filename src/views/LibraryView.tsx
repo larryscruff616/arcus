@@ -42,6 +42,7 @@ type GridItem =
     };
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+const EMPTY_SERIES: Series[] = [];
 
 function ts(iso: string | null | undefined): number {
   if (!iso) return 0;
@@ -92,7 +93,6 @@ export function LibraryView() {
     isGameInstalled,
     getCategoryGames,
     getSeriesMembers,
-    getSubSeries,
     requestRemoveGames,
     navigateGameDetail,
     navigateSeriesHub,
@@ -166,6 +166,37 @@ export function LibraryView() {
     return map;
   }, [series]);
 
+  const childrenByParentId = useMemo(() => {
+    const map = new Map<string, Series[]>();
+    for (const s of series) {
+      if (!s.parent_series_id) continue;
+      let list = map.get(s.parent_series_id);
+      if (!list) {
+        list = [];
+        map.set(s.parent_series_id, list);
+      }
+      list.push(s);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.sort_position - b.sort_position || a.name.localeCompare(b.name));
+    }
+    return map;
+  }, [series]);
+
+  const gamesBySeriesId = useMemo(() => {
+    const map = new Map<string, Game[]>();
+    for (const g of games) {
+      if (!g.series_id) continue;
+      let list = map.get(g.series_id);
+      if (!list) {
+        list = [];
+        map.set(g.series_id, list);
+      }
+      list.push(g);
+    }
+    return map;
+  }, [games]);
+
   const activeCategoryGameIds = useMemo<Set<string> | null>(() => {
     if (!filters.category_id) return null;
     const catGames = getCategoryGames(filters.category_id);
@@ -201,6 +232,29 @@ export function LibraryView() {
         seriesById,
       });
 
+    const collectSeriesMembers = (rootId: string, includeSubSeries: boolean): Game[] => {
+      if (!includeSubSeries) return gamesBySeriesId.get(rootId) ?? [];
+      const visited = new Set<string>();
+      const queue = [rootId];
+      const members: Game[] = [];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        const direct = gamesBySeriesId.get(cur);
+        if (direct) {
+          for (const g of direct) members.push(g);
+        }
+        const children = childrenByParentId.get(cur);
+        if (children) {
+          for (const c of children) {
+            if (!visited.has(c.id)) queue.push(c.id);
+          }
+        }
+      }
+      return members;
+    };
+
     if (shouldShowCollectionsInView(settings, effectiveFilters, categories)) {
       const minCollectionGames = Math.max(
         2,
@@ -210,14 +264,14 @@ export function LibraryView() {
       const handledGameIds = new Set<string>();
 
       for (const s of topSeries) {
-        const allMembers = getSeriesMembers(s.id, true);
+        const allMembers = collectSeriesMembers(s.id, true);
         const visiblePool = allMembers.filter(matchesVisibility);
         const matching = visiblePool.filter(gameMatchesFilters);
         if (matching.length < minCollectionGames) continue;
         for (const m of allMembers) handledGameIds.add(m.id);
 
         const matchingSet = new Set(matching.map((g) => g.id));
-        const directMembers = getSeriesMembers(s.id, false);
+        const directMembers = collectSeriesMembers(s.id, false);
         const visibleDirectPosters = directMembers
           .filter((g) => matchesVisibility(g) && matchingSet.has(g.id))
           .map((g) => g.poster_path)
@@ -315,16 +369,15 @@ export function LibraryView() {
     games,
     series,
     seriesById,
+    gamesBySeriesId,
+    childrenByParentId,
     effectiveFilters,
     settings.library_view_mode,
     settings.collection_visibility,
     availableGenerations,
     activeCategoryGameIds,
-    getCategoryGames,
-    getSeriesMembers,
     isGameInstalled,
     categories,
-    categoryItems,
   ]);
 
   const visibleKeys = useMemo(() => gridItems.map((i) => i.key), [gridItems]);
@@ -344,7 +397,7 @@ export function LibraryView() {
 
   const cardWidth = settings.poster_zoom;
   const gap = cardWidth < 110 ? 10 : cardWidth < 150 ? 14 : 18;
-  const showAlphabetStrip = games.length > 0 && filters.sort_by === 'title';
+  const showAlphabetStrip = gridItems.length > 0 && filters.sort_by === 'title';
   const horizontalPad = showAlphabetStrip ? 68 : 48;
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
@@ -392,6 +445,7 @@ export function LibraryView() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (activeModal.type !== 'none' || settingsModalOpen || removeConfirm !== null) return;
       if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      if (contextMenu) return;
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
@@ -405,15 +459,13 @@ export function LibraryView() {
       }
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
-        if (selectedKeys.length > 0 && !contextMenu) {
+        if (selectedKeys.length > 0) {
           clearSelection();
         } else if (focusedKey) {
           setFocusedKey(null);
         }
         return;
       }
-
-      if (contextMenu) return;
 
       // Arrow-key grid navigation
       if (
@@ -724,7 +776,7 @@ export function LibraryView() {
                           <SeriesPosterCard
                             key={item.key}
                             seriesItem={item.series}
-                            subSeries={getSubSeries(item.series.id)}
+                            subSeries={childrenByParentId.get(item.series.id) ?? EMPTY_SERIES}
                             posters={item.posters}
                             badgeText={String(item.totalGames)}
                             subtitle={`${item.totalGames} game${item.totalGames === 1 ? '' : 's'}`}

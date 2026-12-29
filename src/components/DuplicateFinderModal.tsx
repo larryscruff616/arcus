@@ -1,7 +1,12 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, EyeOff, Gamepad2, GitMerge, Trash2, X } from 'lucide-react';
-import { toAssetUrl } from '../lib/artwork';
-import { extractYear, LAUNCHER_LABELS } from '../lib/format';
+import { toAssetUrl, toThumbAssetUrl } from '../lib/artwork';
+import {
+  compareNamesAZ,
+  EDITION_TAG_LABELS,
+  extractYear,
+  LAUNCHER_LABELS,
+} from '../lib/format';
 import { useArcusCore } from '../store/ArcusStore';
 import type { Game } from '../types/arcus';
 
@@ -27,6 +32,33 @@ function getGamePlatformKey(game: Game): string {
   return (primary?.platform_label ?? 'unknown').trim().toLowerCase() || 'unknown';
 }
 
+function isGameInstalled(game: Game): boolean {
+  return (game.sources ?? []).some((s) => s.is_installed);
+}
+
+function parseYearNumber(game: Game): number | null {
+  const raw = extractYear(game.release_date);
+  if (!raw) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function sortGroupMembers(a: Game, b: Game): number {
+  const aInstalled = isGameInstalled(a) ? 0 : 1;
+  const bInstalled = isGameInstalled(b) ? 0 : 1;
+  if (aInstalled !== bInstalled) return aInstalled - bInstalled;
+
+  const aYear = parseYearNumber(a);
+  const bYear = parseYearNumber(b);
+  if (aYear !== null && bYear !== null && aYear !== bYear) {
+    return aYear - bYear;
+  }
+  if (aYear !== null && bYear === null) return -1;
+  if (aYear === null && bYear !== null) return 1;
+
+  return compareNamesAZ(a.title, b.title);
+}
+
 interface DuplicateGroup {
   key: string;
   normalizedTitle: string;
@@ -36,21 +68,28 @@ interface DuplicateGroup {
 
 export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
   const { games, setActiveModal, toggleHideGame, requestRemoveGames } = useArcusCore();
+  const [posterFallbackStage, setPosterFallbackStage] = useState<Record<string, 'full' | 'none'>>(
+    {}
+  );
+  const [busyHideIds, setBusyHideIds] = useState<Set<string>>(() => new Set());
 
   const duplicateGroups = useMemo<DuplicateGroup[]>(() => {
-    const buckets = new Map<string, DuplicateGroup>();
+    const baseBuckets = new Map<
+      string,
+      { normalizedTitle: string; platformBucket: string; games: Game[] }
+    >();
 
     for (const game of games) {
       const norm = normalizeTitle(game.title);
       if (!norm) continue;
       const platformBucket = getGamePlatformKey(game);
-      const key = `${norm}::${platformBucket}`;
-      const existing = buckets.get(key);
+      const editionKey = (game.edition_tag ?? '').trim().toLowerCase();
+      const baseKey = `${norm}::${platformBucket}::${editionKey}`;
+      const existing = baseBuckets.get(baseKey);
       if (existing) {
         existing.games.push(game);
       } else {
-        buckets.set(key, {
-          key,
+        baseBuckets.set(baseKey, {
           normalizedTitle: norm,
           platformBucket,
           games: [game],
@@ -58,9 +97,56 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
       }
     }
 
-    return Array.from(buckets.values())
-      .filter((group) => group.games.length >= 2)
-      .sort((a, b) => a.games[0].title.localeCompare(b.games[0].title));
+    const groups: DuplicateGroup[] = [];
+
+    for (const [baseKey, bucket] of baseBuckets.entries()) {
+      if (bucket.games.length < 2) continue;
+
+      const withYear: { game: Game; year: number }[] = [];
+      const withoutYear: Game[] = [];
+
+      for (const game of bucket.games) {
+        const year = parseYearNumber(game);
+        if (year !== null) {
+          withYear.push({ game, year });
+        } else {
+          withoutYear.push(game);
+        }
+      }
+
+      // Split entries whose release years differ by more than 1 year (e.g. DOOM 1993 vs 2016)
+      withYear.sort((a, b) => a.year - b.year);
+      const clusters: { anchorYear: number; games: Game[] }[] = [];
+      for (const entry of withYear) {
+        const last = clusters[clusters.length - 1];
+        if (last && entry.year - last.anchorYear <= 1) {
+          last.games.push(entry.game);
+        } else {
+          clusters.push({ anchorYear: entry.year, games: [entry.game] });
+        }
+      }
+
+      if (withoutYear.length > 0) {
+        if (clusters.length === 1) {
+          clusters[0].games.push(...withoutYear);
+        } else {
+          clusters.push({ anchorYear: -1, games: withoutYear });
+        }
+      }
+
+      clusters.forEach((cluster, idx) => {
+        if (cluster.games.length < 2) return;
+        const sortedMembers = [...cluster.games].sort(sortGroupMembers);
+        groups.push({
+          key: `${baseKey}::${idx}`,
+          normalizedTitle: bucket.normalizedTitle,
+          platformBucket: bucket.platformBucket,
+          games: sortedMembers,
+        });
+      });
+    }
+
+    return groups.sort((a, b) => compareNamesAZ(a.games[0].title, b.games[0].title));
   }, [games]);
 
   useEffect(() => {
@@ -79,6 +165,24 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
       type: 'merge_games',
       gameIds: group.games.map((g) => g.id),
     });
+  };
+
+  const handleToggleHide = async (game: Game) => {
+    if (busyHideIds.has(game.id)) return;
+    setBusyHideIds((prev) => {
+      const next = new Set(prev);
+      next.add(game.id);
+      return next;
+    });
+    try {
+      await toggleHideGame([game.id], !game.is_hidden);
+    } finally {
+      setBusyHideIds((prev) => {
+        const next = new Set(prev);
+        next.delete(game.id);
+        return next;
+      });
+    }
   };
 
   return (
@@ -155,16 +259,38 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
 
                   <div className="divide-y divide-white/[0.06]">
                     {group.games.map((game) => {
-                      const posterUrl = toAssetUrl(game.poster_path);
+                      const stage = posterFallbackStage[game.id];
+                      const thumbUrl = toThumbAssetUrl(game.poster_path);
+                      const fullUrl = toAssetUrl(game.poster_path);
+                      const posterUrl =
+                        stage === 'none'
+                          ? undefined
+                          : stage === 'full'
+                            ? fullUrl
+                            : thumbUrl ?? fullUrl;
                       const year = extractYear(game.release_date);
+                      const installed = isGameInstalled(game);
+                      const editionTagLabel = game.edition_tag
+                        ? EDITION_TAG_LABELS[game.edition_tag] ?? game.edition_tag
+                        : null;
+                      const editionLabels = Array.from(
+                        new Set(
+                          (game.sources ?? [])
+                            .map((s) => s.edition_label?.trim())
+                            .filter((v): v is string => Boolean(v))
+                        )
+                      );
                       const platforms = Array.from(
                         new Set((game.sources ?? []).map((s) => s.platform_label).filter(Boolean))
                       );
                       const sourceNames = Array.from(
                         new Set(
-                          (game.sources ?? []).map((s) => LAUNCHER_LABELS[s.launcher_type] ?? s.launcher_type)
+                          (game.sources ?? []).map(
+                            (s) => LAUNCHER_LABELS[s.launcher_type] ?? s.launcher_type
+                          )
                         )
                       );
+                      const hideBusy = busyHideIds.has(game.id);
 
                       return (
                         <div
@@ -177,6 +303,15 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
                                 <img
                                   src={posterUrl}
                                   alt={game.title}
+                                  onError={() => {
+                                    setPosterFallbackStage((prev) => {
+                                      const cur = prev[game.id];
+                                      if (!cur && fullUrl && thumbUrl && thumbUrl !== fullUrl) {
+                                        return { ...prev, [game.id]: 'full' };
+                                      }
+                                      return { ...prev, [game.id]: 'none' };
+                                    });
+                                  }}
                                   className="h-full w-full object-contain"
                                 />
                               ) : (
@@ -194,6 +329,16 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
                                 {year && (
                                   <span className="rounded-none border border-white/10 bg-[#0E1015] px-1.5 py-0.5 text-[10px] text-slate-400">
                                     {year}
+                                  </span>
+                                )}
+                                {installed && (
+                                  <span className="rounded-none border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                    Installed
+                                  </span>
+                                )}
+                                {editionTagLabel && (
+                                  <span className="rounded-none border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                    {editionTagLabel}
                                   </span>
                                 )}
                                 {game.is_hidden && (
@@ -219,6 +364,14 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
                                     {platform}
                                   </span>
                                 ))}
+                                {editionLabels.map((label) => (
+                                  <span
+                                    key={label}
+                                    className="rounded-none border border-white/10 bg-[#0E1015] px-1.5 py-0.5 text-slate-300"
+                                  >
+                                    {label}
+                                  </span>
+                                ))}
                               </div>
                             </div>
                           </div>
@@ -226,8 +379,9 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
                           <div className="flex shrink-0 items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => void toggleHideGame([game.id], !game.is_hidden)}
-                              className="inline-flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+                              disabled={hideBusy}
+                              onClick={() => void handleToggleHide(game)}
+                              className="inline-flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white disabled:opacity-50"
                             >
                               <EyeOff className="h-3 w-3" />
                               {game.is_hidden ? 'Unhide' : 'Hide'}

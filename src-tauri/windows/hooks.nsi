@@ -1,5 +1,7 @@
 !macro NSIS_HOOK_PREINSTALL
-  ; Terminate any running tray instance of arcus.exe so in-place upgrades never hit locked binaries.
+  ; Gracefully close only the arcus.exe running from $INSTDIR (force-kill after 3s fallback)
+  ; so in-place upgrades never hit locked binaries or terminate unrelated processes.
   ; Never delete $LOCALAPPDATA\Arcus (user library, SQLite database, and cached artwork must be preserved).
-  nsExec::Exec 'taskkill /IM arcus.exe /F'
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$target = [IO.Path]::GetFullPath('$INSTDIR\arcus.exe'); Get-Process arcus -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and ([IO.Path]::GetFullPath($$_.Path) -ieq $$target) } | ForEach-Object { $$null = $$_.CloseMainWindow(); if (-not $$_.WaitForExit(3000)) { Stop-Process -Id $$_.Id -Force -ErrorAction SilentlyContinue } }"`
+  Pop $0
 !macroend

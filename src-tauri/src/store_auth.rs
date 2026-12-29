@@ -68,26 +68,123 @@ fn store_display_name(store: &str) -> &'static str {
 }
 
 pub fn finalize_store_auth(app: &AppHandle, store: &str, label: &str) {
-    if let Ok(conn) = db::open_db(&db::default_db_path()) {
-        if let Ok(mut settings) = db::get_app_settings(&conn) {
+    let expected_gen = credentials::auth_generation(store);
+    finalize_store_auth_checked(app, store, label, expected_gen);
+}
+
+fn finalize_store_auth_checked(
+    app: &AppHandle,
+    store: &str,
+    label: &str,
+    expected_gen: u64,
+) {
+    if credentials::auth_generation(store) != expected_gen {
+        eprintln!(
+            "[store_auth] Aborting finalize for '{store}': auth generation changed (expected {expected_gen})"
+        );
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.close();
+        }
+        return;
+    }
+
+    let app_c = app.clone();
+    let store_c = store.to_string();
+    let label_c = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        let store_db = store_c.clone();
+        let db_res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            if credentials::auth_generation(&store_db) != expected_gen {
+                return Ok(false);
+            }
+            let conn = db::open_db(&db::default_db_path())?;
+            let mut settings = db::get_app_settings(&conn)?;
+            if credentials::auth_generation(&store_db) != expected_gen {
+                return Ok(false);
+            }
             let entry = settings
                 .stores
-                .entry(store.to_string())
+                .entry(store_db)
                 .or_insert_with(StoreConnectionSettings::default);
             entry.enabled = true;
             entry.connected = true;
-            let _ = db::save_app_settings(&conn, &settings);
+            db::save_app_settings(&conn, &settings)?;
+            Ok(true)
+        })
+        .await;
+
+        match db_res {
+            Ok(Ok(true)) => {
+                if credentials::auth_generation(&store_c) == expected_gen {
+                    let _ = app_c.emit(
+                        "store-auth-changed",
+                        serde_json::json!({ "store": store_c, "connected": true }),
+                    );
+                }
+            }
+            Ok(Ok(false)) => {
+                eprintln!(
+                    "[store_auth] Skipped finalizing '{store_c}' after disconnect/generation change"
+                );
+            }
+            Ok(Err(e)) => {
+                eprintln!("[store_auth] Failed to persist store auth for '{store_c}': {e}");
+                let _ = app_c.emit(
+                    "store-auth-error",
+                    serde_json::json!({ "store": store_c, "error": e }),
+                );
+            }
+            Err(e) => {
+                eprintln!("[store_auth] spawn_blocking join error finalizing '{store_c}': {e}");
+            }
         }
-    }
 
+        if let Some(w) = app_c.get_webview_window(&label_c) {
+            let _ = w.close();
+        }
+    });
+}
+
+fn report_auth_error(app: &AppHandle, store: &str, label: &str, error: &str) {
+    eprintln!("[store_auth] Sign-in error for '{store}': {error}");
     let _ = app.emit(
-        "store-auth-changed",
-        serde_json::json!({ "store": store, "connected": true }),
+        "store-auth-error",
+        serde_json::json!({ "store": store, "error": error }),
     );
-
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.close();
     }
+}
+
+fn rollback_secrets(keys: &[&str]) {
+    for key in keys {
+        if let Err(e) = credentials::delete_secret(key) {
+            eprintln!("[store_auth] Failed to roll back secret '{key}': {e}");
+        }
+    }
+}
+
+fn save_secrets_atomic(store: &str, expected_gen: u64, pairs: &[(&str, &str)]) -> Result<(), String> {
+    if credentials::auth_generation(store) != expected_gen {
+        return Err(format!("Sign-in cancelled for '{store}'"));
+    }
+    let mut saved: Vec<&str> = Vec::with_capacity(pairs.len());
+    for &(key, value) in pairs {
+        if credentials::auth_generation(store) != expected_gen {
+            rollback_secrets(&saved);
+            return Err(format!("Sign-in cancelled for '{store}'"));
+        }
+        if let Err(e) = credentials::save_secret(key, value) {
+            rollback_secrets(&saved);
+            return Err(format!("Failed to save secret '{key}': {e}"));
+        }
+        saved.push(key);
+    }
+    if credentials::auth_generation(store) != expected_gen {
+        rollback_secrets(&saved);
+        return Err(format!("Sign-in cancelled for '{store}'"));
+    }
+    Ok(())
 }
 
 fn percent_decode(input: &str) -> String {
@@ -158,6 +255,7 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
         .parse()
         .map_err(|e| format!("Invalid store login URL: {}", e))?;
     let label = login_window_label(&store_key);
+    let auth_gen = credentials::auth_generation(&store_key);
 
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.show();
@@ -204,6 +302,9 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
         if nav_done.load(Ordering::SeqCst) {
             return true;
         }
+        if credentials::auth_generation(&nav_store) != auth_gen {
+            return false;
+        }
 
         let url_str = url.as_str();
         match nav_store.as_str() {
@@ -218,10 +319,19 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                             let done_c = Arc::clone(&nav_done);
                             let in_flight_c = Arc::clone(&nav_in_flight);
                             tauri::async_runtime::spawn(async move {
-                                if exchange_gog_code(&code).await.is_ok()
-                                    && !done_c.swap(true, Ordering::SeqCst)
-                                {
-                                    finalize_store_auth(&app_c, "gog", &label_c);
+                                match exchange_gog_code(&code, auth_gen).await {
+                                    Ok(()) => {
+                                        if credentials::auth_generation("gog") == auth_gen
+                                            && !done_c.swap(true, Ordering::SeqCst)
+                                        {
+                                            finalize_store_auth_checked(&app_c, "gog", &label_c, auth_gen);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if !done_c.load(Ordering::SeqCst) {
+                                            report_auth_error(&app_c, "gog", &label_c, &e);
+                                        }
+                                    }
                                 }
                                 in_flight_c.store(false, Ordering::SeqCst);
                             });
@@ -239,10 +349,19 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                             let done_c = Arc::clone(&nav_done);
                             let in_flight_c = Arc::clone(&nav_in_flight);
                             tauri::async_runtime::spawn(async move {
-                                if credentials::save_secret("ea_access_token", &token).is_ok()
-                                    && !done_c.swap(true, Ordering::SeqCst)
-                                {
-                                    finalize_store_auth(&app_c, "ea", &label_c);
+                                match save_secrets_atomic("ea", auth_gen, &[("ea_access_token", &token)]) {
+                                    Ok(()) => {
+                                        if credentials::auth_generation("ea") == auth_gen
+                                            && !done_c.swap(true, Ordering::SeqCst)
+                                        {
+                                            finalize_store_auth_checked(&app_c, "ea", &label_c, auth_gen);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if !done_c.load(Ordering::SeqCst) {
+                                            report_auth_error(&app_c, "ea", &label_c, &e);
+                                        }
+                                    }
                                 }
                                 in_flight_c.store(false, Ordering::SeqCst);
                             });
@@ -262,10 +381,19 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                             let done_c = Arc::clone(&nav_done);
                             let in_flight_c = Arc::clone(&nav_in_flight);
                             tauri::async_runtime::spawn(async move {
-                                if handle_xbox_msa_token(&msa_token).await.is_ok()
-                                    && !done_c.swap(true, Ordering::SeqCst)
-                                {
-                                    finalize_store_auth(&app_c, "xbox", &label_c);
+                                match handle_xbox_msa_token(&msa_token, auth_gen).await {
+                                    Ok(()) => {
+                                        if credentials::auth_generation("xbox") == auth_gen
+                                            && !done_c.swap(true, Ordering::SeqCst)
+                                        {
+                                            finalize_store_auth_checked(&app_c, "xbox", &label_c, auth_gen);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if !done_c.load(Ordering::SeqCst) {
+                                            report_auth_error(&app_c, "xbox", &label_c, &e);
+                                        }
+                                    }
                                 }
                                 in_flight_c.store(false, Ordering::SeqCst);
                             });
@@ -297,6 +425,12 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
             if poll_done.load(Ordering::SeqCst) {
                 break;
             }
+            if credentials::auth_generation(&poll_store) != auth_gen {
+                if let Some(win) = poll_app.get_webview_window(&poll_label) {
+                    let _ = win.close();
+                }
+                break;
+            }
             if poll_in_flight.load(Ordering::SeqCst) {
                 continue;
             }
@@ -306,17 +440,20 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
             };
 
             let captured = match poll_store.as_str() {
-                "steam" => poll_steam(&win).await,
-                "gog" => poll_gog(&win).await,
-                "epic" => poll_epic(&win).await,
-                "ea" => poll_ea(&win).await,
-                "xbox" => poll_xbox(&win).await,
-                "ubisoft" => poll_ubisoft(&win).await,
+                "steam" => poll_steam(&win, auth_gen).await,
+                "gog" => poll_gog(&win, auth_gen).await,
+                "epic" => poll_epic(&win, auth_gen).await,
+                "ea" => poll_ea(&win, auth_gen).await,
+                "xbox" => poll_xbox(&win, auth_gen).await,
+                "ubisoft" => poll_ubisoft(&win, auth_gen).await,
                 _ => false,
             };
 
-            if captured && !poll_done.swap(true, Ordering::SeqCst) {
-                finalize_store_auth(&poll_app, &poll_store, &poll_label);
+            if captured
+                && credentials::auth_generation(&poll_store) == auth_gen
+                && !poll_done.swap(true, Ordering::SeqCst)
+            {
+                finalize_store_auth_checked(&poll_app, &poll_store, &poll_label, auth_gen);
                 break;
             }
         }
@@ -329,7 +466,7 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
 // Per-store capture helpers
 // ---------------------------------------------------------------------------
 
-async fn poll_steam(win: &WebviewWindow) -> bool {
+async fn poll_steam(win: &WebviewWindow, expected_gen: u64) -> bool {
     let urls = [
         "https://steamcommunity.com",
         "https://store.steampowered.com",
@@ -356,16 +493,15 @@ async fn poll_steam(win: &WebviewWindow) -> bool {
         }
         if let Some(raw_cookie) = login_secure {
             if let Some((steam_id, web_jwt)) = parse_steam_login_secure(&raw_cookie) {
-                if credentials::save_secret("steam_login_secure", &raw_cookie).is_err()
-                    || credentials::save_secret("steam_account_id", &steam_id).is_err()
-                    || credentials::save_secret("steam_web_token", &web_jwt).is_err()
-                {
-                    return false;
+                let mut pairs: Vec<(&str, &str)> = vec![
+                    ("steam_login_secure", raw_cookie.as_str()),
+                    ("steam_account_id", steam_id.as_str()),
+                    ("steam_web_token", web_jwt.as_str()),
+                ];
+                if let Some(ref sid) = session_id {
+                    pairs.push(("steam_session_id", sid.as_str()));
                 }
-                if let Some(sid) = session_id {
-                    let _ = credentials::save_secret("steam_session_id", &sid);
-                }
-                return true;
+                return save_secrets_atomic("steam", expected_gen, &pairs).is_ok();
             }
         }
     }
@@ -378,19 +514,19 @@ struct GogTokenResponse {
     refresh_token: Option<String>,
 }
 
-async fn poll_gog(win: &WebviewWindow) -> bool {
+async fn poll_gog(win: &WebviewWindow, expected_gen: u64) -> bool {
     let Ok(url) = win.url() else {
         return false;
     };
     if url.host_str() == Some("embed.gog.com") && url.path().contains("on_login_success") {
         if let Some(code) = extract_query_param(&url, "code") {
-            return exchange_gog_code(&code).await.is_ok();
+            return exchange_gog_code(&code, expected_gen).await.is_ok();
         }
     }
     false
 }
 
-async fn exchange_gog_code(code: &str) -> Result<(), String> {
+async fn exchange_gog_code(code: &str, expected_gen: u64) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -411,11 +547,12 @@ async fn exchange_gog_code(code: &str) -> Result<(), String> {
         .access_token
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "GOG token response missing access_token".to_string())?;
-    credentials::save_secret("gog_access_token", &access)?;
-    if let Some(refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
-        let _ = credentials::save_secret("gog_refresh_token", &refresh);
+    let refresh = body.refresh_token.filter(|s| !s.trim().is_empty());
+    let mut pairs: Vec<(&str, &str)> = vec![("gog_access_token", access.as_str())];
+    if let Some(ref r) = refresh {
+        pairs.push(("gog_refresh_token", r.as_str()));
     }
-    Ok(())
+    save_secrets_atomic("gog", expected_gen, &pairs)
 }
 
 #[derive(Deserialize)]
@@ -431,7 +568,7 @@ struct EpicTokenResponse {
     account_id: Option<String>,
 }
 
-async fn poll_epic(win: &WebviewWindow) -> bool {
+async fn poll_epic(win: &WebviewWindow, expected_gen: u64) -> bool {
     let Ok(url) = win.url() else {
         return false;
     };
@@ -500,19 +637,19 @@ async fn poll_epic(win: &WebviewWindow) -> bool {
     let Some(access) = token_body.access_token.filter(|s| !s.trim().is_empty()) else {
         return false;
     };
-    if credentials::save_secret("epic_access_token", &access).is_err() {
-        return false;
+    let refresh = token_body.refresh_token.filter(|s| !s.trim().is_empty());
+    let acct = token_body.account_id.filter(|s| !s.trim().is_empty());
+    let mut pairs: Vec<(&str, &str)> = vec![("epic_access_token", access.as_str())];
+    if let Some(ref r) = refresh {
+        pairs.push(("epic_refresh_token", r.as_str()));
     }
-    if let Some(refresh) = token_body.refresh_token.filter(|s| !s.trim().is_empty()) {
-        let _ = credentials::save_secret("epic_refresh_token", &refresh);
+    if let Some(ref a) = acct {
+        pairs.push(("epic_account_id", a.as_str()));
     }
-    if let Some(acct) = token_body.account_id.filter(|s| !s.trim().is_empty()) {
-        let _ = credentials::save_secret("epic_account_id", &acct);
-    }
-    true
+    save_secrets_atomic("epic", expected_gen, &pairs).is_ok()
 }
 
-async fn poll_ea(win: &WebviewWindow) -> bool {
+async fn poll_ea(win: &WebviewWindow, expected_gen: u64) -> bool {
     let Ok(parsed_base) = "https://accounts.ea.com".parse::<Url>() else {
         return false;
     };
@@ -551,7 +688,7 @@ async fn poll_ea(win: &WebviewWindow) -> bool {
 
     if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
         if let Some(token) = extract_param_from_str(loc, "access_token") {
-            return credentials::save_secret("ea_access_token", &token).is_ok();
+            return save_secrets_atomic("ea", expected_gen, &[("ea_access_token", &token)]).is_ok();
         }
     }
 
@@ -562,7 +699,7 @@ async fn poll_ea(win: &WebviewWindow) -> bool {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
             {
-                return credentials::save_secret("ea_access_token", tok).is_ok();
+                return save_secrets_atomic("ea", expected_gen, &[("ea_access_token", tok)]).is_ok();
             }
         }
     }
@@ -570,13 +707,13 @@ async fn poll_ea(win: &WebviewWindow) -> bool {
     false
 }
 
-async fn poll_xbox(win: &WebviewWindow) -> bool {
+async fn poll_xbox(win: &WebviewWindow, expected_gen: u64) -> bool {
     let Ok(url) = win.url() else {
         return false;
     };
     if url.host_str() == Some("login.live.com") && url.path().contains("oauth20_desktop.srf") {
         if let Some(msa_token) = extract_fragment_param(&url, "access_token") {
-            return handle_xbox_msa_token(&msa_token).await.is_ok();
+            return handle_xbox_msa_token(&msa_token, expected_gen).await.is_ok();
         }
     }
     false
@@ -589,8 +726,10 @@ struct XboxAuthResponse {
     display_claims: Option<serde_json::Value>,
 }
 
-async fn handle_xbox_msa_token(msa_token: &str) -> Result<(), String> {
-    credentials::save_secret("xbox_msa_token", msa_token)?;
+async fn handle_xbox_msa_token(msa_token: &str, expected_gen: u64) -> Result<(), String> {
+    if credentials::auth_generation("xbox") != expected_gen {
+        return Err("Sign-in cancelled for 'xbox'".to_string());
+    }
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -659,33 +798,40 @@ async fn handle_xbox_msa_token(msa_token: &str) -> Result<(), String> {
         .token
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "Xbox XSTS response missing token".to_string())?;
-    credentials::save_secret("xbox_xsts_token", &xsts_token)?;
-    if let Some(xui0) = xsts_auth
+
+    // 3) Extract uhs/xuid in memory before persisting any secret
+    let xui0 = xsts_auth
         .display_claims
         .as_ref()
         .and_then(|c| c.get("xui"))
         .and_then(|x| x.as_array())
-        .and_then(|a| a.first())
-    {
-        if let Some(uhs) = xui0
-            .get("uhs")
-            .and_then(|u| u.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            credentials::save_secret("xbox_uhs", uhs)?;
-        }
-        if let Some(xid) = xui0
-            .get("xid")
-            .and_then(|u| u.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            credentials::save_secret("xbox_xuid", xid)?;
-        }
+        .and_then(|a| a.first());
+    let uhs = xui0
+        .and_then(|x| x.get("uhs"))
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let xuid = xui0
+        .and_then(|x| x.get("xid"))
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut pairs: Vec<(&str, &str)> = vec![
+        ("xbox_msa_token", msa_token),
+        ("xbox_xsts_token", xsts_token.as_str()),
+    ];
+    if let Some(u) = uhs {
+        pairs.push(("xbox_uhs", u));
     }
-    Ok(())
+    if let Some(x) = xuid {
+        pairs.push(("xbox_xuid", x));
+    }
+
+    save_secrets_atomic("xbox", expected_gen, &pairs)
 }
 
-async fn poll_ubisoft(win: &WebviewWindow) -> bool {
+async fn poll_ubisoft(win: &WebviewWindow, expected_gen: u64) -> bool {
     let on_ready = win
         .url()
         .map(|u| u.path().contains("/ready"))
@@ -701,15 +847,25 @@ async fn poll_ubisoft(win: &WebviewWindow) -> bool {
         return false;
     };
 
+    let mut ubi_ticket: Option<String> = None;
+    let mut prod_session: Option<String> = None;
+    let mut remember_me: Option<String> = None;
     for c in cookies {
-        let name = c.name();
         let val = c.value().trim();
-        if !val.is_empty()
-            && (name == "ubi_ticket" || name == "rememberMe" || name == "PROD_UBI_SESSION")
-        {
-            return credentials::save_secret("ubisoft_access_token", val).is_ok();
+        if val.is_empty() {
+            continue;
+        }
+        match c.name() {
+            "ubi_ticket" => ubi_ticket = Some(val.to_string()),
+            "PROD_UBI_SESSION" => prod_session = Some(val.to_string()),
+            "rememberMe" => remember_me = Some(val.to_string()),
+            _ => {}
         }
     }
 
-    false
+    let Some(token) = ubi_ticket.or(prod_session).or(remember_me) else {
+        return false;
+    };
+
+    save_secrets_atomic("ubisoft", expected_gen, &[("ubisoft_access_token", &token)]).is_ok()
 }

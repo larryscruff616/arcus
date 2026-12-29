@@ -43,7 +43,9 @@ const TWO_K_BINARIES: &[&str] = &[
 
 const BETHESDA_WRAPPERS: &[(&str, &str)] = &[
     ("fallout4launcher.exe", "Fallout4.exe"),
+    ("fallout4vrlauncher.exe", "Fallout4VR.exe"),
     ("skyrimselauncher.exe", "SkyrimSE.exe"),
+    ("skyrimvrlauncher.exe", "SkyrimVR.exe"),
     ("skyrimlauncher.exe", "TESV.exe"),
     ("oblivionlauncher.exe", "Oblivion.exe"),
     ("falloutnvlauncher.exe", "FalloutNV.exe"),
@@ -60,7 +62,12 @@ fn join_normalized(root: &Path, rel: &str) -> PathBuf {
     let normalized = normalize_separators(rel);
     let mut path = root.to_path_buf();
     for part in normalized.split('/') {
-        if !part.is_empty() && part != "." {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            path.pop();
+        } else {
             path.push(part);
         }
     }
@@ -116,7 +123,7 @@ fn has_arg_ci(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a.eq_ignore_ascii_case(flag))
 }
 
-fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<PathBuf> {
+fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<(PathBuf, Vec<String>)> {
     let mut dirs = Vec::new();
     if let Some(parent) = exe.parent() {
         if !parent.as_os_str().is_empty() {
@@ -149,7 +156,18 @@ fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<PathBuf
         let base_dir = settings_path.parent().unwrap_or(dir);
         let candidate = join_normalized(base_dir, exe_path_raw);
         if candidate.is_file() {
-            return Some(candidate);
+            let exe_args = json
+                .get("exeArgs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Some((candidate, exe_args));
         }
     }
     None
@@ -219,18 +237,26 @@ pub fn apply_direct_skip(
 
     // 3. Paradox Launcher (dowser.exe)
     if file_name_lower == "dowser.exe" {
-        if let Some(target) = resolve_paradox_exe(exe, install_dir) {
+        if let Some((target, exe_args)) = resolve_paradox_exe(exe, install_dir) {
             let target_dir = target.parent().map(Path::to_path_buf);
+            let mut merged_args = exe_args;
+            for a in args {
+                if !has_arg_ci(&merged_args, &a) {
+                    merged_args.push(a);
+                }
+            }
             return DirectLaunchPlan {
                 exe: target,
                 working_dir: target_dir,
-                args,
+                args: merged_args,
             };
         }
     }
 
     // 4. 2K Launcher
-    if file_name_lower == "launcherpatcher.exe" || full_path_lower.contains("2klauncher") {
+    if (file_name_lower == "launcherpatcher.exe" && full_path_lower.contains("2k"))
+        || full_path_lower.contains("2klauncher")
+    {
         for rel in TWO_K_BINARIES {
             if let Some(target) = find_relative_file(&roots, rel) {
                 let target_dir = target.parent().map(Path::to_path_buf);
@@ -490,6 +516,56 @@ mod tests {
         assert_eq!(
             steam_skip_args("9999998", Some(tmp_larian.path()), &[]),
             vec!["--skip-launcher"]
+        );
+    }
+
+    #[test]
+    fn join_normalized_collapses_parent_segments() {
+        let base = Path::new("/games/stellaris/launcher");
+        assert_eq!(
+            join_normalized(base, r"..\binaries\stellaris.exe"),
+            PathBuf::from("/games/stellaris/binaries/stellaris.exe")
+        );
+        assert_eq!(
+            join_normalized(base, "./a/b/../c.exe"),
+            PathBuf::from("/games/stellaris/launcher/a/c.exe")
+        );
+    }
+
+    #[test]
+    fn paradox_dowser_honors_exe_args_and_vr_wrappers_swap() {
+        let tmp = TempDir::new("paradox_args");
+        let launcher = tmp.touch("launcher/dowser.exe");
+        let real_exe = tmp.touch("binaries/stellaris.exe");
+        let settings = tmp.path().join("launcher/launcher-settings.json");
+        fs::write(
+            &settings,
+            r#"{"exePath": "..\\binaries\\stellaris.exe", "exeArgs": ["-gdpr-compliant", "--dx11"]}"#,
+        )
+        .expect("write json");
+
+        let plan = apply_direct_skip(
+            &launcher,
+            launcher.parent(),
+            Some(tmp.path()),
+            vec!["--dx11".to_string(), "-custom".to_string()],
+        );
+        assert_eq!(plan.exe, real_exe);
+        assert_eq!(plan.args, vec!["-gdpr-compliant", "--dx11", "-custom"]);
+
+        let vr_tmp = TempDir::new("bethesda_vr");
+        let f4_launcher = vr_tmp.touch("Fallout4VRLauncher.exe");
+        let f4_real = vr_tmp.touch("Fallout4VR.exe");
+        assert_eq!(
+            apply_direct_skip(&f4_launcher, None, Some(vr_tmp.path()), vec![]).exe,
+            f4_real
+        );
+
+        let sk_launcher = vr_tmp.touch("SkyrimVRLauncher.exe");
+        let sk_real = vr_tmp.touch("SkyrimVR.exe");
+        assert_eq!(
+            apply_direct_skip(&sk_launcher, None, Some(vr_tmp.path()), vec![]).exe,
+            sk_real
         );
     }
 }

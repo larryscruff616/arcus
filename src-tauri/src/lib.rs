@@ -206,9 +206,10 @@ pub mod playnite_yaml {
                 continue;
             }
 
-            let is_new_profile = trimmed.starts_with("- ")
+            let is_new_profile = active_list.is_none()
+                && trimmed.starts_with("- ")
                 && match profile_indent {
-                    None => active_list.is_none(),
+                    None => true,
                     Some(pi) => indent <= pi,
                 };
 
@@ -480,7 +481,134 @@ Profiles:
                 .expect("should parse example yaml");
             assert_eq!(parsed["default_args"], "\"{rom_path}\" --fullscreen");
         }
+
+        #[test]
+        fn handles_same_indent_platforms_and_extensions_lists_without_spawning_profiles() {
+            let mut plat_map = HashMap::new();
+            plat_map.insert("sony_psp".to_string(), "Sony PSP".to_string());
+            plat_map.insert("sony_psx".to_string(), "Sony PlayStation".to_string());
+            let repos = HashMap::new();
+            let emulator_yaml = r#"
+Id: sameindent
+Name: SameIndent
+Profiles:
+  - Name: Default Qt
+    StartupArguments: '"{ImagePath}" --qt'
+    Platforms:
+  - sony_psp
+  - sony_psx
+    ImageExtensions:
+  - iso
+  - chd
+    StartupExecutable: '^same\.exe$'
+"#;
+            let parsed = parse_emulator_yaml("sameindent", emulator_yaml, &plat_map, &repos)
+                .expect("should parse same-indent yaml");
+            assert_eq!(parsed["default_args"], "\"{rom_path}\" --qt");
+            assert_eq!(parsed["platforms"][0], "Sony PSP");
+            assert_eq!(parsed["platforms"][1], "Sony PlayStation");
+            assert_eq!(parsed["file_extensions"][0], ".iso");
+            assert_eq!(parsed["file_extensions"][1], ".chd");
+            assert_eq!(parsed["exe_patterns"][0], r"^same\.exe$");
+        }
     }
+}
+
+fn single_instance_ipc_path() -> std::path::PathBuf {
+    db::app_data_dir().join("single-instance.ipc")
+}
+
+/// Forwards a `--launch-game <id>` request to a running Arcus instance over localhost IPC.
+/// Returns `true` if the running instance accepted the message.
+pub fn try_forward_launch_game(game_id: &str) -> bool {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let Ok(raw) = std::fs::read_to_string(single_instance_ipc_path()) else {
+        return false;
+    };
+    let Some((port_str, token)) = raw.trim().split_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    if token.is_empty() {
+        return false;
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let payload = format!("{token}\tlaunch:{game_id}\n");
+    stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+#[cfg(feature = "gui")]
+static CACHED_CLOSE_TO_TRAY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "gui")]
+pub fn set_cached_close_to_tray(enabled: bool) {
+    CACHED_CLOSE_TO_TRAY.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "gui")]
+fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return;
+    };
+    let token = uuid::Uuid::new_v4().to_string();
+    let ipc_path = single_instance_ipc_path();
+    if let Some(parent) = ipc_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&ipc_path, format!("{}:{token}", addr.port())).is_err() {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream);
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let Some((msg_token, cmd)) = line.trim_end_matches(&['\r', '\n'][..]).split_once('\t')
+            else {
+                continue;
+            };
+            if msg_token != token {
+                continue;
+            }
+            if let Some(game_id) = cmd.strip_prefix("launch:") {
+                let game_id = game_id.trim();
+                if !game_id.is_empty() {
+                    let app_handle = app.clone();
+                    let gid = game_id.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            commands::launch_game_from_ipc(&app_handle, &gid);
+                        })
+                        .await;
+                    });
+                }
+            }
+        }
+    });
 }
 
 #[cfg(feature = "gui")]
@@ -500,7 +628,11 @@ fn build_tray_menu(
                 menu.append(&sep)?;
                 for game in recent {
                     let id = format!("recent:{}", game.id);
-                    let item = MenuItem::with_id(app, id, &game.title, true, None::<&str>)?;
+                    #[cfg(target_os = "windows")]
+                    let label = game.title.replace('&', "&&");
+                    #[cfg(not(target_os = "windows"))]
+                    let label = game.title;
+                    let item = MenuItem::with_id(app, id, &label, true, None::<&str>)?;
                     menu.append(&item)?;
                 }
             }
@@ -532,18 +664,32 @@ pub fn run() {
     jump_list::set_app_user_model_id();
 
     // Ensure local SQLite schema is initialized, clear stale sync states, and refresh Jump List
-    let startup_settings = if let Ok(conn) = db::open_db(&db::default_db_path()) {
-        let _ = db::reset_stale_sync_states(&conn);
-        let _ = jump_list::update_jump_list(&conn);
-        db::get_app_settings(&conn).ok().unwrap_or_default()
-    } else {
-        models::AppSettings::default()
+    let startup_settings = match db::open_db(&db::default_db_path()) {
+        Ok(conn) => {
+            if let Err(e) = db::reset_stale_sync_states(&conn) {
+                eprintln!("[arcus] Failed to reset stale sync states on startup: {e}");
+            }
+            if let Err(e) = jump_list::update_jump_list(&conn) {
+                eprintln!("[arcus] Failed to update Jump List on startup: {e}");
+            }
+            db::get_app_settings(&conn).unwrap_or_else(|e| {
+                eprintln!("[arcus] Failed to load startup app settings: {e}");
+                models::AppSettings::default()
+            })
+        }
+        Err(e) => {
+            eprintln!("[arcus] Failed to open SQLite database on startup: {e}");
+            models::AppSettings::default()
+        }
     };
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     if startup_settings.auto_daily_backup {
         std::thread::spawn(|| {
+            if commands::is_job_in_flight() {
+                return;
+            }
             let _ = db::run_daily_auto_backup(
                 &db::default_db_path(),
                 &commands::auto_backups_dir(),
@@ -554,6 +700,7 @@ pub fn run() {
     }
 
     let close_to_tray_on_startup = startup_settings.close_to_tray;
+    set_cached_close_to_tray(close_to_tray_on_startup);
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -577,77 +724,91 @@ pub fn run() {
                 }
             }
 
-            let menu = build_tray_menu(app.handle())?;
+            start_single_instance_ipc_listener(app.handle().clone());
 
-            let mut tray_builder = TrayIconBuilder::with_id("arcus-tray")
-                .tooltip("Arcus")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| {
-                    let id = event.id().as_ref();
-                    if id == "open" {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.maximize();
-                            let _ = win.set_focus();
-                        }
-                    } else if id == "quit" {
-                        commands::request_shutdown_cleanup(app);
-                        app.exit(0);
-                    } else if let Some(game_id) = id.strip_prefix("recent:") {
-                        if let Ok(conn) = db::open_db(&db::default_db_path()) {
-                            if let Ok(sources) = db::list_sources_for_game(&conn, game_id) {
-                                if let Some(source) =
-                                    sources.iter().find(|s| s.is_default).or(sources.first())
-                                {
-                                    let emulator = source
-                                        .emulator_id
-                                        .as_deref()
-                                        .and_then(|eid| db::get_emulator(&conn, eid).ok().flatten());
-                                    let settings = db::get_app_settings(&conn).ok().unwrap_or_default();
-                                    let launch_opts = launchers::LaunchOptions {
-                                        gog_launch_via_galaxy: settings.gog_launch_via_galaxy,
-                                        skip_game_launchers: settings.skip_game_launchers,
-                                    };
-                                    if launchers::launch_source(
-                                        source,
-                                        emulator.as_ref(),
-                                        &launch_opts,
-                                    )
-                                    .is_ok()
-                                    {
-                                        let _ = db::record_game_launched(&conn, game_id);
-                                        let _ = app.emit("library-updated", ());
-                                        let _ = jump_list::update_jump_list(&conn);
-                                        rebuild_tray_menu(app);
+            match build_tray_menu(app.handle()) {
+                Ok(menu) => {
+                    let mut tray_builder = TrayIconBuilder::with_id("arcus-tray")
+                        .tooltip("Arcus")
+                        .menu(&menu)
+                        .show_menu_on_left_click(false)
+                        .on_menu_event(|app, event| {
+                            let id = event.id().as_ref();
+                            if id == "open" {
+                                if let Some(win) = app.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.maximize();
+                                    let _ = win.set_focus();
+                                }
+                            } else if id == "quit" {
+                                let app_handle = app.clone();
+                                std::thread::spawn(move || {
+                                    commands::emit_flush_and_wait(&app_handle);
+                                    commands::request_shutdown_cleanup(&app_handle);
+                                    app_handle.exit(0);
+                                });
+                            } else if let Some(game_id) = id.strip_prefix("recent:") {
+                                if let Ok(conn) = db::open_db(&db::default_db_path()) {
+                                    if let Ok(sources) = db::list_sources_for_game(&conn, game_id) {
+                                        if let Some(source) =
+                                            sources.iter().find(|s| s.is_default).or(sources.first())
+                                        {
+                                            let emulator = source.emulator_id.as_deref().and_then(
+                                                |eid| db::get_emulator(&conn, eid).ok().flatten(),
+                                            );
+                                            let settings =
+                                                db::get_app_settings(&conn).ok().unwrap_or_default();
+                                            let launch_opts = launchers::LaunchOptions {
+                                                gog_launch_via_galaxy: settings
+                                                    .gog_launch_via_galaxy,
+                                                skip_game_launchers: settings.skip_game_launchers,
+                                            };
+                                            if launchers::launch_source(
+                                                source,
+                                                emulator.as_ref(),
+                                                &launch_opts,
+                                            )
+                                            .is_ok()
+                                            {
+                                                let _ = db::record_game_launched(&conn, game_id);
+                                                let _ = app.emit("library-updated", ());
+                                                let _ = jump_list::update_jump_list(&conn);
+                                                rebuild_tray_menu(app);
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.maximize();
-                            let _ = win.set_focus();
-                        }
-                    }
-                });
+                        })
+                        .on_tray_icon_event(|tray, event| {
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } = event
+                            {
+                                let app = tray.app_handle();
+                                if let Some(win) = app.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.maximize();
+                                    let _ = win.set_focus();
+                                }
+                            }
+                        });
 
-            if let Some(icon) = app_icon {
-                tray_builder = tray_builder.icon(icon);
+                    if let Some(icon) = app_icon {
+                        tray_builder = tray_builder.icon(icon);
+                    }
+                    if let Err(e) = tray_builder.build(app) {
+                        eprintln!("[arcus] Failed to initialize system tray icon: {e}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[arcus] Failed to build tray menu; continuing without tray: {e}");
+                }
             }
-            let _tray = tray_builder.build(app)?;
 
             let repair_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -659,11 +820,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    let close_to_tray = db::open_db(&db::default_db_path())
-                        .ok()
-                        .and_then(|conn| db::get_app_settings(&conn).ok())
-                        .map(|s| s.close_to_tray)
-                        .unwrap_or(true);
+                    let close_to_tray =
+                        CACHED_CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst);
                     if close_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
@@ -675,6 +833,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::health_check,
+            commands::ack_shutdown_flush,
             commands::pick_file,
             commands::pick_files,
             commands::pick_folder,
@@ -695,6 +854,7 @@ pub fn run() {
             commands::set_default_game_source,
             commands::unlink_game_source,
             commands::update_game_source,
+            commands::patch_game_source,
             commands::merge_games,
             commands::split_game_source,
             commands::launch_game,
@@ -708,6 +868,7 @@ pub fn run() {
             commands::check_missing_files,
             commands::create_series,
             commands::update_series,
+            commands::set_series_poster,
             commands::unmerge_sub_series,
             commands::delete_series,
             commands::delete_unused_series,
@@ -762,6 +923,7 @@ pub fn run() {
             commands::clear_blacklist,
             commands::get_app_settings,
             commands::save_app_settings,
+            commands::patch_app_settings,
             commands::recompute_generations,
             commands::check_app_update,
             commands::install_app_update,

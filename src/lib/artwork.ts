@@ -18,27 +18,31 @@ export const STORE_BANNER_IDS: Record<StoreLauncherType, string> = {
 
 const STORE_BANNER_ID_SET = new Set<string>(Object.values(STORE_BANNER_IDS));
 
+function isExternalOrAssetUrl(value: string): boolean {
+  const lower = value.toLowerCase();
+  return (
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
+    lower.startsWith('asset://') ||
+    lower.startsWith('tauri://') ||
+    lower.startsWith('data:') ||
+    lower.startsWith('blob:')
+  );
+}
+
 /**
  * Convert a local disk path into a Tauri asset URL safe for WebView2 <img> tags.
- * Leaves HTTP(S) URLs and data/asset URLs untouched.
+ * Leaves HTTP(S) URLs and data/blob/asset/tauri URLs untouched.
  */
 export function toAssetUrl(path: string | null | undefined): string | undefined {
   if (!path) return undefined;
   const trimmed = path.trim();
   if (!trimmed) return undefined;
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('asset://') ||
-    trimmed.startsWith('tauri://') ||
-    trimmed.startsWith('https://asset.localhost') ||
-    trimmed.startsWith('http://asset.localhost') ||
-    trimmed.startsWith('data:')
-  ) {
+  if (isExternalOrAssetUrl(trimmed)) {
     return trimmed;
   }
   let normalized = trimmed;
-  if (normalized.startsWith('\\\\?\\UNC\\') || normalized.startsWith('//?/UNC/')) {
+  if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(normalized)) {
     normalized = '//' + normalized.slice(8).replace(/\\/g, '/');
   } else if (normalized.startsWith('\\\\?\\') || normalized.startsWith('//?/')) {
     normalized = normalized.slice(4);
@@ -53,19 +57,28 @@ export function toAssetUrl(path: string | null | undefined): string | undefined 
 /**
  * Derive the cached thumbnail path from a full artwork cache path
  * (`.../artwork/full/...` or `...\artwork\full\...`).
- * Returns `undefined` if `path` is empty or does not match that pattern.
+ * Returns `undefined` if `path` is empty, a URL, or does not match that pattern.
  */
 export function deriveThumbPath(path: string | null | undefined): string | undefined {
   if (!path) return undefined;
   const trimmed = path.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.includes('/artwork/full/')) {
-    return trimmed.replace('/artwork/full/', '/artwork/thumb/');
+  if (!trimmed || isExternalOrAssetUrl(trimmed)) return undefined;
+
+  const regex = /([/\\])artwork([/\\])full([/\\])/gi;
+  let lastMatch: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(trimmed)) !== null) {
+    lastMatch = match;
   }
-  if (trimmed.includes('\\artwork\\full\\')) {
-    return trimmed.replace('\\artwork\\full\\', '\\artwork\\thumb\\');
-  }
-  return undefined;
+  if (!lastMatch) return undefined;
+
+  const [, sep1, sep2, sep3] = lastMatch;
+  const replacement = `${sep1}artwork${sep2}thumb${sep3}`;
+  return (
+    trimmed.slice(0, lastMatch.index) +
+    replacement +
+    trimmed.slice(lastMatch.index + lastMatch[0].length)
+  );
 }
 
 /**
@@ -74,6 +87,17 @@ export function deriveThumbPath(path: string | null | undefined): string | undef
  */
 export function toThumbAssetUrl(path: string | null | undefined): string | undefined {
   return toAssetUrl(deriveThumbPath(path) ?? path);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesWithWordBoundary(haystack: string, candidate: string): boolean {
+  if (!candidate) return false;
+  if (haystack === candidate) return true;
+  const pattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(candidate)}(?:$|[^a-z0-9])`, 'i');
+  return pattern.test(haystack);
 }
 
 /**
@@ -94,53 +118,71 @@ export function findBannerEntry(
     if (entry.aliases.some((a) => a.toLowerCase() === needle)) return entry;
   }
 
-  // Soft alias/common synonym normalization
+  // Soft alias/common synonym normalization (pick longest word-boundary match)
   const synonyms: Record<string, string[]> = {
     pc: ['windows', 'pc', 'steam', 'microsoft windows'],
-    ps1: ['playstation', 'psx', 'sony playstation'],
-    ps2: ['playstation 2', 'sony playstation 2'],
-    ps3: ['playstation 3', 'sony playstation 3'],
-    ps4: ['playstation 4', 'sony playstation 4'],
-    ps5: ['playstation 5', 'sony playstation 5'],
-    psp: ['playstation portable', 'sony psp'],
+    ps1: ['playstation 1', 'playstation', 'psx', 'sony playstation', 'ps1'],
+    ps2: ['playstation 2', 'sony playstation 2', 'ps2'],
+    ps3: ['playstation 3', 'sony playstation 3', 'ps3'],
+    ps4: ['playstation 4', 'sony playstation 4', 'ps4'],
+    ps5: ['playstation 5', 'sony playstation 5', 'ps5'],
+    psp: ['playstation portable', 'sony psp', 'psp'],
     'ps-vita': ['playstation vita', 'ps vita', 'vita'],
-    'mega-drive': ['sega genesis', 'genesis', 'mega drive', 'sega mega drive'],
-    snes: ['super nintendo', 'super famicom', 'snes'],
+    'mega-drive': ['sega genesis', 'sega mega drive', 'mega drive', 'genesis'],
+    snes: ['super nintendo entertainment system', 'super nintendo', 'super famicom', 'super nes', 'snes'],
     nes: ['nintendo entertainment system', 'famicom', 'nes'],
-    gamecube: ['nintendo gamecube', 'ngc', 'gc'],
+    gamecube: ['nintendo gamecube', 'gamecube', 'ngc', 'gc'],
     n64: ['nintendo 64', 'n64'],
-    gba: ['game boy advance', 'nintendo game boy advance'],
-    gbc: ['game boy color', 'nintendo game boy color'],
-    gb: ['game boy', 'nintendo game boy'],
-    nds: ['nintendo ds', 'ds'],
+    gba: ['nintendo game boy advance', 'game boy advance', 'gba'],
+    gbc: ['nintendo game boy color', 'game boy color', 'gbc'],
+    gb: ['nintendo game boy', 'game boy'],
+    nds: ['nintendo ds', 'nds', 'ds'],
     '3ds': ['nintendo 3ds', '3ds'],
-    wii: ['nintendo wii', 'wii'],
     'wii-u': ['nintendo wii u', 'wii u', 'wiiu'],
+    wii: ['nintendo wii', 'wii'],
+    'nintendo-switch-2': ['nintendo switch 2', 'switch 2', 'nintendo-switch-2'],
     switch: ['nintendo switch', 'switch'],
-    'neo-geo-cd': ['neo geo cd', 'snk neo geo cd', 'neogeo cd', 'neo-geo cd'],
+    'neo-geo-cd': ['snk neo geo cd', 'neo geo cd', 'neogeo cd', 'neo-geo cd'],
+    'xbox-series': ['xbox series x|s', 'xbox series x', 'xbox series s', 'xbox series'],
+    'xbox-one': ['xbox one'],
+    'xbox-360': ['xbox 360', 'x360'],
+    'wonderswan-color': ['wonderswan color', 'wsc'],
   };
 
+  let bestSynMatch: { entry: PlatformBannerEntry; len: number } | null = null;
   for (const [key, list] of Object.entries(synonyms)) {
-    if (list.some((s) => needle === s || needle.includes(s))) {
-      const found = manifest.platforms.find(
-        (e) =>
-          e.id.toLowerCase() === key ||
-          e.id.toLowerCase().includes(key) ||
-          e.name.toLowerCase() === key ||
-          e.aliases.some((a) => list.includes(a.toLowerCase()))
-      );
-      if (found) return found;
+    for (const term of list) {
+      if (!matchesWithWordBoundary(needle, term)) continue;
+      if (bestSynMatch && term.length <= bestSynMatch.len) continue;
+      const found =
+        manifest.platforms.find((e) => e.id.toLowerCase() === key) ??
+        manifest.platforms.find((e) => e.name.toLowerCase() === key) ??
+        manifest.platforms.find((e) => e.aliases.some((a) => list.includes(a.toLowerCase()))) ??
+        manifest.platforms.find((e) => matchesWithWordBoundary(e.id.toLowerCase(), key));
+      if (found) {
+        bestSynMatch = { entry: found, len: term.length };
+      }
     }
   }
+  if (bestSynMatch) return bestSynMatch.entry;
 
-  // Substring fallback on name/id
-  return (
-    manifest.platforms.find(
-      (e) =>
-        (e.name.length >= 3 && needle.includes(e.name.toLowerCase())) ||
-        (e.id.length >= 3 && needle.includes(e.id.toLowerCase()))
-    ) ?? null
-  );
+  // Longest word-boundary fallback on name/id
+  let bestFallback: { entry: PlatformBannerEntry; len: number } | null = null;
+  for (const entry of manifest.platforms) {
+    const nameLower = entry.name.toLowerCase();
+    const idLower = entry.id.toLowerCase();
+    if (nameLower.length >= 3 && matchesWithWordBoundary(needle, nameLower)) {
+      if (!bestFallback || nameLower.length > bestFallback.len) {
+        bestFallback = { entry, len: nameLower.length };
+      }
+    }
+    if (idLower.length >= 3 && matchesWithWordBoundary(needle, idLower)) {
+      if (!bestFallback || idLower.length > bestFallback.len) {
+        bestFallback = { entry, len: idLower.length };
+      }
+    }
+  }
+  return bestFallback?.entry ?? null;
 }
 
 /**
@@ -182,10 +224,10 @@ export function resolvePlatformBannerUrl(
   const entry = findBannerEntry(manifest, platformLabel);
   if (!entry) return undefined;
 
-  const customPath = customMap[entry.id];
+  const customPath = customMap[entry.id]?.trim();
   if (customPath) return toAssetUrl(customPath);
 
-  const selectedFile = selectedMap[entry.id];
+  const selectedFile = selectedMap[entry.id]?.trim();
   if (selectedFile) {
     const variant = entry.variants.find((v) => v.file === selectedFile);
     if (variant?.resolved_file_path) return toAssetUrl(variant.resolved_file_path);
@@ -220,10 +262,10 @@ export function resolveGameBannerUrl(
   const pcEntry = findBannerEntry(manifest, 'pc');
 
   if (storeEntry) {
-    const customPath = customMap[storeEntry.id];
+    const customPath = customMap[storeEntry.id]?.trim();
     if (customPath) return toAssetUrl(customPath);
 
-    const selectedFile = selectedMap[storeEntry.id];
+    const selectedFile = selectedMap[storeEntry.id]?.trim();
     if (selectedFile) {
       const storeVariant = storeEntry.variants.find((v) => v.file === selectedFile);
       if (storeVariant?.resolved_file_path) return toAssetUrl(storeVariant.resolved_file_path);

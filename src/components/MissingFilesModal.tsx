@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Edit3, Loader2, RefreshCw, Trash2, X } from 'lucide-react';
 import { arcusApi } from '../lib/api';
 import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
@@ -11,19 +11,33 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
   const [entries, setEntries] = useState<MissingFileEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const runCheck = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const result = await arcusApi.checkMissingFiles();
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setEntries(Array.isArray(result) ? result : []);
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       const message = err instanceof Error ? err.message : String(err);
       setError(message);
       setEntries([]);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -31,11 +45,16 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
     void runCheck();
   }, [runCheck]);
 
-  // Prune rows whose game has already been removed from the library.
+  // Prune rows whose source has already been removed from the library.
   useEffect(() => {
     if (loading) return;
-    const gameIdSet = new Set(games.map((g) => g.id));
-    setEntries((prev) => prev.filter((entry) => gameIdSet.has(entry.game_id)));
+    const sourceIdSet = new Set<string>();
+    for (const game of games) {
+      for (const src of game.sources ?? []) {
+        sourceIdSet.add(src.id);
+      }
+    }
+    setEntries((prev) => prev.filter((entry) => sourceIdSet.has(entry.source_id)));
   }, [games, loading]);
 
   useEffect(() => {
@@ -54,8 +73,11 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
   };
 
   const handleRemoveEntry = async (entry: MissingFileEntry) => {
-    if (!games.some((g) => g.id === entry.game_id)) {
-      pushToast('This game is no longer in your library.', 'info');
+    const exists = games.some(
+      (g) => g.id === entry.game_id && (g.sources ?? []).some((s) => s.id === entry.source_id)
+    );
+    if (!exists) {
+      pushToast('This game source is no longer in your library.', 'info');
       setEntries((prev) => prev.filter((item) => item.source_id !== entry.source_id));
       return;
     }

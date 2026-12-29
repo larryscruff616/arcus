@@ -20,7 +20,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
+import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
 import type {
@@ -48,6 +48,31 @@ import { MediaSearchModal, MetadataSearchModal } from './MetadataSearchModal';
 
 type ModalTab = 'general' | 'collection' | 'artwork' | 'sources';
 type TriLock = 'mixed' | 'locked' | 'unlocked';
+
+function FallbackImg({
+  src,
+  alt,
+  className,
+  fallback,
+}: {
+  src?: string | null;
+  alt: string;
+  className?: string;
+  fallback: ReactNode;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (!src || failedSrc === src) {
+    return <>{fallback}</>;
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      onError={() => setFailedSrc(src)}
+    />
+  );
+}
 
 interface PortalDropdownProps {
   anchorRef: RefObject<HTMLElement | null>;
@@ -192,9 +217,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     splitGameSource,
     refreshLibrary,
     requestRemoveGames,
-    pushToast,
     clearSelection,
-  } = useArcus();
+  } = useArcusCore();
+  const { pushToast } = useArcusToasts();
 
   const isBulk = Boolean(gameIds && gameIds.length > 1);
   const resolvedSingleId = gameId ?? (gameIds?.length === 1 ? gameIds[0] : undefined);
@@ -209,6 +234,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     }
     return [];
   }, [isBulk, gameIds, resolvedSingleId, games]);
+
+  useEffect(() => {
+    if (targetGames.length === 0) {
+      onClose();
+    }
+  }, [targetGames.length, onClose]);
 
   const singleGame = !isBulk ? targetGames[0] : undefined;
 
@@ -358,6 +389,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [mediaSearchKind, setMediaSearchKind] = useState<SupportedArtworkKind | null>(null);
   const [urlPromptKind, setUrlPromptKind] = useState<SupportedArtworkKind | null>(null);
   const [urlInput, setUrlInput] = useState('');
+  const [allowReplaceMixedExtraGens, setAllowReplaceMixedExtraGens] = useState(false);
+  const [updatingSourceIds, setUpdatingSourceIds] = useState<Record<string, boolean>>({});
   const [sourceLabelDrafts, setSourceLabelDrafts] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {};
     for (const src of singleGame?.sources ?? []) {
@@ -479,10 +512,16 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (showMetaSearch || mediaSearchKind) return;
+      if (saving) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (urlPromptKind) {
         e.preventDefault();
         e.stopPropagation();
         setUrlPromptKind(null);
+        setUrlInput('');
         return;
       }
       if (franchiseDropdownOpen) {
@@ -506,6 +545,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return () => window.removeEventListener('keydown', onKey);
   }, [
     onClose,
+    saving,
     franchiseDropdownOpen,
     mainDropdownOpen,
     subDropdownOpen,
@@ -655,9 +695,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           req.generation_id = generationId || null;
           req.lock_generation = Boolean(generationId);
         }
-        if (touchedExtraGens) {
+        if (touchedExtraGens && (!extraGensInit.mixed || allowReplaceMixedExtraGens)) {
           const primaryForExclude =
-            touchedGen && generationId !== '__mixed__' && generationId ? generationId : null;
+            touchedGen && generationId !== '__mixed__' && generationId
+              ? generationId
+              : !genInit.mixed && genInit.value
+              ? genInit.value
+              : null;
           req.extra_generation_ids = Array.from(
             new Set(extraGenerationIds.filter((id) => id && id !== primaryForExclude))
           );
@@ -758,6 +802,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (kind === 'logo') setLogoPath(fullPath);
   };
 
+  const openUrlPrompt = (kind: SupportedArtworkKind) => {
+    if (urlPromptKind !== kind) {
+      setUrlInput('');
+    }
+    setUrlPromptKind(kind);
+  };
+
   const handleLocalFile = async (kind: SupportedArtworkKind) => {
     if (!singleGame) return;
     try {
@@ -772,8 +823,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       if (!file) return;
       const paths = await arcusApi.importArtworkLocal(singleGame.id, kind, file);
       applyArtworkPath(kind, paths.full_path);
-      await refreshLibrary();
-      pushToast(`Imported local ${kind} image`, 'success');
+      pushToast(`Selected local ${kind} image — save changes to apply`, 'info');
     } catch (err) {
       pushToast(`Local image import failed: ${String(err)}`, 'error');
     }
@@ -788,8 +838,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         urlInput.trim()
       );
       applyArtworkPath(urlPromptKind, paths.full_path);
-      await refreshLibrary();
-      pushToast(`Downloaded ${urlPromptKind} from URL`, 'success');
+      pushToast(`Selected ${urlPromptKind} from URL — save changes to apply`, 'info');
       setUrlPromptKind(null);
       setUrlInput('');
     } catch (err) {
@@ -819,7 +868,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
           <div className="flex items-center gap-2 truncate">
-            <h2 className="truncate text-[13px] font-semibold text-slate-100">
+            <h2
+              title={
+                isBulk ? `Edit ${targetGames.length} Games` : `Edit Game — ${singleGame?.title}`
+              }
+              className="truncate text-[13px] font-semibold text-slate-100"
+            >
               {isBulk ? `Edit ${targetGames.length} Games` : `Edit Game — ${singleGame?.title}`}
             </h2>
             {isBulk && (
@@ -830,8 +884,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           </div>
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="rounded-none p-1 text-slate-400 hover:bg-white/6 hover:text-white"
+            className="rounded-none p-1 text-slate-400 hover:bg-white/6 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -853,11 +908,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               <button
                 key={item.id}
                 type="button"
-                disabled={item.disabled}
-                onClick={() => !item.disabled && setTab(item.id)}
+                disabled={item.disabled || saving}
+                onClick={() => {
+                  if (item.disabled || saving) return;
+                  if (item.id !== tab) {
+                    setUrlPromptKind(null);
+                    setUrlInput('');
+                  }
+                  setTab(item.id);
+                }}
                 title={item.disabled ? 'Unavailable in multi-game edit' : undefined}
                 className={`relative flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
-                  item.disabled
+                  item.disabled || saving
                     ? 'cursor-not-allowed text-slate-600'
                     : tab === item.id
                     ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
@@ -882,7 +944,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           </nav>
 
           {/* Right Form Content (independently scrollable) */}
-          <div className="flex-1 overflow-y-auto p-4">
+          <div
+            aria-busy={saving}
+            className={`flex-1 overflow-y-auto p-4 ${saving ? 'pointer-events-none opacity-75' : ''}`}
+          >
             {tab === 'general' && (
               <div className="space-y-3">
                 {!isBulk && singleGame && (
@@ -1188,7 +1253,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     </span>
                     <select
                       value=""
-                      disabled={availableExtraGenerations.length === 0}
+                      disabled={
+                        availableExtraGenerations.length === 0 ||
+                        (isBulk && extraGensInit.mixed && !allowReplaceMixedExtraGens)
+                      }
                       onChange={(e) => {
                         handleAddExtraGeneration(e.target.value);
                         e.target.value = '';
@@ -1229,10 +1297,37 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     </div>
                   )}
 
-                  {isBulk && extraGensInit.mixed && !touchedExtraGens && (
-                    <p className="mt-1.5 text-[11px] text-slate-500">
-                      Mixed across selected games — leave unchanged to preserve existing values.
-                    </p>
+                  {isBulk && extraGensInit.mixed && !allowReplaceMixedExtraGens && (
+                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] text-slate-500">
+                        Mixed across selected games — leave untouched to preserve existing values.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setAllowReplaceMixedExtraGens(true)}
+                        className="shrink-0 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
+                      >
+                        Replace all
+                      </button>
+                    </div>
+                  )}
+                  {isBulk && extraGensInit.mixed && allowReplaceMixedExtraGens && (
+                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] text-amber-300/90">
+                        Saving will replace additional generations on all selected games.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAllowReplaceMixedExtraGens(false);
+                          setTouchedExtraGens(false);
+                          setExtraGenerationIds([]);
+                        }}
+                        className="shrink-0 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:text-white"
+                      >
+                        Keep mixed
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -1465,24 +1560,23 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 )}
 
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-[220px_1fr]">
-                  {/* Left column: Cover Art (2:3) */}
+                  {/* Left column: Cover Art */}
                   <div className="space-y-3">
                     <div className="space-y-2">
                       <span className="block text-[11px] font-medium text-slate-400">
-                        Cover Art (2:3)
+                        Cover Art
                       </span>
                       <div className="aspect-[264/374] overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-                        {posterPath ? (
-                          <img
-                            src={toAssetUrl(posterPath)}
-                            alt=""
-                            className="h-full w-full object-contain"
-                          />
-                        ) : (
-                          <div className="flex h-full items-center justify-center text-slate-600">
-                            <ImageIcon className="h-6 w-6" />
-                          </div>
-                        )}
+                        <FallbackImg
+                          src={posterPath ? toAssetUrl(posterPath) : null}
+                          alt="Cover art preview"
+                          className="h-full w-full object-contain"
+                          fallback={
+                            <div className="flex h-full items-center justify-center text-slate-600">
+                              <ImageIcon className="h-6 w-6" />
+                            </div>
+                          }
+                        />
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         <button
@@ -1494,7 +1588,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         </button>
                         <button
                           type="button"
-                          onClick={() => setUrlPromptKind('poster')}
+                          onClick={() => openUrlPrompt('poster')}
                           className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
@@ -1526,17 +1620,16 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         Background Image (16:9)
                       </span>
                       <div className="aspect-video overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-                        {heroPath ? (
-                          <img
-                            src={toAssetUrl(heroPath)}
-                            alt=""
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full items-center justify-center text-xs text-slate-600">
-                            No background image set
-                          </div>
-                        )}
+                        <FallbackImg
+                          src={heroPath ? toAssetUrl(heroPath) : null}
+                          alt="Background image preview"
+                          className="h-full w-full object-cover"
+                          fallback={
+                            <div className="flex h-full items-center justify-center text-xs text-slate-600">
+                              No background image set
+                            </div>
+                          }
+                        />
                       </div>
                       <div className="flex flex-wrap gap-2">
                         <button
@@ -1548,7 +1641,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         </button>
                         <button
                           type="button"
-                          onClick={() => setUrlPromptKind('hero')}
+                          onClick={() => openUrlPrompt('hero')}
                           className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
@@ -1577,15 +1670,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         Clear Logo
                       </span>
                       <div className="flex h-20 items-center justify-center overflow-hidden rounded-none border border-white/10 bg-[#0E1015] px-4">
-                        {logoPath ? (
-                          <img
-                            src={toAssetUrl(logoPath)}
-                            alt=""
-                            className="max-h-12 w-auto object-contain"
-                          />
-                        ) : (
-                          <span className="text-xs text-slate-600">No clear logo set</span>
-                        )}
+                        <FallbackImg
+                          src={logoPath ? toAssetUrl(logoPath) : null}
+                          alt="Clear logo preview"
+                          className="max-h-12 w-auto object-contain"
+                          fallback={
+                            <span className="text-xs text-slate-600">No clear logo set</span>
+                          }
+                        />
                       </div>
                       <div className="flex flex-wrap gap-2">
                         <button
@@ -1597,7 +1689,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         </button>
                         <button
                           type="button"
-                          onClick={() => setUrlPromptKind('logo')}
+                          onClick={() => openUrlPrompt('logo')}
                           className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
@@ -1627,224 +1719,278 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
             {tab === 'sources' && !isBulk && singleGame && (
               <div className="space-y-2.5">
-                <p className="text-[12px] text-slate-400">
-                  Linked launcher editions and ROM paths for this game.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[12px] text-slate-400">
+                    Linked launcher editions and ROM paths for this game.
+                  </p>
+                  <span className="text-[11px] text-slate-500">
+                    Changes on this tab save immediately.
+                  </span>
+                </div>
                 {(singleGame.sources ?? []).length === 0 ? (
                   <p className="rounded-none border border-dashed border-white/10 p-4 text-center text-[12px] text-slate-500">
                     No sources linked to this game.
                   </p>
                 ) : (
-                  (singleGame.sources ?? []).map((src) => (
-                    <div
-                      key={src.id}
-                      className="rounded-none border border-white/[0.08] bg-[#131722] p-3"
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <StoreIcon store={src.launcher_type} className="h-4 w-4 text-[#06C8C8]" />
-                          <span className="text-[13px] font-semibold text-slate-100">
-                            {LAUNCHER_LABELS[src.launcher_type]}
-                          </span>
-                          <span className="rounded-none bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
-                            {src.platform_label}
+                  (singleGame.sources ?? []).map((src) => {
+                    const isSrcBusy = Boolean(updatingSourceIds[src.id]);
+                    const setSrcBusy = (busy: boolean) =>
+                      setUpdatingSourceIds((prev) => ({ ...prev, [src.id]: busy }));
+
+                    return (
+                      <div
+                        key={src.id}
+                        aria-busy={isSrcBusy}
+                        className="rounded-none border border-white/[0.08] bg-[#131722] p-3"
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <StoreIcon store={src.launcher_type} className="h-4 w-4 text-[#06C8C8]" />
+                            <span className="text-[13px] font-semibold text-slate-100">
+                              {LAUNCHER_LABELS[src.launcher_type]}
+                            </span>
+                            <span className="rounded-none bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
+                              {src.platform_label}
+                            </span>
+                          </div>
+                          <span
+                            className={`rounded-none px-2 py-0.5 text-[10px] font-semibold ${
+                              src.is_installed
+                                ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                                : 'border border-white/10 bg-white/5 text-slate-400'
+                            }`}
+                          >
+                            {src.is_installed ? 'Installed' : 'Uninstalled'}
                           </span>
                         </div>
-                        <span
-                          className={`rounded-none px-2 py-0.5 text-[10px] font-semibold ${
-                            src.is_installed
-                              ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]'
-                              : 'border border-white/10 bg-white/5 text-slate-400'
-                          }`}
-                        >
-                          {src.is_installed ? 'Installed' : 'Uninstalled'}
-                        </span>
-                      </div>
-                      <div className="mt-2 space-y-1 font-mono text-[11px] text-slate-400">
-                        {src.executable_path && <div>EXE: {src.executable_path}</div>}
-                        {src.rom_path && <div>ROM: {src.rom_path}</div>}
-                        {src.install_dir && <div>DIR: {src.install_dir}</div>}
-                        {src.launch_uri && <div>URI: {src.launch_uri}</div>}
-                      </div>
-                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
-                        <label className="flex min-w-[200px] flex-1 items-center gap-2">
-                          <span className="shrink-0 text-[11px] font-medium text-slate-400">
-                            Play Menu Label
-                          </span>
-                          <input
-                            type="text"
-                            value={sourceLabelDrafts[src.id] ?? ''}
-                            placeholder="e.g. Main Game, Bonus Disc..."
-                            onChange={(e) =>
-                              setSourceLabelDrafts((prev) => ({
-                                ...prev,
-                                [src.id]: e.target.value,
-                              }))
-                            }
-                            onBlur={async () => {
-                              const raw = sourceLabelDrafts[src.id] ?? '';
-                              const nextLabel = raw.trim() || null;
-                              const curLabel = src.edition_label?.trim() || null;
-                              if (nextLabel === curLabel) return;
-                              try {
-                                await arcusApi.updateGameSource({
-                                  ...src,
-                                  edition_label: nextLabel,
-                                });
-                                await refreshLibrary();
-                              } catch (err) {
-                                pushToast(
-                                  `Failed to update play menu label: ${String(err)}`,
-                                  'error'
-                                );
+                        <div className="mt-2 space-y-1 font-mono text-[11px] text-slate-400">
+                          {src.executable_path && <div>EXE: {src.executable_path}</div>}
+                          {src.rom_path && <div>ROM: {src.rom_path}</div>}
+                          {src.install_dir && <div>DIR: {src.install_dir}</div>}
+                          {src.launch_uri && <div>URI: {src.launch_uri}</div>}
+                        </div>
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
+                          <label className="flex min-w-[200px] flex-1 items-center gap-2">
+                            <span className="shrink-0 text-[11px] font-medium text-slate-400">
+                              Play Menu Label
+                            </span>
+                            <input
+                              type="text"
+                              disabled={isSrcBusy}
+                              value={sourceLabelDrafts[src.id] ?? ''}
+                              placeholder="e.g. Main Game, Bonus Disc..."
+                              onChange={(e) =>
+                                setSourceLabelDrafts((prev) => ({
+                                  ...prev,
+                                  [src.id]: e.target.value,
+                                }))
                               }
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                e.currentTarget.blur();
-                              }
-                            }}
-                            className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
-                          />
-                        </label>
-                        {(singleGame.sources?.length ?? 0) > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => void splitGameSource(src.id)}
-                            className="flex shrink-0 items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
-                          >
-                            <Split className="h-3 w-3" />
-                            Split into Separate Game
-                          </button>
-                        )}
-                      </div>
-                      {src.launcher_type === 'emulator' && (() => {
-                        const selectedEmulator = emulators.find((emu) => emu.id === src.emulator_id);
-                        const hasSelectedEmu = Boolean(selectedEmulator);
-                        const platforms = selectedEmulator?.platforms ?? [];
-                        return (
-                          <div className="mt-2.5 space-y-2 border-t border-white/[0.06] pt-2">
-                            <div className="flex items-center justify-between gap-3">
-                              <span className="shrink-0 text-[11px] font-medium text-slate-400">
-                                Emulator
-                              </span>
-                              <select
-                                value={hasSelectedEmu ? src.emulator_id ?? '' : ''}
-                                onChange={async (e) => {
-                                  const nextEmuId = e.target.value || null;
-                                  try {
-                                    await arcusApi.updateGameSource({
-                                      ...src,
-                                      emulator_id: nextEmuId,
-                                      emulator_profile_id: null,
+                              onBlur={async () => {
+                                if (isSrcBusy) return;
+                                const raw = sourceLabelDrafts[src.id] ?? '';
+                                const nextLabel = raw.trim() || null;
+                                const curLabel = src.edition_label?.trim() || null;
+                                if (nextLabel === curLabel) return;
+                                setSrcBusy(true);
+                                try {
+                                  await arcusApi.patchGameSource(src.id, {
+                                    edition_label: nextLabel,
+                                  });
+                                  await refreshLibrary();
+                                } catch (err) {
+                                  setSourceLabelDrafts((prev) => ({
+                                    ...prev,
+                                    [src.id]: src.edition_label ?? '',
+                                  }));
+                                  pushToast(
+                                    `Failed to update play menu label: ${String(err)}`,
+                                    'error'
+                                  );
+                                } finally {
+                                  setSrcBusy(false);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  e.currentTarget.blur();
+                                }
+                              }}
+                              className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                            />
+                          </label>
+                          {(singleGame.sources?.length ?? 0) > 1 && (
+                            <button
+                              type="button"
+                              disabled={isSrcBusy}
+                              onClick={async () => {
+                                if (isSrcBusy) return;
+                                setSrcBusy(true);
+                                try {
+                                  const raw = sourceLabelDrafts[src.id] ?? '';
+                                  const nextLabel = raw.trim() || null;
+                                  const curLabel = src.edition_label?.trim() || null;
+                                  if (nextLabel !== curLabel) {
+                                    await arcusApi.patchGameSource(src.id, {
+                                      edition_label: nextLabel,
                                     });
-                                    await refreshLibrary();
-                                  } catch (err) {
-                                    pushToast(
-                                      `Failed to update emulator: ${String(err)}`,
-                                      'error'
-                                    );
                                   }
-                                }}
-                                className="min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
-                              >
-                                {!hasSelectedEmu && (
-                                  <option value="">Select emulator...</option>
-                                )}
-                                {emulators.map((emu) => (
-                                  <option key={emu.id} value={emu.id}>
-                                    {emu.name}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                            {selectedEmulator && platforms.length > 0 && (
+                                  await splitGameSource(src.id);
+                                } catch (err) {
+                                  pushToast(
+                                    `Failed to split source: ${String(err)}`,
+                                    'error'
+                                  );
+                                } finally {
+                                  setSrcBusy(false);
+                                }
+                              }}
+                              className="flex shrink-0 items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-[#2DD4BF] disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <Split className="h-3 w-3" />
+                              Split into Separate Game
+                            </button>
+                          )}
+                        </div>
+                        {src.launcher_type === 'emulator' && (() => {
+                          const selectedEmulator = emulators.find((emu) => emu.id === src.emulator_id);
+                          const hasSelectedEmu = Boolean(selectedEmulator);
+                          const platforms = selectedEmulator?.platforms ?? [];
+                          return (
+                            <div className="mt-2.5 space-y-2 border-t border-white/[0.06] pt-2">
                               <div className="flex items-center justify-between gap-3">
                                 <span className="shrink-0 text-[11px] font-medium text-slate-400">
-                                  Core / Platform Profile
+                                  Emulator
                                 </span>
                                 <select
-                                  value={src.emulator_profile_id ?? ''}
+                                  disabled={isSrcBusy}
+                                  value={hasSelectedEmu ? src.emulator_id ?? '' : ''}
                                   onChange={async (e) => {
-                                    const nextPlatId = e.target.value || null;
-                                    const chosenPlat = nextPlatId
-                                      ? platforms.find((p) => p.id === nextPlatId)
-                                      : undefined;
-                                    const nextPlatformLabel = chosenPlat?.platform_name?.trim()
-                                      ? chosenPlat.platform_name
-                                      : src.platform_label;
+                                    if (isSrcBusy) return;
+                                    const nextEmuId = e.target.value || null;
+                                    setSrcBusy(true);
                                     try {
-                                      await arcusApi.updateGameSource({
-                                        ...src,
-                                        emulator_profile_id: nextPlatId,
-                                        platform_label: nextPlatformLabel,
+                                      await arcusApi.patchGameSource(src.id, {
+                                        emulator_id: nextEmuId,
+                                        emulator_profile_id: null,
                                       });
                                       await refreshLibrary();
                                     } catch (err) {
                                       pushToast(
-                                        `Failed to update emulator profile: ${String(err)}`,
+                                        `Failed to update emulator: ${String(err)}`,
                                         'error'
                                       );
+                                    } finally {
+                                      setSrcBusy(false);
                                     }
                                   }}
-                                  className="min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                  className="min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                                 >
-                                  <option value="">
-                                    Auto (Match by Platform: {src.platform_label})
-                                  </option>
-                                  {platforms.map((plat) => (
-                                    <option key={plat.id} value={plat.id}>
-                                      {plat.profile_name ? `${plat.profile_name} — ` : ''}
-                                      {plat.platform_name || 'Default'}
+                                  {!hasSelectedEmu && (
+                                    <option value="">Select emulator...</option>
+                                  )}
+                                  {emulators.map((emu) => (
+                                    <option key={emu.id} value={emu.id}>
+                                      {emu.name}
                                     </option>
                                   ))}
                                 </select>
                               </div>
-                            )}
-                          </div>
-                        );
-                      })()}
-                      {src.launcher_type !== 'emulator' && (
-                        <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2">
-                          <span className="text-[11px] font-medium text-slate-400">
-                            Sub-Launcher Skip
-                          </span>
-                          <select
-                            value={
-                              src.skip_launcher_override === true
-                                ? 'skip'
-                                : src.skip_launcher_override === false
-                                ? 'keep'
-                                : ''
-                            }
-                            onChange={async (e) => {
-                              const raw = e.target.value;
-                              const nextVal = raw === 'skip' ? true : raw === 'keep' ? false : null;
-                              try {
-                                await arcusApi.updateGameSource({
-                                  ...src,
-                                  skip_launcher_override: nextVal,
-                                });
-                                await refreshLibrary();
-                                pushToast('Updated launcher skip setting', 'success');
-                              } catch (err) {
-                                pushToast(
-                                  `Failed to update launcher skip setting: ${String(err)}`,
-                                  'error'
-                                );
+                              {selectedEmulator && platforms.length > 0 && (
+                                <div className="flex items-center justify-between gap-3">
+                                  <span className="shrink-0 text-[11px] font-medium text-slate-400">
+                                    Core / Platform Profile
+                                  </span>
+                                  <select
+                                    disabled={isSrcBusy}
+                                    value={src.emulator_profile_id ?? ''}
+                                    onChange={async (e) => {
+                                      if (isSrcBusy) return;
+                                      const nextPlatId = e.target.value || null;
+                                      const chosenPlat = nextPlatId
+                                        ? platforms.find((p) => p.id === nextPlatId)
+                                        : undefined;
+                                      const nextPlatformLabel = chosenPlat?.platform_name?.trim()
+                                        ? chosenPlat.platform_name
+                                        : src.platform_label;
+                                      setSrcBusy(true);
+                                      try {
+                                        await arcusApi.patchGameSource(src.id, {
+                                          emulator_profile_id: nextPlatId,
+                                          platform_label: nextPlatformLabel,
+                                        });
+                                        await refreshLibrary();
+                                      } catch (err) {
+                                        pushToast(
+                                          `Failed to update emulator profile: ${String(err)}`,
+                                          'error'
+                                        );
+                                      } finally {
+                                        setSrcBusy(false);
+                                      }
+                                    }}
+                                    className="min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                                  >
+                                    <option value="">
+                                      Auto (Match by Platform: {src.platform_label})
+                                    </option>
+                                    {platforms.map((plat) => (
+                                      <option key={plat.id} value={plat.id}>
+                                        {plat.profile_name ? `${plat.profile_name} — ` : ''}
+                                        {plat.platform_name || 'Default'}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                        {src.launcher_type !== 'emulator' && (
+                          <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2">
+                            <span className="text-[11px] font-medium text-slate-400">
+                              Sub-Launcher Skip
+                            </span>
+                            <select
+                              disabled={isSrcBusy}
+                              value={
+                                src.skip_launcher_override === true
+                                  ? 'skip'
+                                  : src.skip_launcher_override === false
+                                  ? 'keep'
+                                  : ''
                               }
-                            }}
-                            className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
-                          >
-                            <option value="">Auto (Global)</option>
-                            <option value="skip">Always Skip</option>
-                            <option value="keep">Never Skip</option>
-                          </select>
-                        </div>
-                      )}
-                    </div>
-                  ))
+                              onChange={async (e) => {
+                                if (isSrcBusy) return;
+                                const raw = e.target.value;
+                                const nextVal = raw === 'skip' ? true : raw === 'keep' ? false : null;
+                                setSrcBusy(true);
+                                try {
+                                  await arcusApi.patchGameSource(src.id, {
+                                    skip_launcher_override: nextVal,
+                                  });
+                                  await refreshLibrary();
+                                  pushToast('Updated launcher skip setting', 'success');
+                                } catch (err) {
+                                  pushToast(
+                                    `Failed to update launcher skip setting: ${String(err)}`,
+                                    'error'
+                                  );
+                                } finally {
+                                  setSrcBusy(false);
+                                }
+                              }}
+                              className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <option value="">Auto (Global)</option>
+                              <option value="skip">Always Skip</option>
+                              <option value="keep">Never Skip</option>
+                            </select>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
                 )}
               </div>
             )}
@@ -1855,11 +2001,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
           <button
             type="button"
+            disabled={saving}
             onClick={() => {
               onClose();
               requestRemoveGames(targetGames.map((g) => g.id));
             }}
-            className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+            className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Remove
@@ -1868,8 +2015,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={saving}
               onClick={onClose}
-              className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D]"
+              className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:cursor-not-allowed disabled:opacity-50"
             >
               Cancel
             </button>
@@ -1895,42 +2043,72 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         gameId={singleGame.id}
         initialTitle={title.trim() || singleGame.title}
         initialSource={initialMetaSource}
-        onApplied={(updated: Game) => {
-          setTitle(updated.title);
-          setInitialTitle(updated.title);
-          setTouchedTitle(false);
-          setSortTitle(updated.sort_title);
-          setInitialSortTitle(updated.sort_title);
-          setTouchedSortTitle(false);
-          setReleaseDate(updated.release_date ?? '');
-          setDeveloper(updated.developer ?? '');
-          setInitialDev(updated.developer ?? '');
-          setTouchedDev(false);
-          setPublisher(updated.publisher ?? '');
-          setInitialPub(updated.publisher ?? '');
-          setTouchedPub(false);
-          setDescription(updated.description ?? '');
-          setControllerSupport(updated.controller_support);
-          setFranchise(updated.franchise ?? '');
-          setFranchiseLock(updated.is_franchise_locked ? 'locked' : 'unlocked');
-          setTouchedFranchise(false);
-          setTouchedFranchiseLock(false);
-          const nextSeriesObj = updated.series_id
-            ? series.find((s) => s.id === updated.series_id)
-            : null;
-          setMainSeriesId(nextSeriesObj?.parent_series_id ?? nextSeriesObj?.id ?? '');
-          setSubSeriesId(nextSeriesObj?.parent_series_id ? nextSeriesObj.id : '');
-          setCollectionLock(updated.is_series_manual_override ? 'locked' : 'unlocked');
-          setTouchedSeries(false);
-          setTouchedSeriesLock(false);
-          if (!updated.is_generation_manual_override) {
+        onApplied={(updated: Game, appliedFields: string[]) => {
+          const applied = new Set(appliedFields);
+          if (applied.has('title')) {
+            setTitle(updated.title);
+            setInitialTitle(updated.title);
+            setTouchedTitle(false);
+          }
+          if (applied.has('sort_title')) {
+            setSortTitle(updated.sort_title);
+            setInitialSortTitle(updated.sort_title);
+            setTouchedSortTitle(false);
+          }
+          if (applied.has('release_date')) {
+            setReleaseDate(updated.release_date ?? '');
+          }
+          if (applied.has('developer')) {
+            setDeveloper(updated.developer ?? '');
+            setInitialDev(updated.developer ?? '');
+            setTouchedDev(false);
+          }
+          if (applied.has('publisher')) {
+            setPublisher(updated.publisher ?? '');
+            setInitialPub(updated.publisher ?? '');
+            setTouchedPub(false);
+          }
+          if (applied.has('description')) {
+            setDescription(updated.description ?? '');
+          }
+          if (applied.has('controller_support')) {
+            setControllerSupport(updated.controller_support);
+          }
+          if (applied.has('franchise')) {
+            setFranchise(updated.franchise ?? '');
+            setFranchiseLock(updated.is_franchise_locked ? 'locked' : 'unlocked');
+            setTouchedFranchise(false);
+            setTouchedFranchiseLock(false);
+          }
+          if (applied.has('series_id')) {
+            const nextSeriesObj = updated.series_id
+              ? series.find((s) => s.id === updated.series_id)
+              : null;
+            setMainSeriesId(nextSeriesObj?.parent_series_id ?? nextSeriesObj?.id ?? '');
+            setSubSeriesId(nextSeriesObj?.parent_series_id ? nextSeriesObj.id : '');
+            setCollectionLock(updated.is_series_manual_override ? 'locked' : 'unlocked');
+            setTouchedSeries(false);
+            setTouchedSeriesLock(false);
+          }
+          if (
+            (applied.has('generation_id') || applied.has('release_date')) &&
+            !updated.is_generation_manual_override
+          ) {
             setGenerationId('');
             setTouchedGen(false);
           }
-          setEditionTag(updated.edition_tag ?? '');
-          setPosterPath(updated.poster_path);
-          setHeroPath(updated.hero_path);
-          setLogoPath(updated.logo_path);
+          if (applied.has('edition_tag')) {
+            setEditionTag(updated.edition_tag ?? '');
+          }
+          if (applied.has('poster')) {
+            setPosterPath(updated.poster_path);
+          }
+          if (applied.has('hero')) {
+            setHeroPath(updated.hero_path);
+          }
+          if (applied.has('logo')) {
+            setLogoPath(updated.logo_path);
+          }
         }}
         onClose={() => setShowMetaSearch(false)}
       />

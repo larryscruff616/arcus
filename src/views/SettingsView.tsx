@@ -277,6 +277,10 @@ function groupBannerPlatforms(
   return result;
 }
 
+function formatLauncherLabel(key: string): string {
+  return (LAUNCHER_LABELS as Record<string, string>)[key] ?? key;
+}
+
 export function SettingsView() {
   const {
     activeSettingsTab,
@@ -284,6 +288,9 @@ export function SettingsView() {
     closeSettingsModal,
     settings,
     updateSettings,
+    updateSettingsNow,
+    cancelPendingSaves,
+    registerBeforeExitFlush,
     toggleStoreEnabled,
     connectStore,
     disconnectStore,
@@ -311,7 +318,6 @@ export function SettingsView() {
     blacklist,
     clearBlacklist,
     restoreBlacklistedItem,
-    recomputeGenerations,
     appUpdate,
     checkingUpdate,
     installingUpdate,
@@ -326,6 +332,12 @@ export function SettingsView() {
   // Banner browser state
   const [bannerSearch, setBannerSearch] = useState('');
   const [checkingBanners, setCheckingBanners] = useState(false);
+  const [confirmClearBanners, setConfirmClearBanners] = useState(false);
+  const [failedBannerImgs, setFailedBannerImgs] = useState<Record<string, boolean>>({});
+
+  // Stores auth state
+  const [confirmSignOutStore, setConfirmSignOutStore] = useState<StoreLauncherType | null>(null);
+  const [storeAuthBusy, setStoreAuthBusy] = useState<StoreLauncherType | null>(null);
 
   // Bulk metadata update state
   const [overwriteArtwork, setOverwriteArtwork] = useState(false);
@@ -337,12 +349,15 @@ export function SettingsView() {
   const [confirmDeleteSeriesId, setConfirmDeleteSeriesId] = useState<string | null>(null);
   const [confirmDeleteUnused, setConfirmDeleteUnused] = useState(false);
   const [deletingUnused, setDeletingUnused] = useState(false);
+  const [confirmResetCollections, setConfirmResetCollections] = useState(false);
 
   // Metadata API key state
   const [igdbClientId, setIgdbClientId] = useState('');
   const [igdbSecret, setIgdbSecret] = useState('');
   const [sgdbKey, setSgdbKey] = useState('');
   const [testingKey, setTestingKey] = useState<'none' | 'igdb' | 'sgdb'>('none');
+  const [clearingKey, setClearingKey] = useState<'none' | 'igdb' | 'sgdb'>('none');
+  const [confirmClearKey, setConfirmClearKey] = useState<'none' | 'igdb' | 'sgdb'>('none');
 
   // Generations draft state
   const [genDraft, setGenDraft] = useState<GenerationRule[]>(() =>
@@ -358,14 +373,20 @@ export function SettingsView() {
   const [genDateErrors, setGenDateErrors] = useState<Record<string, string>>({});
   const [newPlatformInputs, setNewPlatformInputs] = useState<Record<string, string>>({});
   const [savingGenerations, setSavingGenerations] = useState(false);
+  const [genDirty, setGenDirty] = useState(false);
+  const [confirmDeleteGenId, setConfirmDeleteGenId] = useState<string | null>(null);
   const [expandedGens, setExpandedGens] = useState<Record<string, boolean>>({});
+  const genDirtyRef = useRef(false);
 
   // Blacklist & auto-backup state
   const [blacklistSearch, setBlacklistSearch] = useState('');
   const [confirmClearBlacklist, setConfirmClearBlacklist] = useState(false);
+  const [clearingBlacklist, setClearingBlacklist] = useState(false);
   const [autoBackups, setAutoBackups] = useState<AutoBackupEntry[]>([]);
   const [loadingAutoBackups, setLoadingAutoBackups] = useState(false);
   const [runningAutoBackup, setRunningAutoBackup] = useState(false);
+  const [pendingRestorePath, setPendingRestorePath] = useState<string | null>(null);
+  const [restoringLibrary, setRestoringLibrary] = useState(false);
 
   // Custom PC games import state
   const [scanningCustomFolder, setScanningCustomFolder] = useState(false);
@@ -389,11 +410,18 @@ export function SettingsView() {
   const [emuDirty, setEmuDirty] = useState(false);
   const [savingEmu, setSavingEmu] = useState(false);
   const [confirmDeleteEmuId, setConfirmDeleteEmuId] = useState<string | null>(null);
+  const [confirmRemovePlatformId, setConfirmRemovePlatformId] = useState<string | null>(null);
   const [retroArchCores, setRetroArchCores] = useState<RetroArchCoreInfo[]>([]);
   const [loadingRetroArchCores, setLoadingRetroArchCores] = useState(false);
   const [corePickerOpen, setCorePickerOpen] = useState(false);
   const [corePickerSearch, setCorePickerSearch] = useState('');
   const [expandedRetroArchProfiles, setExpandedRetroArchProfiles] = useState<Record<string, boolean>>({});
+
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const mouseDownOnBackdropRef = useRef(false);
+  const presetPickerRef = useRef<HTMLDivElement>(null);
+  const inFlightSavePromiseRef = useRef<Promise<Emulator | null> | null>(null);
 
   const lastSyncedEmuRef = useRef<{ id: string | null; snapshot: string }>({
     id: null,
@@ -419,11 +447,40 @@ export function SettingsView() {
   const autoSaveTimerRef = useRef<number | null>(null);
   const draftVersionRef = useRef(0);
   const saveEmulatorRef = useRef(saveEmulator);
-  const flushAutoSaveRef = useRef<() => void>(() => {});
+  const flushAutoSaveRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     saveEmulatorRef.current = saveEmulator;
   }, [saveEmulator]);
+
+  useEffect(() => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    return () => {
+      previousFocusRef.current?.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    return registerBeforeExitFlush(() => flushAutoSaveRef.current());
+  }, [registerBeforeExitFlush]);
+
+  useEffect(() => {
+    setConfirmDeleteEmuId(null);
+    setConfirmRemovePlatformId(null);
+    setConfirmDeleteSeriesId(null);
+    setConfirmDeleteUnused(false);
+    setConfirmResetCollections(false);
+    setConfirmClearBlacklist(false);
+    setConfirmClearBanners(false);
+    setConfirmSignOutStore(null);
+    setConfirmDeleteGenId(null);
+    setConfirmClearKey('none');
+    setPendingRestorePath(null);
+    setCorePickerOpen(false);
+    setPresetDropdownOpen(false);
+  }, [activeSettingsTab]);
 
   useEffect(() => {
     if (activeSettingsTab === 'emulators' && presets.length === 0) {
@@ -459,6 +516,8 @@ export function SettingsView() {
       setProfileExtDrafts({});
       setEmuDirty(false);
       setConfirmDeleteEmuId(null);
+      setConfirmRemovePlatformId(null);
+      setExpandedRetroArchProfiles({});
       setCorePickerOpen(false);
       setCorePickerSearch('');
       lastSyncedEmuRef.current = { id: null, snapshot: '' };
@@ -492,6 +551,8 @@ export function SettingsView() {
     setEmuDirty(false);
     if (idChanged) {
       setConfirmDeleteEmuId(null);
+      setConfirmRemovePlatformId(null);
+      setExpandedRetroArchProfiles({});
       setCorePickerOpen(false);
       setCorePickerSearch('');
     }
@@ -533,7 +594,7 @@ export function SettingsView() {
   useEffect(() => {
     if (activeSettingsTab !== 'emulators') return;
     return () => {
-      flushAutoSaveRef.current();
+      void flushAutoSaveRef.current();
     };
   }, [activeSettingsTab]);
 
@@ -562,28 +623,42 @@ export function SettingsView() {
 
   const filteredSeriesRows = useMemo(() => {
     const allSorted = sortSeriesFlatAZ(series);
-    const byId = new Set(allSorted.map((s) => s.id));
+    const seriesById = new Map(allSorted.map((s) => [s.id, s]));
+    const getDepth = (id: string, allowedIds: Set<string>): number => {
+      let depth = 0;
+      const visited = new Set<string>([id]);
+      let cur = seriesById.get(id);
+      while (cur?.parent_series_id && allowedIds.has(cur.parent_series_id) && !visited.has(cur.parent_series_id)) {
+        visited.add(cur.parent_series_id);
+        depth += 1;
+        cur = seriesById.get(cur.parent_series_id);
+      }
+      return depth;
+    };
+    const allIds = new Set(seriesById.keys());
     const q = seriesSearch.trim().toLowerCase();
     if (!q) {
       return allSorted.map((item) => ({
         item,
-        isSub: item.parent_series_id !== null && byId.has(item.parent_series_id),
+        depth: getDepth(item.id, allIds),
       }));
     }
-    const matchedIds = new Set(
-      allSorted.filter((s) => s.name.toLowerCase().includes(q)).map((s) => s.id)
-    );
-    const visibleIds = new Set(matchedIds);
+    const visibleIds = new Set<string>();
     for (const s of allSorted) {
-      if (matchedIds.has(s.id) && s.parent_series_id && byId.has(s.parent_series_id)) {
-        visibleIds.add(s.parent_series_id);
+      if (!s.name.toLowerCase().includes(q)) continue;
+      let cur: (typeof allSorted)[number] | undefined = s;
+      const visited = new Set<string>();
+      while (cur && !visited.has(cur.id)) {
+        visited.add(cur.id);
+        visibleIds.add(cur.id);
+        cur = cur.parent_series_id ? seriesById.get(cur.parent_series_id) : undefined;
       }
     }
     return allSorted
       .filter((s) => visibleIds.has(s.id))
       .map((item) => ({
         item,
-        isSub: item.parent_series_id !== null && visibleIds.has(item.parent_series_id),
+        depth: getDepth(item.id, visibleIds),
       }));
   }, [series, seriesSearch]);
 
@@ -597,18 +672,35 @@ export function SettingsView() {
       }
     }
     let count = 0;
-    for (const s of series) {
-      if (s.parent_series_id !== null) continue;
-      const children = childrenByParent.get(s.id) ?? [];
-      const total = getSeriesMembers(s.id, true).length;
+    const countSubtree = (nodeId: string, visited: Set<string>): number => {
+      if (visited.has(nodeId)) return 0;
+      visited.add(nodeId);
+      let c = 1;
+      for (const child of childrenByParent.get(nodeId) ?? []) {
+        c += countSubtree(child.id, visited);
+      }
+      return c;
+    };
+    const visit = (nodeId: string, visited: Set<string>) => {
+      if (visited.has(nodeId)) return;
+      visited.add(nodeId);
+      const total = getSeriesMembers(nodeId, true).length;
       if (total <= 1) {
-        count += 1 + children.length;
+        count += countSubtree(nodeId, new Set<string>());
       } else {
-        for (const sub of children) {
-          if (getSeriesMembers(sub.id, false).length === 0) {
-            count += 1;
+        for (const child of childrenByParent.get(nodeId) ?? []) {
+          if (getSeriesMembers(child.id, true).length === 0) {
+            count += countSubtree(child.id, new Set<string>());
+          } else {
+            visit(child.id, visited);
           }
         }
+      }
+    };
+    const visited = new Set<string>();
+    for (const s of series) {
+      if (s.parent_series_id === null) {
+        visit(s.id, visited);
       }
     }
     return count;
@@ -662,11 +754,15 @@ export function SettingsView() {
     const toAdd = PC_STOREFRONT_BANNER_IDS.filter(
       (id) => (!availableIds || availableIds.has(id)) && !enabledBannerSet.has(id)
     );
-    if (toAdd.length === 0) return;
-    void updateSettings({ enabled_banner_platforms: [...enabledBannerIds, ...toAdd] });
+    if (toAdd.length === 0 && settings.show_platform_banners) return;
+    void updateSettings({
+      show_platform_banners: true,
+      enabled_banner_platforms: toAdd.length > 0 ? [...enabledBannerIds, ...toAdd] : enabledBannerIds,
+    });
   };
 
   const handleClearBannerPlatforms = () => {
+    setConfirmClearBanners(false);
     if (enabledBannerIds.length === 0) return;
     void updateSettings({ enabled_banner_platforms: [] });
   };
@@ -824,7 +920,45 @@ export function SettingsView() {
     }
   };
 
+  const handleClearIgdb = async () => {
+    setClearingKey('igdb');
+    try {
+      await arcusApi.saveCredential('igdb_client_id', '');
+      await arcusApi.saveCredential('igdb_client_secret', '');
+      setIgdbClientId('');
+      setIgdbSecret('');
+      setConfirmClearKey('none');
+      await refreshLibrary();
+      pushToast('IGDB credentials cleared', 'info');
+    } catch (err) {
+      pushToast(`Failed to clear IGDB credentials: ${String(err)}`, 'error');
+    } finally {
+      setClearingKey('none');
+    }
+  };
+
+  const handleClearSgdb = async () => {
+    setClearingKey('sgdb');
+    try {
+      await arcusApi.saveCredential('steamgriddb_api_key', '');
+      setSgdbKey('');
+      setConfirmClearKey('none');
+      await refreshLibrary();
+      pushToast('SteamGridDB API key cleared', 'info');
+    } catch (err) {
+      pushToast(`Failed to clear SteamGridDB key: ${String(err)}`, 'error');
+    } finally {
+      setClearingKey('none');
+    }
+  };
+
+  const markGenDirty = () => {
+    genDirtyRef.current = true;
+    setGenDirty(true);
+  };
+
   useEffect(() => {
+    if (genDirtyRef.current) return;
     setGenDraft(settings.generations.map((g) => ({ ...g, platforms: [...g.platforms] })));
     const nextDates: Record<string, string> = {};
     for (const g of settings.generations) {
@@ -843,6 +977,9 @@ export function SettingsView() {
       ...current,
       ...patch,
     };
+    if (nextRoute.fallback && nextRoute.fallback === nextRoute.primary) {
+      nextRoute.fallback = null;
+    }
     void updateSettings({
       source_metadata_routes: {
         ...settings.source_metadata_routes,
@@ -860,6 +997,7 @@ export function SettingsView() {
 
   const handleGenNameChange = (id: string, name: string) => {
     setGenDraft((prev) => prev.map((g) => (g.id === id ? { ...g, name } : g)));
+    markGenDirty();
   };
 
   const handleGenNameBlur = (id: string) => {
@@ -870,6 +1008,7 @@ export function SettingsView() {
 
   const handleGenDateChange = (id: string, raw: string) => {
     setGenDateDrafts((prev) => ({ ...prev, [id]: raw }));
+    markGenDirty();
     const parsed = parseDDMMYYYYToIso(raw);
     if (parsed) {
       setGenDateErrors((prev) => {
@@ -895,6 +1034,7 @@ export function SettingsView() {
       })
     );
     setNewPlatformInputs((prev) => ({ ...prev, [id]: '' }));
+    markGenDirty();
   };
 
   const handleRemoveGenPlatform = (id: string, platform: string) => {
@@ -905,6 +1045,7 @@ export function SettingsView() {
           : g
       )
     );
+    markGenDirty();
   };
 
   const allGensExpanded =
@@ -934,6 +1075,7 @@ export function SettingsView() {
     setGenDraft((prev) => [...prev, newRule]);
     setGenDateDrafts((prev) => ({ ...prev, [id]: formatIsoToDDMMYYYY(todayIso) }));
     setExpandedGens((prev) => ({ ...prev, [id]: true }));
+    markGenDirty();
   };
 
   const handleDeleteGeneration = (id: string) => {
@@ -948,12 +1090,22 @@ export function SettingsView() {
       delete copy[id];
       return copy;
     });
+    setNewPlatformInputs((prev) => {
+      if (!(id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
     setExpandedGens((prev) => {
       if (!prev[id]) return prev;
       const copy = { ...prev };
       delete copy[id];
       return copy;
     });
+    if (confirmDeleteGenId === id) {
+      setConfirmDeleteGenId(null);
+    }
+    markGenDirty();
   };
 
   const handleResetGenerations = () => {
@@ -965,41 +1117,57 @@ export function SettingsView() {
     }
     setGenDateDrafts(nextDates);
     setGenDateErrors({});
+    setNewPlatformInputs({});
+    setConfirmDeleteGenId(null);
+    markGenDirty();
     pushToast('Loaded default generations — click Save & Re-apply to persist', 'info');
   };
 
   const handleSaveGenerations = async () => {
     const errors: Record<string, string> = {};
+    const emptyNameIds: string[] = [];
     const nextRules: GenerationRule[] = [];
     for (const g of genDraft) {
+      const trimmedName = toSmartTitleCase(g.name).trim();
+      if (!trimmedName) {
+        emptyNameIds.push(g.id);
+      }
       const rawDate = genDateDrafts[g.id] ?? formatIsoToDDMMYYYY(g.start_date);
       const iso = parseDDMMYYYYToIso(rawDate);
       if (!iso) {
         errors[g.id] = 'Invalid date — use DD/MM/YYYY';
-      } else {
+      } else if (trimmedName) {
         nextRules.push({
           ...g,
-          name: toSmartTitleCase(g.name) || g.id,
+          name: trimmedName,
           start_date: iso,
         });
       }
     }
-    if (Object.keys(errors).length > 0) {
+    if (emptyNameIds.length > 0 || Object.keys(errors).length > 0) {
       setGenDateErrors(errors);
       setExpandedGens((prev) => {
         const next = { ...prev };
         for (const errId of Object.keys(errors)) {
           next[errId] = true;
         }
+        for (const id of emptyNameIds) {
+          next[id] = true;
+        }
         return next;
       });
-      pushToast('Fix invalid generation start dates (DD/MM/YYYY) before saving', 'error');
+      if (emptyNameIds.length > 0) {
+        pushToast('Generation name cannot be empty', 'error');
+      } else {
+        pushToast('Fix invalid generation start dates (DD/MM/YYYY) before saving', 'error');
+      }
       return;
     }
     setSavingGenerations(true);
     try {
-      await updateSettings({ generations: nextRules });
-      await recomputeGenerations();
+      await updateSettingsNow({ generations: nextRules });
+      genDirtyRef.current = false;
+      setGenDirty(false);
     } finally {
       setSavingGenerations(false);
     }
@@ -1092,35 +1260,76 @@ export function SettingsView() {
     );
     savingEmuRef.current = true;
     setSavingEmu(true);
-    try {
-      await saveEmulatorRef.current(finalEmu);
-      if (lastSyncedEmuRef.current.id === finalEmu.id) {
-        lastSyncedEmuRef.current = {
-          id: finalEmu.id,
-          snapshot: JSON.stringify(finalEmu),
-        };
+    let savePromise: Promise<Emulator | null> | null = null;
+    savePromise = (async (): Promise<Emulator | null> => {
+      try {
+        await saveEmulatorRef.current(finalEmu);
+        if (lastSyncedEmuRef.current.id === finalEmu.id) {
+          lastSyncedEmuRef.current = {
+            id: finalEmu.id,
+            snapshot: JSON.stringify(finalEmu),
+          };
+        }
+        if (
+          emuDraftRef.current?.id === finalEmu.id &&
+          draftVersionRef.current === versionAtStart
+        ) {
+          emuDirtyRef.current = false;
+          setEmuDirty(false);
+        }
+        return finalEmu;
+      } catch (err) {
+        pushToast(`Failed to save emulator: ${String(err)}`, 'error');
+        return null;
+      } finally {
+        savingEmuRef.current = false;
+        setSavingEmu(false);
+        if (savePromise && inFlightSavePromiseRef.current === savePromise) {
+          inFlightSavePromiseRef.current = null;
+        }
+        if (queuedAutoSaveRef.current.size > 0) {
+          const nextEntry = queuedAutoSaveRef.current.entries().next();
+          if (!nextEntry.done) {
+            const [nextId, queued] = nextEntry.value;
+            queuedAutoSaveRef.current.delete(nextId);
+            void saveDraftDirect(
+              queued.draft,
+              queued.extsDraft,
+              queued.exclsDraft,
+              queued.profExtDrafts
+            );
+          }
+        }
       }
-      if (
-        emuDraftRef.current?.id === finalEmu.id &&
-        draftVersionRef.current === versionAtStart
-      ) {
-        emuDirtyRef.current = false;
-        setEmuDirty(false);
-      }
-      return finalEmu;
-    } catch (err) {
-      queuedAutoSaveRef.current.delete(draft.id);
-      pushToast(`Failed to save emulator: ${String(err)}`, 'error');
-      return null;
-    } finally {
-      savingEmuRef.current = false;
-      setSavingEmu(false);
-      if (queuedAutoSaveRef.current.size > 0) {
+    })();
+    inFlightSavePromiseRef.current = savePromise;
+    return savePromise;
+  };
+
+  const flushAutoSave = async (): Promise<void> => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (emuDirtyRef.current && emuDraftRef.current) {
+      await saveDraftDirect(
+        emuDraftRef.current,
+        extensionsDraftRef.current,
+        excludeDraftsRef.current,
+        profileExtDraftsRef.current
+      );
+    }
+    let guard = 0;
+    while ((inFlightSavePromiseRef.current || queuedAutoSaveRef.current.size > 0) && guard < 10) {
+      guard += 1;
+      if (inFlightSavePromiseRef.current) {
+        await inFlightSavePromiseRef.current;
+      } else if (queuedAutoSaveRef.current.size > 0) {
         const nextEntry = queuedAutoSaveRef.current.entries().next();
         if (!nextEntry.done) {
           const [nextId, queued] = nextEntry.value;
           queuedAutoSaveRef.current.delete(nextId);
-          void saveDraftDirect(
+          await saveDraftDirect(
             queued.draft,
             queued.extsDraft,
             queued.exclsDraft,
@@ -1128,21 +1337,6 @@ export function SettingsView() {
           );
         }
       }
-    }
-  };
-
-  const flushAutoSave = () => {
-    if (autoSaveTimerRef.current !== null) {
-      window.clearTimeout(autoSaveTimerRef.current);
-      autoSaveTimerRef.current = null;
-    }
-    if (emuDirtyRef.current && emuDraftRef.current) {
-      void saveDraftDirect(
-        emuDraftRef.current,
-        extensionsDraftRef.current,
-        excludeDraftsRef.current,
-        profileExtDraftsRef.current
-      );
     }
   };
   flushAutoSaveRef.current = flushAutoSave;
@@ -1185,12 +1379,12 @@ export function SettingsView() {
 
   const handleSelectEmulator = (nextId: string) => {
     if (nextId === selectedEmuId) return;
-    flushAutoSave();
+    void flushAutoSave();
     setSelectedEmuId(nextId);
   };
 
   const handleAddPresetEmulator = async (preset: EmulatorPreset) => {
-    flushAutoSave();
+    await flushAutoSave();
     setPresetDropdownOpen(false);
     setPresetSearch('');
     const id = `emu-${preset.id}-${Date.now()}`;
@@ -1228,7 +1422,7 @@ export function SettingsView() {
   };
 
   const handleAddCustomEmulator = async () => {
-    flushAutoSave();
+    await flushAutoSave();
     const id = `emu-custom-${Date.now()}`;
     const newEmu: Emulator = {
       id,
@@ -1285,7 +1479,7 @@ export function SettingsView() {
   };
 
   const handleAddDetectedEmulator = async (det: DetectedEmulator) => {
-    flushAutoSave();
+    await flushAutoSave();
     const id = `emu-${det.preset_id}-${Date.now()}`;
     const isRa = isRetroArchEmulator({
       preset_id: det.preset_id,
@@ -1361,12 +1555,14 @@ export function SettingsView() {
 
   const handlePickDraftExe = async () => {
     if (!emuDraftRef.current) return;
+    const targetEmuId = emuDraftRef.current.id;
     try {
       const file = await arcusApi.pickFile(
         `Select ${emuDraftRef.current.name || 'Emulator'} Executable`,
         ['exe']
       );
       if (!file) return;
+      if (emuDraftRef.current?.id !== targetEmuId) return;
       updateEmuDraft({ executable_path: file }, true);
     } catch (err) {
       pushToast(`File picker failed: ${String(err)}`, 'error');
@@ -1375,11 +1571,13 @@ export function SettingsView() {
 
   const handlePickDraftWorkingDir = async () => {
     if (!emuDraftRef.current) return;
+    const targetEmuId = emuDraftRef.current.id;
     try {
       const folder = await arcusApi.pickFolder(
         `Select Working Directory for ${emuDraftRef.current.name || 'Emulator'}`
       );
       if (!folder) return;
+      if (emuDraftRef.current?.id !== targetEmuId) return;
       updateEmuDraft({ working_dir: folder }, true);
     } catch (err) {
       pushToast(`Folder picker failed: ${String(err)}`, 'error');
@@ -1475,6 +1673,7 @@ export function SettingsView() {
 
   const handleChangePlatformCore = (plat: EmulatorPlatform, coreId: string) => {
     if (!emuDraftRef.current) return;
+    if (coreId === 'saved-missing') return;
     if (coreId === 'custom') {
       updatePlatformDraft(plat.id, { profile_name: null }, true);
       return;
@@ -1527,17 +1726,28 @@ export function SettingsView() {
       profileExtDraftsRef.current = copy;
       setProfileExtDrafts(copy);
     }
+    setExpandedRetroArchProfiles((prev) => {
+      if (!(platId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[platId];
+      return copy;
+    });
+    if (confirmRemovePlatformId === platId) {
+      setConfirmRemovePlatformId(null);
+    }
     markEmuDirty(true);
   };
 
   const handleBrowseRomFolder = async (plat: EmulatorPlatform, index: number) => {
     if (!emuDraftRef.current) return;
+    const targetEmuId = emuDraftRef.current.id;
     try {
       const label = plat.platform_name.trim() || plat.profile_name?.trim() || emuDraftRef.current.name || 'Emulator';
       const folder = await arcusApi.pickFolder(`Select ROM Folder for ${label}`);
       if (!folder) return;
-      const latestPlat =
-        (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
+      if (emuDraftRef.current?.id !== targetEmuId) return;
+      const latestPlat = (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id);
+      if (!latestPlat) return;
       const current = parseJsonStringArray(latestPlat.rom_folders_json, true);
       const next = [...current];
       if (index < next.length) {
@@ -1557,12 +1767,14 @@ export function SettingsView() {
 
   const handleAddRomFolder = async (plat: EmulatorPlatform) => {
     if (!emuDraftRef.current) return;
+    const targetEmuId = emuDraftRef.current.id;
     try {
       const label = plat.platform_name.trim() || plat.profile_name?.trim() || emuDraftRef.current.name || 'Emulator';
       const folder = await arcusApi.pickFolder(`Select ROM Folder for ${label}`);
       if (!folder) return;
-      const latestPlat =
-        (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
+      if (emuDraftRef.current?.id !== targetEmuId) return;
+      const latestPlat = (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id);
+      if (!latestPlat) return;
       const current = parseJsonStringArray(latestPlat.rom_folders_json, true);
       if (current.some((f) => f.toLowerCase() === folder.toLowerCase())) {
         return;
@@ -1680,8 +1892,12 @@ export function SettingsView() {
     try {
       const dir = await arcusApi.pickFolder('Select Backup Destination Folder');
       if (!dir) return;
-      const sep = dir.includes('\\') ? '\\' : '/';
-      const dest = `${dir}${sep}arcus-backup-${new Date().toISOString().slice(0, 10)}.sqlite`;
+      const cleanDir = dir.replace(/[\\/]+$/, '');
+      const sep = cleanDir.includes('\\') ? '\\' : '/';
+      const now = new Date();
+      const datePart = now.toISOString().slice(0, 10);
+      const timePart = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+      const dest = `${cleanDir}${sep}arcus-backup-${datePart}-${timePart}.sqlite`;
       const result = await arcusApi.backupLibrary(dest, false);
       pushToast(`Backup saved to ${result.backup_path}`, 'success');
     } catch (err) {
@@ -1690,14 +1906,36 @@ export function SettingsView() {
   };
 
   const handleRestore = async () => {
+    if (isAnySyncRunning || restoringLibrary) return;
     try {
       const file = await arcusApi.pickFile('Select Arcus Backup File', ['sqlite', 'db']);
       if (!file) return;
+      setPendingRestorePath(file);
+    } catch (err) {
+      pushToast(`Restore failed: ${String(err)}`, 'error');
+    }
+  };
+
+  const handleConfirmRestore = async (file: string) => {
+    if (isAnySyncRunning || restoringLibrary) return;
+    setRestoringLibrary(true);
+    try {
+      cancelPendingSaves();
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      queuedAutoSaveRef.current.clear();
+      emuDirtyRef.current = false;
+      setEmuDirty(false);
       await arcusApi.restoreLibrary(file);
+      setPendingRestorePath(null);
       await refreshLibrary();
       pushToast('Library restored from backup', 'success');
     } catch (err) {
       pushToast(`Restore failed: ${String(err)}`, 'error');
+    } finally {
+      setRestoringLibrary(false);
     }
   };
 
@@ -1725,37 +1963,85 @@ export function SettingsView() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (activeModal.type !== 'none' || removeConfirm !== null) return;
-      if (corePickerOpen) {
+      if (activeSettingsTab === 'emulators') {
+        if (corePickerOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setCorePickerOpen(false);
+        } else if (presetDropdownOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setPresetDropdownOpen(false);
+        } else if (confirmRemovePlatformId) {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmRemovePlatformId(null);
+        } else if (confirmDeleteEmuId) {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmDeleteEmuId(null);
+        }
+      } else if (activeSettingsTab === 'collections') {
+        if (confirmDeleteSeriesId) {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmDeleteSeriesId(null);
+        } else if (confirmDeleteUnused) {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmDeleteUnused(false);
+        } else if (confirmResetCollections) {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmResetCollections(false);
+        }
+      } else if (activeSettingsTab === 'data') {
+        if (pendingRestorePath) {
+          e.preventDefault();
+          e.stopPropagation();
+          setPendingRestorePath(null);
+        } else if (confirmClearBlacklist) {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmClearBlacklist(false);
+        }
+      } else if (activeSettingsTab === 'appearance' && confirmClearBanners) {
+        e.preventDefault();
         e.stopPropagation();
-        setCorePickerOpen(false);
-      } else if (presetDropdownOpen) {
+        setConfirmClearBanners(false);
+      } else if (activeSettingsTab === 'stores' && confirmSignOutStore) {
+        e.preventDefault();
         e.stopPropagation();
-        setPresetDropdownOpen(false);
-      } else if (confirmDeleteEmuId) {
+        setConfirmSignOutStore(null);
+      } else if (activeSettingsTab === 'generations' && confirmDeleteGenId) {
+        e.preventDefault();
         e.stopPropagation();
-        setConfirmDeleteEmuId(null);
-      } else if (confirmDeleteSeriesId) {
+        setConfirmDeleteGenId(null);
+      } else if (activeSettingsTab === 'metadata' && confirmClearKey !== 'none') {
+        e.preventDefault();
         e.stopPropagation();
-        setConfirmDeleteSeriesId(null);
-      } else if (confirmDeleteUnused) {
-        e.stopPropagation();
-        setConfirmDeleteUnused(false);
-      } else if (confirmClearBlacklist) {
-        e.stopPropagation();
-        setConfirmClearBlacklist(false);
+        setConfirmClearKey('none');
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
+    activeSettingsTab,
     activeModal.type,
     removeConfirm,
     corePickerOpen,
     presetDropdownOpen,
+    confirmRemovePlatformId,
     confirmDeleteEmuId,
     confirmDeleteSeriesId,
     confirmDeleteUnused,
+    confirmResetCollections,
+    pendingRestorePath,
     confirmClearBlacklist,
+    confirmClearBanners,
+    confirmSignOutStore,
+    confirmDeleteGenId,
+    confirmClearKey,
   ]);
 
   const handleRunAutoBackupNow = async () => {
@@ -1767,7 +2053,7 @@ export function SettingsView() {
       if (entry) {
         pushToast(`Automatic backup created: ${entry.file_name}`, 'success');
       } else {
-        pushToast('Backup completed', 'success');
+        pushToast("Today's automatic backup already exists", 'info');
       }
     } catch (err) {
       pushToast(`Auto backup failed: ${String(err)}`, 'error');
@@ -1821,17 +2107,32 @@ export function SettingsView() {
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-6"
+      onMouseDown={(e) => {
+        mouseDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) closeSettingsModal();
+        if (mouseDownOnBackdropRef.current && e.target === e.currentTarget) {
+          closeSettingsModal();
+        }
+        mouseDownOnBackdropRef.current = false;
       }}
     >
-      <div className="flex h-[82vh] max-h-[820px] w-full max-w-5xl flex-col rounded-none border border-white/10 bg-[#131722] shadow-2xl">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="arcus-settings-title"
+        tabIndex={-1}
+        className="flex h-[82vh] max-h-[820px] w-full max-w-5xl flex-col rounded-none border border-white/10 bg-[#131722] shadow-2xl outline-none"
+      >
         {/* Modal Top Bar */}
         <header className="flex shrink-0 items-center justify-between border-b border-white/10 bg-[#0E1015] px-5 py-3">
           <div className="flex items-center gap-2.5">
-            <h1 className="text-[14px] font-semibold tracking-wide text-slate-100">Settings</h1>
+            <h1 id="arcus-settings-title" className="text-[14px] font-semibold tracking-wide text-slate-100">
+              Settings
+            </h1>
             <span className="rounded-none border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
-              v{appUpdate?.current_version ?? '0.14.0'}
+              v{appUpdate?.current_version ?? '0.14.1'}
             </span>
           </div>
           <button
@@ -1878,7 +2179,7 @@ export function SettingsView() {
             </nav>
 
             <div className="mt-auto border-t border-white/[0.06] px-2.5 pt-2.5 text-[10px] text-slate-500">
-              Arcus v{appUpdate?.current_version ?? '0.14.0'} • Local SQLite
+              Arcus v{appUpdate?.current_version ?? '0.14.1'} • Local SQLite
             </div>
           </aside>
 
@@ -1901,7 +2202,7 @@ export function SettingsView() {
                     <div className="flex items-center gap-2">
                       <h2 className="text-[13px] font-semibold text-slate-100">Arcus Updates</h2>
                       <span className="rounded-none border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
-                        v{appUpdate?.current_version ?? '0.4.0'}
+                        v{appUpdate?.current_version ?? '0.14.1'}
                       </span>
                       {appUpdate?.update_available ? (
                         <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
@@ -1935,9 +2236,9 @@ export function SettingsView() {
                     {appUpdate?.update_available && (
                       <button
                         type="button"
-                        disabled={installingUpdate}
+                        disabled={checkingUpdate || installingUpdate || isAnySyncRunning}
                         onClick={() => void installAppUpdate()}
-                        className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                        className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {installingUpdate ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2235,7 +2536,7 @@ export function SettingsView() {
                     Banner Depot manifest is available inside the Arcus desktop runtime.
                   </p>
                 ) : (
-                  <div className="space-y-3">
+                  <div className={`space-y-3 transition-opacity ${settings.show_platform_banners ? '' : 'opacity-50'}`}>
                     {/* Step 1 — Choose Platforms (Opt-In Enable Grid) */}
                     <div className="space-y-2.5 rounded-none border border-white/[0.06] bg-[#0E1015]/70 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2255,15 +2556,33 @@ export function SettingsView() {
                           >
                             PC Stores
                           </button>
-                          {enabledBannerIds.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={handleClearBannerPlatforms}
-                              className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-300 hover:border-rose-400/50 hover:text-rose-200"
-                            >
-                              Clear All
-                            </button>
-                          )}
+                          {enabledBannerIds.length > 0 &&
+                            (confirmClearBanners ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={handleClearBannerPlatforms}
+                                  className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[10px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                >
+                                  Confirm Clear
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmClearBanners(false)}
+                                  className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[10px] text-slate-300 hover:text-white"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmClearBanners(true)}
+                                className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-300 hover:border-rose-400/50 hover:text-rose-200"
+                              >
+                                Clear All
+                              </button>
+                            ))}
                         </div>
                       </div>
 
@@ -2275,6 +2594,16 @@ export function SettingsView() {
                           placeholder="Search platforms (e.g. GOG, Steam, PS2, GameCube)..."
                           className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
                         />
+                        {bannerSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setBannerSearch('')}
+                            aria-label="Clear platform search"
+                            className="text-slate-500 hover:text-slate-200"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
 
                       {groupedBannerPlatforms.length === 0 ? (
@@ -2345,6 +2674,7 @@ export function SettingsView() {
                                 const selectedFile =
                                   settings.selected_platform_banners[plat.id] ?? plat.default_banner;
                                 const customPath = settings.custom_platform_banners?.[plat.id];
+                                const customImgKey = `custom:${plat.id}:${customPath ?? ''}`;
                                 return (
                                   <div
                                     key={plat.id}
@@ -2373,13 +2703,25 @@ export function SettingsView() {
                                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
                                       {customPath && (
                                         <div className="overflow-hidden rounded-none border-2 border-[#06C8C8] bg-[#161B26]">
-                                          <img
-                                            src={toAssetUrl(customPath)}
-                                            alt={`${plat.name} custom`}
-                                            loading="lazy"
-                                            decoding="async"
-                                            className="aspect-[6/1] w-full bg-[#161B26] object-contain"
-                                          />
+                                          {failedBannerImgs[customImgKey] ? (
+                                            <div className="flex aspect-[6/1] w-full items-center justify-center bg-[#161B26] text-[9px] text-slate-500">
+                                              Image unavailable
+                                            </div>
+                                          ) : (
+                                            <img
+                                              src={toAssetUrl(customPath)}
+                                              alt={`${plat.name} custom`}
+                                              loading="lazy"
+                                              decoding="async"
+                                              onError={() =>
+                                                setFailedBannerImgs((prev) => ({
+                                                  ...prev,
+                                                  [customImgKey]: true,
+                                                }))
+                                              }
+                                              className="aspect-[6/1] w-full bg-[#161B26] object-contain"
+                                            />
+                                          )}
                                           <div className="truncate px-1.5 py-1 text-[10px] text-[#2DD4BF]">
                                             Custom Upload
                                           </div>
@@ -2388,6 +2730,7 @@ export function SettingsView() {
                                       {variants.map((v) => {
                                         const active = !customPath && selectedFile === v.file;
                                         const imgSrc = toAssetUrl(v.resolved_file_path ?? v.file);
+                                        const variantImgKey = `var:${plat.id}:${v.file}`;
                                         const isFromPc = !ownVariantFiles.has(v.file);
                                         return (
                                           <button
@@ -2407,14 +2750,24 @@ export function SettingsView() {
                                                 : 'border-white/10 hover:border-white/30'
                                             }`}
                                           >
-                                            {imgSrc && (
+                                            {imgSrc && !failedBannerImgs[variantImgKey] ? (
                                               <img
                                                 src={imgSrc}
                                                 alt={v.label}
                                                 loading="lazy"
                                                 decoding="async"
+                                                onError={() =>
+                                                  setFailedBannerImgs((prev) => ({
+                                                    ...prev,
+                                                    [variantImgKey]: true,
+                                                  }))
+                                                }
                                                 className="aspect-[6/1] w-full bg-[#161B26] object-contain"
                                               />
+                                            ) : (
+                                              <div className="flex aspect-[6/1] w-full items-center justify-center bg-[#161B26] text-[9px] text-slate-500">
+                                                Preview unavailable
+                                              </div>
                                             )}
                                             <div className="flex items-center justify-between gap-1 bg-[#161B26] px-1.5 py-1 text-[10px]">
                                               <span className="truncate text-slate-300">{v.label}</span>
@@ -2472,9 +2825,9 @@ export function SettingsView() {
                   )}
                   <button
                     type="button"
-                    disabled={syncStatus.is_syncing}
+                    disabled={isAnySyncRunning || storeAuthBusy !== null}
                     onClick={() => void triggerSync('all', true)}
-                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${syncStatus.is_syncing ? 'animate-spin' : ''}`} />
                     Sync All Enabled Stores
@@ -2489,13 +2842,13 @@ export function SettingsView() {
                   (syncStatus.active_store === 'all'
                     ? 'Syncing enabled stores…'
                     : syncStatus.active_store
-                      ? `Syncing ${LAUNCHER_LABELS[syncStatus.active_store]}…`
+                      ? `Syncing ${formatLauncherLabel(syncStatus.active_store)}…`
                       : 'Syncing library…');
                 const cur = activeStoreEntry?.progress_current ?? 0;
                 const tot = activeStoreEntry?.progress_total ?? 0;
                 const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0;
                 return (
-                  <div className="rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2.5 py-1 space-y-2">
+                  <div className="space-y-2 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 p-3">
                     <div className="flex items-center justify-between gap-3 text-[12px]">
                       <span className="flex items-center gap-2 font-medium text-[#2DD4BF]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
@@ -2521,9 +2874,16 @@ export function SettingsView() {
 
               <div className="space-y-3">
                 {STORE_LAUNCHERS.map((store: StoreLauncherType) => {
-                  const cfg = settings.stores[store];
+                  const cfg = settings.stores[store] ?? {
+                    enabled: false,
+                    connected: false,
+                    last_synced_at: null,
+                    last_game_count: 0,
+                  };
                   const storeStatus = syncStatus.stores[store];
                   const running = storeStatus?.is_running;
+                  const authBusy = storeAuthBusy === store;
+                  const storeControlsDisabled = isAnySyncRunning || storeAuthBusy !== null;
                   return (
                     <div
                       key={store}
@@ -2557,12 +2917,19 @@ export function SettingsView() {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                          <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-slate-300 mr-1">
+                          <label
+                            className={`mr-1 flex items-center gap-1.5 text-[12px] ${
+                              storeControlsDisabled
+                                ? 'cursor-not-allowed text-slate-500 opacity-60'
+                                : 'cursor-pointer text-slate-300'
+                            }`}
+                          >
                             <input
                               type="checkbox"
+                              disabled={storeControlsDisabled}
                               checked={cfg.enabled}
                               onChange={(e) => void toggleStoreEnabled(store, e.target.checked)}
-                              className="h-3.5 w-3.5 accent-[#06C8C8]"
+                              className="h-3.5 w-3.5 accent-[#06C8C8] disabled:cursor-not-allowed"
                             />
                             Enable
                           </label>
@@ -2570,17 +2937,58 @@ export function SettingsView() {
                           {!cfg.connected ? (
                             <button
                               type="button"
-                              onClick={() => void connectStore(store)}
-                              className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                              disabled={storeControlsDisabled}
+                              onClick={async () => {
+                                setStoreAuthBusy(store);
+                                try {
+                                  await connectStore(store);
+                                } finally {
+                                  setStoreAuthBusy(null);
+                                }
+                              }}
+                              className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                             >
-                              <ExternalLink className="h-3.5 w-3.5" />
-                              Sign In
+                              {authBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              )}
+                              {authBusy ? 'Signing In…' : 'Sign In'}
                             </button>
+                          ) : confirmSignOutStore === store ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={storeControlsDisabled}
+                                onClick={async () => {
+                                  setStoreAuthBusy(store);
+                                  try {
+                                    await disconnectStore(store);
+                                    setConfirmSignOutStore(null);
+                                  } finally {
+                                    setStoreAuthBusy(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {authBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                disabled={authBusy}
+                                onClick={() => setConfirmSignOutStore(null)}
+                                className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white disabled:opacity-50"
+                              >
+                                Cancel
+                              </button>
+                            </div>
                           ) : (
                             <button
                               type="button"
-                              onClick={() => void disconnectStore(store)}
-                              className="rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20"
+                              disabled={storeControlsDisabled}
+                              onClick={() => setConfirmSignOutStore(store)}
+                              className="rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                             >
                               Sign Out
                             </button>
@@ -2588,9 +2996,9 @@ export function SettingsView() {
 
                           <button
                             type="button"
-                            disabled={running}
+                            disabled={running || storeControlsDisabled}
                             onClick={() => void triggerSync(store, true)}
-                            className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                            className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <RefreshCw className={`h-3.5 w-3.5 ${running ? 'animate-spin' : ''}`} />
                             Sync Now
@@ -2614,6 +3022,11 @@ export function SettingsView() {
                       {store === 'xbox' && (
                         <p className="mt-2.5 text-[11px] text-slate-500">
                           Syncs owned PC games only — Xbox Game Pass subscription titles and console-only games are excluded.
+                        </p>
+                      )}
+                      {(store === 'ea' || store === 'ubisoft') && (
+                        <p className="mt-2.5 text-[11px] text-slate-500">
+                          Installed games only (local scan)
                         </p>
                       )}
                     </div>
@@ -2742,7 +3155,7 @@ export function SettingsView() {
                           <button
                             type="button"
                             disabled={isAnySyncRunning}
-                            onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork)}
+                            onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork).catch(() => {})}
                             className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <RefreshCw className="h-3 w-3 text-[#06C8C8]" />
@@ -2777,7 +3190,7 @@ export function SettingsView() {
                               Fallback
                             </span>
                             <select
-                              value={route.fallback ?? ''}
+                              value={route.fallback === route.primary ? '' : (route.fallback ?? '')}
                               onChange={(e) =>
                                 handleUpdateMetadataRoute(key, {
                                   fallback: e.target.value
@@ -2789,7 +3202,11 @@ export function SettingsView() {
                             >
                               <option value="">None</option>
                               {METADATA_PROVIDER_OPTIONS.map((opt) => (
-                                <option key={opt.value} value={opt.value}>
+                                <option
+                                  key={opt.value}
+                                  value={opt.value}
+                                  disabled={opt.value === route.primary}
+                                >
                                   {opt.label}
                                 </option>
                               ))}
@@ -2895,7 +3312,7 @@ export function SettingsView() {
                         type="button"
                         disabled={isAnySyncRunning}
                         onClick={() =>
-                          void bulkUpdateMetadata('store', selectedBulkStore, overwriteArtwork)
+                          void bulkUpdateMetadata('store', selectedBulkStore, overwriteArtwork).catch(() => {})
                         }
                         className="inline-flex shrink-0 items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                       >
@@ -2930,7 +3347,7 @@ export function SettingsView() {
                         type="button"
                         disabled={isAnySyncRunning || !activeBulkPlatform}
                         onClick={() =>
-                          void bulkUpdateMetadata('platform', activeBulkPlatform, overwriteArtwork)
+                          void bulkUpdateMetadata('platform', activeBulkPlatform, overwriteArtwork).catch(() => {})
                         }
                         className="inline-flex shrink-0 items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                       >
@@ -2980,8 +3397,16 @@ export function SettingsView() {
               </div>
 
               {/* IGDB Credentials */}
-              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (testingKey === 'igdb' || clearingKey !== 'none') return;
+                  if (!settings.has_igdb_credentials && (!igdbClientId.trim() || !igdbSecret.trim())) return;
+                  void handleTestIgdb();
+                }}
+                className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
                     <h2 className="text-[13px] font-semibold text-slate-100">IGDB (Twitch OAuth)</h2>
@@ -3007,20 +3432,64 @@ export function SettingsView() {
                     className="rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                 </div>
-                <button
-                  type="button"
-                  disabled={testingKey === 'igdb'}
-                  onClick={() => void handleTestIgdb()}
-                  className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
-                >
-                  {testingKey === 'igdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Save & Test IGDB
-                </button>
-              </section>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={
+                      testingKey === 'igdb' ||
+                      clearingKey !== 'none' ||
+                      (!settings.has_igdb_credentials && (!igdbClientId.trim() || !igdbSecret.trim()))
+                    }
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {testingKey === 'igdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Save & Test IGDB
+                  </button>
+                  {settings.has_igdb_credentials &&
+                    (confirmClearKey === 'igdb' ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={clearingKey !== 'none'}
+                          onClick={() => void handleClearIgdb()}
+                          className="inline-flex items-center gap-1 rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30 disabled:opacity-50"
+                        >
+                          {clearingKey === 'igdb' && <Loader2 className="h-3 w-3 animate-spin" />}
+                          Confirm Clear
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingKey !== 'none'}
+                          onClick={() => setConfirmClearKey('none')}
+                          className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={testingKey === 'igdb' || clearingKey !== 'none'}
+                        onClick={() => setConfirmClearKey('igdb')}
+                        className="rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                      >
+                        Clear
+                      </button>
+                    ))}
+                </div>
+              </form>
 
               {/* SteamGridDB Credentials */}
-              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (testingKey === 'sgdb' || clearingKey !== 'none') return;
+                  if (!settings.has_steamgriddb_key && !sgdbKey.trim()) return;
+                  void handleTestSgdb();
+                }}
+                className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
                     <h2 className="text-[13px] font-semibold text-slate-100">SteamGridDB</h2>
@@ -3040,16 +3509,50 @@ export function SettingsView() {
                     className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                   <button
-                    type="button"
-                    disabled={testingKey === 'sgdb'}
-                    onClick={() => void handleTestSgdb()}
-                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
+                    type="submit"
+                    disabled={
+                      testingKey === 'sgdb' ||
+                      clearingKey !== 'none' ||
+                      (!settings.has_steamgriddb_key && !sgdbKey.trim())
+                    }
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {testingKey === 'sgdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     Save & Test Key
                   </button>
+                  {settings.has_steamgriddb_key &&
+                    (confirmClearKey === 'sgdb' ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={clearingKey !== 'none'}
+                          onClick={() => void handleClearSgdb()}
+                          className="inline-flex items-center gap-1 rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30 disabled:opacity-50"
+                        >
+                          {clearingKey === 'sgdb' && <Loader2 className="h-3 w-3 animate-spin" />}
+                          Confirm Clear
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingKey !== 'none'}
+                          onClick={() => setConfirmClearKey('none')}
+                          className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={testingKey === 'sgdb' || clearingKey !== 'none'}
+                        onClick={() => setConfirmClearKey('sgdb')}
+                        className="rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                      >
+                        Clear
+                      </button>
+                    ))}
                 </div>
-              </section>
+              </form>
             </>
           )}
 
@@ -3080,19 +3583,6 @@ export function SettingsView() {
                   >
                     <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
                     Add Custom Emulator
-                  </button>
-                  <button
-                    type="button"
-                    disabled={detectingEmus}
-                    onClick={() => void handleAutoDetectEmulators(true)}
-                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
-                  >
-                    {detectingEmus ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Search className="h-3.5 w-3.5" />
-                    )}
-                    Auto-Detect Emulators
                   </button>
                 </div>
               </div>
@@ -3143,7 +3633,7 @@ export function SettingsView() {
               )}
 
               {/* Searchable Playnite Preset Picker */}
-              <div className="relative">
+              <div ref={presetPickerRef} className="relative">
                 <button
                   type="button"
                   onClick={() => setPresetDropdownOpen((o) => !o)}
@@ -3208,7 +3698,15 @@ export function SettingsView() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => setPresetDropdownOpen((o) => !o)}
+                        onClick={() => {
+                          setPresetDropdownOpen(true);
+                          window.setTimeout(() => {
+                            presetPickerRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'start',
+                            });
+                          }, 0);
+                        }}
                         className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2 py-0.5 text-[11px] font-semibold text-[#2DD4BF] hover:bg-[#06C8C8]/20"
                         title="Add emulator from Playnite presets"
                       >
@@ -3594,7 +4092,11 @@ export function SettingsView() {
                               const matchedCore = selectedIsRetroArch
                                 ? findMatchingRetroArchCore(plat, retroArchCores)
                                 : null;
-                              const coreSelectValue = matchedCore ? matchedCore.id : 'custom';
+                              const coreSelectValue = matchedCore
+                                ? matchedCore.id
+                                : plat.profile_name
+                                  ? 'saved-missing'
+                                  : 'custom';
                               const corePlatformListId = `arcus-core-platforms-${plat.id}`;
                               const corePlatformOptions = matchedCore
                                 ? [
@@ -3646,14 +4148,36 @@ export function SettingsView() {
                                           {romFolders.length === 1 ? 'folder' : 'folders'}
                                         </span>
                                       </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleRemovePlatformRow(plat.id)}
-                                        className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1 text-rose-300 hover:bg-rose-500/20"
-                                        title="Remove core profile"
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" />
-                                      </button>
+                                      {confirmRemovePlatformId === plat.id ? (
+                                        <div className="flex shrink-0 items-center gap-1">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              handleRemovePlatformRow(plat.id);
+                                              setConfirmRemovePlatformId(null);
+                                            }}
+                                            className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                          >
+                                            Confirm
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmRemovePlatformId(null)}
+                                            className="rounded-none border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmRemovePlatformId(plat.id)}
+                                          className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1 text-rose-300 hover:bg-rose-500/20"
+                                          title="Remove core profile"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
                                     </div>
                                   )}
                                   {isExpanded && (
@@ -3664,36 +4188,31 @@ export function SettingsView() {
                                     >
                                   {selectedIsRetroArch ? (
                                     <>
-                                      <div className="flex items-end gap-2">
-                                        <label className="min-w-0 flex-1">
-                                          <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                                            Core / Profile
-                                          </span>
-                                          <select
-                                            value={coreSelectValue}
-                                            onChange={(e) =>
-                                              handleChangePlatformCore(plat, e.target.value)
-                                            }
-                                            className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                                          >
-                                            {retroArchCores.map((core) => (
-                                              <option key={core.id} value={core.id}>
-                                                {core.name}
-                                                {core.installed ? ' (Installed)' : ''}
-                                              </option>
-                                            ))}
-                                            <option value="custom">Custom</option>
-                                          </select>
-                                        </label>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleRemovePlatformRow(plat.id)}
-                                          className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
-                                          title="Remove core profile"
+                                      <label className="block">
+                                        <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                                          Core / Profile
+                                        </span>
+                                        <select
+                                          value={coreSelectValue}
+                                          onChange={(e) =>
+                                            handleChangePlatformCore(plat, e.target.value)
+                                          }
+                                          className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                                         >
-                                          <Trash2 className="h-3.5 w-3.5" />
-                                        </button>
-                                      </div>
+                                          {plat.profile_name && !matchedCore && (
+                                            <option value="saved-missing">
+                                              {plat.profile_name} (not detected)
+                                            </option>
+                                          )}
+                                          {retroArchCores.map((core) => (
+                                            <option key={core.id} value={core.id}>
+                                              {core.name}
+                                              {core.installed ? ' (Installed)' : ''}
+                                            </option>
+                                          ))}
+                                          <option value="custom">Custom</option>
+                                        </select>
+                                      </label>
 
                                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                                         <label className="block">
@@ -4020,11 +4539,16 @@ export function SettingsView() {
                     <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
                     Add Generation
                   </button>
+                  {genDirty && (
+                    <span className="rounded-none border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                      Unsaved changes
+                    </span>
+                  )}
                   <button
                     type="button"
-                    disabled={savingGenerations}
+                    disabled={savingGenerations || !genDirty}
                     onClick={() => void handleSaveGenerations()}
-                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {savingGenerations ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -4036,6 +4560,12 @@ export function SettingsView() {
                 </div>
               </div>
 
+              <datalist id="arcus-gen-platform-suggestions">
+                {platformSuggestions.map((plat) => (
+                  <option key={plat} value={plat} />
+                ))}
+              </datalist>
+
               <div className="space-y-2.5">
                 {genDraft.map((g) => {
                   const dateError = genDateErrors[g.id];
@@ -4043,6 +4573,8 @@ export function SettingsView() {
                   const rangeLabel = getGenerationRangeLabel(g, genDraft);
                   const addInput = newPlatformInputs[g.id] ?? '';
                   const isExpanded = Boolean(expandedGens[g.id]);
+                  const nameId = `arcus-gen-name-${g.id}`;
+                  const dateId = `arcus-gen-date-${g.id}`;
 
                   return (
                     <section
@@ -4069,7 +4601,7 @@ export function SettingsView() {
                             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                           )}
                           <span className="truncate text-[12px] font-semibold text-slate-100">
-                            {g.name || g.id}
+                            {g.name || 'Unnamed generation'}
                           </span>
                           <span className="inline-flex items-center rounded-none border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
                             {rangeLabel}
@@ -4086,17 +4618,42 @@ export function SettingsView() {
                         </button>
 
                         {g.is_custom && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteGeneration(g.id);
-                            }}
-                            className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
-                            title="Delete custom generation"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          confirmDeleteGenId === g.id ? (
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteGeneration(g.id);
+                                }}
+                                className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteGenId(null);
+                                }}
+                                className="rounded-none border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeleteGenId(g.id);
+                              }}
+                              className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                              title="Delete custom generation"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )
                         )}
                       </div>
 
@@ -4104,23 +4661,35 @@ export function SettingsView() {
                         <div className="border-t border-white/[0.06] px-4 pb-4 pt-3.5 space-y-3">
                           <div className="flex flex-wrap items-start gap-3">
                             <div className="w-44">
-                              <label className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              <label
+                                htmlFor={nameId}
+                                className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase"
+                              >
                                 Name
                               </label>
                               <input
+                                id={nameId}
                                 value={g.name}
                                 onChange={(e) => handleGenNameChange(g.id, e.target.value)}
                                 onBlur={() => handleGenNameBlur(g.id)}
                                 placeholder="e.g. Generation 1"
-                                className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                className={`w-full rounded-none border bg-[#0E1015] px-2.5 py-1 text-[12px] font-semibold text-slate-100 outline-none ${
+                                  !g.name.trim()
+                                    ? 'border-rose-500 ring-1 ring-rose-500/40'
+                                    : 'border-white/10 focus:border-[#06C8C8]/60'
+                                }`}
                               />
                             </div>
 
                             <div className="w-40">
-                              <label className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              <label
+                                htmlFor={dateId}
+                                className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase"
+                              >
                                 Start Date (DD/MM/YYYY)
                               </label>
                               <input
+                                id={dateId}
                                 value={rawDate}
                                 onChange={(e) => handleGenDateChange(g.id, e.target.value)}
                                 placeholder="DD/MM/YYYY"
@@ -4168,6 +4737,7 @@ export function SettingsView() {
                               ))}
                               <div className="inline-flex items-center gap-1">
                                 <input
+                                  list="arcus-gen-platform-suggestions"
                                   value={addInput}
                                   onChange={(e) =>
                                     setNewPlatformInputs((prev) => ({
@@ -4226,21 +4796,41 @@ export function SettingsView() {
                       Choose which views, filters, and categories group games into collections. When off, matching games appear individually.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void updateSettings({
-                        collection_visibility: {
-                          ...DEFAULT_COLLECTION_VISIBILITY,
-                          category_overrides: {},
-                        },
-                      })
-                    }
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    Reset Defaults
-                  </button>
+                  {confirmResetCollections ? (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void updateSettings({
+                            collection_visibility: {
+                              ...DEFAULT_COLLECTION_VISIBILITY,
+                              category_overrides: {},
+                            },
+                          });
+                          setConfirmResetCollections(false);
+                        }}
+                        className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                      >
+                        Confirm Reset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetCollections(false)}
+                        className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetCollections(true)}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reset Defaults
+                    </button>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -4472,15 +5062,17 @@ export function SettingsView() {
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {filteredSeriesRows.map(({ item: s, isSub }) => {
+                    {filteredSeriesRows.map(({ item: s, depth }) => {
+                      const isSub = depth > 0;
                       const members = getSeriesMembers(s.id, true);
                       const allHidden = members.length > 0 && members.every((g) => g.is_hidden);
                       const isConfirming = confirmDeleteSeriesId === s.id;
                       return (
                         <div
                           key={s.id}
+                          style={isSub ? { marginLeft: `${Math.min(depth, 5) * 20}px` } : undefined}
                           className={`flex flex-wrap items-center justify-between gap-3 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1 ${
-                            isSub ? 'ml-6 border-l-2 border-l-[#06C8C8]/40' : ''
+                            isSub ? 'border-l-2 border-l-[#06C8C8]/40' : ''
                           }`}
                         >
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -4598,21 +5190,54 @@ export function SettingsView() {
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
+                    disabled={isAnySyncRunning || restoringLibrary}
                     onClick={() => void handleBackup()}
-                    className="flex items-center gap-2 rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                    className="flex items-center gap-2 rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Database className="h-3.5 w-3.5" />
                     Export Backup (.sqlite)
                   </button>
                   <button
                     type="button"
+                    disabled={isAnySyncRunning || restoringLibrary}
                     onClick={() => void handleRestore()}
-                    className="flex items-center gap-2 rounded-none border border-white/12 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-2 rounded-none border border-white/12 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RotateCcw className="h-3.5 w-3.5 text-[#06C8C8]" />
                     Restore from Backup
                   </button>
                 </div>
+
+                {pendingRestorePath && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-amber-500/40 bg-amber-500/10 px-3 py-2">
+                    <div className="min-w-0 text-[12px] text-amber-100">
+                      <span className="font-semibold">Confirm Restore:</span> Replace your current library with{' '}
+                      <code className="font-mono text-[11px] text-amber-200">
+                        {pendingRestorePath.split(/[\\/]/).pop() || pendingRestorePath}
+                      </code>
+                      ? This overwrites the live database.
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={restoringLibrary || isAnySyncRunning}
+                        onClick={() => void handleConfirmRestore(pendingRestorePath)}
+                        className="inline-flex items-center gap-1.5 rounded-none border border-amber-500/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {restoringLibrary && <Loader2 className="h-3 w-3 animate-spin" />}
+                        {restoringLibrary ? 'Restoring…' : 'Confirm Restore'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={restoringLibrary}
+                        onClick={() => setPendingRestorePath(null)}
+                        className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-2.5 border-t border-white/[0.06] pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -4634,9 +5259,9 @@ export function SettingsView() {
                     </label>
                     <button
                       type="button"
-                      disabled={runningAutoBackup}
+                      disabled={runningAutoBackup || isAnySyncRunning || restoringLibrary}
                       onClick={() => void handleRunAutoBackupNow()}
-                      className="flex shrink-0 items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1.5 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:opacity-50"
+                      className="flex shrink-0 items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1.5 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {runningAutoBackup ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -4675,9 +5300,29 @@ export function SettingsView() {
                                 {formatRelativeDate(snap.created_at)}
                               </p>
                             </div>
-                            <span className="shrink-0 rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums">
-                              {formatBackupSize(snap.size_bytes)}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span className="rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums">
+                                {formatBackupSize(snap.size_bytes)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void arcusApi.openInstallFolder(snap.path).catch((err) => pushToast(`Could not open folder: ${String(err)}`, 'error'))}
+                                className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                                title="Open snapshot folder"
+                              >
+                                <FolderOpen className="h-3 w-3" />
+                                Open Folder
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isAnySyncRunning || restoringLibrary}
+                                onClick={() => setPendingRestorePath(snap.path)}
+                                className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Restore
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -4710,18 +5355,27 @@ export function SettingsView() {
                         <>
                           <button
                             type="button"
+                            disabled={clearingBlacklist}
                             onClick={async () => {
-                              await clearBlacklist();
-                              setConfirmClearBlacklist(false);
+                              if (clearingBlacklist) return;
+                              setClearingBlacklist(true);
+                              try {
+                                await clearBlacklist();
+                                setConfirmClearBlacklist(false);
+                              } finally {
+                                setClearingBlacklist(false);
+                              }
                             }}
-                            className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                            className="inline-flex items-center gap-1.5 rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
                           >
+                            {clearingBlacklist && <Loader2 className="h-3 w-3 animate-spin" />}
                             Confirm Clear All
                           </button>
                           <button
                             type="button"
+                            disabled={clearingBlacklist}
                             onClick={() => setConfirmClearBlacklist(false)}
-                            className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white"
+                            className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             Cancel
                           </button>
@@ -4781,7 +5435,7 @@ export function SettingsView() {
                             {item.title}
                           </p>
                           <p className="truncate text-[10px] text-slate-500">
-                            {item.source_type} • {item.identifier}
+                            {formatLauncherLabel(item.source_type)} • {item.identifier}
                           </p>
                         </div>
                         <button

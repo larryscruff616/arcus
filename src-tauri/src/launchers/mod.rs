@@ -164,7 +164,7 @@ pub fn resolve_uninstall_uri(source: &GameSource) -> Option<String> {
         "ubisoft" => ext_id.map(|id| format!("uplay://uninstall/{id}")),
         "xbox" => Some("ms-settings:appsfeatures".to_string()),
         "ea" => Some("ms-settings:appsfeatures".to_string()),
-        "emulator" | "custom" | _ => None,
+        _ => None,
     }
 }
 
@@ -334,9 +334,73 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
     out
 }
 
+/// Decodes XML/HTML named entities (`&lt;`, `&gt;`, `&quot;`, `&apos;`, `&amp;`)
+/// and numeric references (`&#123;`, `&#x1F;`) in a single pass so `&amp;#65;`
+/// is not double-decoded.
+pub(crate) fn unescape_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded: Option<char> = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Percent-encodes a URI path or query component per RFC 3986 unreserved characters.
+#[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
+pub(crate) fn percent_encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Extracts a bounded `Retry-After` delay (seconds, clamped to `1..=15`) from HTTP headers.
+pub(crate) fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    raw.parse::<u64>().ok().map(|s| s.clamp(1, 15))
+}
+
 /// Parses a Windows `UninstallString` into `(executable, args)` without invoking `cmd.exe /C`,
 /// preserving backslashes as literal path separators and handling both quoted and unquoted
-/// `.exe` paths containing spaces.
+/// `.exe` paths containing spaces or `.exe` in parent directory names.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn parse_command_string(raw: &str) -> Option<(String, Vec<String>)> {
     let trimmed = raw.trim();
@@ -350,18 +414,24 @@ pub(crate) fn parse_command_string(raw: &str) -> Option<(String, Vec<String>)> {
         let rest_part = after_open[close_idx + 1..].trim();
         (exe_part, rest_part)
     } else {
-        // Support unquoted paths with spaces ending in `.exe` followed by whitespace or EOL.
+        // Collect all unquoted `.exe` boundaries followed by whitespace or EOL.
+        // Prefer an existing file on disk; otherwise take the last matching `.exe`
+        // so directory names like `Foo.exe Data\unins000.exe` don't truncate early.
         let lower = trimmed.to_ascii_lowercase();
-        let mut exe_end = None;
+        let mut candidates: Vec<usize> = Vec::new();
         let mut search_from = 0;
         while let Some(rel) = lower[search_from..].find(".exe") {
             let end = search_from + rel + 4;
             if end == trimmed.len() || trimmed[end..].starts_with(char::is_whitespace) {
-                exe_end = Some(end);
-                break;
+                candidates.push(end);
             }
             search_from = end;
         }
+        let exe_end = candidates
+            .iter()
+            .copied()
+            .find(|&end| std::path::Path::new(trimmed[..end].trim()).is_file())
+            .or_else(|| candidates.last().copied());
         if let Some(end) = exe_end {
             (trimmed[..end].trim(), trimmed[end..].trim())
         } else if let Some(ws_idx) = trimmed.find(char::is_whitespace) {
@@ -375,26 +445,8 @@ pub(crate) fn parse_command_string(raw: &str) -> Option<(String, Vec<String>)> {
         return None;
     }
 
-    // Tokenize remaining arguments preserving literal Windows backslashes inside quotes.
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    for ch in rest.chars() {
-        match ch {
-            '"' => {
-                in_double = !in_double;
-            }
-            c if c.is_whitespace() && !in_double => {
-                if !cur.is_empty() {
-                    args.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        args.push(cur);
-    }
+    // Use `split_args` so Windows CRT backslash-quote escapes (`\"`) and literal UNC paths work.
+    let args = split_args(rest);
 
     Some((exe.to_string(), args))
 }
@@ -460,10 +512,17 @@ mod tests {
     #[test]
     fn parse_command_string_handles_quoted_and_unquoted_windows_uninstallers() {
         assert_eq!(
-            parse_command_string(r#""C:\Program Files (x86)\GOG Galaxy\Games\Control\unins000.exe" /SILENT "C:\Path With Spaces\""#),
+            parse_command_string(r#""C:\Program Files (x86)\GOG Galaxy\Games\Control\unins000.exe" /SILENT "C:\Path With Spaces\\""#),
             Some((
                 r"C:\Program Files (x86)\GOG Galaxy\Games\Control\unins000.exe".to_string(),
                 vec!["/SILENT".to_string(), r"C:\Path With Spaces\".to_string()]
+            ))
+        );
+        assert_eq!(
+            parse_command_string(r#"C:\Program Files\Foo.exe Dir\unins000.exe /MSG="hi \"there\"""#),
+            Some((
+                r"C:\Program Files\Foo.exe Dir\unins000.exe".to_string(),
+                vec![r#"/MSG=hi "there""#.to_string()]
             ))
         );
         assert_eq!(
@@ -478,6 +537,21 @@ mod tests {
             Some(("MsiExec.exe".to_string(), vec!["/X{1234-5678}".to_string()]))
         );
         assert_eq!(parse_command_string("   "), None);
+    }
+
+    #[test]
+    fn unescapes_xml_entities_named_and_numeric_without_double_decoding() {
+        use super::unescape_xml_entities;
+        assert_eq!(
+            unescape_xml_entities("Tom &amp; Jerry: &quot;Chase&apos; &lt;Ed&gt;&quot;"),
+            "Tom & Jerry: \"Chase' <Ed>\""
+        );
+        assert_eq!(
+            unescape_xml_entities("Pok&#233;mon &#x26; Friends &#X41;"),
+            "Pokémon & Friends A"
+        );
+        assert_eq!(unescape_xml_entities("&amp;#65; &amp;lt;"), "&#65; &lt;");
+        assert_eq!(unescape_xml_entities("No entities here"), "No entities here");
     }
 
     #[test]

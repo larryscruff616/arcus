@@ -95,13 +95,19 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
     void submitManualGame();
   };
 
+  const busy = saving || importingShortcuts || scanningFolder;
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        e.preventDefault();
+        e.stopPropagation();
+        if (!busy) {
+          onClose();
+        }
         return;
       }
-      if (e.key === 'Enter' && !e.shiftKey && !saving && title.trim()) {
+      if (e.key === 'Enter' && !e.shiftKey && !busy && title.trim()) {
         const active = document.activeElement;
         if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'BUTTON')) {
           return;
@@ -110,11 +116,9 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
         void submitManualGame();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, saving, submitManualGame, title]);
-
-  const busy = saving || importingShortcuts || scanningFolder;
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [busy, onClose, submitManualGame, title]);
 
   return (
     <div
@@ -131,8 +135,9 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
           <h2 className="text-[13px] font-semibold text-slate-100">Add Manual Game</h2>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="rounded-none p-1 text-slate-400 hover:bg-white/6 hover:text-white"
+            className="rounded-none p-1 text-slate-400 hover:bg-white/6 hover:text-white disabled:opacity-40"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -177,15 +182,17 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
             <div className="flex gap-2">
               <input
                 required
+                disabled={busy}
                 value={executablePath}
                 onChange={(e) => setExecutablePath(e.target.value)}
                 placeholder="C:\Games\MyGame\MyGame.exe"
-                className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
               />
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => void handleBrowse()}
-                className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
               >
                 <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" />
                 Browse
@@ -199,11 +206,12 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
             </span>
             <input
               required
+              disabled={busy}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               onBlur={() => setTitle((prev) => toSmartTitleCase(prev))}
               placeholder="Enter game title"
-              className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+              className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
             />
           </label>
 
@@ -213,10 +221,11 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
                 Platform
               </span>
               <input
+                disabled={busy}
                 value={platform}
                 onChange={(e) => setPlatform(e.target.value)}
                 onBlur={() => setPlatform((prev) => toSmartTitleCase(prev))}
-                className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
               />
             </label>
             <label className="block">
@@ -224,10 +233,11 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
                 Launch Args (Optional)
               </span>
               <input
+                disabled={busy}
                 value={launchArgs}
                 onChange={(e) => setLaunchArgs(e.target.value)}
                 placeholder="-fullscreen"
-                className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
               />
             </label>
           </div>
@@ -236,8 +246,9 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
         <div className="flex items-center justify-end gap-2 border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D]"
+            className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:opacity-40"
           >
             Cancel
           </button>

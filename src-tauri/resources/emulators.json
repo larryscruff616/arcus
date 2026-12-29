@@ -52,7 +52,6 @@
         ".car",
         ".xex",
         ".obx",
-        ".com",
         ".arc",
         ".sap",
         ".zip",
@@ -70,7 +69,7 @@
       "product_name_hints": [
         "ares"
       ],
-      "default_args": "--system \"Atari 2600\" \"{rom_path}\" --fullscreen",
+      "default_args": "\"{rom_path}\" --fullscreen",
       "platforms": [
         "Atari 2600",
         "Bandai WonderSwan",
@@ -78,7 +77,7 @@
         "Coleco ColecoVision",
         "Microsoft MSX",
         "Microsoft MSX2",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "NEC TurboGrafx-CD",
         "NEC SuperGrafx",
         "Nintendo 64",
@@ -146,8 +145,7 @@
         ".ng",
         ".ngp",
         ".ngpc",
-        ".ngc",
-        ".exe"
+        ".ngc"
       ],
       "update_repo": "ares-emulator/ares"
     },
@@ -275,7 +273,7 @@
         "Magnavox Odyssey 2",
         "Mattel Intellivision",
         "NEC PC-FX",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "NEC TurboGrafx-CD",
         "Nintendo DS",
         "Nintendo DSi",
@@ -367,7 +365,6 @@
         ".m3u",
         ".smc",
         ".sfc",
-        ".xml",
         ".uze",
         ".ws",
         ".wsc",
@@ -401,7 +398,7 @@
         ".md",
         ".zip"
       ],
-      "update_repo": "libretro/blastem"
+      "update_repo": null
     },
     {
       "id": "bluemsx",
@@ -547,7 +544,7 @@
       "product_name_hints": [
         "Citra"
       ],
-      "default_args": "\"{rom_path}\"",
+      "default_args": "-f \"{rom_path}\"",
       "platforms": [
         "Nintendo 3DS"
       ],
@@ -721,7 +718,8 @@
       "name": "DOSBox Staging",
       "website": "https://www.dosbox-staging.org",
       "exe_patterns": [
-        "^dosbox\\.exe$"
+        "^dosbox\\.exe$",
+        "^dosbox-staging\\.exe$"
       ],
       "product_name_hints": [
         "DOSBox Staging"
@@ -740,7 +738,7 @@
       "name": "DuckStation",
       "website": "https://github.com/stenzek/duckstation",
       "exe_patterns": [
-        "^duckstation-qt-x64-ReleaseLTCG\\.exe$"
+        "^duckstation.*\\.exe$"
       ],
       "product_name_hints": [
         "DuckStation"
@@ -752,7 +750,6 @@
       "file_extensions": [
         ".bin",
         ".img",
-        ".exe",
         ".chd",
         ".psexe",
         ".m3u",
@@ -852,14 +849,14 @@
       "product_name_hints": [
         "FinalBurn Neo"
       ],
-      "default_args": "\"{rom_name}\"",
+      "default_args": "\"{rom_path}\"",
       "platforms": [
         "Arcade",
         "Fairchild Channel F",
         "Coleco ColecoVision",
         "Microsoft MSX",
         "NEC SuperGrafx",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "Nintendo Entertainment System",
         "Nintendo Family Computer Disk System",
         "Nintendo SNES",
@@ -918,7 +915,6 @@
         ".cue",
         ".zip",
         ".7z",
-        ".dat",
         ".lst"
       ],
       "update_repo": "flyinghead/flycast"
@@ -1100,7 +1096,7 @@
         "Sega Master System",
         "Sega Genesis",
         "Sega Game Gear",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "NEC TurboGrafx-CD",
         "NEC SuperGrafx",
         "Bandai WonderSwan",
@@ -1134,12 +1130,13 @@
       "name": "jgenesis",
       "website": "https://github.com/jsgroth/jgenesis",
       "exe_patterns": [
-        "^jgenesis(-cli)?\\.exe$"
+        "^jgenesis(-cli)?\\.exe$",
+        "^jgenesis-gui\\.exe$"
       ],
       "product_name_hints": [
         "jgenesis"
       ],
-      "default_args": "--hardware MasterSystem --fullscreen -f \"{rom_path}\"",
+      "default_args": "--hardware MasterSystem --fullscreen \"{rom_path}\"",
       "platforms": [
         "Sega Master System",
         "Sega Game Gear",
@@ -1249,7 +1246,7 @@
         ".elf",
         ".cia"
       ],
-      "update_repo": "Lime3DS/Lime3DS"
+      "update_repo": null
     },
     {
       "id": "localeemulator",
@@ -1326,17 +1323,21 @@
       "name": "MAME",
       "website": "https://www.mamedev.org/",
       "exe_patterns": [
-        "^mame\\.exe$"
+        "^mame\\.exe$",
+        "^mame64\\.exe$",
+        "^mamearcade64\\.exe$"
       ],
       "product_name_hints": [
         "MAME"
       ],
-      "default_args": "-nowindow {rom_name}",
+      "default_args": "-nowindow \"{rom_name}\"",
       "platforms": [
         "Arcade"
       ],
       "file_extensions": [
-        ".zip"
+        ".zip",
+        ".7z",
+        ".chd"
       ],
       "update_repo": "mamedev/mame"
     },
@@ -1354,7 +1355,7 @@
       "platforms": [
         "Apple II",
         "Atari Lynx",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "NEC TurboGrafx-CD",
         "NEC PC-FX",
         "Nintendo Entertainment System",
@@ -1426,7 +1427,9 @@
       ],
       "file_extensions": [
         ".nds",
-        ".zip"
+        ".zip",
+        ".dsi",
+        ".7z"
       ],
       "update_repo": "melonDS-emu/melonDS"
     },
@@ -1445,7 +1448,7 @@
         "Nintendo Entertainment System",
         "Nintendo Game Boy",
         "Nintendo Game Boy Color",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "NEC TurboGrafx-CD",
         "NEC SuperGrafx",
         "Nintendo SNES"
@@ -1542,7 +1545,7 @@
       "product_name_hints": [
         "Model 2 Emulator"
       ],
-      "default_args": "{rom_name}",
+      "default_args": "\"{rom_name}\"",
       "platforms": [
         "Arcade"
       ],
@@ -1638,9 +1641,7 @@
         "PC (Windows)",
         "PC (DOS)"
       ],
-      "file_extensions": [
-        ".cfg"
-      ],
+      "file_extensions": [],
       "update_repo": null
     },
     {
@@ -1828,7 +1829,7 @@
         "Atari Lynx",
         "Atari ST/STE",
         "SNK Neo Geo Pocket",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "NEC TurboGrafx-CD",
         "NEC PC-FX",
         "Nintendo Virtual Boy",
@@ -1874,7 +1875,6 @@
         ".car",
         ".cas",
         ".cdm",
-        ".com",
         ".xex",
         ".xfd",
         ".68k",
@@ -2143,7 +2143,7 @@
         "SNK Neo Geo Pocket Color",
         "NEC PC-FX",
         "NEC SuperGrafx",
-        "NEC TurboGrafx 16",
+        "NEC TurboGrafx-16",
         "NEC TurboGrafx-CD",
         "Sony PlayStation",
         "Sega Saturn",
@@ -2215,7 +2215,6 @@
         ".atx",
         ".car",
         ".cas",
-        ".com",
         ".dcm",
         ".m3u",
         ".rom",
@@ -2239,7 +2238,6 @@
         ".toc",
         ".pce",
         ".sgx",
-        ".exe",
         ".pbp",
         ".bsx",
         ".dx2",
@@ -2294,7 +2292,6 @@
         ".wad",
         ".wbfs",
         ".wia",
-        ".bat",
         ".conf",
         ".img",
         ".dosz",
@@ -2320,7 +2317,6 @@
         ".nsf",
         ".qd",
         ".cdi",
-        ".dat",
         ".gdi",
         ".lst",
         ".fdi",
@@ -2517,7 +2513,10 @@
       ],
       "file_extensions": [
         ".xci",
-        ".nsp"
+        ".nsp",
+        ".nro",
+        ".nso",
+        ".nca"
       ],
       "update_repo": "Ryubing/Ryujinx"
     },
@@ -2538,7 +2537,8 @@
       ],
       "file_extensions": [
         ".gb",
-        ".gbc"
+        ".gbc",
+        ".sgb"
       ],
       "update_repo": "LIJI32/SameBoy"
     },
@@ -2744,7 +2744,7 @@
       "product_name_hints": [
         "TeknoParrot"
       ],
-      "default_args": "--profile={rom_name}.xml --startMinimized",
+      "default_args": "--profile=\"{rom_name}.xml\" --startMinimized",
       "platforms": [
         "Arcade"
       ],
@@ -2851,7 +2851,10 @@
       "name": "Visual Pinball X",
       "website": null,
       "exe_patterns": [
-        "^VPinballX64\\.exe$"
+        "^VPinballX64\\.exe$",
+        "^VPinballX\\.exe$",
+        "^VPinballX_GL64\\.exe$",
+        "^VPinballX_GL\\.exe$"
       ],
       "product_name_hints": [
         "Visual Pinball X"
@@ -2928,7 +2931,9 @@
         "^x64\\.exe$",
         "^x64sc\\.exe$",
         "^xplus4\\.exe$",
-        "^xvic\\.exe$"
+        "^xvic\\.exe$",
+        "^xpet\\.exe$",
+        "^xscpu64\\.exe$"
       ],
       "product_name_hints": [
         "WinVice"
@@ -2937,7 +2942,8 @@
       "platforms": [
         "Commodore 64",
         "Commodore Plus/4",
-        "Commodore VIC20"
+        "Commodore VIC20",
+        "Commodore 128"
       ],
       "file_extensions": [
         ".d64",
@@ -3030,8 +3036,6 @@
       "file_extensions": [
         ".iso",
         ".xex",
-        ".cci",
-        ".cxi",
         ".elf",
         ".zar"
       ],
@@ -3054,12 +3058,10 @@
       "file_extensions": [
         ".iso",
         ".xex",
-        ".cci",
-        ".cxi",
         ".elf",
         ".zar"
       ],
-      "update_repo": null
+      "update_repo": "has207/xenia-edge"
     },
     {
       "id": "yabuse",

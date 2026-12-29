@@ -113,6 +113,11 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
 
     let mut added = 0usize;
     for game in games {
+        let title = game.title.trim();
+        if title.is_empty() {
+            continue;
+        }
+
         let link: IShellLinkW = match CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) {
             Ok(l) => l,
             Err(_) => continue,
@@ -120,7 +125,7 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
 
         let args = format!("--launch-game {}", game.id);
         let args_w = to_wide_null(&args);
-        let desc_w = to_wide_null(&game.title);
+        let desc_w = to_wide_null(title);
 
         let icon_path = game
             .sources
@@ -133,7 +138,7 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
             .and_then(|s| s.executable_path.as_deref())
             .filter(|p| {
                 let path = Path::new(p);
-                path.exists()
+                path.is_file()
                     && path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -151,9 +156,14 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
         let _ = link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0);
 
         if let Ok(prop_store) = link.cast::<IPropertyStore>() {
-            let title_prop = PROPVARIANT::from(game.title.as_str());
-            let _ = prop_store.SetValue(&PKEY_TITLE, &title_prop);
-            let _ = prop_store.Commit();
+            let title_prop = PROPVARIANT::from(title);
+            if prop_store.SetValue(&PKEY_TITLE, &title_prop).is_err()
+                || prop_store.Commit().is_err()
+            {
+                continue;
+            }
+        } else {
+            continue;
         }
 
         if let Ok(unk) = link.cast::<IUnknown>() {

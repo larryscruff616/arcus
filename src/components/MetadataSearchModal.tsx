@@ -57,6 +57,53 @@ function getArtworkListByKind(art: ArtworkCandidates, kind: SupportedArtworkKind
   return art.logos ?? [];
 }
 
+function FallbackImg({
+  src,
+  fallbackSrc,
+  alt,
+  className,
+  loading,
+  decoding,
+  iconClassName = 'h-5 w-5',
+}: {
+  src?: string | null;
+  fallbackSrc?: string | null;
+  alt: string;
+  className?: string;
+  loading?: 'lazy' | 'eager';
+  decoding?: 'async' | 'sync' | 'auto';
+  iconClassName?: string;
+}) {
+  const [failedSrcs, setFailedSrcs] = useState<Record<string, boolean>>({});
+  const activeSrc =
+    src && !failedSrcs[src]
+      ? src
+      : fallbackSrc && fallbackSrc !== src && !failedSrcs[fallbackSrc]
+      ? fallbackSrc
+      : null;
+
+  if (!activeSrc) {
+    return (
+      <div className="flex h-full w-full items-center justify-center text-slate-600">
+        <ImageIcon className={iconClassName} />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={activeSrc}
+      alt={alt}
+      loading={loading}
+      decoding={decoding}
+      className={className}
+      onError={() => {
+        setFailedSrcs((prev) => (prev[activeSrc] ? prev : { ...prev, [activeSrc]: true }));
+      }}
+    />
+  );
+}
+
 type CompareFieldKey =
   | 'release_date'
   | 'developer'
@@ -108,9 +155,7 @@ function getFieldPair(
     case 'release_date':
       return {
         oldRaw: formatCompareDate(game?.release_date),
-        newRaw: formatCompareDate(
-          candidate.release_date ?? (candidate.release_year ? String(candidate.release_year) : '')
-        ),
+        newRaw: formatCompareDate(candidate.release_date),
       };
     case 'developer':
       return {
@@ -194,7 +239,7 @@ export interface MetadataSearchModalProps {
   gameId: string;
   initialTitle: string;
   initialSource: MetadataSourceId;
-  onApplied?: (updated: Game) => void;
+  onApplied?: (updated: Game, appliedFields: string[]) => void;
   onClose: () => void;
 }
 
@@ -328,11 +373,22 @@ export function MetadataSearchModal({
     [game, newControllerValue, newFranchiseValue]
   );
 
+  const mountedRef = useRef(true);
   const reqIdRef = useRef(0);
   const sgdbReqIdRef = useRef(0);
   const enrichReqIdRef = useRef(0);
   const queryRef = useRef(query);
   queryRef.current = query;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+      sgdbReqIdRef.current += 1;
+      enrichReqIdRef.current += 1;
+    };
+  }, []);
 
   const runSearch = useCallback(async (searchQuery: string, searchSource: MetadataSourceId) => {
     const trimmed = searchQuery.trim();
@@ -358,15 +414,15 @@ export function MetadataSearchModal({
 
     try {
       const items = await arcusApi.searchMetadataBySource(trimmed, searchSource);
-      if (reqId !== reqIdRef.current) return;
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setResults(items);
       setSelectedIdx(items.length > 0 ? 0 : null);
     } catch (err) {
-      if (reqId !== reqIdRef.current) return;
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setResults([]);
       setError(errMessage(err));
     } finally {
-      if (reqId === reqIdRef.current) {
+      if (mountedRef.current && reqId === reqIdRef.current) {
         setLoading(false);
       }
     }
@@ -378,37 +434,39 @@ export function MetadataSearchModal({
 
   const handleProceedToCompare = useCallback(
     async (item: MetadataSearchResult | undefined) => {
-      if (!item || enriching) return;
+      if (!item || applying) return;
+      setSgdbError(null);
       if (item.source === 'steamgriddb') {
+        enrichReqIdRef.current += 1;
         const sgdbReqId = ++sgdbReqIdRef.current;
         setEnriching(true);
-        setSgdbError(null);
         try {
           const art = await arcusApi.fetchSteamGridDbGameArtwork(item.external_id);
-          if (sgdbReqId !== sgdbReqIdRef.current) return;
+          if (!mountedRef.current || sgdbReqId !== sgdbReqIdRef.current) return;
           setSgdbGame(item);
           setSgdbArtwork(art);
           setSgdbTab('poster');
           setSgdbSelected({});
           setStep('sgdb_artwork');
         } catch (err) {
-          if (sgdbReqId !== sgdbReqIdRef.current) return;
+          if (!mountedRef.current || sgdbReqId !== sgdbReqIdRef.current) return;
           const msg = errMessage(err);
           setSgdbError(msg);
           pushToast(`Failed to load SteamGridDB artwork: ${msg}`, 'error');
         } finally {
-          if (sgdbReqId === sgdbReqIdRef.current) {
+          if (mountedRef.current && sgdbReqId === sgdbReqIdRef.current) {
             setEnriching(false);
           }
         }
         return;
       }
 
+      sgdbReqIdRef.current += 1;
       const enrichReqId = ++enrichReqIdRef.current;
       setEnriching(true);
       try {
         const enriched = await arcusApi.enrichMetadataSearchResult(item);
-        if (enrichReqId !== enrichReqIdRef.current) return;
+        if (!mountedRef.current || enrichReqId !== enrichReqIdRef.current) return;
         const initController = enriched.controller_support
           ? normalizeControllerSupport(enriched.controller_support)
           : '';
@@ -420,15 +478,15 @@ export function MetadataSearchModal({
         setChoices(computeDefaultChoices(game, enriched));
         setStep('compare');
       } catch (err) {
-        if (enrichReqId !== enrichReqIdRef.current) return;
+        if (!mountedRef.current || enrichReqId !== enrichReqIdRef.current) return;
         pushToast(`Failed to load details: ${errMessage(err)}`, 'error');
       } finally {
-        if (enrichReqId === enrichReqIdRef.current) {
+        if (mountedRef.current && enrichReqId === enrichReqIdRef.current) {
           setEnriching(false);
         }
       }
     },
-    [enriching, game, pushToast]
+    [applying, game, pushToast]
   );
 
   const handleApplySgdbArtwork = useCallback(
@@ -442,7 +500,7 @@ export function MetadataSearchModal({
 
       setApplying(true);
       try {
-        const updatedGame = await arcusApi.applyMetadataSearchResult(
+        const res = await arcusApi.applyMetadataSearchResult(
           gameId,
           {
             ...sgdbGame,
@@ -451,21 +509,41 @@ export function MetadataSearchModal({
             logo_url: chosen.logo ?? null,
             icon_url: null,
           },
-          false,
-          false,
-          chosenKinds
+          chosenKinds,
+          true
         );
+        if (!mountedRef.current) return;
         await refreshLibrary();
-        onApplied?.(updatedGame);
-        pushToast(
-          `Applied ${chosenKinds.length} artwork item${chosenKinds.length === 1 ? '' : 's'} from SteamGridDB`,
-          'success'
-        );
+        if (!mountedRef.current) return;
+        if (res.applied_fields.length > 0) {
+          onApplied?.(res.game, res.applied_fields);
+        }
+        if (res.failed_fields.length > 0 && res.applied_fields.length === 0) {
+          pushToast(
+            `Failed to apply artwork (${res.failed_fields.join(', ')})`,
+            'error'
+          );
+          return;
+        }
+        if (res.failed_fields.length > 0) {
+          pushToast(
+            `Applied ${res.applied_fields.length} artwork item${res.applied_fields.length === 1 ? '' : 's'}, failed: ${res.failed_fields.join(', ')}`,
+            'warning'
+          );
+        } else {
+          pushToast(
+            `Applied ${res.applied_fields.length} artwork item${res.applied_fields.length === 1 ? '' : 's'} from SteamGridDB`,
+            'success'
+          );
+        }
         onClose();
       } catch (err) {
+        if (!mountedRef.current) return;
         pushToast(`Failed to apply artwork: ${errMessage(err)}`, 'error');
       } finally {
-        setApplying(false);
+        if (mountedRef.current) {
+          setApplying(false);
+        }
       }
     },
     [applying, gameId, onApplied, onClose, pushToast, refreshLibrary, sgdbGame, sgdbSelected]
@@ -494,24 +572,44 @@ export function MetadataSearchModal({
 
     setApplying(true);
     try {
-      const updatedGame = await arcusApi.applyMetadataSearchResult(
+      const res = await arcusApi.applyMetadataSearchResult(
         gameId,
         finalCandidate,
-        false,
-        false,
-        selectedFields
+        selectedFields,
+        true
       );
+      if (!mountedRef.current) return;
       await refreshLibrary();
-      onApplied?.(updatedGame);
-      pushToast(
-        `Applied ${selectedFields.length} field${selectedFields.length === 1 ? '' : 's'} from ${formatSourceLabel(enrichedCandidate.source)}`,
-        'success'
-      );
+      if (!mountedRef.current) return;
+      if (res.applied_fields.length > 0) {
+        onApplied?.(res.game, res.applied_fields);
+      }
+      if (res.failed_fields.length > 0 && res.applied_fields.length === 0) {
+        pushToast(
+          `Failed to apply metadata (${res.failed_fields.join(', ')})`,
+          'error'
+        );
+        return;
+      }
+      if (res.failed_fields.length > 0) {
+        pushToast(
+          `Applied ${res.applied_fields.length} field${res.applied_fields.length === 1 ? '' : 's'}, failed: ${res.failed_fields.join(', ')}`,
+          'warning'
+        );
+      } else {
+        pushToast(
+          `Applied ${res.applied_fields.length} field${res.applied_fields.length === 1 ? '' : 's'} from ${formatSourceLabel(enrichedCandidate.source)}`,
+          'success'
+        );
+      }
       onClose();
     } catch (err) {
+      if (!mountedRef.current) return;
       pushToast(`Failed to apply metadata: ${errMessage(err)}`, 'error');
     } finally {
-      setApplying(false);
+      if (mountedRef.current) {
+        setApplying(false);
+      }
     }
   }, [
     applying,
@@ -531,10 +629,12 @@ export function MetadataSearchModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
+        if (applying) return;
         onClose();
         return;
       }
       if (e.key === 'Enter' && step === 'compare' && !e.shiftKey) {
+        if (applying) return;
         const active = document.activeElement;
         if (
           active &&
@@ -551,7 +651,7 @@ export function MetadataSearchModal({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [handleApplySelected, onClose, step]);
+  }, [applying, handleApplySelected, onClose, step]);
 
   const handleSelectAllOld = () => {
     const next = {} as Record<CompareFieldKey, 'old' | 'new'>;
@@ -600,7 +700,16 @@ export function MetadataSearchModal({
         <div className="flex shrink-0 items-center justify-between border-b border-white/8 bg-[#131722] px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <Search className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
-            <h2 className="truncate text-[13px] font-semibold text-slate-100">
+            <h2
+              title={
+                step === 'search'
+                  ? 'Search Metadata'
+                  : step === 'sgdb_artwork'
+                  ? `Choose Artwork — ${sgdbGame?.title ?? ''}`
+                  : 'Compare & Apply Metadata'
+              }
+              className="truncate text-[13px] font-semibold text-slate-100"
+            >
               {step === 'search'
                 ? 'Search Metadata'
                 : step === 'sgdb_artwork'
@@ -620,8 +729,9 @@ export function MetadataSearchModal({
           </div>
           <button
             type="button"
+            disabled={applying}
             onClick={onClose}
-            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100"
+            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -687,7 +797,6 @@ export function MetadataSearchModal({
                 <div className="space-y-2">
                   {results.map((item, idx) => {
                     const isSelected = selectedIdx === idx;
-                    const thumbSrc = item.cover_thumb_url || item.cover_url;
                     const metaLine = [item.developer, item.publisher].filter(Boolean).join(' · ');
                     const mediaPills = [
                       item.cover_url ? 'Cover' : null,
@@ -708,28 +817,27 @@ export function MetadataSearchModal({
                         }`}
                       >
                         <div className="aspect-[264/374] w-16 shrink-0 overflow-hidden bg-[#0E1015]">
-                          {thumbSrc ? (
-                            <img
-                              src={thumbSrc}
-                              alt={item.title}
-                              loading="lazy"
-                              decoding="async"
-                              className="h-full w-full object-contain"
-                            />
-                          ) : (
-                            <div className="flex h-full w-full items-center justify-center text-slate-600">
-                              <ImageIcon className="h-5 w-5" />
-                            </div>
-                          )}
+                          <FallbackImg
+                            src={item.cover_thumb_url || item.cover_url}
+                            fallbackSrc={item.cover_url}
+                            alt={item.title}
+                            loading="lazy"
+                            decoding="async"
+                            className="h-full w-full object-contain"
+                            iconClassName="h-5 w-5"
+                          />
                         </div>
 
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="truncate text-[13px] font-semibold text-slate-100">
+                          <div className="flex items-start gap-2">
+                            <span
+                              title={item.title}
+                              className="line-clamp-2 break-words text-[13px] font-semibold text-slate-100"
+                            >
                               {item.title}
                             </span>
                             {item.release_year && (
-                              <span className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                              <span className="shrink-0 rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
                                 {item.release_year}
                               </span>
                             )}
@@ -786,7 +894,7 @@ export function MetadataSearchModal({
                 </button>
                 <button
                   type="button"
-                  disabled={!selectedItem || enriching}
+                  disabled={!selectedItem || applying}
                   onClick={() => void handleProceedToCompare(selectedItem)}
                   className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
                 >
@@ -814,8 +922,9 @@ export function MetadataSearchModal({
                   <button
                     key={tab.key}
                     type="button"
+                    disabled={applying}
                     onClick={() => setSgdbTab(tab.key)}
-                    className={`inline-flex items-center gap-1.5 rounded-none px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1.5 rounded-none px-2.5 py-1 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       isActive
                         ? 'bg-[#06C8C8]/15 text-[#2DD4BF] ring-1 ring-[#06C8C8]/40'
                         : 'text-slate-400 hover:bg-white/6 hover:text-slate-200'
@@ -864,6 +973,7 @@ export function MetadataSearchModal({
                       <button
                         key={`${sgdbTab}-${cand.url}-${idx}`}
                         type="button"
+                        disabled={applying}
                         onClick={() =>
                           setSgdbSelected((prev) => ({
                             ...prev,
@@ -871,6 +981,7 @@ export function MetadataSearchModal({
                           }))
                         }
                         onDoubleClick={() => {
+                          if (applying) return;
                           const nextSelection = {
                             ...sgdbSelected,
                             [sgdbTab]: cand.url,
@@ -878,7 +989,7 @@ export function MetadataSearchModal({
                           setSgdbSelected(nextSelection);
                           void handleApplySgdbArtwork(nextSelection);
                         }}
-                        className={`group flex flex-col text-left transition-colors ${
+                        className={`group flex flex-col text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                           sgdbTab === 'poster'
                             ? 'gap-1'
                             : `overflow-hidden rounded-none border p-1.5 ${
@@ -897,8 +1008,9 @@ export function MetadataSearchModal({
                               : ''
                           }`}
                         >
-                          <img
+                          <FallbackImg
                             src={cand.thumb_url || cand.url}
+                            fallbackSrc={cand.url}
                             alt={`${sgdbGame.title} ${sgdbTab}`}
                             loading="lazy"
                             decoding="async"
@@ -907,6 +1019,7 @@ export function MetadataSearchModal({
                                 ? 'h-full w-full object-cover'
                                 : 'h-full w-full object-contain'
                             }
+                            iconClassName="h-5 w-5"
                           />
                           {isSelected && (
                             <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] shadow">
@@ -928,12 +1041,13 @@ export function MetadataSearchModal({
             <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/8 bg-[#131722] px-4 py-2.5">
               <button
                 type="button"
+                disabled={applying}
                 onClick={() => {
                   sgdbReqIdRef.current += 1;
                   enrichReqIdRef.current += 1;
                   setStep('search');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Back
@@ -950,8 +1064,9 @@ export function MetadataSearchModal({
               <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
+                  disabled={applying}
                   onClick={onClose}
-                  className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                  className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Cancel
                 </button>
@@ -981,8 +1096,9 @@ export function MetadataSearchModal({
                     <span className="text-[12px] font-semibold text-slate-200">Current (Old)</span>
                     <button
                       type="button"
+                      disabled={applying}
                       onClick={handleSelectAllOld}
-                      className="rounded-none border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+                      className="rounded-none border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       Select All
                     </button>
@@ -994,8 +1110,9 @@ export function MetadataSearchModal({
                     </span>
                     <button
                       type="button"
+                      disabled={applying}
                       onClick={handleSelectAllNew}
-                      className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/22"
+                      className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/22 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       Select All
                     </button>
@@ -1008,6 +1125,10 @@ export function MetadataSearchModal({
                     const newRaw = getEffectiveNewRaw(key, enrichedCandidate);
                     const choice = choices[key];
                     const hasNew = Boolean(newRaw);
+                    const isYearOnlyRelease =
+                      key === 'release_date' &&
+                      !enrichedCandidate.release_date?.trim() &&
+                      Boolean(enrichedCandidate.release_year);
                     const isLockedFranchise = key === 'franchise' && Boolean(game?.is_franchise_locked);
 
                     const selectValueForFranchise = customFranchiseMode
@@ -1037,8 +1158,9 @@ export function MetadataSearchModal({
 
                         <button
                           type="button"
+                          disabled={applying}
                           onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
-                          className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
+                          className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                             choice === 'old'
                               ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
                               : 'border-white/8 bg-[#161B26]/60 text-slate-400 hover:border-white/18'
@@ -1060,32 +1182,18 @@ export function MetadataSearchModal({
 
                         {key === 'controller_support' ? (
                           <div
-                            role="button"
-                            tabIndex={0}
-                            onClick={() => {
-                              if (!newControllerValue) return;
-                              setChoices((prev) => ({ ...prev, controller_support: 'new' }));
-                            }}
-                            onKeyDown={(e) => {
-                              if ((e.key === 'Enter' || e.key === ' ') && newControllerValue) {
-                                e.preventDefault();
-                                setChoices((prev) => ({ ...prev, controller_support: 'new' }));
-                              }
-                            }}
-                            className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
+                            className={`relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
                               choice === 'new' && newControllerValue
                                 ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
-                                : 'border-white/8 bg-[#161B26]/60 text-slate-300 hover:border-white/18'
+                                : 'border-white/8 bg-[#161B26]/60 text-slate-300'
                             }`}
                           >
-                            {choice === 'new' && newControllerValue && (
-                              <Check className="pointer-events-none absolute top-1.5 right-1.5 h-3.5 w-3.5 text-[#06C8C8]" />
-                            )}
-                            <div className="pr-5">
+                            <div className="flex items-center gap-2">
                               <select
                                 aria-label="New Controller Support"
+                                disabled={applying}
                                 value={newControllerValue}
-                                onClick={(e) => e.stopPropagation()}
+                                onKeyDown={(e) => e.stopPropagation()}
                                 onChange={(e) => {
                                   const nextVal = e.target.value as '' | 'controller' | 'km_only';
                                   setNewControllerValue(nextVal);
@@ -1094,7 +1202,7 @@ export function MetadataSearchModal({
                                     controller_support: nextVal ? 'new' : 'old',
                                   }));
                                 }}
-                                className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+                                className="min-w-0 flex-1 rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:cursor-not-allowed disabled:opacity-50"
                               >
                                 <option value="" className="bg-[#161B26]">
                                   None
@@ -1106,85 +1214,114 @@ export function MetadataSearchModal({
                                   Keyboard &amp; Mouse
                                 </option>
                               </select>
+                              <button
+                                type="button"
+                                disabled={!newControllerValue || applying}
+                                onClick={() =>
+                                  setChoices((prev) => ({ ...prev, controller_support: 'new' }))
+                                }
+                                title={
+                                  choice === 'new' && newControllerValue
+                                    ? 'Selected new controller support'
+                                    : 'Use new controller support'
+                                }
+                                aria-label="Use new controller support"
+                                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-none border transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                                  choice === 'new' && newControllerValue
+                                    ? 'border-[#06C8C8] bg-[#06C8C8]/20 text-[#06C8C8]'
+                                    : 'border-white/12 bg-[#0E1015] text-slate-400 hover:border-white/25 hover:text-slate-100'
+                                }`}
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </button>
                             </div>
                           </div>
                         ) : key === 'franchise' ? (
                           <div
-                            role="button"
-                            tabIndex={0}
-                            onClick={() => {
-                              if (!newFranchiseValue.trim()) return;
-                              setChoices((prev) => ({ ...prev, franchise: 'new' }));
-                            }}
-                            onKeyDown={(e) => {
-                              if ((e.key === 'Enter' || e.key === ' ') && newFranchiseValue.trim()) {
-                                e.preventDefault();
-                                setChoices((prev) => ({ ...prev, franchise: 'new' }));
-                              }
-                            }}
-                            className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
+                            className={`relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
                               choice === 'new' && newFranchiseValue.trim()
                                 ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
-                                : 'border-white/8 bg-[#161B26]/60 text-slate-300 hover:border-white/18'
+                                : 'border-white/8 bg-[#161B26]/60 text-slate-300'
                             }`}
                           >
-                            {choice === 'new' && newFranchiseValue.trim() && (
-                              <Check className="pointer-events-none absolute top-1.5 right-1.5 h-3.5 w-3.5 text-[#06C8C8]" />
-                            )}
-                            <div className="space-y-1.5 pr-5">
-                              <select
-                                aria-label="New Franchise"
-                                value={selectValueForFranchise}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) => {
-                                  const nextVal = e.target.value;
-                                  if (nextVal === '__custom__') {
-                                    setCustomFranchiseMode(true);
-                                    if (newFranchiseValue.trim()) {
-                                      setChoices((prev) => ({ ...prev, franchise: 'new' }));
+                            <div className="space-y-1.5">
+                              <div className="flex items-center gap-2">
+                                <select
+                                  aria-label="New Franchise"
+                                  disabled={applying}
+                                  value={selectValueForFranchise}
+                                  onKeyDown={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value;
+                                    if (nextVal === '__custom__') {
+                                      setCustomFranchiseMode(true);
+                                      if (newFranchiseValue.trim()) {
+                                        setChoices((prev) => ({ ...prev, franchise: 'new' }));
+                                      }
+                                      return;
                                     }
-                                    return;
+                                    setCustomFranchiseMode(false);
+                                    setNewFranchiseValue(nextVal);
+                                    setChoices((prev) => ({
+                                      ...prev,
+                                      franchise: nextVal ? 'new' : 'old',
+                                    }));
+                                  }}
+                                  className="min-w-0 flex-1 rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  <option value="" className="bg-[#161B26]">
+                                    None
+                                  </option>
+                                  {sourceFranchiseOptions.length > 0 && (
+                                    <optgroup label="From Source" className="bg-[#161B26]">
+                                      {sourceFranchiseOptions.map((opt) => (
+                                        <option key={`src-${opt}`} value={opt} className="bg-[#161B26]">
+                                          {opt}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  )}
+                                  {libraryFranchiseOptions.length > 0 && (
+                                    <optgroup label="In Your Library" className="bg-[#161B26]">
+                                      {libraryFranchiseOptions.map((opt) => (
+                                        <option key={`lib-${opt}`} value={opt} className="bg-[#161B26]">
+                                          {opt}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  )}
+                                  <option value="__custom__" className="bg-[#161B26]">
+                                    Custom...
+                                  </option>
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={!newFranchiseValue.trim() || applying}
+                                  onClick={() =>
+                                    setChoices((prev) => ({ ...prev, franchise: 'new' }))
                                   }
-                                  setCustomFranchiseMode(false);
-                                  setNewFranchiseValue(nextVal);
-                                  setChoices((prev) => ({
-                                    ...prev,
-                                    franchise: nextVal ? 'new' : 'old',
-                                  }));
-                                }}
-                                className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
-                              >
-                                <option value="" className="bg-[#161B26]">
-                                  None
-                                </option>
-                                {sourceFranchiseOptions.length > 0 && (
-                                  <optgroup label="From Source" className="bg-[#161B26]">
-                                    {sourceFranchiseOptions.map((opt) => (
-                                      <option key={`src-${opt}`} value={opt} className="bg-[#161B26]">
-                                        {opt}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                )}
-                                {libraryFranchiseOptions.length > 0 && (
-                                  <optgroup label="In Your Library" className="bg-[#161B26]">
-                                    {libraryFranchiseOptions.map((opt) => (
-                                      <option key={`lib-${opt}`} value={opt} className="bg-[#161B26]">
-                                        {opt}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                )}
-                                <option value="__custom__" className="bg-[#161B26]">
-                                  Custom...
-                                </option>
-                              </select>
+                                  title={
+                                    choice === 'new' && newFranchiseValue.trim()
+                                      ? 'Selected new franchise'
+                                      : 'Use new franchise'
+                                  }
+                                  aria-label="Use new franchise"
+                                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-none border transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                                    choice === 'new' && newFranchiseValue.trim()
+                                      ? 'border-[#06C8C8] bg-[#06C8C8]/20 text-[#06C8C8]'
+                                      : 'border-white/12 bg-[#0E1015] text-slate-400 hover:border-white/25 hover:text-slate-100'
+                                  }`}
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
                               {customFranchiseMode && (
                                 <input
                                   type="text"
+                                  disabled={applying}
                                   value={newFranchiseValue}
                                   placeholder="Enter franchise name..."
-                                  onClick={(e) => e.stopPropagation()}
+                                  onKeyDown={(e) => e.stopPropagation()}
                                   onChange={(e) => {
                                     const nextVal = e.target.value;
                                     setNewFranchiseValue(nextVal);
@@ -1193,7 +1330,7 @@ export function MetadataSearchModal({
                                       franchise: nextVal.trim() ? 'new' : 'old',
                                     }));
                                   }}
-                                  className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+                                  className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8] disabled:cursor-not-allowed disabled:opacity-50"
                                 />
                               )}
                             </div>
@@ -1201,7 +1338,7 @@ export function MetadataSearchModal({
                         ) : (
                           <button
                             type="button"
-                            disabled={!hasNew}
+                            disabled={!hasNew || applying}
                             onClick={() => {
                               if (!hasNew) return;
                               setChoices((prev) => ({ ...prev, [key]: 'new' }));
@@ -1210,8 +1347,8 @@ export function MetadataSearchModal({
                               !hasNew
                                 ? 'cursor-not-allowed border-white/6 bg-[#131722]/40 text-slate-600'
                                 : choice === 'new'
-                                ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
-                                : 'border-white/8 bg-[#161B26]/60 text-slate-400 hover:border-white/18'
+                                ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100 disabled:opacity-60'
+                                : 'border-white/8 bg-[#161B26]/60 text-slate-400 hover:border-white/18 disabled:opacity-60'
                             }`}
                           >
                             {choice === 'new' && hasNew && (
@@ -1224,7 +1361,14 @@ export function MetadataSearchModal({
                                   : 'break-words'
                               }`}
                             >
-                              {newRaw || <span className="text-slate-500 italic">None</span>}
+                              {newRaw ||
+                                (isYearOnlyRelease ? (
+                                  <span className="text-slate-500 italic">
+                                    Year only ({enrichedCandidate.release_year}) — full date unavailable
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-500 italic">None</span>
+                                ))}
                             </div>
                           </button>
                         )}
@@ -1246,8 +1390,9 @@ export function MetadataSearchModal({
 
                         <button
                           type="button"
+                          disabled={applying}
                           onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
-                          className={`relative flex items-center justify-center rounded-none border p-2.5 transition-colors ${
+                          className={`relative flex items-center justify-center rounded-none border p-2.5 transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                             choice === 'old'
                               ? 'border-[#06C8C8] bg-[#06C8C8]/10'
                               : 'border-white/8 bg-[#161B26]/60 hover:border-white/18'
@@ -1260,10 +1405,11 @@ export function MetadataSearchModal({
                             <div
                               className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-none'} bg-[#0E1015] ${frameClass}`}
                             >
-                              <img
+                              <FallbackImg
                                 src={oldRaw}
                                 alt={`Current ${label}`}
                                 className={`h-full w-full ${fitClass}`}
+                                iconClassName="h-5 w-5"
                               />
                             </div>
                           ) : (
@@ -1275,7 +1421,7 @@ export function MetadataSearchModal({
 
                         <button
                           type="button"
-                          disabled={!hasNew}
+                          disabled={!hasNew || applying}
                           onClick={() => {
                             if (!hasNew) return;
                             setChoices((prev) => ({ ...prev, [key]: 'new' }));
@@ -1284,8 +1430,8 @@ export function MetadataSearchModal({
                             !hasNew
                               ? 'cursor-not-allowed border-white/6 bg-[#131722]/40'
                               : choice === 'new'
-                              ? 'border-[#06C8C8] bg-[#06C8C8]/10'
-                              : 'border-white/8 bg-[#161B26]/60 hover:border-white/18'
+                              ? 'border-[#06C8C8] bg-[#06C8C8]/10 disabled:opacity-60'
+                              : 'border-white/8 bg-[#161B26]/60 hover:border-white/18 disabled:opacity-60'
                           }`}
                         >
                           {choice === 'new' && hasNew && (
@@ -1295,10 +1441,11 @@ export function MetadataSearchModal({
                             <div
                               className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-none'} bg-[#0E1015] ${frameClass}`}
                             >
-                              <img
+                              <FallbackImg
                                 src={newRaw}
                                 alt={`New ${label}`}
                                 className={`h-full w-full ${fitClass}`}
+                                iconClassName="h-5 w-5"
                               />
                             </div>
                           ) : (
@@ -1317,11 +1464,12 @@ export function MetadataSearchModal({
               <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/8 bg-[#131722] px-4 py-2.5">
                 <button
                   type="button"
+                  disabled={applying}
                   onClick={() => {
                     enrichReqIdRef.current += 1;
                     setStep('search');
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                  className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   Back
@@ -1330,8 +1478,9 @@ export function MetadataSearchModal({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={applying}
                     onClick={onClose}
-                    className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                    className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     Cancel
                   </button>
@@ -1388,9 +1537,18 @@ export function MediaSearchModal({
   const [sgdbSelectedGame, setSgdbSelectedGame] = useState<MetadataSearchResult | null>(null);
   const [sgdbLoadingGame, setSgdbLoadingGame] = useState(false);
 
+  const mountedRef = useRef(true);
   const reqIdRef = useRef(0);
   const queryRef = useRef(query);
   queryRef.current = query;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
 
   const runSearch = useCallback(
     async (searchQuery: string, searchSource: MetadataSourceId) => {
@@ -1417,14 +1575,14 @@ export function MediaSearchModal({
         setCandidates([]);
         try {
           const games = await arcusApi.searchMetadataBySource(trimmed, 'steamgriddb');
-          if (reqId !== reqIdRef.current) return;
+          if (!mountedRef.current || reqId !== reqIdRef.current) return;
           setSgdbGames(games);
         } catch (err) {
-          if (reqId !== reqIdRef.current) return;
+          if (!mountedRef.current || reqId !== reqIdRef.current) return;
           setSgdbGames([]);
           setError(errMessage(err));
         } finally {
-          if (reqId === reqIdRef.current) {
+          if (mountedRef.current && reqId === reqIdRef.current) {
             setLoading(false);
           }
         }
@@ -1443,15 +1601,15 @@ export function MediaSearchModal({
           searchSource,
           queryMatchesOriginal ? steamAppId : null
         );
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
 
         setCandidates(getArtworkListByKind(res, kind));
       } catch (err) {
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         setCandidates([]);
         setError(errMessage(err));
       } finally {
-        if (reqId === reqIdRef.current) {
+        if (mountedRef.current && reqId === reqIdRef.current) {
           setLoading(false);
         }
       }
@@ -1466,16 +1624,16 @@ export function MediaSearchModal({
       setError(null);
       try {
         const res = await arcusApi.fetchSteamGridDbGameArtwork(selectedGame.external_id);
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         setCandidates(getArtworkListByKind(res, kind));
         setSgdbSelectedGame(selectedGame);
         setSgdbPhase('artwork');
       } catch (err) {
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         setCandidates([]);
         setError(errMessage(err));
       } finally {
-        if (reqId === reqIdRef.current) {
+        if (mountedRef.current && reqId === reqIdRef.current) {
           setSgdbLoadingGame(false);
         }
       }
@@ -1491,12 +1649,13 @@ export function MediaSearchModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
+        if (downloadingUrl) return;
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose]);
+  }, [downloadingUrl, onClose]);
 
   const handleSelectCandidate = useCallback(
     async (cand: ArtworkCandidate) => {
@@ -1504,13 +1663,17 @@ export function MediaSearchModal({
       setDownloadingUrl(cand.url);
       try {
         const paths = await arcusApi.importArtworkUrl(gameId, kind, cand.url);
+        if (!mountedRef.current) return;
         onSelected(paths);
         pushToast(`Selected ${ARTWORK_KIND_LABELS[kind].toLowerCase()} artwork — save changes to apply`, 'info');
         onClose();
       } catch (err) {
+        if (!mountedRef.current) return;
         pushToast(`Failed to download artwork: ${errMessage(err)}`, 'error');
       } finally {
-        setDownloadingUrl(null);
+        if (mountedRef.current) {
+          setDownloadingUrl(null);
+        }
       }
     },
     [downloadingUrl, gameId, kind, onClose, onSelected, pushToast]
@@ -1546,7 +1709,14 @@ export function MediaSearchModal({
         <div className="flex items-center justify-between border-b border-white/8 bg-[#131722] px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
-            <h2 className="truncate text-[13px] font-semibold text-slate-100">
+            <h2
+              title={
+                showingSgdbBack && sgdbSelectedGame
+                  ? `Search ${entityLabel} ${ARTWORK_KIND_LABELS[kind]} — ${sgdbSelectedGame.title}`
+                  : `Search ${entityLabel} ${ARTWORK_KIND_LABELS[kind]}`
+              }
+              className="truncate text-[13px] font-semibold text-slate-100"
+            >
               {showingSgdbBack && sgdbSelectedGame
                 ? `Search ${entityLabel} ${ARTWORK_KIND_LABELS[kind]} — ${sgdbSelectedGame.title}`
                 : `Search ${entityLabel} ${ARTWORK_KIND_LABELS[kind]}`}
@@ -1554,8 +1724,9 @@ export function MediaSearchModal({
           </div>
           <button
             type="button"
+            disabled={Boolean(downloadingUrl)}
             onClick={onClose}
-            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100"
+            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -1567,21 +1738,24 @@ export function MediaSearchModal({
           className="flex items-center gap-2 border-b border-white/8 bg-[#131722]/60 px-4 py-2.5"
           onSubmit={(e) => {
             e.preventDefault();
+            if (downloadingUrl) return;
             void runSearch(query, source);
           }}
         >
           <input
             type="text"
+            disabled={Boolean(downloadingUrl)}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={`Search title (does not rename ${entityKind === 'series' ? 'collection' : 'game'})...`}
-            className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+            className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8] disabled:cursor-not-allowed disabled:opacity-50"
             autoFocus
           />
           <select
+            disabled={Boolean(downloadingUrl)}
             value={source}
             onChange={(e) => setSource(e.target.value as MetadataSourceId)}
-            className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+            className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {METADATA_SOURCE_OPTIONS.map((opt) => (
               <option key={opt.id} value={opt.id} className="bg-[#161B26]">
@@ -1591,7 +1765,7 @@ export function MediaSearchModal({
           </select>
           <button
             type="submit"
-            disabled={loading || sgdbLoadingGame}
+            disabled={loading || sgdbLoadingGame || Boolean(downloadingUrl)}
             className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
           >
             {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
@@ -1620,49 +1794,45 @@ export function MediaSearchModal({
               </div>
             ) : (
               <div className="space-y-2">
-                {sgdbGames.map((item, idx) => {
-                  const thumbSrc = item.cover_thumb_url || item.cover_url;
-                  return (
-                    <button
-                      key={`${item.source}-${item.external_id}-${idx}`}
-                      type="button"
-                      onClick={() => void handleSelectSgdbGame(item)}
-                      className="flex w-full items-center gap-3 rounded-none border border-white/8 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E]"
-                    >
-                      <div className="aspect-[264/374] w-16 shrink-0 overflow-hidden bg-[#0E1015]">
-                        {thumbSrc ? (
-                          <img
-                            src={thumbSrc}
-                            alt={item.title}
-                            loading="lazy"
-                            decoding="async"
-                            className="h-full w-full object-contain"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-slate-600">
-                            <ImageIcon className="h-4 w-4" />
-                          </div>
+                {sgdbGames.map((item, idx) => (
+                  <button
+                    key={`${item.source}-${item.external_id}-${idx}`}
+                    type="button"
+                    onClick={() => void handleSelectSgdbGame(item)}
+                    className="flex w-full items-center gap-3 rounded-none border border-white/8 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E]"
+                  >
+                    <div className="aspect-[264/374] w-16 shrink-0 overflow-hidden bg-[#0E1015]">
+                      <FallbackImg
+                        src={item.cover_thumb_url || item.cover_url}
+                        fallbackSrc={item.cover_url}
+                        alt={item.title}
+                        loading="lazy"
+                        decoding="async"
+                        className="h-full w-full object-contain"
+                        iconClassName="h-4 w-4"
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start gap-2">
+                        <span
+                          title={item.title}
+                          className="line-clamp-2 break-words text-[13px] font-semibold text-slate-100"
+                        >
+                          {item.title}
+                        </span>
+                        {item.release_year && (
+                          <span className="shrink-0 rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                            {item.release_year}
+                          </span>
                         )}
                       </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate text-[13px] font-semibold text-slate-100">
-                            {item.title}
-                          </span>
-                          {item.release_year && (
-                            <span className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
-                              {item.release_year}
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-slate-400">
-                          Click to browse {ARTWORK_KIND_LABELS[kind].toLowerCase()}s on SteamGridDB
-                        </p>
-                      </div>
-                      <ArrowRight className="h-4 w-4 shrink-0 text-slate-500" />
-                    </button>
-                  );
-                })}
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        Click to browse {ARTWORK_KIND_LABELS[kind].toLowerCase()}s on SteamGridDB
+                      </p>
+                    </div>
+                    <ArrowRight className="h-4 w-4 shrink-0 text-slate-500" />
+                  </button>
+                ))}
               </div>
             )
           ) : candidates.length === 0 ? (
@@ -1694,9 +1864,10 @@ export function MediaSearchModal({
                           : ''
                       }`}
                     >
-                      <img
+                      <FallbackImg
                         src={cand.thumb_url || cand.url}
-                        alt={`${gameTitle} ${kind}`}
+                        fallbackSrc={cand.url}
+                        alt={`${sgdbSelectedGame?.title ?? gameTitle} ${kind}`}
                         loading="lazy"
                         decoding="async"
                         className={
@@ -1704,6 +1875,7 @@ export function MediaSearchModal({
                             ? 'h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]'
                             : 'h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]'
                         }
+                        iconClassName="h-5 w-5"
                       />
                       {isBusy && (
                         <div className="absolute inset-0 flex items-center justify-center bg-black/60">
@@ -1737,6 +1909,7 @@ export function MediaSearchModal({
           {showingSgdbBack && (
             <button
               type="button"
+              disabled={Boolean(downloadingUrl)}
               onClick={() => {
                 reqIdRef.current += 1;
                 setSgdbPhase('games');
@@ -1744,7 +1917,7 @@ export function MediaSearchModal({
                 setCandidates([]);
                 setError(null);
               }}
-              className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+              className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Games
@@ -1752,8 +1925,9 @@ export function MediaSearchModal({
           )}
           <button
             type="button"
+            disabled={Boolean(downloadingUrl)}
             onClick={onClose}
-            className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+            className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Close
           </button>
