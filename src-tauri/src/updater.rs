@@ -200,10 +200,11 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
                 return attempt.error("Too many redirects while downloading update");
             }
             if !is_allowed_redirect_url(attempt.url()) {
-                return attempt.error(format!(
+                let msg = format!(
                     "Refusing redirect to untrusted update URL: {}",
                     attempt.url()
-                ));
+                );
+                return attempt.error(msg);
             }
             attempt.follow()
         });

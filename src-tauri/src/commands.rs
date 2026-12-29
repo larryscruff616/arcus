@@ -3632,7 +3632,7 @@ pub fn backup_library(dest_path: String, include_artwork: bool) -> Result<Backup
 #[tauri::command]
 pub fn restore_library(src_path: String) -> Result<u64, String> {
     SYNC_CANCEL.store(true, Ordering::SeqCst);
-    let _job = JobGuard::acquire()?;
+    let _job = JobGuard::try_acquire()?;
     let src = Path::new(&src_path);
     let size_bytes = db::restore_database(src, &db_path())?;
     if let Some(art_src) = sibling_artwork_dir(src) {
