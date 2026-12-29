@@ -5,6 +5,7 @@ import type {
   ArtworkCandidates,
   ArtworkKind,
   ArtworkPaths,
+  AutoBackupEntry,
   BackupResult,
   BannerManifest,
   BannerUpdateStatus,
@@ -23,6 +24,8 @@ import type {
   LauncherType,
   LibraryPayload,
   MetadataSearchResult,
+  MissingFileEntry,
+  ParsedShortcutItem,
   RetroArchCoreInfo,
   Series,
   StoreSyncStatus,
@@ -50,6 +53,8 @@ export const arcusApi = {
   // Native dialogs
   pickFile: (title: string, extensions: string[]) =>
     callIpc<string | null>('pick_file', { title, extensions }),
+  pickFiles: (title: string, extensions: string[]) =>
+    callIpc<string[]>('pick_files', { title, extensions }),
   pickFolder: (title: string) =>
     callIpc<string | null>('pick_folder', { title }),
 
@@ -59,15 +64,20 @@ export const arcusApi = {
     executablePath: string;
     launchArgs: string;
     platform: string;
+    workingDir?: string | null;
+    launcherType?: string | null;
+    externalAppId?: string | null;
   }) =>
     callIpc<Game>('create_manual_game', {
       request: {
         title: input.title,
         executable_path: input.executablePath,
         launch_args: input.launchArgs || null,
-        working_dir: null,
+        working_dir: input.workingDir?.trim() || null,
         platform_label: input.platform || 'PC',
         series_id: null,
+        launcher_type: input.launcherType?.trim() || null,
+        external_app_id: input.externalAppId?.trim() || null,
       },
     }),
   updateGame: (game: Game) =>
@@ -294,6 +304,30 @@ export const arcusApi = {
     callIpc<BackupResult>('backup_library', { destPath, includeArtwork }),
   restoreLibrary: (srcPath: string) =>
     callIpc<number>('restore_library', { srcPath }),
+  listAutoBackups: () =>
+    callIpc<AutoBackupEntry[]>('list_auto_backups'),
+  runAutoBackupNow: () =>
+    callIpc<AutoBackupEntry | null>('run_auto_backup_now'),
+
+  // Diagnostics & Custom Game Import
+  checkMissingFiles: () =>
+    callIpc<MissingFileEntry[]>('check_missing_files'),
+  parseShortcuts: (paths: string[]) =>
+    callIpc<ParsedShortcutItem[]>('parse_shortcuts', { paths }),
+  scanCustomGamesFolder: (folderPath: string) =>
+    callIpc<ParsedShortcutItem[]>('scan_custom_games_folder', { folderPath }),
+  openPcgamingwiki: (params: {
+    title: string;
+    releaseYear?: number | null;
+    steamAppId?: string | null;
+    gogProductId?: string | null;
+  }) =>
+    callIpc<string | null>('open_pcgamingwiki', {
+      title: params.title,
+      releaseYear: params.releaseYear ?? null,
+      steamAppId: params.steamAppId ?? null,
+      gogProductId: params.gogProductId ?? null,
+    }),
 
   // Generations & App Updates
   recomputeGenerations: () =>

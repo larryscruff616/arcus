@@ -12,7 +12,6 @@ import {
 import type {
   ArtworkCandidate,
   ArtworkCandidates,
-  ArtworkKind,
   ArtworkPaths,
   Game,
   MetadataSearchResult,
@@ -38,25 +37,24 @@ export const METADATA_SOURCE_OPTIONS: { id: MetadataSourceId; label: string }[] 
   { id: 'steamgriddb', label: 'SteamGridDB' },
 ];
 
-const ARTWORK_KIND_LABELS: Record<ArtworkKind, string> = {
+type SupportedArtworkKind = 'poster' | 'hero' | 'logo';
+
+const ARTWORK_KIND_LABELS: Record<SupportedArtworkKind, string> = {
   poster: 'Cover',
-  icon: 'Icon',
   hero: 'Hero',
   logo: 'Logo',
 };
 
-const SGDB_TABS: { key: ArtworkKind; label: string; emptyLabel: string }[] = [
+const SGDB_TABS: { key: SupportedArtworkKind; label: string; emptyLabel: string }[] = [
   { key: 'poster', label: 'Covers', emptyLabel: 'covers' },
   { key: 'hero', label: 'Heroes', emptyLabel: 'heroes' },
   { key: 'logo', label: 'Logos', emptyLabel: 'logos' },
-  { key: 'icon', label: 'Icons', emptyLabel: 'icons' },
 ];
 
-function getArtworkListByKind(art: ArtworkCandidates, kind: ArtworkKind): ArtworkCandidate[] {
+function getArtworkListByKind(art: ArtworkCandidates, kind: SupportedArtworkKind): ArtworkCandidate[] {
   if (kind === 'poster') return art.posters ?? [];
   if (kind === 'hero') return art.heroes ?? [];
-  if (kind === 'logo') return art.logos ?? [];
-  return art.icons ?? [];
+  return art.logos ?? [];
 }
 
 type CompareFieldKey =
@@ -68,8 +66,7 @@ type CompareFieldKey =
   | 'description'
   | 'poster'
   | 'hero'
-  | 'logo'
-  | 'icon';
+  | 'logo';
 
 const ALL_COMPARE_FIELDS: CompareFieldKey[] = [
   'release_date',
@@ -81,7 +78,6 @@ const ALL_COMPARE_FIELDS: CompareFieldKey[] = [
   'poster',
   'hero',
   'logo',
-  'icon',
 ];
 
 function formatSourceLabel(sourceId: string): string {
@@ -158,11 +154,6 @@ function getFieldPair(
         oldRaw: toAssetUrl(game?.logo_path) ?? '',
         newRaw: candidate.logo_url?.trim() ?? '',
       };
-    case 'icon':
-      return {
-        oldRaw: toAssetUrl(game?.icon_path) ?? '',
-        newRaw: candidate.icon_url?.trim() ?? '',
-      };
   }
 }
 
@@ -181,7 +172,6 @@ function computeDefaultChoices(
       field !== 'poster' &&
       field !== 'hero' &&
       field !== 'logo' &&
-      field !== 'icon' &&
       newRaw.trim() === oldRaw.trim()
     ) {
       result[field] = 'old';
@@ -218,7 +208,7 @@ const TEXT_FIELDS: { key: CompareFieldKey; label: string; multiline?: boolean }[
 ];
 
 const IMAGE_FIELDS: {
-  key: 'poster' | 'hero' | 'logo' | 'icon';
+  key: SupportedArtworkKind;
   label: string;
   frameClass: string;
   fitClass: string;
@@ -239,12 +229,6 @@ const IMAGE_FIELDS: {
     key: 'logo',
     label: 'Clear Logo',
     frameClass: 'aspect-[3/1] w-full max-w-[240px] p-2',
-    fitClass: 'object-contain',
-  },
-  {
-    key: 'icon',
-    label: 'Icon',
-    frameClass: 'aspect-square w-16 p-1.5',
     fitClass: 'object-contain',
   },
 ];
@@ -298,8 +282,8 @@ export function MetadataSearchModal({
   const [customFranchiseMode, setCustomFranchiseMode] = useState(false);
   const [sgdbGame, setSgdbGame] = useState<MetadataSearchResult | null>(null);
   const [sgdbArtwork, setSgdbArtwork] = useState<ArtworkCandidates | null>(null);
-  const [sgdbTab, setSgdbTab] = useState<ArtworkKind>('poster');
-  const [sgdbSelected, setSgdbSelected] = useState<Partial<Record<ArtworkKind, string>>>({});
+  const [sgdbTab, setSgdbTab] = useState<SupportedArtworkKind>('poster');
+  const [sgdbSelected, setSgdbSelected] = useState<Partial<Record<SupportedArtworkKind, string>>>({});
   const [sgdbError, setSgdbError] = useState<string | null>(null);
   const [choices, setChoices] = useState<Record<CompareFieldKey, 'old' | 'new'>>(() => {
     const init = {} as Record<CompareFieldKey, 'old' | 'new'>;
@@ -441,10 +425,10 @@ export function MetadataSearchModal({
   );
 
   const handleApplySgdbArtwork = useCallback(
-    async (overrideSelection?: Partial<Record<ArtworkKind, string>>) => {
+    async (overrideSelection?: Partial<Record<SupportedArtworkKind, string>>) => {
       if (!sgdbGame || applying) return;
       const chosen = overrideSelection ?? sgdbSelected;
-      const chosenKinds = (Object.keys(chosen) as ArtworkKind[]).filter((k) =>
+      const chosenKinds = (Object.keys(chosen) as SupportedArtworkKind[]).filter((k) =>
         Boolean(chosen[k]?.trim())
       );
       if (chosenKinds.length === 0) return;
@@ -458,7 +442,7 @@ export function MetadataSearchModal({
             cover_url: chosen.poster ?? null,
             hero_url: chosen.hero ?? null,
             logo_url: chosen.logo ?? null,
-            icon_url: chosen.icon ?? null,
+            icon_url: null,
           },
           false,
           false,
@@ -585,7 +569,7 @@ export function MetadataSearchModal({
       ).length
     : 0;
 
-  const sgdbSelectedKinds = (Object.keys(sgdbSelected) as ArtworkKind[]).filter((k) =>
+  const sgdbSelectedKinds = (Object.keys(sgdbSelected) as SupportedArtworkKind[]).filter((k) =>
     Boolean(sgdbSelected[k]?.trim())
   );
   const sgdbActiveTabMeta = SGDB_TABS.find((t) => t.key === sgdbTab) ?? SGDB_TABS[0];
@@ -598,7 +582,7 @@ export function MetadataSearchModal({
       onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className={`arcus-animate-in flex w-full flex-col overflow-hidden rounded-xl border border-white/12 bg-[#0E1015] shadow-2xl ${
+        className={`arcus-animate-in flex w-full flex-col overflow-hidden rounded-none border border-white/12 bg-[#0E1015] shadow-2xl ${
           step === 'compare' || step === 'sgdb_artwork'
             ? 'max-h-[88vh] max-w-4xl'
             : 'max-h-[88vh] max-w-3xl'
@@ -617,12 +601,12 @@ export function MetadataSearchModal({
                 : 'Compare & Apply Metadata'}
             </h2>
             {step === 'compare' && enrichedCandidate && (
-              <span className="shrink-0 rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+              <span className="shrink-0 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
                 {formatSourceLabel(enrichedCandidate.source)}
               </span>
             )}
             {step === 'sgdb_artwork' && (
-              <span className="shrink-0 rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+              <span className="shrink-0 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
                 SteamGridDB
               </span>
             )}
@@ -630,7 +614,7 @@ export function MetadataSearchModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100"
+            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -652,13 +636,13 @@ export function MetadataSearchModal({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Game title..."
-                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+                className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
                 autoFocus
               />
               <select
                 value={source}
                 onChange={(e) => setSource(e.target.value as MetadataSourceId)}
-                className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+                className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
               >
                 {METADATA_SOURCE_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id} className="bg-[#161B26]">
@@ -669,7 +653,7 @@ export function MetadataSearchModal({
               <button
                 type="submit"
                 disabled={loading}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
               >
                 {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
                 Search
@@ -702,7 +686,6 @@ export function MetadataSearchModal({
                       item.cover_url ? 'Cover' : null,
                       item.hero_url ? 'Hero' : null,
                       item.logo_url ? 'Logo' : null,
-                      item.icon_url ? 'Icon' : null,
                     ].filter((p): p is string => Boolean(p));
 
                     return (
@@ -711,7 +694,7 @@ export function MetadataSearchModal({
                         type="button"
                         onClick={() => setSelectedIdx(idx)}
                         onDoubleClick={() => void handleProceedToCompare(item)}
-                        className={`flex w-full gap-3 rounded-xl border p-2.5 text-left transition-colors ${
+                        className={`flex w-full gap-3 rounded-none border p-2.5 text-left transition-colors ${
                           isSelected
                             ? 'border-[#06C8C8] bg-[#06C8C8]/10'
                             : 'border-white/8 bg-[#161B26] hover:border-white/18 hover:bg-[#1A202E]'
@@ -739,7 +722,7 @@ export function MetadataSearchModal({
                               {item.title}
                             </span>
                             {item.release_year && (
-                              <span className="rounded-full border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                              <span className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
                                 {item.release_year}
                               </span>
                             )}
@@ -760,7 +743,7 @@ export function MetadataSearchModal({
                               {mediaPills.map((pill) => (
                                 <span
                                   key={pill}
-                                  className="rounded border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]"
+                                  className="rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]"
                                 >
                                   {pill}
                                 </span>
@@ -790,7 +773,7 @@ export function MetadataSearchModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                  className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
                 >
                   Cancel
                 </button>
@@ -798,7 +781,7 @@ export function MetadataSearchModal({
                   type="button"
                   disabled={!selectedItem || enriching}
                   onClick={() => void handleProceedToCompare(selectedItem)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
                 >
                   {enriching ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -825,7 +808,7 @@ export function MetadataSearchModal({
                     key={tab.key}
                     type="button"
                     onClick={() => setSgdbTab(tab.key)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1.5 rounded-none px-2.5 py-1 text-[12px] font-medium transition-colors ${
                       isActive
                         ? 'bg-[#06C8C8]/15 text-[#2DD4BF] ring-1 ring-[#06C8C8]/40'
                         : 'text-slate-400 hover:bg-white/6 hover:text-slate-200'
@@ -836,7 +819,7 @@ export function MetadataSearchModal({
                     </span>
                     {hasSelection && (
                       <span
-                        className="h-1.5 w-1.5 rounded-full bg-[#06C8C8]"
+                        className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]"
                         aria-hidden="true"
                       />
                     )}
@@ -856,8 +839,6 @@ export function MetadataSearchModal({
                   className={`grid gap-3 ${
                     sgdbTab === 'poster'
                       ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
-                      : sgdbTab === 'icon'
-                      ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-6'
                       : 'grid-cols-1 sm:grid-cols-2'
                   }`}
                 >
@@ -868,11 +849,9 @@ export function MetadataSearchModal({
                     const frameClass =
                       sgdbTab === 'poster'
                         ? 'aspect-[264/374] rounded-none'
-                        : sgdbTab === 'icon'
-                        ? 'aspect-square p-2 rounded-lg'
                         : sgdbTab === 'hero'
-                        ? 'aspect-video rounded-lg'
-                        : 'aspect-[3/1] p-2 rounded-lg';
+                        ? 'aspect-video rounded-none'
+                        : 'aspect-[3/1] p-2 rounded-none';
 
                     return (
                       <button
@@ -895,7 +874,7 @@ export function MetadataSearchModal({
                         className={`group flex flex-col text-left transition-colors ${
                           sgdbTab === 'poster'
                             ? 'gap-1'
-                            : `overflow-hidden rounded-xl border p-1.5 ${
+                            : `overflow-hidden rounded-none border p-1.5 ${
                                 isSelected
                                   ? 'border-[#06C8C8] bg-[#06C8C8]/10'
                                   : 'border-white/10 bg-[#161B26] hover:border-white/25'
@@ -923,7 +902,7 @@ export function MetadataSearchModal({
                             }
                           />
                           {isSelected && (
-                            <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow">
+                            <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] shadow">
                               <Check className="h-3 w-3 stroke-[3]" />
                             </span>
                           )}
@@ -946,7 +925,7 @@ export function MetadataSearchModal({
                   sgdbReqIdRef.current += 1;
                   setStep('search');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Back
@@ -964,7 +943,7 @@ export function MetadataSearchModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                  className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
                 >
                   Cancel
                 </button>
@@ -972,7 +951,7 @@ export function MetadataSearchModal({
                   type="button"
                   disabled={sgdbSelectedKinds.length === 0 || applying}
                   onClick={() => void handleApplySgdbArtwork()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
                 >
                   {applying && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   Apply Artwork
@@ -995,7 +974,7 @@ export function MetadataSearchModal({
                     <button
                       type="button"
                       onClick={handleSelectAllOld}
-                      className="rounded border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+                      className="rounded-none border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white"
                     >
                       Select All
                     </button>
@@ -1008,7 +987,7 @@ export function MetadataSearchModal({
                     <button
                       type="button"
                       onClick={handleSelectAllNew}
-                      className="rounded border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/22"
+                      className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/22"
                     >
                       Select All
                     </button>
@@ -1041,7 +1020,7 @@ export function MetadataSearchModal({
                         <div className="flex flex-col gap-1 pt-1.5">
                           <span className="text-[11px] font-medium text-slate-300">{label}</span>
                           {isLockedFranchise && (
-                            <span className="inline-flex w-fit items-center gap-1 rounded border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            <span className="inline-flex w-fit items-center gap-1 rounded-none border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
                               <Lock className="h-2.5 w-2.5" />
                               Locked
                             </span>
@@ -1051,7 +1030,7 @@ export function MetadataSearchModal({
                         <button
                           type="button"
                           onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
-                          className={`group relative rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                          className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
                             choice === 'old'
                               ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
                               : 'border-white/8 bg-[#161B26]/60 text-slate-400 hover:border-white/18'
@@ -1085,7 +1064,7 @@ export function MetadataSearchModal({
                                 setChoices((prev) => ({ ...prev, controller_support: 'new' }));
                               }
                             }}
-                            className={`group relative rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                            className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
                               choice === 'new' && newControllerValue
                                 ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
                                 : 'border-white/8 bg-[#161B26]/60 text-slate-300 hover:border-white/18'
@@ -1107,7 +1086,7 @@ export function MetadataSearchModal({
                                     controller_support: nextVal ? 'new' : 'old',
                                   }));
                                 }}
-                                className="w-full rounded border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+                                className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
                               >
                                 <option value="" className="bg-[#161B26]">
                                   None
@@ -1135,7 +1114,7 @@ export function MetadataSearchModal({
                                 setChoices((prev) => ({ ...prev, franchise: 'new' }));
                               }
                             }}
-                            className={`group relative rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                            className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
                               choice === 'new' && newFranchiseValue.trim()
                                 ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
                                 : 'border-white/8 bg-[#161B26]/60 text-slate-300 hover:border-white/18'
@@ -1165,7 +1144,7 @@ export function MetadataSearchModal({
                                     franchise: nextVal ? 'new' : 'old',
                                   }));
                                 }}
-                                className="w-full rounded border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+                                className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
                               >
                                 <option value="" className="bg-[#161B26]">
                                   None
@@ -1206,7 +1185,7 @@ export function MetadataSearchModal({
                                       franchise: nextVal.trim() ? 'new' : 'old',
                                     }));
                                   }}
-                                  className="w-full rounded border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+                                  className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
                                 />
                               )}
                             </div>
@@ -1219,7 +1198,7 @@ export function MetadataSearchModal({
                               if (!hasNew) return;
                               setChoices((prev) => ({ ...prev, [key]: 'new' }));
                             }}
-                            className={`group relative rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                            className={`group relative rounded-none border px-2.5 py-1.5 text-left transition-colors ${
                               !hasNew
                                 ? 'cursor-not-allowed border-white/6 bg-[#131722]/40 text-slate-600'
                                 : choice === 'new'
@@ -1260,7 +1239,7 @@ export function MetadataSearchModal({
                         <button
                           type="button"
                           onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
-                          className={`relative flex items-center justify-center rounded-lg border p-2.5 transition-colors ${
+                          className={`relative flex items-center justify-center rounded-none border p-2.5 transition-colors ${
                             choice === 'old'
                               ? 'border-[#06C8C8] bg-[#06C8C8]/10'
                               : 'border-white/8 bg-[#161B26]/60 hover:border-white/18'
@@ -1271,7 +1250,7 @@ export function MetadataSearchModal({
                           )}
                           {oldRaw ? (
                             <div
-                              className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-lg'} bg-[#0E1015] ${frameClass}`}
+                              className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-none'} bg-[#0E1015] ${frameClass}`}
                             >
                               <img
                                 src={oldRaw}
@@ -1293,7 +1272,7 @@ export function MetadataSearchModal({
                             if (!hasNew) return;
                             setChoices((prev) => ({ ...prev, [key]: 'new' }));
                           }}
-                          className={`relative flex items-center justify-center rounded-lg border p-2.5 transition-colors ${
+                          className={`relative flex items-center justify-center rounded-none border p-2.5 transition-colors ${
                             !hasNew
                               ? 'cursor-not-allowed border-white/6 bg-[#131722]/40'
                               : choice === 'new'
@@ -1306,7 +1285,7 @@ export function MetadataSearchModal({
                           )}
                           {newRaw ? (
                             <div
-                              className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-lg'} bg-[#0E1015] ${frameClass}`}
+                              className={`flex items-center justify-center overflow-hidden ${key === 'poster' ? '' : 'rounded-none'} bg-[#0E1015] ${frameClass}`}
                             >
                               <img
                                 src={newRaw}
@@ -1331,7 +1310,7 @@ export function MetadataSearchModal({
                 <button
                   type="button"
                   onClick={() => setStep('search')}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                  className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   Back
@@ -1341,7 +1320,7 @@ export function MetadataSearchModal({
                   <button
                     type="button"
                     onClick={onClose}
-                    className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                    className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
                   >
                     Cancel
                   </button>
@@ -1349,7 +1328,7 @@ export function MetadataSearchModal({
                     type="button"
                     disabled={applying}
                     onClick={() => void handleApplySelected()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     {applying && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     Apply Selected{selectedNewCount > 0 ? ` (${selectedNewCount})` : ''}
@@ -1368,7 +1347,8 @@ export interface MediaSearchModalProps {
   gameId: string;
   gameTitle: string;
   steamAppId: string | null;
-  kind: ArtworkKind;
+  kind: SupportedArtworkKind;
+  entityKind?: 'game' | 'series';
   initialSource?: MetadataSourceId;
   onSelected: (paths: ArtworkPaths) => void;
   onClose: () => void;
@@ -1379,6 +1359,7 @@ export function MediaSearchModal({
   gameTitle,
   steamAppId,
   kind,
+  entityKind = 'game',
   initialSource = 'steamgriddb',
   onSelected,
   onClose,
@@ -1529,21 +1510,18 @@ export function MediaSearchModal({
   const gridClass =
     kind === 'poster'
       ? 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'
-      : kind === 'icon'
-      ? 'grid-cols-3 sm:grid-cols-4 md:grid-cols-6'
       : 'grid-cols-1 sm:grid-cols-2';
 
   const frameClass =
     kind === 'poster'
       ? 'aspect-[264/374] rounded-none'
-      : kind === 'icon'
-      ? 'aspect-square p-3'
       : kind === 'hero'
-      ? 'aspect-video'
-      : 'aspect-[3/1] p-3';
+      ? 'aspect-video rounded-none'
+      : 'aspect-[3/1] p-3 rounded-none';
 
   const showingSgdbGames = source === 'steamgriddb' && sgdbPhase === 'games';
   const showingSgdbBack = source === 'steamgriddb' && sgdbPhase === 'artwork';
+  const entityLabel = entityKind === 'series' ? 'Collection' : 'Game';
 
   return (
     <div
@@ -1552,7 +1530,7 @@ export function MediaSearchModal({
       onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in flex w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-white/12 bg-[#0E1015] shadow-2xl"
+        className="arcus-animate-in flex w-full max-w-4xl flex-col overflow-hidden rounded-none border border-white/12 bg-[#0E1015] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -1561,14 +1539,14 @@ export function MediaSearchModal({
             <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
             <h2 className="truncate text-[13px] font-semibold text-slate-100">
               {showingSgdbBack && sgdbSelectedGame
-                ? `Search ${ARTWORK_KIND_LABELS[kind]} — ${sgdbSelectedGame.title}`
-                : `Search ${ARTWORK_KIND_LABELS[kind]}`}
+                ? `Search ${entityLabel} ${ARTWORK_KIND_LABELS[kind]} — ${sgdbSelectedGame.title}`
+                : `Search ${entityLabel} ${ARTWORK_KIND_LABELS[kind]}`}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100"
+            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -1587,14 +1565,14 @@ export function MediaSearchModal({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search title (does not rename game)..."
-            className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+            placeholder={`Search title (does not rename ${entityKind === 'series' ? 'collection' : 'game'})...`}
+            className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
             autoFocus
           />
           <select
             value={source}
             onChange={(e) => setSource(e.target.value as MetadataSourceId)}
-            className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+            className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
           >
             {METADATA_SOURCE_OPTIONS.map((opt) => (
               <option key={opt.id} value={opt.id} className="bg-[#161B26]">
@@ -1605,7 +1583,7 @@ export function MediaSearchModal({
           <button
             type="submit"
             disabled={loading || sgdbLoadingGame}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
           >
             {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
             Search
@@ -1640,7 +1618,7 @@ export function MediaSearchModal({
                       key={`${item.source}-${item.external_id}-${idx}`}
                       type="button"
                       onClick={() => void handleSelectSgdbGame(item)}
-                      className="flex w-full items-center gap-3 rounded-xl border border-white/8 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E]"
+                      className="flex w-full items-center gap-3 rounded-none border border-white/8 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E]"
                     >
                       <div className="aspect-[264/374] w-16 shrink-0 overflow-hidden bg-[#0E1015]">
                         {thumbSrc ? (
@@ -1663,7 +1641,7 @@ export function MediaSearchModal({
                             {item.title}
                           </span>
                           {item.release_year && (
-                            <span className="rounded-full border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                            <span className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
                               {item.release_year}
                             </span>
                           )}
@@ -1697,7 +1675,7 @@ export function MediaSearchModal({
                     className={`group relative flex flex-col text-left transition-colors disabled:opacity-60 ${
                       kind === 'poster'
                         ? 'gap-1'
-                        : 'overflow-hidden rounded-xl border border-white/10 bg-[#161B26] hover:border-[#06C8C8]'
+                        : 'overflow-hidden rounded-none border border-white/10 bg-[#161B26] hover:border-[#06C8C8]'
                     }`}
                   >
                     <div
@@ -1757,7 +1735,7 @@ export function MediaSearchModal({
                 setCandidates([]);
                 setError(null);
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+              className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Games
@@ -1766,7 +1744,7 @@ export function MediaSearchModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+            className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
           >
             Close
           </button>

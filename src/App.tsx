@@ -1,7 +1,12 @@
-import { useEffect } from 'react';
-import { ArcusProvider, useArcus } from './store/ArcusStore';
+import { useCallback, useEffect, useRef } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import {
+  ArcusProvider,
+  useArcus,
+  useCollectionDropHover,
+} from './store/ArcusStore';
+import { arcusApi, isTauriRuntime } from './lib/api';
 import { Header } from './components/Header';
-import { Sidebar } from './components/Sidebar';
 import { ContextMenu } from './components/ContextMenu';
 import { BulkActionBar } from './components/BulkActionBar';
 import { RemoveConfirmModal } from './components/RemoveConfirmModal';
@@ -9,87 +14,424 @@ import { EditGameModal } from './components/EditGameModal';
 import { MetadataSearchModal } from './components/MetadataSearchModal';
 import { BulkMetadataModal } from './components/BulkMetadataModal';
 import {
-  CategoryEditorModal,
   EditSeriesModal,
   SimpleNameModal,
 } from './components/EditSeriesModal';
 import { AddManualGameModal } from './components/AddManualGameModal';
 import { MergeGamesModal } from './components/MergeGamesModal';
+import { ShortcutImportModal } from './components/ShortcutImportModal';
+import { MissingFilesModal } from './components/MissingFilesModal';
+import { DuplicateFinderModal } from './components/DuplicateFinderModal';
 import { ToastContainer } from './components/ToastContainer';
 import { LibraryView } from './views/LibraryView';
-import { HomeView } from './views/HomeView';
 import { SeriesHubView, SeriesListView } from './views/SeriesHubView';
 import { GameDetailView } from './views/GameDetailView';
 import { SettingsView } from './views/SettingsView';
 
+const IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.avif',
+]);
+
+const SHORTCUT_EXTENSIONS = new Set(['.lnk', '.url', '.exe']);
+
+const MIN_POSTER_ZOOM = 76;
+const MAX_POSTER_ZOOM = 300;
+
+function getFileExtension(path: string): string {
+  const idx = path.lastIndexOf('.');
+  if (idx === -1) return '';
+  return path.slice(idx).toLowerCase();
+}
+
+function isImagePath(path: string): boolean {
+  return IMAGE_EXTENSIONS.has(getFileExtension(path));
+}
+
+function isShortcutPath(path: string): boolean {
+  return SHORTCUT_EXTENSIONS.has(getFileExtension(path));
+}
+
+function findCollectionDropId(physicalX: number, physicalY: number): string | null {
+  const dpr = window.devicePixelRatio || 1;
+  const x = physicalX / dpr;
+  const y = physicalY / dpr;
+  const el = document.elementFromPoint(x, y);
+  const dropTarget = el?.closest('[data-collection-drop-id]');
+  return dropTarget?.getAttribute('data-collection-drop-id') || null;
+}
+
 function ArcusShell() {
   const {
     games,
+    series,
+    settings,
+    filters,
     activeView,
     selectedGameId,
     selectedSeriesId,
+    selectedKeys,
     seriesHubCategoryId,
     seriesHubFilters,
     activeModal,
     setActiveModal,
+    settingsModalOpen,
+    openSettingsModal,
+    closeSettingsModal,
     removeConfirm,
-    isEditingSidebar,
-    setIsEditingSidebar,
-    sidebarCollapsed,
+    toggleDevMode,
+    updateFilters,
+    updateSettings,
+    clearSelection,
+    navigateLibrary,
+    navigateSeriesList,
+    goBack,
+    canGoBack,
     createSeries,
+    refreshLibrary,
+    pushToast,
   } = useArcus();
+  const { setHoveredCollectionDropId } = useCollectionDropHover();
+
+  const closeModal = useCallback(() => {
+    setActiveModal({ type: 'none' });
+  }, [setActiveModal]);
 
   const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null;
+  const backgroundInert = hasOpenModal || settingsModalOpen;
+
+  // Refs for stable listeners (drag-drop & keyboard/wheel)
+  const seriesRef = useRef(series);
+  seriesRef.current = series;
+
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const activeViewRef = useRef(activeView);
+  activeViewRef.current = activeView;
+
+  const activeModalRef = useRef(activeModal);
+  activeModalRef.current = activeModal;
+
+  const settingsModalOpenRef = useRef(settingsModalOpen);
+  settingsModalOpenRef.current = settingsModalOpen;
+
+  const searchQueryRef = useRef(filters.search_query);
+  searchQueryRef.current = filters.search_query;
+
+  const selectedKeysLengthRef = useRef(selectedKeys.length);
+  selectedKeysLengthRef.current = selectedKeys.length;
+
+  const canGoBackRef = useRef(canGoBack);
+  canGoBackRef.current = canGoBack;
+
+  const draggedPathsRef = useRef<string[]>([]);
+  const zoomTargetRef = useRef<number>(settings.poster_zoom);
+  const zoomTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    if (zoomTimerRef.current === null) {
+      zoomTargetRef.current = settings.poster_zoom;
+    }
+  }, [settings.poster_zoom]);
+
+  // Tauri v2 Drag-and-Drop (shortcuts/exe -> import modal; image -> COLLECTIONS ONLY)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    void getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        const payload = event.payload;
+
+        if (payload.type === 'enter') {
+          const paths = payload.paths ?? [];
+          draggedPathsRef.current = paths;
+          if (paths.some(isImagePath)) {
+            const dropId = findCollectionDropId(payload.position.x, payload.position.y);
+            setHoveredCollectionDropId(dropId);
+          } else {
+            setHoveredCollectionDropId(null);
+          }
+          return;
+        }
+
+        if (payload.type === 'over') {
+          if (draggedPathsRef.current.some(isImagePath)) {
+            const dropId = findCollectionDropId(payload.position.x, payload.position.y);
+            setHoveredCollectionDropId(dropId);
+          } else {
+            setHoveredCollectionDropId(null);
+          }
+          return;
+        }
+
+        if (payload.type === 'leave') {
+          draggedPathsRef.current = [];
+          setHoveredCollectionDropId(null);
+          return;
+        }
+
+        if (payload.type === 'drop') {
+          setHoveredCollectionDropId(null);
+          const paths =
+            payload.paths && payload.paths.length > 0
+              ? payload.paths
+              : draggedPathsRef.current;
+          draggedPathsRef.current = [];
+          if (!paths || paths.length === 0) return;
+
+          const shortcutPaths = paths.filter(isShortcutPath);
+          if (shortcutPaths.length > 0) {
+            try {
+              const items = await arcusApi.parseShortcuts(shortcutPaths);
+              if (items.length > 0) {
+                setActiveModal({ type: 'shortcut_import', items });
+              } else {
+                pushToast('No importable shortcuts or executables found.', 'warning');
+              }
+            } catch (err) {
+              pushToast(`Failed to parse dropped shortcuts: ${String(err)}`, 'error');
+            }
+            return;
+          }
+
+          const imagePath = paths.find(isImagePath);
+          if (imagePath) {
+            const seriesId = findCollectionDropId(payload.position.x, payload.position.y);
+            if (!seriesId) return; // Strictly COLLECTIONS ONLY
+            const targetSeries = seriesRef.current.find((s) => s.id === seriesId);
+            if (!targetSeries) return;
+            try {
+              const imported = await arcusApi.importArtworkLocal(seriesId, 'poster', imagePath);
+              await arcusApi.updateSeries({
+                ...targetSeries,
+                poster_path: imported.full_path,
+              });
+              await refreshLibrary();
+              pushToast(`Updated cover for ${targetSeries.name}`, 'success');
+            } catch (err) {
+              pushToast(`Failed to update collection cover: ${String(err)}`, 'error');
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      draggedPathsRef.current = [];
+      setHoveredCollectionDropId(null);
+      if (unlisten) unlisten();
+    };
+  }, [pushToast, refreshLibrary, setActiveModal, setHoveredCollectionDropId]);
+
+  // Ctrl + Mouse Wheel smooth zoom (clamped, debounced save)
+  useEffect(() => {
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey) {
-        e.preventDefault();
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+
+      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) {
+        return;
+      }
+      const view = activeViewRef.current;
+      if (view !== 'library' && view !== 'series' && view !== 'series_hub') {
+        return;
+      }
+
+      const direction = e.deltaY < 0 ? 1 : e.deltaY > 0 ? -1 : 0;
+      if (direction === 0) return;
+
+      const step = 12;
+      const base =
+        zoomTimerRef.current !== null ? zoomTargetRef.current : settingsRef.current.poster_zoom;
+      const nextZoom = Math.min(MAX_POSTER_ZOOM, Math.max(MIN_POSTER_ZOOM, base + direction * step));
+      if (nextZoom === base) return;
+
+      zoomTargetRef.current = nextZoom;
+      if (zoomTimerRef.current !== null) {
+        window.clearTimeout(zoomTimerRef.current);
+      }
+      zoomTimerRef.current = window.setTimeout(() => {
+        zoomTimerRef.current = null;
+        void updateSettings({ poster_zoom: zoomTargetRef.current });
+      }, 90);
+    };
+
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      window.removeEventListener('wheel', onWheel);
+      if (zoomTimerRef.current !== null) {
+        window.clearTimeout(zoomTimerRef.current);
+        zoomTimerRef.current = null;
       }
     };
-    window.addEventListener('wheel', onWheel, { passive: false });
-    return () => window.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [updateSettings]);
+
+  // Global keyboard shortcuts & Esc back-stack
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+
+      // Ctrl+S -> toggle Dev Mode (never open WebView2 Save dialog)
+      if (mod && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        toggleDevMode();
+        return;
+      }
+
+      // Ctrl+1 -> Library
+      if (mod && !e.altKey && !e.shiftKey && e.key === '1') {
+        e.preventDefault();
+        closeSettingsModal();
+        navigateLibrary();
+        return;
+      }
+
+      // Ctrl+2 -> Collections
+      if (mod && !e.altKey && !e.shiftKey && e.key === '2') {
+        e.preventDefault();
+        closeSettingsModal();
+        navigateSeriesList();
+        return;
+      }
+
+      // Ctrl+, -> Settings popup
+      if (mod && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        openSettingsModal();
+        return;
+      }
+
+      // Ctrl+F -> focus Top Bar search input
+      if (mod && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        const searchInput = document.querySelector<HTMLInputElement>('[data-search-input="true"]');
+        if (searchInput) {
+          searchInput.focus();
+          searchInput.select();
+        }
+        return;
+      }
+
+      // Esc back-stack
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+
+        // 1. Close open header dropdown menus
+        const menuCloseEvent = new CustomEvent('arcus:close-header-menus', {
+          cancelable: true,
+        });
+        window.dispatchEvent(menuCloseEvent);
+        if (menuCloseEvent.defaultPrevented) {
+          e.preventDefault();
+          return;
+        }
+
+        // 2. Close active modal
+        if (activeModalRef.current.type !== 'none') {
+          e.preventDefault();
+          setActiveModal({ type: 'none' });
+          return;
+        }
+
+        // 3. Close Settings popup
+        if (settingsModalOpenRef.current) {
+          e.preventDefault();
+          closeSettingsModal();
+          return;
+        }
+
+        // 4. Clear search query or multi-selection
+        if (searchQueryRef.current.trim().length > 0) {
+          e.preventDefault();
+          updateFilters({ search_query: '' });
+          return;
+        }
+        if (selectedKeysLengthRef.current > 0) {
+          e.preventDefault();
+          clearSelection();
+          return;
+        }
+
+        // 5. Navigate back from game_detail / series_hub to previous view / library
+        const view = activeViewRef.current;
+        if (view === 'game_detail' || view === 'series_hub') {
+          e.preventDefault();
+          if (canGoBackRef.current) {
+            goBack();
+          } else {
+            navigateLibrary();
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    clearSelection,
+    closeSettingsModal,
+    goBack,
+    navigateLibrary,
+    navigateSeriesList,
+    openSettingsModal,
+    setActiveModal,
+    toggleDevMode,
+    updateFilters,
+  ]);
 
   return (
     <div className="flex h-full w-full flex-col bg-[#0E1015] text-slate-100 select-none">
       <div
-        className={`flex min-h-0 flex-1 flex-col overflow-hidden ${hasOpenModal ? 'pointer-events-none' : ''}`}
-        inert={hasOpenModal ? true : undefined}
+        className={`flex min-h-0 flex-1 flex-col overflow-hidden ${backgroundInert ? 'pointer-events-none' : ''}`}
+        inert={backgroundInert ? true : undefined}
       >
         <Header />
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          {activeView !== 'settings' && !sidebarCollapsed && <Sidebar />}
-
-          <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-            {activeView === 'library' && <LibraryView />}
-            {activeView === 'home' && <HomeView />}
-            {activeView === 'series' && <SeriesListView />}
-            {activeView === 'series_hub' && selectedSeriesId && (
-              <SeriesHubView
-                seriesId={selectedSeriesId}
-                categoryId={seriesHubCategoryId}
-                libraryFilters={seriesHubFilters}
-              />
-            )}
-            {activeView === 'game_detail' && selectedGameId && (
-              <GameDetailView gameId={selectedGameId} />
-            )}
-            {activeView === 'settings' && <SettingsView />}
-
-            {isEditingSidebar && activeView !== 'settings' && (
-              <div
-                className="absolute inset-0 z-20 cursor-pointer bg-black/35 transition-opacity"
-                onClick={() => setIsEditingSidebar(false)}
-                aria-label="Exit sidebar edit mode"
-              />
-            )}
-          </div>
+        <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          {(activeView === 'library' || activeView === 'home' || activeView === 'settings') && (
+            <LibraryView />
+          )}
+          {activeView === 'series' && <SeriesListView />}
+          {activeView === 'series_hub' && selectedSeriesId && (
+            <SeriesHubView
+              seriesId={selectedSeriesId}
+              categoryId={seriesHubCategoryId}
+              libraryFilters={seriesHubFilters}
+            />
+          )}
+          {activeView === 'game_detail' && selectedGameId && (
+            <GameDetailView gameId={selectedGameId} />
+          )}
         </div>
 
         <BulkActionBar />
       </div>
+
+      {/* Settings popup overlay (keeps Library/Collections/Detail mounted behind it) */}
+      {settingsModalOpen && (
+        <div
+          className={hasOpenModal ? 'pointer-events-none' : ''}
+          inert={hasOpenModal ? true : undefined}
+        >
+          <SettingsView />
+        </div>
+      )}
 
       {/* Interactive overlays */}
       <ContextMenu />
@@ -100,47 +442,40 @@ function ArcusShell() {
       {activeModal.type === 'edit_game' && (
         <EditGameModal
           gameId={activeModal.gameId}
-          onClose={() => setActiveModal({ type: 'none' })}
+          onClose={closeModal}
         />
       )}
 
       {activeModal.type === 'bulk_edit_games' && (
         <EditGameModal
           gameIds={activeModal.gameIds}
-          onClose={() => setActiveModal({ type: 'none' })}
+          onClose={closeModal}
         />
       )}
 
       {activeModal.type === 'bulk_search_metadata' && (
         <BulkMetadataModal
           gameIds={activeModal.gameIds}
-          onClose={() => setActiveModal({ type: 'none' })}
+          onClose={closeModal}
         />
       )}
 
       {activeModal.type === 'merge_games' && (
         <MergeGamesModal
           gameIds={activeModal.gameIds}
-          onClose={() => setActiveModal({ type: 'none' })}
+          onClose={closeModal}
         />
       )}
 
       {activeModal.type === 'edit_series' && (
         <EditSeriesModal
           seriesId={activeModal.seriesId}
-          onClose={() => setActiveModal({ type: 'none' })}
-        />
-      )}
-
-      {activeModal.type === 'edit_category' && (
-        <CategoryEditorModal
-          categoryId={activeModal.categoryId}
-          onClose={() => setActiveModal({ type: 'none' })}
+          onClose={closeModal}
         />
       )}
 
       {activeModal.type === 'add_manual_game' && (
-        <AddManualGameModal onClose={() => setActiveModal({ type: 'none' })} />
+        <AddManualGameModal onClose={closeModal} />
       )}
 
       {activeModal.type === 'create_sub_series' && (
@@ -159,15 +494,23 @@ function ArcusShell() {
           onConfirm={(name) =>
             void createSeries(name, activeModal.parentSeriesId || null)
           }
-          onClose={() => setActiveModal({ type: 'none' })}
+          onClose={closeModal}
         />
       )}
 
-      {activeModal.type === 'create_category' && (
-        <CategoryEditorModal
-          initialRules={activeModal.initialRules}
-          onClose={() => setActiveModal({ type: 'none' })}
+      {activeModal.type === 'shortcut_import' && (
+        <ShortcutImportModal
+          items={activeModal.items}
+          onClose={closeModal}
         />
+      )}
+
+      {activeModal.type === 'missing_files' && (
+        <MissingFilesModal onClose={closeModal} />
+      )}
+
+      {activeModal.type === 'duplicate_finder' && (
+        <DuplicateFinderModal onClose={closeModal} />
       )}
 
       {activeModal.type === 'search_metadata' && (() => {
@@ -178,7 +521,7 @@ function ArcusShell() {
             gameId={g.id}
             initialTitle={g.title}
             initialSource={activeModal.initialSource}
-            onClose={() => setActiveModal({ type: 'none' })}
+            onClose={closeModal}
           />
         );
       })()}

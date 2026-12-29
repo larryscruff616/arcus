@@ -531,9 +531,62 @@ async fn query_single_metadata_source(
     }
 }
 
+fn resolve_artwork_provider(
+    override_opt: Option<&str>,
+    default_provider: &str,
+    primary_key: &str,
+) -> String {
+    let raw = override_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_provider)
+        .trim()
+        .to_ascii_lowercase();
+    if raw == "same" || raw.is_empty() {
+        primary_key.to_string()
+    } else {
+        raw
+    }
+}
+
+fn resolve_artwork_field_providers(
+    route: &crate::models::SourceMetadataRoute,
+) -> (String, String, String) {
+    let primary_key = route.primary.trim().to_ascii_lowercase();
+    let base_artwork = route.artwork.trim();
+    let cover = resolve_artwork_provider(route.cover_artwork.as_deref(), base_artwork, &primary_key);
+    let hero = resolve_artwork_provider(route.hero_artwork.as_deref(), base_artwork, &primary_key);
+    let logo = resolve_artwork_provider(route.logo_artwork.as_deref(), "steamgriddb", &primary_key);
+    (cover, hero, logo)
+}
+
+fn unique_artwork_providers_to_fetch(
+    cover_provider: &str,
+    hero_provider: &str,
+    logo_provider: &str,
+    skip_provider: Option<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in [cover_provider, hero_provider, logo_provider] {
+        let norm = p.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm == "none" {
+            continue;
+        }
+        if let Some(skip) = skip_provider {
+            if norm == skip {
+                continue;
+            }
+        }
+        if !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
 /// Fetches metadata for a game using an explicit per-source routing rule
-/// (primary source, optional fallback, and optional separate artwork source),
-/// with early-stop when core metadata + poster are already present.
+/// (primary source, optional fallback, and per-field cover/hero/logo artwork
+/// sources), with early-stop when core metadata + poster are already present.
 pub async fn fetch_game_metadata_with_route(
     title: &str,
     release_year: Option<i32>,
@@ -601,23 +654,57 @@ pub async fn fetch_game_metadata_with_route(
         }
     }
 
-    let art_key = route.artwork.trim().to_ascii_lowercase();
-    if !art_key.is_empty() && art_key != "same" && art_key != primary_key {
-        if let Ok(candidates) = fetch_artwork_by_source(&cleaned, &art_key, steam_app_id).await {
-            if meta.steam_poster_url.is_none() {
-                meta.steam_poster_url = candidates.posters.first().map(|c| c.url.clone());
-            }
-            if meta.steam_hero_url.is_none() {
-                meta.steam_hero_url = candidates.heroes.first().map(|c| c.url.clone());
-            }
-            if meta.steam_logo_url.is_none() {
-                meta.steam_logo_url = candidates.logos.first().map(|c| c.url.clone());
-            }
-            if meta.icon_url.is_none() {
-                meta.icon_url = candidates.icons.first().map(|c| c.url.clone());
-            }
+    let (cover_provider, hero_provider, logo_provider) = resolve_artwork_field_providers(route);
+    let providers_to_fetch = unique_artwork_providers_to_fetch(
+        &cover_provider,
+        &hero_provider,
+        &logo_provider,
+        Some(primary_key.as_str()),
+    );
+    let mut fetched_art: std::collections::HashMap<String, ArtworkCandidates> =
+        std::collections::HashMap::new();
+    for provider in providers_to_fetch {
+        if let Ok(candidates) = fetch_artwork_by_source(&cleaned, &provider, steam_app_id).await {
+            fetched_art.insert(provider, candidates);
         }
     }
+
+    if cover_provider == "none" {
+        meta.steam_poster_url = None;
+    } else if cover_provider != primary_key {
+        if let Some(url) = fetched_art
+            .get(&cover_provider)
+            .and_then(|c| c.posters.first())
+            .map(|c| c.url.clone())
+        {
+            meta.steam_poster_url = Some(url);
+        }
+    }
+
+    if hero_provider == "none" {
+        meta.steam_hero_url = None;
+    } else if hero_provider != primary_key {
+        if let Some(url) = fetched_art
+            .get(&hero_provider)
+            .and_then(|c| c.heroes.first())
+            .map(|c| c.url.clone())
+        {
+            meta.steam_hero_url = Some(url);
+        }
+    }
+
+    if logo_provider == "none" {
+        meta.steam_logo_url = None;
+    } else if logo_provider != primary_key {
+        if let Some(url) = fetched_art
+            .get(&logo_provider)
+            .and_then(|c| c.logos.first())
+            .map(|c| c.url.clone())
+        {
+            meta.steam_logo_url = Some(url);
+        }
+    }
+    meta.icon_url = None;
 
     // Only call PCGamingWiki when controller support is completely missing.
     if !is_rom && meta.controller_support.is_none() {
@@ -767,9 +854,6 @@ fn merge_missing(dst: &mut FetchedMetadata, src: FetchedMetadata, is_rom: bool) 
     }
     if dst.steam_logo_url.is_none() {
         dst.steam_logo_url = src.steam_logo_url;
-    }
-    if dst.icon_url.is_none() {
-        dst.icon_url = src.icon_url;
     }
 }
 
@@ -1322,10 +1406,6 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
             if !art.posters.iter().any(|c| c.url == cand.url) {
                 art.posters.push(cand);
             }
-        } else if alt.contains("icon") {
-            if !art.icons.iter().any(|c| c.url == cand.url) {
-                art.icons.push(cand);
-            }
         }
     }
 
@@ -1351,7 +1431,7 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
         steam_poster_url: art.posters.first().map(|c| c.url.clone()),
         steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
         steam_logo_url: art.logos.first().map(|c| c.url.clone()),
-        icon_url: art.icons.first().map(|c| c.url.clone()),
+        icon_url: None,
     };
 
     (meta, art)
@@ -1587,21 +1667,7 @@ async fn fetch_gog_product_details(
             source: "gog".to_string(),
         });
     }
-    // Capture images/icon into art.icons (NEVER art.posters!).
     // Do NOT put v1 images/logo2x or images/logo into art.logos (opaque rectangular box).
-    if let Some(icon) = dv
-        .pointer("/images/icon")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        art.icons.push(ArtworkCandidate {
-            url: normalize_gog_img(icon),
-            thumb_url: None,
-            width: None,
-            height: None,
-            source: "gog".to_string(),
-        });
-    }
 
     // 4. Query GOG v2 games endpoint for official high-res vertical cover, hero, logo, icon, dev/pub.
     let v2_url = format!("https://api.gog.com/v2/games/{product_id}");
@@ -1656,25 +1722,6 @@ async fn fetch_gog_product_details(
                     let url = normalize_gog_img(logo);
                     if !art.logos.iter().any(|c| c.url == url) {
                         art.logos.insert(
-                            0,
-                            ArtworkCandidate {
-                                url,
-                                thumb_url: None,
-                                width: None,
-                                height: None,
-                                source: "gog".to_string(),
-                            },
-                        );
-                    }
-                }
-                if let Some(icon) = vv
-                    .pointer("/_links/icon/href")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    let url = normalize_gog_img(icon);
-                    if !art.icons.iter().any(|c| c.url == url) {
-                        art.icons.insert(
                             0,
                             ArtworkCandidate {
                                 url,
@@ -1921,7 +1968,7 @@ async fn fetch_gog_product_details(
         steam_poster_url: art.posters.first().map(|c| c.url.clone()),
         steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
         steam_logo_url: art.logos.first().map(|c| c.url.clone()),
-        icon_url: art.icons.first().map(|c| c.url.clone()),
+        icon_url: None,
     };
 
     Ok(Some((meta, art)))
@@ -2020,19 +2067,6 @@ async fn fetch_from_gog(
                     if controller_support.is_none() {
                         controller_support = parse_gog_features_controller_support(&dv);
                     }
-                    if let Some(icon) = dv
-                        .pointer("/images/icon")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        art.icons.push(ArtworkCandidate {
-                            url: normalize_gog_img(icon),
-                            thumb_url: None,
-                            width: None,
-                            height: None,
-                            source: "gog".to_string(),
-                        });
-                    }
                 }
             }
         }
@@ -2116,7 +2150,7 @@ async fn fetch_from_gog(
         steam_poster_url: art.posters.first().map(|c| c.url.clone()),
         steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
         steam_logo_url: art.logos.first().map(|c| c.url.clone()),
-        icon_url: art.icons.first().map(|c| c.url.clone()),
+        icon_url: None,
     };
 
     Ok(Some((meta, art)))
@@ -2347,7 +2381,7 @@ async fn fetch_sgdb_assets_for_game_id(
         }
     };
 
-    let (posters, heroes, logos, icons) = tokio::join!(
+    let (posters, heroes, logos) = tokio::join!(
         fetch_posters,
         fetch_sgdb_endpoint_assets(
             client,
@@ -2361,19 +2395,13 @@ async fn fetch_sgdb_assets_for_game_id(
             format!("https://www.steamgriddb.com/api/v2/logos/game/{game_id}?limit=30"),
             30,
         ),
-        fetch_sgdb_endpoint_assets(
-            client,
-            api_key,
-            format!("https://www.steamgriddb.com/api/v2/icons/game/{game_id}?limit=30"),
-            30,
-        ),
     );
 
     ArtworkCandidates {
         posters,
         heroes,
         logos,
-        icons,
+        icons: Vec::new(),
     }
 }
 
@@ -2600,6 +2628,238 @@ async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, St
     let base_title = clean_game_title(title);
     if !base_title.is_empty() && base_title != title.trim() {
         return query_pcgw_controller_exact(&client, &base_title).await;
+    }
+
+    Ok(None)
+}
+
+fn escape_cargo_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "''")
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn format_pcgw_wiki_url(page_name: &str) -> Option<String> {
+    let trimmed = page_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let underscored = trimmed.replace(' ', "_");
+    Some(format!(
+        "https://www.pcgamingwiki.com/wiki/{}",
+        percent_encode(&underscored)
+    ))
+}
+
+fn extract_pcgw_page_from_cargo_rows(
+    rows: &[serde_json::Value],
+    release_year: Option<i32>,
+) -> Option<String> {
+    let mut candidates: Vec<(String, Option<i32>)> = Vec::new();
+    for row in rows {
+        let Some(obj) = row.get("title").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let page = obj
+            .get("_pageName")
+            .or_else(|| obj.get("Page"))
+            .or_else(|| obj.get("PageName"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(page_name) = page else {
+            continue;
+        };
+        let row_year = obj
+            .get("Released")
+            .and_then(|v| v.as_str())
+            .and_then(extract_year_from_str);
+        candidates.push((page_name.to_string(), row_year));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(target_year) = release_year {
+        if let Some((page, _)) = candidates.iter().find(|(_, y)| *y == Some(target_year)) {
+            return Some(page.clone());
+        }
+    }
+    Some(candidates.remove(0).0)
+}
+
+fn split_trailing_year_suffix(title: &str) -> (&str, Option<i32>) {
+    static YEAR_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = YEAR_SUFFIX_RE.get_or_init(|| Regex::new(r"^(.*?)\s*\((\d{4})\)\s*$").unwrap());
+    if let Some(cap) = re.captures(title.trim()) {
+        if let (Some(base), Some(year_m)) = (cap.get(1), cap.get(2)) {
+            if let Ok(year) = year_m.as_str().parse::<i32>() {
+                return (base.as_str().trim(), Some(year));
+            }
+        }
+    }
+    (title.trim(), None)
+}
+
+fn select_pcgw_search_match(
+    query: &str,
+    results: &[serde_json::Value],
+    release_year: Option<i32>,
+) -> Option<String> {
+    let cleaned_query = clean_game_title(query);
+    let mut exact_matches: Vec<(String, Option<i32>)> = Vec::new();
+    for item in results {
+        let Some(candidate_title) = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let (base_title, cand_year) = split_trailing_year_suffix(candidate_title);
+        if is_title_match(query, candidate_title)
+            || is_title_match(query, base_title)
+            || (!cleaned_query.is_empty()
+                && (is_title_match(&cleaned_query, candidate_title)
+                    || is_title_match(&cleaned_query, base_title)))
+        {
+            exact_matches.push((candidate_title.to_string(), cand_year));
+        }
+    }
+
+    if exact_matches.is_empty() {
+        return None;
+    }
+    if let Some(target_year) = release_year {
+        if let Some((page, _)) = exact_matches.iter().find(|(_, y)| *y == Some(target_year)) {
+            return Some(page.clone());
+        }
+        if exact_matches.len() == 1 {
+            return Some(exact_matches.remove(0).0);
+        }
+        return None;
+    }
+    if let Some((page, _)) = exact_matches.iter().find(|(_, y)| y.is_none()) {
+        return Some(page.clone());
+    }
+    Some(exact_matches.remove(0).0)
+}
+
+async fn query_pcgw_infobox_where(
+    client: &reqwest::Client,
+    where_clause: &str,
+    release_year: Option<i32>,
+) -> Result<Option<String>, String> {
+    let resp = client
+        .get("https://www.pcgamingwiki.com/w/api.php")
+        .query(&[
+            ("action", "cargoquery"),
+            ("tables", "Infobox_game"),
+            ("fields", "_pageName,Released"),
+            ("where", where_clause),
+            ("format", "json"),
+            ("limit", "10"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("PCGamingWiki Cargo request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let Some(rows) = val.get("cargoquery").and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+    Ok(extract_pcgw_page_from_cargo_rows(rows, release_year))
+}
+
+/// Resolves a game's PCGamingWiki article URL via the Cargo API using
+/// `Steam_AppID`, `GOGcom_ID`, exact `_pageName`, and finally normalized exact
+/// title matching against MediaWiki search results.
+pub async fn resolve_pcgamingwiki_url(
+    title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let client = http_client()?;
+
+    // 1. Cargo Infobox_game by Steam_AppID
+    if let Some(sid) = steam_app_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
+        let escaped = escape_cargo_value(sid);
+        let where_clause = format!("Steam_AppID HOLDS '{escaped}'");
+        if let Some(page) = query_pcgw_infobox_where(&client, &where_clause, release_year).await? {
+            if let Some(url) = format_pcgw_wiki_url(&page) {
+                return Ok(Some(url));
+            }
+        }
+    }
+
+    // 2. Cargo Infobox_game by GOGcom_ID
+    if let Some(gid) = gog_product_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
+        let escaped = escape_cargo_value(gid);
+        let where_clause = format!("GOGcom_ID HOLDS '{escaped}'");
+        if let Some(page) = query_pcgw_infobox_where(&client, &where_clause, release_year).await? {
+            if let Some(url) = format_pcgw_wiki_url(&page) {
+                return Ok(Some(url));
+            }
+        }
+    }
+
+    // 3. Cargo Infobox_game by exact _pageName
+    let trimmed_title = title.trim();
+    if !trimmed_title.is_empty() {
+        let escaped = escape_cargo_value(trimmed_title);
+        let where_clause = format!("_pageName='{escaped}'");
+        if let Some(page) = query_pcgw_infobox_where(&client, &where_clause, release_year).await? {
+            if let Some(url) = format_pcgw_wiki_url(&page) {
+                return Ok(Some(url));
+            }
+        }
+
+        let cleaned = clean_game_title(trimmed_title);
+        if !cleaned.is_empty() && cleaned != trimmed_title {
+            let escaped_clean = escape_cargo_value(&cleaned);
+            let where_clean = format!("_pageName='{escaped_clean}'");
+            if let Some(page) = query_pcgw_infobox_where(&client, &where_clean, release_year).await?
+            {
+                if let Some(url) = format_pcgw_wiki_url(&page) {
+                    return Ok(Some(url));
+                }
+            }
+        }
+
+        // 4. Fallback MediaWiki search matching normalized title exactly
+        let search_query = if cleaned.is_empty() {
+            trimmed_title
+        } else {
+            cleaned.as_str()
+        };
+        let resp = client
+            .get("https://www.pcgamingwiki.com/w/api.php")
+            .query(&[
+                ("action", "query"),
+                ("list", "search"),
+                ("srsearch", search_query),
+                ("srlimit", "10"),
+                ("format", "json"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("PCGamingWiki search failed: {e}"))?;
+
+        if resp.status().is_success() {
+            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            if let Some(results) = val.pointer("/query/search").and_then(|v| v.as_array()) {
+                if let Some(page) = select_pcgw_search_match(trimmed_title, results, release_year) {
+                    return Ok(format_pcgw_wiki_url(&page));
+                }
+            }
+        }
     }
 
     Ok(None)
@@ -3042,7 +3302,7 @@ async fn search_metadata_by_source_once(
                             cover_url,
                             hero_url: art.heroes.first().map(|c| c.url.clone()),
                             logo_url: art.logos.first().map(|c| c.url.clone()),
-                            icon_url: art.icons.first().map(|c| c.url.clone()),
+                            icon_url: None,
                         },
                     ))
                 });
@@ -3233,9 +3493,7 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                 if enriched.logo_url.is_none() {
                     enriched.logo_url = art.logos.first().map(|c| c.url.clone()).or(meta.steam_logo_url);
                 }
-                if enriched.icon_url.is_none() {
-                    enriched.icon_url = art.icons.first().map(|c| c.url.clone()).or(meta.icon_url);
-                }
+                enriched.icon_url = None;
             }
         }
         "steamgriddb" => {
@@ -3256,7 +3514,7 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                                 .and_then(|d| d.into_iter().next())
                                 .map(|a| a.url)
                         };
-                        let (cover, hero, logo, icon) = tokio::join!(
+                        let (cover, hero, logo) = tokio::join!(
                             fetch_first(format!(
                                 "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900"
                             )),
@@ -3265,9 +3523,6 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                             )),
                             fetch_first(format!(
                                 "https://www.steamgriddb.com/api/v2/logos/game/{gid}"
-                            )),
-                            fetch_first(format!(
-                                "https://www.steamgriddb.com/api/v2/icons/game/{gid}"
                             ))
                         );
                         if enriched.cover_url.is_none() {
@@ -3279,9 +3534,7 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                         if enriched.logo_url.is_none() {
                             enriched.logo_url = logo;
                         }
-                        if enriched.icon_url.is_none() {
-                            enriched.icon_url = icon;
-                        }
+                        enriched.icon_url = None;
                     }
                 }
             }
@@ -3378,16 +3631,49 @@ pub async fn fetch_selected_source_metadata(
                 }
             }
             let art = if need_artwork {
-                let art_source = if route.artwork.trim().eq_ignore_ascii_case("same")
-                    || route.artwork.trim().is_empty()
-                {
-                    route.primary.as_str()
-                } else {
-                    route.artwork.as_str()
-                };
-                fetch_artwork_by_source(&cleaned, art_source, steam_app_id)
-                    .await
-                    .unwrap_or_default()
+                let (cover_provider, hero_provider, logo_provider) =
+                    resolve_artwork_field_providers(route);
+                let providers = unique_artwork_providers_to_fetch(
+                    &cover_provider,
+                    &hero_provider,
+                    &logo_provider,
+                    None,
+                );
+                let mut fetched: std::collections::HashMap<String, ArtworkCandidates> =
+                    std::collections::HashMap::new();
+                for provider in providers {
+                    if let Ok(c) = fetch_artwork_by_source(&cleaned, &provider, steam_app_id).await
+                    {
+                        fetched.insert(provider, c);
+                    }
+                }
+                ArtworkCandidates {
+                    posters: if cover_provider == "none" {
+                        Vec::new()
+                    } else {
+                        fetched
+                            .get(&cover_provider)
+                            .map(|c| c.posters.clone())
+                            .unwrap_or_default()
+                    },
+                    heroes: if hero_provider == "none" {
+                        Vec::new()
+                    } else {
+                        fetched
+                            .get(&hero_provider)
+                            .map(|c| c.heroes.clone())
+                            .unwrap_or_default()
+                    },
+                    logos: if logo_provider == "none" {
+                        Vec::new()
+                    } else {
+                        fetched
+                            .get(&logo_provider)
+                            .map(|c| c.logos.clone())
+                            .unwrap_or_default()
+                    },
+                    icons: Vec::new(),
+                }
             } else {
                 ArtworkCandidates::default()
             };
@@ -3485,17 +3771,6 @@ pub async fn fetch_selected_source_metadata(
                         if art.logos.is_empty() {
                             if let Some(ref url) = meta.steam_logo_url {
                                 art.logos.push(ArtworkCandidate {
-                                    url: url.clone(),
-                                    thumb_url: None,
-                                    width: None,
-                                    height: None,
-                                    source: "steam".to_string(),
-                                });
-                            }
-                        }
-                        if art.icons.is_empty() {
-                            if let Some(ref url) = meta.icon_url {
-                                art.icons.push(ArtworkCandidate {
                                     url: url.clone(),
                                     thumb_url: None,
                                     width: None,
@@ -3696,11 +3971,8 @@ mod tests {
         assert_eq!(art.posters[0].source, "launchbox");
         assert_eq!(art.heroes.len(), 1);
         assert_eq!(art.logos.len(), 1);
-        assert_eq!(art.icons.len(), 1);
-        assert_eq!(
-            meta.icon_url.as_deref(),
-            Some("https://images.launchbox-app.com/icon-1.png")
-        );
+        assert!(art.icons.is_empty());
+        assert_eq!(meta.icon_url, None);
     }
 
     #[test]
@@ -4092,5 +4364,116 @@ mod tests {
         assert!(fetch_steamgriddb_artwork_by_game_id("abc").await.is_err());
         assert!(fetch_steamgriddb_artwork_by_game_id("123abc").await.is_err());
         assert!(fetch_steamgriddb_artwork_by_game_id("-42").await.is_err());
+    }
+
+    #[test]
+    fn resolves_per_field_artwork_providers_and_deduplicates() {
+        let route = crate::models::SourceMetadataRoute {
+            primary: "steam".to_string(),
+            fallback: Some("igdb".to_string()),
+            artwork: "same".to_string(),
+            cover_artwork: Some("steamgriddb".to_string()),
+            hero_artwork: Some("steamgriddb".to_string()),
+            logo_artwork: None,
+        };
+        let (cover, hero, logo) = resolve_artwork_field_providers(&route);
+        assert_eq!(cover, "steamgriddb");
+        assert_eq!(hero, "steamgriddb");
+        assert_eq!(logo, "steamgriddb");
+        assert_eq!(
+            unique_artwork_providers_to_fetch(&cover, &hero, &logo, Some("steam")),
+            vec!["steamgriddb".to_string()]
+        );
+
+        let route_none_logo = crate::models::SourceMetadataRoute {
+            primary: "gog".to_string(),
+            fallback: Some("steam".to_string()),
+            artwork: "gog".to_string(),
+            cover_artwork: None,
+            hero_artwork: Some("igdb".to_string()),
+            logo_artwork: Some("none".to_string()),
+        };
+        let (cover2, hero2, logo2) = resolve_artwork_field_providers(&route_none_logo);
+        assert_eq!(cover2, "gog");
+        assert_eq!(hero2, "igdb");
+        assert_eq!(logo2, "none");
+        assert_eq!(
+            unique_artwork_providers_to_fetch(&cover2, &hero2, &logo2, Some("gog")),
+            vec!["igdb".to_string()]
+        );
+    }
+
+    #[test]
+    fn pcgw_escapes_cargo_values_and_formats_wiki_urls() {
+        assert_eq!(
+            escape_cargo_value(r"Assassin's Creed\Test"),
+            r"Assassin''s Creed\\Test"
+        );
+        assert_eq!(
+            format_pcgw_wiki_url("The Witcher 3: Wild Hunt"),
+            Some("https://www.pcgamingwiki.com/wiki/The_Witcher_3%3A_Wild_Hunt".to_string())
+        );
+        assert_eq!(
+            format_pcgw_wiki_url("Assassin's Creed II"),
+            Some("https://www.pcgamingwiki.com/wiki/Assassin%27s_Creed_II".to_string())
+        );
+        assert_eq!(format_pcgw_wiki_url("   "), None);
+    }
+
+    #[test]
+    fn pcgw_cargo_rows_and_search_match_disambiguate_by_year() {
+        let rows = vec![
+            serde_json::json!({
+                "title": {
+                    "_pageName": "Prey (2006)",
+                    "Released": "July 11, 2006"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "_pageName": "Prey (2017)",
+                    "Released": "May 5, 2017"
+                }
+            }),
+        ];
+        assert_eq!(
+            extract_pcgw_page_from_cargo_rows(&rows, Some(2017)),
+            Some("Prey (2017)".to_string())
+        );
+        assert_eq!(
+            extract_pcgw_page_from_cargo_rows(&rows, Some(2006)),
+            Some("Prey (2006)".to_string())
+        );
+        assert_eq!(
+            extract_pcgw_page_from_cargo_rows(&rows, None),
+            Some("Prey (2006)".to_string())
+        );
+
+        let search_results = vec![
+            serde_json::json!({ "title": "Resident Evil 2 Remake" }),
+            serde_json::json!({ "title": "Resident Evil 3" }),
+            serde_json::json!({ "title": "Resident Evil 2 (1998)" }),
+            serde_json::json!({ "title": "Resident Evil 2 (2019)" }),
+        ];
+        assert_eq!(
+            select_pcgw_search_match("Resident Evil 2", &search_results, Some(2019)),
+            Some("Resident Evil 2 (2019)".to_string())
+        );
+        assert_eq!(
+            select_pcgw_search_match("Resident Evil 2", &search_results, Some(1998)),
+            Some("Resident Evil 2 (1998)".to_string())
+        );
+
+        let unrelated = vec![
+            serde_json::json!({ "title": "Doom II" }),
+            serde_json::json!({ "title": "Doom Eternal" }),
+        ];
+        assert_eq!(select_pcgw_search_match("Doom", &unrelated, None), None);
+
+        let accented = vec![serde_json::json!({ "title": "Ōkami" })];
+        assert_eq!(
+            select_pcgw_search_match("Okami", &accented, None),
+            Some("Ōkami".to_string())
+        );
     }
 }

@@ -54,23 +54,32 @@
     box-shadow: none;
   }
 
-  /* Subtle dark scrollbars */
+  /* Thin sharp dark scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.24) transparent;
+  }
+
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 6px;
+    height: 6px;
   }
 
   ::-webkit-scrollbar-track {
-    background: transparent;
+    background: #0E1015;
   }
 
   ::-webkit-scrollbar-thumb {
     background: rgba(148, 163, 184, 0.22);
-    border-radius: 9999px;
+    border-radius: 0px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(148, 163, 184, 0.38);
+    background: rgba(148, 163, 184, 0.40);
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: #0E1015;
   }
 }
 
@@ -149,4 +158,22 @@ input[type="range"].arcus-slider::-moz-range-thumb {
 .arcus-no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* Sharp-corner surface utilities (Obsidian palette) */
+.arcus-sharp {
+  border-radius: 0px;
+}
+
+.arcus-panel {
+  background-color: var(--arcus-bg-card);
+  border: 1px solid var(--arcus-border-subtle);
+  border-radius: 0px;
+}
+
+.arcus-popup {
+  background-color: var(--arcus-bg-sidebar);
+  border: 1px solid var(--arcus-border-default);
+  border-radius: 0px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
 }

@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   Ban,
   CalendarRange,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cpu,
   Database,
   Download,
@@ -18,12 +18,14 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  Palette,
   Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
+  Store,
   Trash2,
   Upload,
   X,
@@ -33,8 +35,8 @@ import { arcusApi } from '../lib/api';
 import { getStorefrontBannerVariants, toAssetUrl } from '../lib/artwork';
 import type {
   ArtworkProviderId,
+  AutoBackupEntry,
   CollectionVisibilitySettings,
-  CoverAspectRatio,
   CoverFitMode,
   PlatformBannerEntry,
   DetectedEmulator,
@@ -167,13 +169,13 @@ function findMatchingRetroArchCore(
 
 const NAV_TABS: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
   { id: 'general', label: 'General', icon: <HardDrive className="h-3.5 w-3.5" /> },
-  { id: 'sync', label: 'Library Sync', icon: <RefreshCw className="h-3.5 w-3.5" /> },
-  { id: 'metadata', label: 'Metadata & Sources', icon: <Sparkles className="h-3.5 w-3.5" /> },
+  { id: 'appearance', label: 'Appearance', icon: <Palette className="h-3.5 w-3.5" /> },
+  { id: 'stores', label: 'Stores', icon: <Store className="h-3.5 w-3.5" /> },
   { id: 'emulators', label: 'Emulators', icon: <Cpu className="h-3.5 w-3.5" /> },
+  { id: 'metadata', label: 'Metadata', icon: <Sparkles className="h-3.5 w-3.5" /> },
+  { id: 'collections', label: 'Collections', icon: <Layers className="h-3.5 w-3.5" /> },
   { id: 'generations', label: 'Generations', icon: <CalendarRange className="h-3.5 w-3.5" /> },
-  { id: 'collections', label: 'Collections & Categories', icon: <Layers className="h-3.5 w-3.5" /> },
-  { id: 'backup', label: 'Backup', icon: <Database className="h-3.5 w-3.5" /> },
-  { id: 'blacklist', label: 'Blacklist', icon: <Ban className="h-3.5 w-3.5" /> },
+  { id: 'data', label: 'Data', icon: <Database className="h-3.5 w-3.5" /> },
 ];
 
 const ROUTING_SOURCE_LABELS: Record<MetadataRoutingKey, string> = {
@@ -272,7 +274,7 @@ export function SettingsView() {
   const {
     activeSettingsTab,
     setActiveSettingsTab,
-    navigateLibrary,
+    closeSettingsModal,
     settings,
     updateSettings,
     toggleStoreEnabled,
@@ -285,12 +287,10 @@ export function SettingsView() {
     games,
     series,
     categories,
-    getCategoryGameCount,
     getSeriesMembers,
     hideSeries,
     deleteSeries,
     deleteUnusedSeries,
-    deleteCategory,
     setActiveModal,
     bannerManifest,
     refreshBannerManifest,
@@ -323,9 +323,7 @@ export function SettingsView() {
   const [selectedBulkStore, setSelectedBulkStore] = useState<MetadataRoutingKey>('gog');
   const [selectedBulkPlatform, setSelectedBulkPlatform] = useState('');
 
-  // Collections & Categories management state
-  const [categorySearch, setCategorySearch] = useState('');
-  const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<string | null>(null);
+  // Collections management state
   const [seriesSearch, setSeriesSearch] = useState('');
   const [confirmDeleteSeriesId, setConfirmDeleteSeriesId] = useState<string | null>(null);
   const [confirmDeleteUnused, setConfirmDeleteUnused] = useState(false);
@@ -353,9 +351,16 @@ export function SettingsView() {
   const [savingGenerations, setSavingGenerations] = useState(false);
   const [expandedGens, setExpandedGens] = useState<Record<string, boolean>>({});
 
-  // Blacklist state
+  // Blacklist & auto-backup state
   const [blacklistSearch, setBlacklistSearch] = useState('');
   const [confirmClearBlacklist, setConfirmClearBlacklist] = useState(false);
+  const [autoBackups, setAutoBackups] = useState<AutoBackupEntry[]>([]);
+  const [loadingAutoBackups, setLoadingAutoBackups] = useState(false);
+  const [runningAutoBackup, setRunningAutoBackup] = useState(false);
+
+  // Custom PC games import state
+  const [scanningCustomFolder, setScanningCustomFolder] = useState(false);
+  const [importingShortcuts, setImportingShortcuts] = useState(false);
 
   // Emulator presets & detection state
   const [presets, setPresets] = useState<EmulatorPreset[]>([]);
@@ -379,6 +384,7 @@ export function SettingsView() {
   const [loadingRetroArchCores, setLoadingRetroArchCores] = useState(false);
   const [corePickerOpen, setCorePickerOpen] = useState(false);
   const [corePickerSearch, setCorePickerSearch] = useState('');
+  const [expandedRetroArchProfiles, setExpandedRetroArchProfiles] = useState<Record<string, boolean>>({});
 
   const lastSyncedEmuRef = useRef<{ id: string | null; snapshot: string }>({
     id: null,
@@ -534,12 +540,6 @@ export function SettingsView() {
     () => [...categories].sort((a, b) => compareNamesAZ(a.name, b.name)),
     [categories]
   );
-
-  const sortedCategories = useMemo(() => {
-    const q = categorySearch.trim().toLowerCase();
-    if (!q) return allSortedCategories;
-    return allSortedCategories.filter((cat) => cat.name.toLowerCase().includes(q));
-  }, [allSortedCategories, categorySearch]);
 
   const filteredSeriesRows = useMemo(() => {
     const allSorted = sortSeriesFlatAZ(series);
@@ -1675,84 +1675,211 @@ export function SettingsView() {
     }
   };
 
+  useEffect(() => {
+    if (activeSettingsTab !== 'data') return;
+    let active = true;
+    setLoadingAutoBackups(true);
+    void arcusApi
+      .listAutoBackups()
+      .then((list) => {
+        if (active) setAutoBackups(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (active) setAutoBackups([]);
+      })
+      .finally(() => {
+        if (active) setLoadingAutoBackups(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeSettingsTab]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (corePickerOpen) {
+        e.stopPropagation();
+        setCorePickerOpen(false);
+      } else if (presetDropdownOpen) {
+        e.stopPropagation();
+        setPresetDropdownOpen(false);
+      } else if (confirmDeleteEmuId) {
+        e.stopPropagation();
+        setConfirmDeleteEmuId(null);
+      } else if (confirmDeleteSeriesId) {
+        e.stopPropagation();
+        setConfirmDeleteSeriesId(null);
+      } else if (confirmDeleteUnused) {
+        e.stopPropagation();
+        setConfirmDeleteUnused(false);
+      } else if (confirmClearBlacklist) {
+        e.stopPropagation();
+        setConfirmClearBlacklist(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    corePickerOpen,
+    presetDropdownOpen,
+    confirmDeleteEmuId,
+    confirmDeleteSeriesId,
+    confirmDeleteUnused,
+    confirmClearBlacklist,
+  ]);
+
+  const handleRunAutoBackupNow = async () => {
+    setRunningAutoBackup(true);
+    try {
+      const entry = await arcusApi.runAutoBackupNow();
+      const updated = await arcusApi.listAutoBackups();
+      setAutoBackups(Array.isArray(updated) ? updated : []);
+      if (entry) {
+        pushToast(`Automatic backup created: ${entry.file_name}`, 'success');
+      } else {
+        pushToast('Backup completed', 'success');
+      }
+    } catch (err) {
+      pushToast(`Auto backup failed: ${String(err)}`, 'error');
+    } finally {
+      setRunningAutoBackup(false);
+    }
+  };
+
+  const handleScanCustomGamesFolder = async () => {
+    setScanningCustomFolder(true);
+    try {
+      const folder = await arcusApi.pickFolder('Select Folder to Scan for PC Games');
+      if (!folder) return;
+      const items = await arcusApi.scanCustomGamesFolder(folder);
+      if (!items || items.length === 0) {
+        pushToast('No PC games found in that folder', 'info');
+        return;
+      }
+      setActiveModal({ type: 'shortcut_import', items });
+    } catch (err) {
+      pushToast(`Folder scan failed: ${String(err)}`, 'error');
+    } finally {
+      setScanningCustomFolder(false);
+    }
+  };
+
+  const handleImportShortcuts = async () => {
+    setImportingShortcuts(true);
+    try {
+      const files = await arcusApi.pickFiles('Select Shortcut(s) or Executable(s)', ['lnk', 'url', 'exe']);
+      if (files.length === 0) return;
+      const items = await arcusApi.parseShortcuts(files);
+      if (!items || items.length === 0) {
+        pushToast('Could not parse the selected shortcut or executable', 'warning');
+        return;
+      }
+      setActiveModal({ type: 'shortcut_import', items });
+    } catch (err) {
+      pushToast(`Shortcut import failed: ${String(err)}`, 'error');
+    } finally {
+      setImportingShortcuts(false);
+    }
+  };
+
+  const formatBackupSize = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
   return (
-    <div className="flex min-h-0 flex-1 bg-[#0E1015]">
-      {/* Left Settings Nav */}
-      <aside className="flex w-48 shrink-0 flex-col border-r border-white/[0.06] bg-[#131722] p-2.5">
-        <button
-          type="button"
-          onClick={() => navigateLibrary()}
-          className="mb-3 flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/10"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Back to Library
-        </button>
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-6"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) closeSettingsModal();
+      }}
+    >
+      <div className="flex h-[82vh] max-h-[820px] w-full max-w-5xl flex-col rounded-none border border-white/10 bg-[#131722] shadow-2xl">
+        {/* Modal Top Bar */}
+        <header className="flex shrink-0 items-center justify-between border-b border-white/10 bg-[#0E1015] px-5 py-3">
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-[14px] font-semibold tracking-wide text-slate-100">Settings</h1>
+            <span className="rounded-none border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
+              v{appUpdate?.current_version ?? '0.14.0'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={closeSettingsModal}
+            aria-label="Close Settings"
+            title="Close Settings (Esc)"
+            className="flex h-7 w-7 items-center justify-center rounded-none border border-white/10 bg-[#161B26] text-slate-400 transition-colors hover:border-[#06C8C8]/50 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </header>
 
-        <div className="mb-1.5 px-2.5 text-[10px] font-semibold tracking-[0.14em] text-slate-500 uppercase">
-          Settings
-        </div>
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Left Vertical Tab Rail */}
+          <aside className="flex w-48 shrink-0 flex-col border-r border-white/10 bg-[#0E1015] p-2">
+            <nav className="space-y-0.5">
+              {NAV_TABS.map((t) => {
+                const active = activeSettingsTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setActiveSettingsTab(t.id)}
+                    className={`relative flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-[12px] font-medium transition-colors ${
+                      active
+                        ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
+                        : 'text-slate-300 hover:bg-white/[0.04] hover:text-white'
+                    }`}
+                  >
+                    {active && (
+                      <span className="absolute top-0 bottom-0 left-0 w-[3px] rounded-none bg-[#06C8C8]" />
+                    )}
+                    {t.icon}
+                    <span className="flex-1 truncate text-left">{t.label}</span>
+                    {t.id === 'data' && blacklist.length > 0 && (
+                      <span className="rounded-none border border-white/10 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+                        {blacklist.length}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
 
-        <nav className="space-y-0.5">
-          {NAV_TABS.map((t) => {
-            const active = activeSettingsTab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setActiveSettingsTab(t.id)}
-                className={`relative flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
-                  active
-                    ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
-                    : 'text-slate-300 hover:bg-white/[0.04] hover:text-white'
-                }`}
-              >
-                {active && (
-                  <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
-                )}
-                {t.icon}
-                <span className="flex-1 truncate text-left">{t.label}</span>
-                {t.id === 'blacklist' && blacklist.length > 0 && (
-                  <span className="rounded-full border border-white/10 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
-                    {blacklist.length}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
+            <div className="mt-auto border-t border-white/[0.06] px-2.5 pt-2.5 text-[10px] text-slate-500">
+              Arcus v{appUpdate?.current_version ?? '0.14.0'} • Local SQLite
+            </div>
+          </aside>
 
-        <div className="mt-auto px-2.5 pt-3 text-[10px] text-slate-600">
-          Arcus v{appUpdate?.current_version ?? '0.4.0'} • Local SQLite
-        </div>
-      </aside>
+          {/* Main Content */}
+          <main className="flex-1 overflow-y-auto bg-[#131722] p-5">
+            <div className="mx-auto max-w-4xl space-y-4">
+              {/* ─── GENERAL ─────────────────────────────────────────────── */}
+              {activeSettingsTab === 'general' && (
+                <>
+                  <div>
+                    <h1 className="text-[15px] font-bold text-slate-100">General</h1>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Arcus updates, desktop startup behavior, and game launching preferences.
+                    </p>
+                  </div>
 
-      {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-4">
-        <div className="mx-auto max-w-4xl space-y-3">
-          {/* ─── GENERAL ─────────────────────────────────────────────── */}
-          {activeSettingsTab === 'general' && (
-            <>
-              <div>
-                <h1 className="text-[15px] font-bold text-slate-100">General</h1>
-                <p className="mt-0.5 text-[11px] text-slate-400">
-                  Arcus updates, library layout, desktop startup behavior, and real Banner Depot platform overlays.
-                </p>
-              </div>
-
-              <section className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
+              <section className="space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div>
                     <div className="flex items-center gap-2">
                       <h2 className="text-[13px] font-semibold text-slate-100">Arcus Updates</h2>
-                      <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+                      <span className="rounded-none border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
                         v{appUpdate?.current_version ?? '0.4.0'}
                       </span>
                       {appUpdate?.update_available ? (
-                        <span className="rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+                        <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
                           Update available: v{appUpdate.latest_version}
                         </span>
                       ) : appUpdate ? (
-                        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                        <span className="rounded-none border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                           Up to date
                         </span>
                       ) : null}
@@ -1771,7 +1898,7 @@ export function SettingsView() {
                       type="button"
                       disabled={checkingUpdate || installingUpdate}
                       onClick={() => void checkForUpdates(false)}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                      className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
                       {checkingUpdate ? 'Checking…' : 'Check for Updates'}
@@ -1781,7 +1908,7 @@ export function SettingsView() {
                         type="button"
                         disabled={installingUpdate}
                         onClick={() => void installAppUpdate()}
-                        className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                        className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                       >
                         {installingUpdate ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1795,13 +1922,127 @@ export function SettingsView() {
                 </div>
 
                 {appUpdate?.update_available && appUpdate.release_notes && (
-                  <div className="max-h-36 overflow-y-auto rounded-lg border border-white/[0.06] bg-[#0E1015] p-2.5 text-[11px] leading-relaxed text-slate-300 whitespace-pre-line">
+                  <div className="max-h-36 overflow-y-auto rounded-none border border-white/[0.06] bg-[#0E1015] p-2.5 text-[11px] leading-relaxed text-slate-300 whitespace-pre-line">
                     {appUpdate.release_notes}
                   </div>
                 )}
               </section>
 
-              <section className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
+              <section className="space-y-2 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5">
+                <h2 className="text-[13px] font-semibold text-slate-100">
+                  Window, Startup &amp; Launching
+                </h2>
+                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
+                  <span>Close to system tray</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.close_to_tray}
+                    onChange={(e) => void updateSettings({ close_to_tray: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-[#06C8C8]"
+                  />
+                </label>
+                <div className="space-y-1.5">
+                  <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
+                    <span>Start Arcus with Windows</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.start_with_windows}
+                      onChange={(e) => void updateSettings({ start_with_windows: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-[#06C8C8]"
+                    />
+                  </label>
+                  <label
+                    className={`flex items-center justify-between py-0.5 pl-6 text-[12px] ${
+                      settings.start_with_windows
+                        ? "cursor-pointer text-slate-300"
+                        : "cursor-not-allowed text-slate-500 opacity-50"
+                    }`}
+                  >
+                    <span>Start minimized</span>
+                    <input
+                      type="checkbox"
+                      disabled={!settings.start_with_windows}
+                      checked={Boolean(settings.start_minimized)}
+                      onChange={(e) => void updateSettings({ start_minimized: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-[#06C8C8] disabled:cursor-not-allowed"
+                    />
+                  </label>
+                </div>
+                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
+                  <span>Auto-skip in-game sub-launchers (REDlauncher, Larian, Paradox, 2K, etc.)</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.skip_game_launchers}
+                    onChange={(e) =>
+                      void updateSettings({ skip_game_launchers: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-start justify-between gap-3 py-0.5 text-[12px] text-slate-200">
+                  <div>
+                    <div>Launch GOG games through GOG Galaxy</div>
+                    <p className="text-[11px] text-slate-400">
+                      Off by default — GOG games launch directly without opening Galaxy.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.gog_launch_via_galaxy}
+                    onChange={(e) =>
+                      void updateSettings({ gog_launch_via_galaxy: e.target.checked })
+                    }
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
+                <label className="flex items-center justify-between py-0.5 text-[12px] text-slate-200">
+                  <span>When launching a game</span>
+                  <select
+                    value={settings.on_game_launch}
+                    onChange={(e) =>
+                      void updateSettings({
+                        on_game_launch: e.target.value as OnGameLaunchBehavior,
+                      })
+                    }
+                    className="rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                  >
+                    <option value="minimize_to_tray">Minimize to tray</option>
+                    <option value="minimize">Minimize window</option>
+                    <option value="stay_open">Stay open</option>
+                  </select>
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-white/[0.06] pt-2 text-[12px] text-slate-200">
+                  <div>
+                    <span>Restore Arcus when a game or emulator closes</span>
+                    <p className="text-[11px] text-slate-400">
+                      Automatically brings Arcus back to focus after the launched game or emulator exits.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.restore_after_game_exit ?? true}
+                    onChange={(e) =>
+                      void updateSettings({ restore_after_game_exit: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
+                  />
+                </label>
+              </section>
+
+            </>
+          )}
+
+          {/* ─── APPEARANCE ──────────────────────────────────────────── */}
+          {activeSettingsTab === 'appearance' && (
+            <>
+              <div>
+                <h1 className="text-[15px] font-bold text-slate-100">Appearance</h1>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Library grid layout, cover display options, and Banner Depot platform overlays.
+                </p>
+              </div>
+
+              <section className="space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5">
                 <h2 className="text-[13px] font-semibold text-slate-100">Library Organization</h2>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {(
@@ -1824,7 +2065,7 @@ export function SettingsView() {
                         key={opt.mode}
                         type="button"
                         onClick={() => void updateSettings({ library_view_mode: opt.mode })}
-                        className={`rounded-lg border p-2.5 text-left transition-colors ${
+                        className={`rounded-none border p-2.5 text-left transition-colors ${
                           active
                             ? 'border-[#06C8C8] bg-[#06C8C8]/12'
                             : 'border-white/10 bg-[#0E1015] hover:border-white/20'
@@ -1844,24 +2085,10 @@ export function SettingsView() {
                   <div className="mb-1.5 text-[11px] font-semibold text-slate-300">
                     Cover Display (Playnite Style)
                   </div>
+                  <p className="mb-2 text-[11px] text-slate-400">
+                    Covers use the locked IGDB DVD box aspect ratio (264:374).
+                  </p>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-400">Cover Aspect Ratio</span>
-                      <select
-                        value={settings.cover_aspect_ratio}
-                        onChange={(e) =>
-                          void updateSettings({
-                            cover_aspect_ratio: e.target.value as CoverAspectRatio,
-                          })
-                        }
-                        className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                      >
-                        <option value="igdb">IGDB / DVD Box (264:374 Default)</option>
-                        <option value="2:3">2:3 (Steam / GOG)</option>
-                        <option value="3:4">3:4 (Classic Box)</option>
-                        <option value="1:1">1:1 (Square)</option>
-                      </select>
-                    </label>
                     <label className="space-y-1">
                       <span className="block text-[11px] text-slate-400">Cover Fit Mode</span>
                       <select
@@ -1871,7 +2098,7 @@ export function SettingsView() {
                             cover_fit_mode: e.target.value as CoverFitMode,
                           })
                         }
-                        className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                        className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                       >
                         <option value="auto">Smart Auto (Scale Close, Crop Square)</option>
                         <option value="fill">Stretch to Fill (Fill)</option>
@@ -1934,91 +2161,8 @@ export function SettingsView() {
                 </label>
               </section>
 
-              <section className="space-y-2 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
-                <h2 className="text-[13px] font-semibold text-slate-100">
-                  Window, Startup &amp; Launching
-                </h2>
-                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
-                  <span>Close to system tray</span>
-                  <input
-                    type="checkbox"
-                    checked={settings.close_to_tray}
-                    onChange={(e) => void updateSettings({ close_to_tray: e.target.checked })}
-                    className="h-3.5 w-3.5 accent-[#06C8C8]"
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
-                  <span>Start Arcus with Windows</span>
-                  <input
-                    type="checkbox"
-                    checked={settings.start_with_windows}
-                    onChange={(e) => void updateSettings({ start_with_windows: e.target.checked })}
-                    className="h-3.5 w-3.5 accent-[#06C8C8]"
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between py-0.5 text-[12px] text-slate-200">
-                  <span>Auto-skip in-game sub-launchers (REDlauncher, Larian, Paradox, 2K, etc.)</span>
-                  <input
-                    type="checkbox"
-                    checked={settings.skip_game_launchers}
-                    onChange={(e) =>
-                      void updateSettings({ skip_game_launchers: e.target.checked })
-                    }
-                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
-                  />
-                </label>
-                <label className="flex cursor-pointer items-start justify-between gap-3 py-0.5 text-[12px] text-slate-200">
-                  <div>
-                    <div>Launch GOG games through GOG Galaxy</div>
-                    <p className="text-[11px] text-slate-400">
-                      Off by default — GOG games launch directly without opening Galaxy.
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.gog_launch_via_galaxy}
-                    onChange={(e) =>
-                      void updateSettings({ gog_launch_via_galaxy: e.target.checked })
-                    }
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
-                  />
-                </label>
-                <label className="flex items-center justify-between py-0.5 text-[12px] text-slate-200">
-                  <span>When launching a game</span>
-                  <select
-                    value={settings.on_game_launch}
-                    onChange={(e) =>
-                      void updateSettings({
-                        on_game_launch: e.target.value as OnGameLaunchBehavior,
-                      })
-                    }
-                    className="rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-                  >
-                    <option value="minimize_to_tray">Minimize to tray</option>
-                    <option value="minimize">Minimize window</option>
-                    <option value="stay_open">Stay open</option>
-                  </select>
-                </label>
-                <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-white/[0.06] pt-2 text-[12px] text-slate-200">
-                  <div>
-                    <span>Restore Arcus when a game or emulator closes</span>
-                    <p className="text-[11px] text-slate-400">
-                      Automatically brings Arcus back to focus after the launched game or emulator exits.
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.restore_after_game_exit ?? true}
-                    onChange={(e) =>
-                      void updateSettings({ restore_after_game_exit: e.target.checked })
-                    }
-                    className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
-                  />
-                </label>
-              </section>
-
               {/* Curated Opt-In Platform Banners (Banner Depot WebP) */}
-              <section className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
+              <section className="space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div>
                     <h2 className="text-[13px] font-semibold text-slate-100">
@@ -2038,7 +2182,7 @@ export function SettingsView() {
                       type="button"
                       disabled={checkingBanners}
                       onClick={() => void handleCheckBannerUpdates()}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                      className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${checkingBanners ? 'animate-spin' : ''}`} />
                       Check Updates
@@ -2064,13 +2208,13 @@ export function SettingsView() {
                 ) : (
                   <div className="space-y-3">
                     {/* Step 1 — Choose Platforms (Opt-In Enable Grid) */}
-                    <div className="space-y-2.5 rounded-lg border border-white/[0.06] bg-[#0E1015]/70 p-3">
+                    <div className="space-y-2.5 rounded-none border border-white/[0.06] bg-[#0E1015]/70 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] font-semibold tracking-wider text-slate-200 uppercase">
                             Step 1 — Choose Platforms
                           </span>
-                          <span className="rounded-full border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+                          <span className="rounded-none border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
                             {enabledBannerIds.length} enabled
                           </span>
                         </div>
@@ -2078,7 +2222,7 @@ export function SettingsView() {
                           <button
                             type="button"
                             onClick={handleEnablePcStoreBanners}
-                            className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
+                            className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
                           >
                             PC Stores
                           </button>
@@ -2086,7 +2230,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               onClick={handleClearBannerPlatforms}
-                              className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-300 hover:border-rose-400/50 hover:text-rose-200"
+                              className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] font-medium text-slate-300 hover:border-rose-400/50 hover:text-rose-200"
                             >
                               Clear All
                             </button>
@@ -2094,7 +2238,7 @@ export function SettingsView() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1">
+                      <div className="flex items-center gap-2 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1">
                         <Search className="h-3.5 w-3.5 text-slate-400" />
                         <input
                           value={bannerSearch}
@@ -2123,7 +2267,7 @@ export function SettingsView() {
                                       key={plat.id}
                                       type="button"
                                       onClick={() => handleToggleBannerPlatform(plat.id)}
-                                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                      className={`inline-flex items-center gap-1 rounded-none border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                                         isEnabled
                                           ? 'border-[#06C8C8] bg-[#06C8C8]/15 text-[#2DD4BF]'
                                           : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-white/25 hover:text-white'
@@ -2156,7 +2300,7 @@ export function SettingsView() {
                       </div>
 
                       {enabledGroupedBannerPlatforms.length === 0 ? (
-                        <div className="rounded-xl border border-dashed border-white/10 bg-[#0E1015]/50 px-3 py-5 text-center text-[12px] text-slate-400">
+                        <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015]/50 px-3 py-5 text-center text-[12px] text-slate-400">
                           Select platforms above to customize their poster banners.
                         </div>
                       ) : (
@@ -2175,7 +2319,7 @@ export function SettingsView() {
                                 return (
                                   <div
                                     key={plat.id}
-                                    className="rounded-xl border border-white/[0.06] bg-[#0E1015]/80 p-3"
+                                    className="rounded-none border border-white/[0.06] bg-[#0E1015]/80 p-3"
                                   >
                                     <div className="mb-2 flex items-center justify-between gap-2">
                                       <div className="min-w-0">
@@ -2190,7 +2334,7 @@ export function SettingsView() {
                                       <button
                                         type="button"
                                         onClick={() => void handleUploadCustomBanner(plat.id)}
-                                        className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                                        className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[10px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
                                       >
                                         <Upload className="h-3 w-3" />
                                         Upload Custom
@@ -2199,7 +2343,7 @@ export function SettingsView() {
 
                                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
                                       {customPath && (
-                                        <div className="overflow-hidden rounded-lg border-2 border-[#06C8C8] bg-[#161B26]">
+                                        <div className="overflow-hidden rounded-none border-2 border-[#06C8C8] bg-[#161B26]">
                                           <img
                                             src={toAssetUrl(customPath)}
                                             alt={`${plat.name} custom`}
@@ -2228,7 +2372,7 @@ export function SettingsView() {
                                                 },
                                               })
                                             }
-                                            className={`overflow-hidden rounded-lg border text-left transition-colors ${
+                                            className={`overflow-hidden rounded-none border text-left transition-colors ${
                                               active
                                                 ? 'border-[#06C8C8] ring-1 ring-[#06C8C8]/50'
                                                 : 'border-white/10 hover:border-white/30'
@@ -2247,12 +2391,12 @@ export function SettingsView() {
                                               <span className="truncate text-slate-300">{v.label}</span>
                                               <div className="flex shrink-0 items-center gap-1">
                                                 {isFromPc && (
-                                                  <span className="rounded border border-[#06C8C8]/30 bg-[#06C8C8]/12 px-1 text-[9px] font-medium text-[#2DD4BF]">
+                                                  <span className="rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/12 px-1 text-[9px] font-medium text-[#2DD4BF]">
                                                     PC
                                                   </span>
                                                 )}
                                                 {v.region && (
-                                                  <span className="rounded bg-white/5 px-1 text-[9px] text-slate-400">
+                                                  <span className="rounded-none bg-white/5 px-1 text-[9px] text-slate-400">
                                                     {v.region}
                                                   </span>
                                                 )}
@@ -2276,14 +2420,14 @@ export function SettingsView() {
             </>
           )}
 
-          {/* ─── LIBRARY SYNC ────────────────────────────────────────── */}
-          {activeSettingsTab === 'sync' && (
+          {/* ─── STORES ──────────────────────────────────────────────── */}
+          {activeSettingsTab === 'stores' && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-[15px] font-bold text-slate-100">Library Sync</h1>
+                  <h1 className="text-[15px] font-bold text-slate-100">Stores</h1>
                   <p className="mt-0.5 text-[11px] text-slate-400">
-                    All stores start disabled until you connect them. Sync pulls installed & owned games directly into SQLite.
+                    All stores start disabled until you connect them. Sync pulls installed &amp; owned games directly into SQLite.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2291,7 +2435,7 @@ export function SettingsView() {
                     <button
                       type="button"
                       onClick={() => void cancelSync()}
-                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+                      className="flex items-center gap-1.5 rounded-none border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
                     >
                       <X className="h-3.5 w-3.5" />
                       Cancel Sync
@@ -2301,7 +2445,7 @@ export function SettingsView() {
                     type="button"
                     disabled={syncStatus.is_syncing}
                     onClick={() => void triggerSync('all', true)}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${syncStatus.is_syncing ? 'animate-spin' : ''}`} />
                     Sync All Enabled Stores
@@ -2322,7 +2466,7 @@ export function SettingsView() {
                 const tot = activeStoreEntry?.progress_total ?? 0;
                 const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0;
                 return (
-                  <div className="rounded-xl border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2.5 py-1 space-y-2">
+                  <div className="rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2.5 py-1 space-y-2">
                     <div className="flex items-center justify-between gap-3 text-[12px]">
                       <span className="flex items-center gap-2 font-medium text-[#2DD4BF]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
@@ -2335,9 +2479,9 @@ export function SettingsView() {
                       )}
                     </div>
                     {tot > 0 && (
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                      <div className="h-1.5 w-full overflow-hidden rounded-none bg-white/10">
                         <div
-                          className="h-full rounded-full bg-[#06C8C8] transition-all duration-200"
+                          className="h-full rounded-none bg-[#06C8C8] transition-all duration-200"
                           style={{ width: `${pct}%` }}
                         />
                       </div>
@@ -2354,11 +2498,11 @@ export function SettingsView() {
                   return (
                     <div
                       key={store}
-                      className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3"
+                      className="rounded-none border border-white/[0.08] bg-[#161B26] p-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="flex items-center gap-3">
-                          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0E1015]">
+                          <div className="flex h-8 w-8 items-center justify-center rounded-none bg-[#0E1015]">
                             <StoreIcon store={store} className="h-4 w-4 text-[#06C8C8]" />
                           </div>
                           <div>
@@ -2367,7 +2511,7 @@ export function SettingsView() {
                                 {LAUNCHER_LABELS[store]}
                               </h3>
                               <span
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                className={`rounded-none px-2 py-0.5 text-[10px] font-semibold ${
                                   cfg.connected
                                     ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]'
                                     : 'border border-white/10 bg-white/5 text-slate-400'
@@ -2398,7 +2542,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               onClick={() => void connectStore(store)}
-                              className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                              className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
                               Sign In
@@ -2407,7 +2551,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               onClick={() => void disconnectStore(store)}
-                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20"
+                              className="rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20"
                             >
                               Sign Out
                             </button>
@@ -2417,7 +2561,7 @@ export function SettingsView() {
                             type="button"
                             disabled={running}
                             onClick={() => void triggerSync(store, true)}
-                            className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                            className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                           >
                             <RefreshCw className={`h-3.5 w-3.5 ${running ? 'animate-spin' : ''}`} />
                             Sync Now
@@ -2426,7 +2570,7 @@ export function SettingsView() {
                       </div>
 
                       {running && (storeStatus?.detail_message || storeStatus.progress_total > 0) && (
-                        <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-[#06C8C8]/20 bg-[#0E1015] px-2.5 py-1 text-[11px]">
+                        <div className="mt-3 flex items-center justify-between gap-2 rounded-none border border-[#06C8C8]/20 bg-[#0E1015] px-2.5 py-1 text-[11px]">
                           <span className="truncate text-[#2DD4BF]">
                             {storeStatus.detail_message || 'Syncing…'}
                           </span>
@@ -2447,93 +2591,140 @@ export function SettingsView() {
                   );
                 })}
               </div>
+
+              {/* Custom PC Games */}
+              <section className="space-y-3 rounded-none border border-white/[0.08] bg-[#161B26] p-4">
+                <div>
+                  <h2 className="text-[13px] font-semibold text-slate-100">Custom PC Games</h2>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Import non-storefront PC games, portable builds, or desktop shortcuts directly into Arcus.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={scanningCustomFolder}
+                    onClick={() => void handleScanCustomGamesFolder()}
+                    className="flex items-center gap-2 rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                  >
+                    {scanningCustomFolder ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    )}
+                    {scanningCustomFolder ? 'Scanning…' : 'Scan Folder for PC Games'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importingShortcuts}
+                    onClick={() => void handleImportShortcuts()}
+                    className="flex items-center gap-2 rounded-none border border-white/12 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                  >
+                    {importingShortcuts ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
+                    )}
+                    {importingShortcuts ? 'Reading…' : 'Import Shortcuts'}
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-500">
+                  Supports <code className="font-mono">.lnk</code>, <code className="font-mono">.url</code>, and <code className="font-mono">.exe</code> files. Scanned candidates open in the review dialog before being added to your library.
+                </p>
+              </section>
             </>
           )}
 
-          {/* ─── METADATA & SOURCES ──────────────────────────────────── */}
+          {/* ─── METADATA ────────────────────────────────────────────── */}
           {activeSettingsTab === 'metadata' && (
             <>
               <div>
-                <h1 className="text-[15px] font-bold text-slate-100">Metadata & Sources</h1>
+                <h1 className="text-[15px] font-bold text-slate-100">Metadata</h1>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  Choose primary metadata, fallback, and artwork providers for each game source, then configure optional API keys.
+                  Configure per-source routing for Metadata, Cover Art, Background, and Clear Logo, plus optional API keys.
                 </p>
               </div>
 
               {/* Section 1 — Per-Source Metadata Routing */}
-              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
+              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-[13px] font-semibold text-slate-100">
-                      Per-Source Metadata Routing
+                      Per-Source Metadata &amp; Artwork Routing
                     </h2>
                     <p className="mt-0.5 text-[11px] text-slate-400">
-                      Configure which provider supplies metadata and artwork for each launcher or ROM source.
+                      Route Metadata, Cover Art, Background, and Clear Logo independently per launcher or ROM source. Clear Logos default to SteamGridDB.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={handleResetMetadataRoutes}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     Reset Defaults
                   </button>
                 </div>
 
-                <div className="hidden grid-cols-[minmax(120px,1.15fr)_1fr_1fr_1.1fr_auto] gap-2.5 px-3 pt-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase md:grid">
-                  <span>Source</span>
-                  <span>Primary Metadata</span>
-                  <span>Fallback</span>
-                  <span>Artwork</span>
-                  <span className="text-right">Action</span>
-                </div>
-
                 <div className="space-y-2">
                   {METADATA_ROUTING_KEYS.map((key) => {
                     const route =
                       settings.source_metadata_routes?.[key] ?? DEFAULT_SOURCE_METADATA_ROUTES[key];
+                    const coverVal: ArtworkProviderId = route.cover_artwork ?? route.artwork ?? 'same';
+                    const heroVal: ArtworkProviderId = route.hero_artwork ?? route.artwork ?? 'same';
+                    const logoVal: ArtworkProviderId = route.logo_artwork ?? 'steamgriddb';
+
                     const missingIgdb =
                       !settings.has_igdb_credentials &&
                       (route.primary === 'igdb' ||
                         route.fallback === 'igdb' ||
-                        route.artwork === 'igdb');
+                        coverVal === 'igdb' ||
+                        heroVal === 'igdb' ||
+                        logoVal === 'igdb');
                     const missingSgdb =
-                      !settings.has_steamgriddb_key && route.artwork === 'steamgriddb';
+                      !settings.has_steamgriddb_key &&
+                      (coverVal === 'steamgriddb' ||
+                        heroVal === 'steamgriddb' ||
+                        logoVal === 'steamgriddb');
 
                     return (
                       <div
                         key={key}
-                        className="rounded-xl border border-white/[0.06] bg-[#0E1015] px-2.5 py-1"
+                        className="rounded-none border border-white/[0.06] bg-[#0E1015] p-3 space-y-2.5"
                       >
-                        <div className="grid grid-cols-1 items-center gap-2.5 md:grid-cols-[minmax(120px,1.15fr)_1fr_1fr_1.1fr_auto]">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[12px] font-semibold text-slate-100">
-                                {ROUTING_SOURCE_LABELS[key]}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[12px] font-semibold text-slate-100">
+                              {ROUTING_SOURCE_LABELS[key]}
+                            </span>
+                            {missingIgdb && (
+                              <span className="inline-flex items-center gap-1 rounded-none border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                <AlertTriangle className="h-2.5 w-2.5" />
+                                IGDB key missing
                               </span>
-                            </div>
-                            {(missingIgdb || missingSgdb) && (
-                              <div className="mt-1 flex flex-wrap gap-1">
-                                {missingIgdb && (
-                                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                                    <AlertTriangle className="h-2.5 w-2.5" />
-                                    IGDB key missing
-                                  </span>
-                                )}
-                                {missingSgdb && (
-                                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                                    <AlertTriangle className="h-2.5 w-2.5" />
-                                    SteamGridDB key missing
-                                  </span>
-                                )}
-                              </div>
+                            )}
+                            {missingSgdb && (
+                              <span className="inline-flex items-center gap-1 rounded-none border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                <AlertTriangle className="h-2.5 w-2.5" />
+                                SteamGridDB key missing
+                              </span>
                             )}
                           </div>
+                          <button
+                            type="button"
+                            disabled={isAnySyncRunning}
+                            onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork)}
+                            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <RefreshCw className="h-3 w-3 text-[#06C8C8]" />
+                            Update Metadata
+                          </button>
+                        </div>
 
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
                           <label className="block">
-                            <span className="mb-1 block text-[10px] font-medium text-slate-500 md:hidden">
-                              Primary Metadata
+                            <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              Metadata
                             </span>
                             <select
                               value={route.primary}
@@ -2542,7 +2733,7 @@ export function SettingsView() {
                                   primary: e.target.value as MetadataProviderId,
                                 })
                               }
-                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                              className="w-full rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                             >
                               {METADATA_PROVIDER_OPTIONS.map((opt) => (
                                 <option key={opt.value} value={opt.value}>
@@ -2553,7 +2744,7 @@ export function SettingsView() {
                           </label>
 
                           <label className="block">
-                            <span className="mb-1 block text-[10px] font-medium text-slate-500 md:hidden">
+                            <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                               Fallback
                             </span>
                             <select
@@ -2565,7 +2756,7 @@ export function SettingsView() {
                                     : null,
                                 })
                               }
-                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                              className="w-full rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                             >
                               <option value="">None</option>
                               {METADATA_PROVIDER_OPTIONS.map((opt) => (
@@ -2577,17 +2768,17 @@ export function SettingsView() {
                           </label>
 
                           <label className="block">
-                            <span className="mb-1 block text-[10px] font-medium text-slate-500 md:hidden">
-                              Artwork
+                            <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              Cover Art
                             </span>
                             <select
-                              value={route.artwork}
+                              value={coverVal}
                               onChange={(e) =>
                                 handleUpdateMetadataRoute(key, {
-                                  artwork: e.target.value as ArtworkProviderId,
+                                  cover_artwork: e.target.value as ArtworkProviderId,
                                 })
                               }
-                              className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                              className="w-full rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                             >
                               {ARTWORK_PROVIDER_OPTIONS.map((opt) => (
                                 <option key={opt.value} value={opt.value}>
@@ -2597,15 +2788,47 @@ export function SettingsView() {
                             </select>
                           </label>
 
-                          <button
-                            type="button"
-                            disabled={isAnySyncRunning}
-                            onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork)}
-                            className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            <RefreshCw className="h-3 w-3 text-[#06C8C8]" />
-                            Update Metadata
-                          </button>
+                          <label className="block">
+                            <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              Background
+                            </span>
+                            <select
+                              value={heroVal}
+                              onChange={(e) =>
+                                handleUpdateMetadataRoute(key, {
+                                  hero_artwork: e.target.value as ArtworkProviderId,
+                                })
+                              }
+                              className="w-full rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                            >
+                              {ARTWORK_PROVIDER_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="block">
+                            <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                              Clear Logo
+                            </span>
+                            <select
+                              value={logoVal}
+                              onChange={(e) =>
+                                handleUpdateMetadataRoute(key, {
+                                  logo_artwork: e.target.value as ArtworkProviderId,
+                                })
+                              }
+                              className="w-full rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                            >
+                              {ARTWORK_PROVIDER_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
                         </div>
                       </div>
                     );
@@ -2614,7 +2837,7 @@ export function SettingsView() {
               </section>
 
               {/* Bulk Metadata Update */}
-              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
+              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div>
                   <h2 className="text-[13px] font-semibold text-slate-100">Bulk Metadata Update</h2>
                   <p className="mt-0.5 text-[11px] text-slate-400">
@@ -2623,7 +2846,7 @@ export function SettingsView() {
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <div className="space-y-1.5 rounded-xl border border-white/[0.06] bg-[#0E1015] p-3">
+                  <div className="space-y-1.5 rounded-none border border-white/[0.06] bg-[#0E1015] p-3">
                     <span className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                       By Store
                     </span>
@@ -2631,7 +2854,7 @@ export function SettingsView() {
                       <select
                         value={selectedBulkStore}
                         onChange={(e) => setSelectedBulkStore(e.target.value as MetadataRoutingKey)}
-                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                        className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                       >
                         {METADATA_ROUTING_KEYS.map((key) => (
                           <option key={key} value={key}>
@@ -2645,7 +2868,7 @@ export function SettingsView() {
                         onClick={() =>
                           void bulkUpdateMetadata('store', selectedBulkStore, overwriteArtwork)
                         }
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                         Update Store
@@ -2653,7 +2876,7 @@ export function SettingsView() {
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 rounded-xl border border-white/[0.06] bg-[#0E1015] p-3">
+                  <div className="space-y-1.5 rounded-none border border-white/[0.06] bg-[#0E1015] p-3">
                     <span className="block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                       By Platform
                     </span>
@@ -2662,7 +2885,7 @@ export function SettingsView() {
                         value={activeBulkPlatform}
                         disabled={availablePlatforms.length === 0}
                         onChange={(e) => setSelectedBulkPlatform(e.target.value)}
-                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
+                        className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50"
                       >
                         {availablePlatforms.length === 0 ? (
                           <option value="">No platforms in library</option>
@@ -2680,7 +2903,7 @@ export function SettingsView() {
                         onClick={() =>
                           void bulkUpdateMetadata('platform', activeBulkPlatform, overwriteArtwork)
                         }
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                         Update Platform
@@ -2718,7 +2941,7 @@ export function SettingsView() {
                   {(['GOG', 'Steam', 'LaunchBox'] as const).map((provider) => (
                     <span
                       key={provider}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300"
+                      className="inline-flex items-center gap-1.5 rounded-none border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300"
                     >
                       <Check className="h-3 w-3" />
                       {provider} — Ready out of the box
@@ -2728,14 +2951,14 @@ export function SettingsView() {
               </div>
 
               {/* IGDB Credentials */}
-              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
+              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
                     <h2 className="text-[13px] font-semibold text-slate-100">IGDB (Twitch OAuth)</h2>
                   </div>
                   {settings.has_igdb_credentials && (
-                    <span className="rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+                    <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
                       Saved in DPAPI
                     </span>
                   )}
@@ -2745,21 +2968,21 @@ export function SettingsView() {
                     value={igdbClientId}
                     onChange={(e) => setIgdbClientId(e.target.value)}
                     placeholder="Twitch Client ID"
-                    className="rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    className="rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                   <input
                     type="password"
                     value={igdbSecret}
                     onChange={(e) => setIgdbSecret(e.target.value)}
                     placeholder="Twitch Client Secret"
-                    className="rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    className="rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                 </div>
                 <button
                   type="button"
                   disabled={testingKey === 'igdb'}
                   onClick={() => void handleTestIgdb()}
-                  className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
+                  className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
                 >
                   {testingKey === 'igdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   Save & Test IGDB
@@ -2767,14 +2990,14 @@ export function SettingsView() {
               </section>
 
               {/* SteamGridDB Credentials */}
-              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
+              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
                     <h2 className="text-[13px] font-semibold text-slate-100">SteamGridDB</h2>
                   </div>
                   {settings.has_steamgriddb_key && (
-                    <span className="rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+                    <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
                       Saved in DPAPI
                     </span>
                   )}
@@ -2785,13 +3008,13 @@ export function SettingsView() {
                     value={sgdbKey}
                     onChange={(e) => setSgdbKey(e.target.value)}
                     placeholder="SteamGridDB API Key"
-                    className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                    className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                   />
                   <button
                     type="button"
                     disabled={testingKey === 'sgdb'}
                     onClick={() => void handleTestSgdb()}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
                   >
                     {testingKey === 'sgdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     Save & Test Key
@@ -2816,7 +3039,7 @@ export function SettingsView() {
                     type="button"
                     disabled={refreshingDefs}
                     onClick={() => void handleRefreshEmulatorDefs()}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${refreshingDefs ? 'animate-spin' : ''}`} />
                     Refresh Emulator Database
@@ -2824,7 +3047,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={() => void handleAddCustomEmulator()}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
                     Add Custom Emulator
@@ -2833,7 +3056,7 @@ export function SettingsView() {
                     type="button"
                     disabled={detectingEmus}
                     onClick={() => void handleAutoDetectEmulators(true)}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     {detectingEmus ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2847,7 +3070,7 @@ export function SettingsView() {
 
               {/* Real detected emulators banner */}
               {detectedResults && detectedResults.length > 0 && (
-                <section className="rounded-xl border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-3 space-y-2">
+                <section className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-3 space-y-2">
                   <div className="flex items-center justify-between">
                     <h3 className="text-[12px] font-semibold text-[#2DD4BF]">
                       Detected Emulators ({detectedResults.length})
@@ -2863,7 +3086,7 @@ export function SettingsView() {
                   {detectedResults.map((det) => (
                     <div
                       key={det.executable_path}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1"
+                      className="flex items-center justify-between gap-3 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1"
                     >
                       <div className="min-w-0">
                         <p className="text-[12px] font-semibold text-slate-100">
@@ -2881,7 +3104,7 @@ export function SettingsView() {
                       <button
                         type="button"
                         onClick={() => void handleAddDetectedEmulator(det)}
-                        className="shrink-0 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
+                        className="shrink-0 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
                       >
                         Add
                       </button>
@@ -2895,7 +3118,7 @@ export function SettingsView() {
                 <button
                   type="button"
                   onClick={() => setPresetDropdownOpen((o) => !o)}
-                  className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                  className="flex items-center gap-2 rounded-none border border-white/12 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                 >
                   <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
                   Add Emulator from Playnite Presets ({presets.length})
@@ -2906,13 +3129,13 @@ export function SettingsView() {
                   />
                 </button>
                 {presetDropdownOpen && (
-                  <div className="arcus-animate-in mt-2 rounded-xl border border-white/12 bg-[#161B26] p-3 shadow-2xl">
+                  <div className="arcus-animate-in mt-2 rounded-none border border-white/12 bg-[#161B26] p-3 shadow-2xl">
                     <input
                       autoFocus
                       value={presetSearch}
                       onChange={(e) => setPresetSearch(e.target.value)}
                       placeholder="Search emulators or platforms (e.g. PCSX2, Dolphin, SNES, RetroArch)..."
-                      className="mb-2.5 w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="mb-2.5 w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                     <div className="max-h-[min(28rem,55vh)] space-y-1 overflow-y-auto">
                       {filteredPresets.map((p) => (
@@ -2920,7 +3143,7 @@ export function SettingsView() {
                           key={p.id}
                           type="button"
                           onClick={() => void handleAddPresetEmulator(p)}
-                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[12px] text-slate-200 hover:bg-white/6"
+                          className="flex w-full items-center justify-between rounded-none px-2.5 py-1 text-left text-[12px] text-slate-200 hover:bg-white/6"
                         >
                           <span className="font-medium">{p.name}</span>
                           <span className="truncate pl-4 text-[10px] text-slate-500">
@@ -2946,67 +3169,102 @@ export function SettingsView() {
               </datalist>
 
               {/* Master-Detail Playnite-Style Emulator Editor */}
-              {emulators.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
-                  No emulators configured yet. Use Auto-Detect Emulators, add one from Playnite presets, or add a custom emulator above.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-[220px_1fr]">
-                  {/* Left pane: selectable emulator list */}
-                  <div className="rounded-xl border border-white/[0.08] bg-[#161B26] p-2 space-y-1 self-start max-h-[min(42rem,72vh)] overflow-y-auto">
-                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                      Configured ({emulators.length})
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-[232px_1fr]">
+                {/* Left pane: bordered emulator list box + Auto-Detect underneath */}
+                <div className="flex flex-col gap-2 self-start">
+                  <div className="flex flex-col rounded-none border border-white/[0.08] bg-[#161B26]">
+                    <div className="flex items-center justify-between border-b border-white/[0.06] px-2.5 py-2">
+                      <span className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                        Configured ({emulators.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPresetDropdownOpen((o) => !o)}
+                        className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2 py-0.5 text-[11px] font-semibold text-[#2DD4BF] hover:bg-[#06C8C8]/20"
+                        title="Add emulator from Playnite presets"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Add
+                      </button>
                     </div>
-                    {emulators.map((emu) => {
-                      const isSelected = selectedEmuId === emu.id;
-                      const platCount = emu.platforms?.length ?? 0;
-                      return (
-                        <button
-                          key={emu.id}
-                          type="button"
-                          onClick={() => handleSelectEmulator(emu.id)}
-                          className={`relative flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                            isSelected
-                              ? 'bg-[#06C8C8]/14 text-slate-100'
-                              : 'text-slate-300 hover:bg-white/[0.04] hover:text-white'
-                          }`}
-                        >
-                          {isSelected && (
-                            <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
-                          )}
-                          <div className="flex items-center justify-between gap-1.5">
-                            <span className="truncate text-[12px] font-semibold">
-                              {isSelected && emuDraft ? emuDraft.name || emu.name : emu.name}
-                            </span>
-                            {emu.installed_version && (
-                              <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
-                                v{emu.installed_version}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
-                            <span>
-                              {platCount}{' '}
-                              {isRetroArchEmulator(emu)
-                                ? platCount === 1
-                                  ? 'profile'
-                                  : 'profiles'
-                                : platCount === 1
-                                  ? 'platform'
-                                  : 'platforms'}
-                            </span>
-                            {isSelected && emuDirty && (
-                              <span className="text-[#2DD4BF] font-medium">• Unsaved</span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
+                    <div className="max-h-[min(36rem,60vh)] space-y-0.5 overflow-y-auto p-1.5">
+                      {emulators.length === 0 ? (
+                        <div className="px-2 py-5 text-center text-[11px] text-slate-500">
+                          No emulators yet.
+                        </div>
+                      ) : (
+                        emulators.map((emu) => {
+                          const isSelected = selectedEmuId === emu.id;
+                          const platCount = emu.platforms?.length ?? 0;
+                          return (
+                            <button
+                              key={emu.id}
+                              type="button"
+                              onClick={() => handleSelectEmulator(emu.id)}
+                              className={`relative flex w-full flex-col gap-0.5 rounded-none px-2.5 py-2 text-left transition-colors ${
+                                isSelected
+                                  ? 'bg-[#06C8C8]/14 text-slate-100'
+                                  : 'text-slate-300 hover:bg-white/[0.04] hover:text-white'
+                              }`}
+                            >
+                              {isSelected && (
+                                <span className="absolute top-1 bottom-1 left-0 w-[3px] rounded-none bg-[#06C8C8]" />
+                              )}
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="truncate text-[12px] font-semibold">
+                                  {isSelected && emuDraft ? emuDraft.name || emu.name : emu.name}
+                                </span>
+                                {emu.installed_version && (
+                                  <span className="shrink-0 rounded-none bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                                    v{emu.installed_version}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                                <span>
+                                  {platCount}{' '}
+                                  {isRetroArchEmulator(emu)
+                                    ? platCount === 1
+                                      ? 'profile'
+                                      : 'profiles'
+                                    : platCount === 1
+                                      ? 'platform'
+                                      : 'platforms'}
+                                </span>
+                                {isSelected && emuDirty && (
+                                  <span className="font-medium text-[#2DD4BF]">• Unsaved</span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
 
-                  {/* Right pane: emulator configuration editor */}
-                  {emuDraft ? (
-                    <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-3.5">
+                  {/* Auto-Detect cleanly underneath the bordered list box */}
+                  <button
+                    type="button"
+                    disabled={detectingEmus}
+                    onClick={() => void handleAutoDetectEmulators(true)}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                  >
+                    {detectingEmus ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
+                    Auto-Detect
+                  </button>
+                </div>
+
+                {/* Right pane: emulator configuration editor */}
+                {emulators.length === 0 ? (
+                  <div className="rounded-none border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500 self-start">
+                    No emulators configured yet. Click <span className="text-slate-300 font-medium">+ Add</span> inside the list header, <span className="text-slate-300 font-medium">Auto-Detect</span> underneath it, or <span className="text-slate-300 font-medium">Add Custom Emulator</span> above.
+                  </div>
+                ) : emuDraft ? (
+                    <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
                         <div className="flex min-w-0 items-center gap-2">
                           <Cpu className="h-4 w-4 shrink-0 text-[#06C8C8]" />
@@ -3014,17 +3272,17 @@ export function SettingsView() {
                             {emuDraft.name || 'Custom Emulator'}
                           </h2>
                           {emuDraft.installed_version && (
-                            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
+                            <span className="rounded-none bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
                               v{emuDraft.installed_version}
                             </span>
                           )}
                           {savingEmu ? (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+                            <span className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
                               <Loader2 className="h-2.5 w-2.5 animate-spin" />
                               Saving…
                             </span>
                           ) : emuDirty ? (
-                            <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                            <span className="rounded-none border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
                               Unsaved changes
                             </span>
                           ) : null}
@@ -3033,7 +3291,7 @@ export function SettingsView() {
                           <button
                             type="button"
                             onClick={handleResetEmuToPreset}
-                            className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                            className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
                           >
                             <RotateCcw className="h-3 w-3 text-[#06C8C8]" />
                             Reset to Preset Defaults
@@ -3051,7 +3309,7 @@ export function SettingsView() {
                             value={emuDraft.name}
                             onChange={(e) => updateEmuDraft({ name: e.target.value })}
                             placeholder="Emulator name"
-                            className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                           />
                         </label>
 
@@ -3064,12 +3322,12 @@ export function SettingsView() {
                               value={emuDraft.executable_path}
                               onChange={(e) => updateEmuDraft({ executable_path: e.target.value })}
                               placeholder="Path to emulator executable (.exe)"
-                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                              className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                             />
                             <button
                               type="button"
                               onClick={() => void handlePickDraftExe()}
-                              className="shrink-0 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                              className="shrink-0 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                             >
                               Browse
                             </button>
@@ -3092,12 +3350,12 @@ export function SettingsView() {
                                 updateEmuDraft({ working_dir: e.target.value || null })
                               }
                               placeholder="Leave blank to use executable folder"
-                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                              className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                             />
                             <button
                               type="button"
                               onClick={() => void handlePickDraftWorkingDir()}
-                              className="shrink-0 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                              className="shrink-0 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                             >
                               Browse
                             </button>
@@ -3114,7 +3372,7 @@ export function SettingsView() {
                               updateEmuDraft({ launch_args_template: e.target.value })
                             }
                             placeholder='"{rom_path}"'
-                            className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                           />
                           <p className="mt-1 text-[10px] text-slate-500">
                             {selectedIsRetroArch
@@ -3144,7 +3402,7 @@ export function SettingsView() {
                               markEmuDirty(false);
                             }}
                             placeholder="iso, chd, zso, bin, cue"
-                            className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                           />
                           <p className="mt-1 text-[10px] text-slate-500">
                             {selectedIsRetroArch ? (
@@ -3174,11 +3432,33 @@ export function SettingsView() {
                             </p>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {selectedIsRetroArch && (emuDraft.platforms ?? []).length > 0 && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next: Record<string, boolean> = {};
+                                    for (const p of emuDraft.platforms ?? []) next[p.id] = true;
+                                    setExpandedRetroArchProfiles(next);
+                                  }}
+                                  className="rounded-none border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                                >
+                                  Expand All
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedRetroArchProfiles({})}
+                                  className="rounded-none border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                                >
+                                  Collapse All
+                                </button>
+                              </>
+                            )}
                             {selectedIsRetroArch && (
                               <button
                                 type="button"
                                 onClick={() => setCorePickerOpen((o) => !o)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[11px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                                className="inline-flex items-center gap-1 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[11px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
                               >
                                 <Plus className="h-3 w-3" />
                                 Add Core Profile
@@ -3187,7 +3467,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               onClick={handleAddPlatformRow}
-                              className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                              className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                             >
                               <Plus className="h-3 w-3 text-[#06C8C8]" />
                               {selectedIsRetroArch ? 'Custom Profile' : 'Add Platform'}
@@ -3195,11 +3475,20 @@ export function SettingsView() {
                           </div>
                         </div>
 
+                        {!selectedIsRetroArch &&
+                          /rpcs3|vita3k|shadps4/i.test(
+                            `${emuDraft.preset_id ?? ''} ${emuDraft.name} ${emuDraft.executable_path}`
+                          ) && (
+                            <div className="rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-3 py-2 text-[11px] leading-relaxed text-[#2DD4BF]">
+                              <strong>Digital Game Scanning:</strong> For RPCS3, Vita3K, and shadPS4, Arcus scans digital games strictly via <code className="font-mono">PARAM.SFO</code> playable categories, automatically skipping updates, DLC, and stray <code className="font-mono">.bin</code> files.
+                            </div>
+                          )}
+
                         {/* Searchable RetroArch Core Picker */}
                         {selectedIsRetroArch && corePickerOpen && (
-                          <div className="arcus-animate-in rounded-lg border border-[#06C8C8]/30 bg-[#0E1015] p-2.5 space-y-2">
+                          <div className="arcus-animate-in rounded-none border border-[#06C8C8]/30 bg-[#0E1015] p-2.5 space-y-2">
                             <div className="flex items-center gap-2">
-                              <div className="flex flex-1 items-center gap-1.5 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1">
+                              <div className="flex flex-1 items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1">
                                 <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                                 <input
                                   autoFocus
@@ -3212,7 +3501,7 @@ export function SettingsView() {
                               <button
                                 type="button"
                                 onClick={() => setCorePickerOpen(false)}
-                                className="rounded-lg border border-white/10 bg-[#161B26] p-1 text-slate-400 hover:text-white"
+                                className="rounded-none border border-white/10 bg-[#161B26] p-1 text-slate-400 hover:text-white"
                                 title="Close core picker"
                               >
                                 <X className="h-3.5 w-3.5" />
@@ -3236,7 +3525,7 @@ export function SettingsView() {
                                     key={core.id}
                                     type="button"
                                     onClick={() => handleAddRetroArchCoreProfile(core)}
-                                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-[#06C8C8]/30 hover:bg-white/[0.05]"
+                                    className="flex w-full items-center justify-between gap-2 rounded-none border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-[#06C8C8]/30 hover:bg-white/[0.05]"
                                   >
                                     <div className="min-w-0">
                                       <div className="flex items-center gap-1.5">
@@ -3244,7 +3533,7 @@ export function SettingsView() {
                                           {core.name}
                                         </span>
                                         {core.installed && (
-                                          <span className="shrink-0 rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-1.5 py-0.5 text-[9px] font-semibold text-[#2DD4BF]">
+                                          <span className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-1.5 py-0.5 text-[9px] font-semibold text-[#2DD4BF]">
                                             Installed
                                           </span>
                                         )}
@@ -3264,7 +3553,7 @@ export function SettingsView() {
                         )}
 
                         {(emuDraft.platforms ?? []).length === 0 ? (
-                          <div className="rounded-lg border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-slate-500">
+                          <div className="rounded-none border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-slate-500">
                             {selectedIsRetroArch
                               ? 'No core profiles configured yet. Click "+ Add Core Profile" to pick a RetroArch core and ROM folder.'
                               : 'No platforms configured yet. Click "+ Add Platform" to add a ROM scan folder.'}
@@ -3290,11 +3579,60 @@ export function SettingsView() {
                                   ]
                                 : platformSuggestions;
 
+                              const isExpanded = !selectedIsRetroArch || Boolean(expandedRetroArchProfiles[plat.id]);
+                              const profileTitle = matchedCore?.name || plat.profile_name || plat.platform_name || 'Core Profile';
+
                               return (
                                 <div
                                   key={plat.id}
-                                  className="rounded-lg border border-white/[0.07] bg-[#0E1015] p-2.5 space-y-2.5"
+                                  className="rounded-none border border-white/[0.08] bg-[#0E1015]"
                                 >
+                                  {selectedIsRetroArch && (
+                                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 hover:bg-white/[0.03]">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedRetroArchProfiles((prev) => ({
+                                            ...prev,
+                                            [plat.id]: !prev[plat.id],
+                                          }))
+                                        }
+                                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                      >
+                                        {isExpanded ? (
+                                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                                        ) : (
+                                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                        )}
+                                        <span className="truncate text-[12px] font-semibold text-slate-100">
+                                          {profileTitle}
+                                        </span>
+                                        {plat.platform_name && (
+                                          <span className="shrink-0 rounded-none border border-white/10 bg-[#161B26] px-1.5 py-0.5 text-[10px] text-slate-300">
+                                            {plat.platform_name}
+                                          </span>
+                                        )}
+                                        <span className="truncate text-[10px] text-slate-500">
+                                          {romFolders.length}{' '}
+                                          {romFolders.length === 1 ? 'folder' : 'folders'}
+                                        </span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemovePlatformRow(plat.id)}
+                                        className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1 text-rose-300 hover:bg-rose-500/20"
+                                        title="Remove core profile"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+                                  {isExpanded && (
+                                    <div
+                                      className={`space-y-2.5 p-2.5 ${
+                                        selectedIsRetroArch ? 'border-t border-white/[0.06]' : ''
+                                      }`}
+                                    >
                                   {selectedIsRetroArch ? (
                                     <>
                                       <div className="flex items-end gap-2">
@@ -3307,7 +3645,7 @@ export function SettingsView() {
                                             onChange={(e) =>
                                               handleChangePlatformCore(plat, e.target.value)
                                             }
-                                            className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                            className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                                           >
                                             {retroArchCores.map((core) => (
                                               <option key={core.id} value={core.id}>
@@ -3321,7 +3659,7 @@ export function SettingsView() {
                                         <button
                                           type="button"
                                           onClick={() => handleRemovePlatformRow(plat.id)}
-                                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                                          className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
                                           title="Remove core profile"
                                         >
                                           <Trash2 className="h-3.5 w-3.5" />
@@ -3344,7 +3682,7 @@ export function SettingsView() {
                                             placeholder={
                                               matchedCore?.platforms[0] ?? 'e.g. Sega Genesis, Game Boy Advance'
                                             }
-                                            className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                            className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                                           />
                                           <datalist id={corePlatformListId}>
                                             {corePlatformOptions.map((opt) => (
@@ -3371,7 +3709,7 @@ export function SettingsView() {
                                               markEmuDirty(false);
                                             }}
                                             placeholder="gba, zip, 7z"
-                                            className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                            className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                                           />
                                         </label>
                                       </div>
@@ -3388,7 +3726,7 @@ export function SettingsView() {
                                             })
                                           }
                                           placeholder='-L ".\cores\mgba_libretro.dll" "{rom_path}"'
-                                          className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                          className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                                         />
                                       </label>
                                     </>
@@ -3407,13 +3745,13 @@ export function SettingsView() {
                                             })
                                           }
                                           placeholder="e.g. PlayStation 2, GameCube, SNES"
-                                          className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                          className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                                         />
                                       </label>
                                       <button
                                         type="button"
                                         onClick={() => handleRemovePlatformRow(plat.id)}
-                                        className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                                        className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
                                         title="Remove platform"
                                       >
                                         <Trash2 className="h-3.5 w-3.5" />
@@ -3440,12 +3778,12 @@ export function SettingsView() {
                                                 handleUpdateRomFolder(plat, idx, e.target.value)
                                               }
                                               placeholder="Paste or browse ROM folder path..."
-                                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                              className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                                             />
                                             <button
                                               type="button"
                                               onClick={() => void handleBrowseRomFolder(plat, idx)}
-                                              className="shrink-0 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                                              className="shrink-0 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                                             >
                                               Browse
                                             </button>
@@ -3453,7 +3791,7 @@ export function SettingsView() {
                                               <button
                                                 type="button"
                                                 onClick={() => handleRemoveRomFolder(plat, idx)}
-                                                className="shrink-0 rounded-lg border border-white/10 bg-[#161B26] px-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
+                                                className="shrink-0 rounded-none border border-white/10 bg-[#161B26] px-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
                                                 title="Remove folder"
                                               >
                                                 <X className="h-3.5 w-3.5" />
@@ -3468,7 +3806,7 @@ export function SettingsView() {
                                       <button
                                         type="button"
                                         onClick={() => void handleAddRomFolder(plat)}
-                                        className="inline-flex items-center gap-1 rounded border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                                        className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#161B26] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                                       >
                                         <FolderOpen className="h-3 w-3 text-[#06C8C8]" />
                                         + Add Another Folder
@@ -3525,9 +3863,11 @@ export function SettingsView() {
                                         markEmuDirty(false);
                                       }}
                                       placeholder="*BIOS*, *.sav"
-                                      className="w-full rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                      className="w-full rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                                     />
                                   </label>
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}
@@ -3542,7 +3882,7 @@ export function SettingsView() {
                             type="button"
                             disabled={savingEmu || !emuDirty}
                             onClick={() => void handleSaveEmuDraft()}
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-semibold transition-colors ${
+                            className={`inline-flex items-center gap-1.5 rounded-none px-3 py-1 text-[12px] font-semibold transition-colors ${
                               emuDirty || savingEmu
                                 ? 'bg-[#06C8C8] text-[#081214] hover:bg-[#1ADADA] disabled:opacity-60'
                                 : 'border border-white/10 bg-white/[0.04] text-slate-400 cursor-default'
@@ -3559,7 +3899,7 @@ export function SettingsView() {
                             type="button"
                             disabled={scanningEmuId === emuDraft.id || savingEmu}
                             onClick={() => void handleScanEmu()}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:opacity-50"
                           >
                             <RefreshCw
                               className={`h-3.5 w-3.5 ${
@@ -3576,14 +3916,14 @@ export function SettingsView() {
                               <button
                                 type="button"
                                 onClick={() => void handleDeleteEmu(emuDraft.id)}
-                                className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
                               >
                                 Confirm Delete
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteEmuId(null)}
-                                className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                                className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
                               >
                                 Cancel
                               </button>
@@ -3592,7 +3932,7 @@ export function SettingsView() {
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteEmuId(emuDraft.id)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+                              className="inline-flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                               Delete Emulator
@@ -3602,12 +3942,11 @@ export function SettingsView() {
                       </div>
                     </section>
                   ) : (
-                    <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
+                    <div className="rounded-none border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
                       Select an emulator from the list to edit its configuration.
                     </div>
                   )}
                 </div>
-              )}
             </>
           )}
 
@@ -3625,7 +3964,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={handleToggleAllGens}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     {allGensExpanded ? (
                       <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
@@ -3637,7 +3976,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={handleResetGenerations}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     Reset Defaults
@@ -3645,7 +3984,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={handleAddCustomGeneration}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
+                    className="flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <Plus className="h-3.5 w-3.5 text-[#06C8C8]" />
                     Add Generation
@@ -3654,7 +3993,7 @@ export function SettingsView() {
                     type="button"
                     disabled={savingGenerations}
                     onClick={() => void handleSaveGenerations()}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
+                    className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
                     {savingGenerations ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -3677,7 +4016,7 @@ export function SettingsView() {
                   return (
                     <section
                       key={g.id}
-                      className={`overflow-hidden rounded-xl border bg-[#161B26] transition-colors ${
+                      className={`overflow-hidden rounded-none border bg-[#161B26] transition-colors ${
                         dateError ? 'border-rose-500/50' : 'border-white/[0.08]'
                       }`}
                     >
@@ -3701,14 +4040,14 @@ export function SettingsView() {
                           <span className="truncate text-[12px] font-semibold text-slate-100">
                             {g.name || g.id}
                           </span>
-                          <span className="inline-flex items-center rounded-md border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
+                          <span className="inline-flex items-center rounded-none border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2 py-0.5 font-mono text-[11px] font-medium text-[#2DD4BF]">
                             {rangeLabel}
                           </span>
-                          <span className="inline-flex items-center rounded-full border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-400">
+                          <span className="inline-flex items-center rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-400">
                             {g.platforms.length} platform{g.platforms.length === 1 ? '' : 's'}
                           </span>
                           {dateError && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-300">
+                            <span className="inline-flex items-center gap-1 rounded-none border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-300">
                               <AlertTriangle className="h-3 w-3" />
                               Invalid date
                             </span>
@@ -3722,7 +4061,7 @@ export function SettingsView() {
                               e.stopPropagation();
                               handleDeleteGeneration(g.id);
                             }}
-                            className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                            className="shrink-0 rounded-none border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
                             title="Delete custom generation"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -3742,7 +4081,7 @@ export function SettingsView() {
                                 onChange={(e) => handleGenNameChange(g.id, e.target.value)}
                                 onBlur={() => handleGenNameBlur(g.id)}
                                 placeholder="e.g. Generation 1"
-                                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                                className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] font-semibold text-slate-100 outline-none focus:border-[#06C8C8]/60"
                               />
                             </div>
 
@@ -3754,7 +4093,7 @@ export function SettingsView() {
                                 value={rawDate}
                                 onChange={(e) => handleGenDateChange(g.id, e.target.value)}
                                 placeholder="DD/MM/YYYY"
-                                className={`w-full rounded-lg border bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-100 outline-none ${
+                                className={`w-full rounded-none border bg-[#0E1015] px-2.5 py-1 font-mono text-[12px] text-slate-100 outline-none ${
                                   dateError
                                     ? 'border-rose-500 ring-1 ring-rose-500/40'
                                     : 'border-white/10 focus:border-[#06C8C8]/60'
@@ -3769,7 +4108,7 @@ export function SettingsView() {
                               <span className="mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                                 PC Date Range
                               </span>
-                              <span className="inline-flex items-center rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2.5 py-1 font-mono text-[11px] font-medium text-[#2DD4BF]">
+                              <span className="inline-flex items-center rounded-none border border-[#06C8C8]/25 bg-[#06C8C8]/10 px-2.5 py-1 font-mono text-[11px] font-medium text-[#2DD4BF]">
                                 {rangeLabel}
                               </span>
                             </div>
@@ -3783,13 +4122,13 @@ export function SettingsView() {
                               {g.platforms.map((plat) => (
                                 <span
                                   key={plat}
-                                  className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200"
+                                  className="inline-flex items-center gap-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200"
                                 >
                                   {plat}
                                   <button
                                     type="button"
                                     onClick={() => handleRemoveGenPlatform(g.id, plat)}
-                                    className="rounded-full p-0.5 text-slate-500 hover:bg-white/10 hover:text-rose-300"
+                                    className="rounded-none p-0.5 text-slate-500 hover:bg-white/10 hover:text-rose-300"
                                     title={`Remove ${plat}`}
                                   >
                                     <X className="h-2.5 w-2.5" />
@@ -3812,13 +4151,13 @@ export function SettingsView() {
                                     }
                                   }}
                                   placeholder="+ Add platform"
-                                  className="w-36 rounded-full border border-dashed border-white/15 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
+                                  className="w-36 rounded-none border border-dashed border-white/15 bg-[#0E1015] px-2.5 py-1 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
                                 />
                                 {addInput.trim() && (
                                   <button
                                     type="button"
                                     onClick={() => handleAddGenPlatform(g.id)}
-                                    className="rounded-full bg-[#06C8C8]/15 px-2 py-1 text-[10px] font-semibold text-[#2DD4BF] hover:bg-[#06C8C8]/25"
+                                    className="rounded-none bg-[#06C8C8]/15 px-2 py-1 text-[10px] font-semibold text-[#2DD4BF] hover:bg-[#06C8C8]/25"
                                   >
                                     Add
                                   </button>
@@ -3839,14 +4178,14 @@ export function SettingsView() {
           {activeSettingsTab === 'collections' && (
             <>
               <div>
-                <h1 className="text-[15px] font-bold text-slate-100">Collections & Categories</h1>
+                <h1 className="text-[15px] font-bold text-slate-100">Collections</h1>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  Manage manual and smart filter categories, plus franchise collections and nested sub-collections across your library.
+                  Configure collection visibility rules, minimum game threshold, and manage franchise collections across your library.
                 </p>
               </div>
 
               {/* Where Collections Appear Card */}
-              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-3">
+              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h2 className="text-[13px] font-semibold text-slate-100">
@@ -3866,7 +4205,7 @@ export function SettingsView() {
                         },
                       })
                     }
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                   >
                     <RotateCcw className="h-3 w-3" />
                     Reset Defaults
@@ -3881,7 +4220,7 @@ export function SettingsView() {
                     {COLLECTION_VISIBILITY_OPTIONS.map((opt) => (
                       <label
                         key={opt.key}
-                        className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15"
+                        className="flex cursor-pointer items-center gap-2 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15"
                       >
                         <input
                           type="checkbox"
@@ -3919,7 +4258,7 @@ export function SettingsView() {
                       updateCollectionVisibility({ min_games_for_collection: clamped });
                     }}
                     aria-label="Minimum games to show collection"
-                    className="w-16 rounded-lg border border-white/10 bg-[#0E1015] px-2 py-1 text-center text-[12px] font-medium text-slate-100 tabular-nums outline-none focus:border-[#06C8C8]/60"
+                    className="w-16 rounded-none border border-white/10 bg-[#0E1015] px-2 py-1 text-center text-[12px] font-medium text-slate-100 tabular-nums outline-none focus:border-[#06C8C8]/60"
                   />
                 </div>
 
@@ -3937,7 +4276,7 @@ export function SettingsView() {
                             for (const cat of allSortedCategories) next[cat.id] = true;
                             updateCollectionVisibility({ category_overrides: next });
                           }}
-                          className="rounded border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                          className="rounded-none border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           All On
                         </button>
@@ -3948,7 +4287,7 @@ export function SettingsView() {
                             for (const cat of allSortedCategories) next[cat.id] = false;
                             updateCollectionVisibility({ category_overrides: next });
                           }}
-                          className="rounded border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                          className="rounded-none border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           All Off
                         </button>
@@ -3957,7 +4296,7 @@ export function SettingsView() {
                   </div>
 
                   {allSortedCategories.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-white/10 px-3 py-3 text-center text-[11px] text-slate-500">
+                    <div className="rounded-none border border-dashed border-white/10 px-3 py-3 text-center text-[11px] text-slate-500">
                       No categories created yet.
                     </div>
                   ) : (
@@ -3973,7 +4312,7 @@ export function SettingsView() {
                                 ? `${cat.name} (defaults to individual games)`
                                 : cat.name
                             }
-                            className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15"
+                            className="flex cursor-pointer items-center gap-2 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15"
                           >
                             <input
                               type="checkbox"
@@ -4001,145 +4340,13 @@ export function SettingsView() {
                 </div>
               </section>
 
-              {/* Categories Card */}
-              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h2 className="text-[13px] font-semibold text-slate-100">Categories</h2>
-                      <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
-                        {categorySearch.trim()
-                          ? `${sortedCategories.length} / ${categories.length}`
-                          : categories.length}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-slate-400">
-                      Organize games with dynamic Smart Filters or hand-picked Manual categories.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveModal({ type: 'create_category' })}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    New Category
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1">
-                  <Search className="h-3.5 w-3.5 text-slate-400" />
-                  <input
-                    value={categorySearch}
-                    onChange={(e) => setCategorySearch(e.target.value)}
-                    placeholder="Search categories..."
-                    className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
-                  />
-                  {categorySearch && (
-                    <button
-                      type="button"
-                      onClick={() => setCategorySearch('')}
-                      className="text-slate-500 hover:text-slate-200"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                {categories.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
-                    No categories yet. Click &ldquo;New Category&rdquo; to create one.
-                  </div>
-                ) : sortedCategories.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
-                    No categories match &ldquo;{categorySearch}&rdquo;.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {sortedCategories.map((cat) => {
-                      const count = getCategoryGameCount(cat.id);
-                      const isConfirming = confirmDeleteCategoryId === cat.id;
-                      return (
-                        <div
-                          key={cat.id}
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-2.5 py-1"
-                        >
-                          <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <span className="truncate text-[12px] font-semibold text-slate-100">
-                              {cat.name}
-                            </span>
-                            <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                cat.is_smart_filter
-                                  ? 'border border-[#06C8C8]/30 bg-[#06C8C8]/12 text-[#2DD4BF]'
-                                  : 'border border-white/10 bg-white/[0.05] text-slate-300'
-                              }`}
-                            >
-                              {cat.is_smart_filter ? 'Smart Filter' : 'Manual'}
-                            </span>
-                            <span className="text-[11px] text-slate-500 tabular-nums">
-                              {count} {count === 1 ? 'game' : 'games'}
-                            </span>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {isConfirming ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void deleteCategory(cat.id);
-                                    setConfirmDeleteCategoryId(null);
-                                  }}
-                                  className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
-                                >
-                                  Confirm
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteCategoryId(null)}
-                                  className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
-                                >
-                                  Cancel
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setActiveModal({ type: 'edit_category', categoryId: cat.id })
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
-                                >
-                                  <Pencil className="h-3 w-3" />
-                                  Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteCategoryId(cat.id)}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                  Delete
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-
               {/* Collections Card */}
-              <section className="rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
+              <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
                       <h2 className="text-[13px] font-semibold text-slate-100">Collections</h2>
-                      <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+                      <span className="rounded-none border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
                         {seriesSearch.trim()
                           ? `${filteredSeriesRows.length} / ${series.length}`
                           : series.length}
@@ -4154,7 +4361,7 @@ export function SettingsView() {
                       type="button"
                       disabled={unusedSeriesCount === 0 || deletingUnused}
                       onClick={() => setConfirmDeleteUnused((prev) => !prev)}
-                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       Delete Unused ({unusedSeriesCount})
@@ -4162,7 +4369,7 @@ export function SettingsView() {
                     <button
                       type="button"
                       onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })}
-                      className="flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                      className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       New Collection
@@ -4171,7 +4378,7 @@ export function SettingsView() {
                 </div>
 
                 {confirmDeleteUnused && unusedSeriesCount > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 py-1">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1">
                     <p className="text-[12px] text-rose-100">
                       Delete {unusedSeriesCount} unused collection(s) (0–1 games)? All games and their Franchise fields stay in your library.
                     </p>
@@ -4188,7 +4395,7 @@ export function SettingsView() {
                             setDeletingUnused(false);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-100 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-100 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {deletingUnused && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                         Confirm Delete
@@ -4197,7 +4404,7 @@ export function SettingsView() {
                         type="button"
                         disabled={deletingUnused}
                         onClick={() => setConfirmDeleteUnused(false)}
-                        className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                        className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         Cancel
                       </button>
@@ -4205,7 +4412,7 @@ export function SettingsView() {
                   </div>
                 )}
 
-                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1">
+                <div className="flex items-center gap-2 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1">
                   <Search className="h-3.5 w-3.5 text-slate-400" />
                   <input
                     value={seriesSearch}
@@ -4225,11 +4432,11 @@ export function SettingsView() {
                 </div>
 
                 {series.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
+                  <div className="rounded-none border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
                     No collections yet. Click &ldquo;New Collection&rdquo; to create one.
                   </div>
                 ) : filteredSeriesRows.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
+                  <div className="rounded-none border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
                     No collections match &ldquo;{seriesSearch}&rdquo;.
                   </div>
                 ) : (
@@ -4241,7 +4448,7 @@ export function SettingsView() {
                       return (
                         <div
                           key={s.id}
-                          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#0E1015] px-2.5 py-1 ${
+                          className={`flex flex-wrap items-center justify-between gap-3 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1 ${
                             isSub ? 'ml-6 border-l-2 border-l-[#06C8C8]/40' : ''
                           }`}
                         >
@@ -4250,12 +4457,12 @@ export function SettingsView() {
                               {s.name}
                             </span>
                             {isSub && (
-                              <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-400">
+                              <span className="rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-400">
                                 Sub-Collection
                               </span>
                             )}
                             {allHidden && (
-                              <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                              <span className="rounded-none border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
                                 Hidden
                               </span>
                             )}
@@ -4276,14 +4483,14 @@ export function SettingsView() {
                                     void deleteSeries(s.id);
                                     setConfirmDeleteSeriesId(null);
                                   }}
-                                  className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                  className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
                                 >
                                   Confirm
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => setConfirmDeleteSeriesId(null)}
-                                  className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                                  className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
                                 >
                                   Cancel
                                 </button>
@@ -4295,7 +4502,7 @@ export function SettingsView() {
                                   onClick={() =>
                                     setActiveModal({ type: 'edit_series', seriesId: s.id })
                                   }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
+                                  className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
                                 >
                                   <Pencil className="h-3 w-3" />
                                   Edit
@@ -4304,7 +4511,7 @@ export function SettingsView() {
                                   type="button"
                                   disabled={members.length === 0}
                                   onClick={() => void hideSeries(s.id, !allHidden)}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                                  className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
                                 >
                                   {allHidden ? (
                                     <>
@@ -4321,7 +4528,7 @@ export function SettingsView() {
                                 <button
                                   type="button"
                                   onClick={() => setConfirmDeleteSeriesId(s.id)}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                  className="inline-flex items-center gap-1 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
                                 >
                                   <Trash2 className="h-3 w-3" />
                                   Delete
@@ -4338,149 +4545,232 @@ export function SettingsView() {
             </>
           )}
 
-          {/* ─── BACKUP ──────────────────────────────────────────────── */}
-          {activeSettingsTab === 'backup' && (
+          {/* ─── DATA (BACKUP & BLACKLIST) ───────────────────────────── */}
+          {activeSettingsTab === 'data' && (
             <>
               <div>
-                <h1 className="text-[15px] font-bold text-slate-100">Backup & Restore</h1>
+                <h1 className="text-[15px] font-bold text-slate-100">Data</h1>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  Export or restore your complete SQLite library (games, collections, categories, settings).
+                  Manage manual and automatic SQLite library backups, plus games excluded from future syncs.
                 </p>
               </div>
-              <section className="flex flex-wrap gap-3 rounded-xl border border-white/[0.08] bg-[#161B26] p-3.5">
-                <button
-                  type="button"
-                  onClick={() => void handleBackup()}
-                  className="flex items-center gap-2 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
-                >
-                  <Database className="h-3.5 w-3.5" />
-                  Export Backup (.sqlite)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleRestore()}
-                  className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
-                >
-                  <RotateCcw className="h-3.5 w-3.5 text-[#06C8C8]" />
-                  Restore from Backup
-                </button>
-              </section>
-            </>
-          )}
 
-          {/* ─── BLACKLIST ───────────────────────────────────────────── */}
-          {activeSettingsTab === 'blacklist' && (
-            <>
-              <div className="flex flex-wrap items-start justify-between gap-3">
+              {/* Backup & Restore */}
+              <section className="space-y-3 rounded-none border border-white/[0.08] bg-[#161B26] p-4">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h1 className="text-[15px] font-bold text-slate-100">Blacklist</h1>
-                    <span className="rounded-full border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[11px] font-semibold text-slate-300 tabular-nums">
-                      {blacklistSearch.trim()
-                        ? `${filteredBlacklist.length} / ${blacklist.length}`
-                        : blacklist.length}
-                    </span>
-                  </div>
+                  <h2 className="text-[13px] font-semibold text-slate-100">Backup &amp; Restore</h2>
                   <p className="mt-0.5 text-[11px] text-slate-400">
-                    Games removed & blacklisted from Arcus will be skipped during future syncs. Removing from blacklist never touches disk files.
+                    Export or restore your complete SQLite library (games, collections, settings).
                   </p>
                 </div>
 
-                {blacklist.length > 0 && (
-                  <div className="flex items-center gap-2">
-                    {confirmClearBlacklist ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await clearBlacklist();
-                            setConfirmClearBlacklist(false);
-                          }}
-                          className="rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30"
-                        >
-                          Confirm Clear All
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmClearBlacklist(false)}
-                          className="rounded-lg border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white"
-                        >
-                          Cancel
-                        </button>
-                      </>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleBackup()}
+                    className="flex items-center gap-2 rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                  >
+                    <Database className="h-3.5 w-3.5" />
+                    Export Backup (.sqlite)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRestore()}
+                    className="flex items-center gap-2 rounded-none border border-white/12 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-[#06C8C8]" />
+                    Restore from Backup
+                  </button>
+                </div>
+
+                <div className="space-y-2.5 border-t border-white/[0.06] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label className="flex cursor-pointer items-center gap-2.5 text-[12px] text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={settings.auto_daily_backup ?? false}
+                        onChange={(e) =>
+                          void updateSettings({ auto_daily_backup: e.target.checked })
+                        }
+                        className="h-3.5 w-3.5 accent-[#06C8C8]"
+                      />
+                      <div>
+                        <span className="font-medium">Automatic daily backups (keep last 5)</span>
+                        <p className="text-[11px] text-slate-400">
+                          Creates a rotating daily SQLite snapshot inside Arcus&apos;s app data folder.
+                        </p>
+                      </div>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={runningAutoBackup}
+                      onClick={() => void handleRunAutoBackupNow()}
+                      className="flex shrink-0 items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1.5 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:opacity-50"
+                    >
+                      {runningAutoBackup ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Clock className="h-3.5 w-3.5" />
+                      )}
+                      {runningAutoBackup ? 'Backing Up…' : 'Back Up Now'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                      Recent Automatic Snapshots ({autoBackups.length})
+                    </div>
+                    {loadingAutoBackups ? (
+                      <div className="flex items-center gap-2 rounded-none border border-white/[0.06] bg-[#0E1015] px-3 py-2.5 text-[11px] text-slate-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" />
+                        Loading snapshots…
+                      </div>
+                    ) : autoBackups.length === 0 ? (
+                      <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015] px-3 py-3 text-center text-[11px] text-slate-500">
+                        No automatic backup snapshots yet. Click &ldquo;Back Up Now&rdquo; to create one.
+                      </div>
                     ) : (
+                      <div className="divide-y divide-white/[0.06] border border-white/[0.08] bg-[#0E1015]">
+                        {autoBackups.map((snap) => (
+                          <div
+                            key={snap.path}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate font-mono text-[11px] font-medium text-slate-200">
+                                {snap.file_name}
+                              </p>
+                              <p className="text-[10px] text-slate-500">
+                                {formatRelativeDate(snap.created_at)}
+                              </p>
+                            </div>
+                            <span className="shrink-0 rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums">
+                              {formatBackupSize(snap.size_bytes)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              {/* Blacklist */}
+              <section className="space-y-3 rounded-none border border-white/[0.08] bg-[#161B26] p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Ban className="h-3.5 w-3.5 text-slate-400" />
+                      <h2 className="text-[13px] font-semibold text-slate-100">Blacklist</h2>
+                      <span className="rounded-none border border-white/10 bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
+                        {blacklistSearch.trim()
+                          ? `${filteredBlacklist.length} / ${blacklist.length}`
+                          : blacklist.length}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Games removed &amp; blacklisted from Arcus will be skipped during future syncs. Removing from blacklist never touches disk files.
+                    </p>
+                  </div>
+
+                  {blacklist.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      {confirmClearBlacklist ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await clearBlacklist();
+                              setConfirmClearBlacklist(false);
+                            }}
+                            className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                          >
+                            Confirm Clear All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearBlacklist(false)}
+                            className="rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearBlacklist(true)}
+                          className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Clear All
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {blacklist.length > 0 && (
+                  <div className="flex items-center gap-2 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1.5">
+                    <Search className="h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      value={blacklistSearch}
+                      onChange={(e) => setBlacklistSearch(e.target.value)}
+                      placeholder="Search blacklisted titles or sources..."
+                      className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
+                    />
+                    {blacklistSearch && (
                       <button
                         type="button"
-                        onClick={() => setConfirmClearBlacklist(true)}
-                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+                        onClick={() => setBlacklistSearch('')}
+                        className="text-slate-500 hover:text-slate-200"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Clear All
+                        <X className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
                 )}
-              </div>
 
-              {blacklist.length > 0 && (
-                <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1">
-                  <Search className="h-3.5 w-3.5 text-slate-400" />
-                  <input
-                    value={blacklistSearch}
-                    onChange={(e) => setBlacklistSearch(e.target.value)}
-                    placeholder="Search blacklisted titles or sources..."
-                    className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
-                  />
-                  {blacklistSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setBlacklistSearch('')}
-                      className="text-slate-500 hover:text-slate-200"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                <div className="space-y-2">
+                  {blacklist.length === 0 ? (
+                    <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015] p-5 text-center text-[12px] text-slate-500">
+                      Blacklist is empty.
+                    </div>
+                  ) : filteredBlacklist.length === 0 ? (
+                    <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015] p-5 text-center text-[12px] text-slate-500">
+                      No blacklisted items match &ldquo;{blacklistSearch}&rdquo;.
+                    </div>
+                  ) : (
+                    filteredBlacklist.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-white/[0.08] bg-[#0E1015] px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-[12px] font-semibold text-slate-100">
+                            {item.title}
+                          </p>
+                          <p className="truncate text-[10px] text-slate-500">
+                            {item.source_type} • {item.identifier}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void restoreBlacklistedItem(item.id)}
+                          className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20"
+                        >
+                          Remove from Blacklist
+                        </button>
+                      </div>
+                    ))
                   )}
                 </div>
-              )}
-
-              <div className="space-y-2">
-                {blacklist.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
-                    Blacklist is empty.
-                  </div>
-                ) : filteredBlacklist.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-[12px] text-slate-500">
-                    No blacklisted items match &ldquo;{blacklistSearch}&rdquo;.
-                  </div>
-                ) : (
-                  filteredBlacklist.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161B26] px-2.5 py-1"
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate text-[12px] font-semibold text-slate-100">
-                          {item.title}
-                        </p>
-                        <p className="truncate text-[10px] text-slate-500">
-                          {item.source_type} • {item.identifier}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void restoreBlacklistedItem(item.id)}
-                        className="shrink-0 rounded-lg border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20"
-                      >
-                        Remove from Blacklist
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
+              </section>
             </>
           )}
-        </div>
-      </main>
+          </div>
+        </main>
+      </div>
+      </div>
     </div>
   );
 }

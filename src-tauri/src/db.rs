@@ -9,10 +9,10 @@
 //! - `is_series_manual_override`, `is_franchise_locked`, and `is_manual_override` flags protect user edits from metadata updates.
 
 use crate::models::{
-    compute_game_generation, normalize_controller_support, AppSettings, BlacklistedItem,
-    BulkUpdateGamesRequest, Category, CategoryItem, CreateManualGameRequest, DiscoveredGame,
-    Emulator, EmulatorPlatform, Game, GameSource, GenerationRule, LibraryPayload, Series,
-    StoreSyncStatus, SyncStatus,
+    compute_game_generation, normalize_controller_support, AppSettings, AutoBackupEntry,
+    BlacklistedItem, BulkUpdateGamesRequest, Category, CategoryItem, CreateManualGameRequest,
+    DiscoveredGame, Emulator, EmulatorPlatform, Game, GameSource, GenerationRule, LibraryPayload,
+    MissingFileEntry, Series, StoreSyncStatus, SyncStatus,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -262,6 +262,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_12_strip_trademarks(conn)?;
     migrate_v0_13_emulator_args(conn)?;
     migrate_v0_13_repair_multi_platform_rom_labels(conn)?;
+    migrate_v0_14_updates(conn)?;
     Ok(())
 }
 
@@ -1258,6 +1259,108 @@ fn migrate_v0_13_repair_multi_platform_rom_labels(conn: &Connection) -> Result<(
     )
     .map_err(|e| e.to_string())?;
 
+    Ok(())
+}
+
+fn normalize_completion_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "playing" => "playing".to_string(),
+        "completed" => "completed".to_string(),
+        _ => "unplayed".to_string(),
+    }
+}
+
+/// Idempotent v0.14.0 migration:
+/// 1. Converts legacy `completion_status = 'dropped'` rows to `'unplayed'`.
+/// 2. Forces `cover_aspect_ratio = "igdb"` in saved `app_settings` JSON.
+/// 3. Populates `logo_artwork = "steamgriddb"` in `source_metadata_routes` where missing or empty.
+fn migrate_v0_14_updates(conn: &Connection) -> Result<(), String> {
+    if !has_table(conn, "app_settings") {
+        return Ok(());
+    }
+    let already_migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_14_updates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already_migrated.is_some() {
+        return Ok(());
+    }
+
+    if has_table(conn, "games") && has_column(conn, "games", "completion_status") {
+        conn.execute(
+            "UPDATE games SET completion_status = 'unplayed' WHERE LOWER(completion_status) = 'dropped'",
+            [],
+        )
+        .map_err(|e| format!("Failed to migrate dropped completion_status: {e}"))?;
+    }
+
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(json_str) = raw {
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            if let Some(obj) = value.as_object_mut() {
+                let mut changed = false;
+
+                if obj.get("cover_aspect_ratio").and_then(|v| v.as_str()) != Some("igdb") {
+                    obj.insert(
+                        "cover_aspect_ratio".to_string(),
+                        serde_json::Value::String("igdb".to_string()),
+                    );
+                    changed = true;
+                }
+
+                if let Some(routes) = obj
+                    .get_mut("source_metadata_routes")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    for (_key, route_val) in routes.iter_mut() {
+                        if let Some(route_obj) = route_val.as_object_mut() {
+                            let needs_logo = match route_obj.get("logo_artwork") {
+                                None => true,
+                                Some(serde_json::Value::Null) => true,
+                                Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+                                _ => false,
+                            };
+                            if needs_logo {
+                                route_obj.insert(
+                                    "logo_artwork".to_string(),
+                                    serde_json::Value::String("steamgriddb".to_string()),
+                                );
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
+                if changed {
+                    let serialized = serde_json::to_string(&value)
+                        .map_err(|e| format!("Failed to serialize v0.14.0 app_settings: {e}"))?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                        params![serialized],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_14_updates', 'true')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2550,7 +2653,7 @@ fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
         developer: row.get(7)?,
         publisher: row.get(8)?,
         controller_support: normalize_controller_support(raw_controller.as_deref()),
-        completion_status: row.get(10)?,
+        completion_status: normalize_completion_status(&row.get::<_, String>(10)?),
         is_favorite: row.get::<_, i32>(11)? != 0,
         is_hidden: row.get::<_, i32>(12)? != 0,
         poster_path: row.get(13)?,
@@ -2600,14 +2703,30 @@ pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> R
     )
     .map_err(|e| format!("Failed to create manual game: {}", e))?;
 
+    let launcher_raw = req
+        .launcher_type
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let launcher = match launcher_raw.as_deref() {
+        Some(l @ ("steam" | "epic" | "gog" | "ea" | "xbox" | "ubisoft" | "emulator" | "custom")) => l,
+        _ => "custom",
+    };
+    let external_app_id = req
+        .external_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     conn.execute(
         "INSERT INTO game_sources (
-            id, game_id, launcher_type, platform_label, install_dir, executable_path,
+            id, game_id, launcher_type, external_app_id, platform_label, install_dir, executable_path,
             launch_args, is_installed, is_default
-         ) VALUES (?1, ?2, 'custom', ?3, ?4, ?5, ?6, 1, 1)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1)",
         params![
             source_id,
             game_id,
+            launcher,
+            external_app_id,
             platform,
             install_dir,
             req.executable_path,
@@ -2759,9 +2878,10 @@ pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Res
                 .map_err(|e| e.to_string())?;
             }
             if let Some(ref status) = req.completion_status {
+                let normalized = normalize_completion_status(status);
                 conn.execute(
                     "UPDATE games SET completion_status = ?2 WHERE id = ?1",
-                    params![gid, status],
+                    params![gid, normalized],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -3100,10 +3220,11 @@ pub fn set_games_completion_status(
     game_ids: &[String],
     status: &str,
 ) -> Result<(), String> {
+    let normalized = normalize_completion_status(status);
     for gid in game_ids {
         conn.execute(
             "UPDATE games SET completion_status = ?2 WHERE id = ?1",
-            params![gid, status],
+            params![gid, normalized],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -3615,10 +3736,14 @@ pub fn upsert_discovered_games_batch(
     Ok((upserted_count, created_ids))
 }
 
-/// Records the current UTC timestamp as `last_played_at` for a launched game.
+/// Records the current UTC timestamp as `last_played_at` for a launched game
+/// and automatically transitions `completion_status` from `'unplayed'` to `'playing'`.
 pub fn record_game_launched(conn: &Connection, game_id: &str) -> Result<(), String> {
     conn.execute(
-        "UPDATE games SET last_played_at = ?2 WHERE id = ?1",
+        "UPDATE games
+         SET last_played_at = ?2,
+             completion_status = CASE WHEN completion_status = 'unplayed' THEN 'playing' ELSE completion_status END
+         WHERE id = ?1",
         params![game_id, now_iso()],
     )
     .map_err(|e| format!("Failed to record game launch: {}", e))?;
@@ -4898,6 +5023,208 @@ pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String
     std::fs::copy(src_path, dest_path).map_err(|e| format!("Restore copy failed: {}", e))
 }
 
+fn is_uri_scheme(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("steam://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("com.epicgames.launcher://")
+        || lower.starts_with("uplay://")
+        || lower.starts_with("goggalaxy://")
+        || lower.contains("://")
+}
+
+/// Returns `game_sources` rows that reference a concrete local filesystem path
+/// (`rom_path` or `executable_path`, excluding URI schemes) that no longer exists on disk.
+pub fn list_missing_file_sources(conn: &Connection) -> Result<Vec<MissingFileEntry>, String> {
+    if !has_table(conn, "game_sources") || !has_table(conn, "games") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT gs.id, gs.game_id, g.title, gs.launcher_type, gs.platform_label, gs.rom_path, gs.executable_path
+             FROM game_sources gs
+             INNER JOIN games g ON g.id = gs.game_id
+             ORDER BY g.sort_title COLLATE NOCASE ASC, gs.platform_label ASC",
+        )
+        .map_err(|e| format!("Failed to query game_sources for missing files: {e}"))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut missing = Vec::new();
+    for item in rows {
+        let (source_id, game_id, game_title, source_type, platform, rom_path, executable_path) =
+            item.map_err(|e| e.to_string())?;
+        let candidate = rom_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                executable_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(path_str) = candidate {
+            if is_uri_scheme(path_str) {
+                continue;
+            }
+            if !Path::new(path_str).exists() {
+                missing.push(MissingFileEntry {
+                    source_id,
+                    game_id,
+                    game_title,
+                    source_type,
+                    platform,
+                    executable_path: path_str.to_string(),
+                });
+            }
+        }
+    }
+    Ok(missing)
+}
+
+fn is_auto_backup_filename(name: &str) -> bool {
+    name.starts_with("arcus-auto-") && name.ends_with(".db")
+}
+
+/// Lists auto-backup files in `backup_dir`, sorted newest-first by filename.
+pub fn list_auto_backups(backup_dir: &Path) -> Result<Vec<AutoBackupEntry>, String> {
+    if !backup_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    let rd = std::fs::read_dir(backup_dir)
+        .map_err(|e| format!("Failed to read backup directory: {e}"))?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) if is_auto_backup_filename(n) => n.to_string(),
+            _ => continue,
+        };
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let created_at = meta
+            .modified()
+            .ok()
+            .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
+            .unwrap_or_else(now_iso);
+        entries.push(AutoBackupEntry {
+            file_name,
+            path: path.to_string_lossy().to_string(),
+            size_bytes: meta.len(),
+            created_at,
+        });
+    }
+    entries.sort_by(|a, b| b.file_name.cmp(&a.file_name));
+    Ok(entries)
+}
+
+/// Creates a daily SQLite backup `arcus-auto-YYYY-MM-DD.db` in `backup_dir`
+/// using `VACUUM INTO` (via a temp file for atomic replacement) and prunes oldest
+/// `arcus-auto-*.db` files so at most `keep` remain.
+/// Returns `Ok(None)` when `force == false` and today's backup already exists.
+pub fn run_daily_auto_backup(
+    db_path: &Path,
+    backup_dir: &Path,
+    keep: usize,
+    force: bool,
+) -> Result<Option<AutoBackupEntry>, String> {
+    if !db_path.exists() {
+        return Err(format!("Database file not found: {}", db_path.display()));
+    }
+    std::fs::create_dir_all(backup_dir)
+        .map_err(|e| format!("Failed to create backup directory: {e}"))?;
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let file_name = format!("arcus-auto-{today}.db");
+    let dest_path = backup_dir.join(&file_name);
+
+    if !force && dest_path.exists() {
+        return Ok(None);
+    }
+
+    let tmp_path = backup_dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    if tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("Failed to open database for auto backup: {e}"))?;
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+    if let Err(e) = conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("VACUUM INTO failed for auto backup: {e}"));
+    }
+    drop(conn);
+
+    let bak_path = if dest_path.exists() {
+        let b = backup_dir.join(format!(".{file_name}.{}.bak", Uuid::new_v4()));
+        std::fs::rename(&dest_path, &b).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed to stage existing auto backup: {e}")
+        })?;
+        Some(b)
+    } else {
+        None
+    };
+
+    if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if let Some(ref b) = bak_path {
+            let _ = std::fs::rename(b, &dest_path);
+        }
+        return Err(format!("Failed to finalize auto backup: {e}"));
+    }
+    if let Some(b) = bak_path {
+        let _ = std::fs::remove_file(b);
+    }
+
+    // Prune oldest backups so at most `keep` remain.
+    let mut existing = list_auto_backups(backup_dir)?; // newest-first
+    if keep == 0 {
+        for item in existing.drain(..) {
+            let _ = std::fs::remove_file(&item.path);
+        }
+    } else if existing.len() > keep {
+        for item in existing.drain(keep..) {
+            let _ = std::fs::remove_file(&item.path);
+        }
+    }
+
+    let meta = std::fs::metadata(&dest_path)
+        .map_err(|e| format!("Failed to stat auto backup: {e}"))?;
+    let created_at = meta
+        .modified()
+        .ok()
+        .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
+        .unwrap_or_else(now_iso);
+
+    Ok(Some(AutoBackupEntry {
+        file_name,
+        path: dest_path.to_string_lossy().to_string(),
+        size_bytes: meta.len(),
+        created_at,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4926,6 +5253,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(series.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -4990,6 +5319,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(series.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5006,6 +5337,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(series.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5329,6 +5662,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5345,6 +5680,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5437,6 +5774,8 @@ mod tests {
             working_dir: None,
             platform_label: Some("PC".to_string()),
             series_id: None,
+            launcher_type: None,
+            external_app_id: None,
         };
         let g1 = create_manual_game(&conn, &make_req("Halo CE")).unwrap();
         let g2 = create_manual_game(&conn, &make_req("Halo 2")).unwrap();
@@ -5575,6 +5914,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5712,6 +6053,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5759,6 +6102,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5826,6 +6171,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5852,6 +6199,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5877,6 +6226,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(custom.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -5920,6 +6271,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -6019,6 +6372,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -6049,6 +6404,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(single_top.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -6068,6 +6425,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(single_child.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -6087,6 +6446,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(kept_top.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -6099,6 +6460,8 @@ mod tests {
                 working_dir: None,
                 platform_label: Some("PC".into()),
                 series_id: Some(kept_child.id.clone()),
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -6329,6 +6692,8 @@ mod tests {
                 launch_args: None,
                 platform_label: Some("PC".into()),
                 series_id: None,
+                launcher_type: None,
+                external_app_id: None,
             },
         )
         .unwrap();
@@ -7341,5 +7706,196 @@ mod tests {
             .unwrap();
         assert_eq!(plat, "Nintendo Game Boy Color");
         assert_eq!(gen.as_deref(), Some("gen-5"));
+    }
+
+    #[test]
+    fn record_game_launched_auto_flips_unplayed_only() {
+        let conn = open_in_memory().unwrap();
+        for (id, status) in [
+            ("g-unplayed", "unplayed"),
+            ("g-playing", "playing"),
+            ("g-completed", "completed"),
+        ] {
+            conn.execute(
+                "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+                 VALUES (?1, ?1, ?1, 'km_only', ?2, 0, 0, '2026-01-01T00:00:00Z')",
+                params![id, status],
+            )
+            .unwrap();
+        }
+
+        record_game_launched(&conn, "g-unplayed").unwrap();
+        record_game_launched(&conn, "g-playing").unwrap();
+        record_game_launched(&conn, "g-completed").unwrap();
+
+        let status_of = |id: &str| -> String {
+            conn.query_row(
+                "SELECT completion_status FROM games WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let last_played_of = |id: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT last_played_at FROM games WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(status_of("g-unplayed"), "playing");
+        assert_eq!(status_of("g-playing"), "playing");
+        assert_eq!(status_of("g-completed"), "completed");
+        assert!(last_played_of("g-unplayed").is_some());
+        assert!(last_played_of("g-playing").is_some());
+        assert!(last_played_of("g-completed").is_some());
+    }
+
+    #[test]
+    fn migrate_v0_14_updates_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        conn.execute("DELETE FROM app_settings WHERE key = 'migrated_v0_14_updates'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g1', 'Dropped Game', 'dropped game', 'km_only', 'dropped', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![r#"{"cover_aspect_ratio":"3:4","source_metadata_routes":{"steam":{"primary":"steam","fallback":"igdb","artwork":"same"},"gog":{"primary":"gog","fallback":"steam","artwork":"same","logo_artwork":""},"emulator":{"primary":"igdb","fallback":"launchbox","artwork":"same","logo_artwork":"launchbox"}}}"#],
+        )
+        .unwrap();
+
+        migrate_v0_14_updates(&conn).unwrap();
+
+        let status: String = conn
+            .query_row("SELECT completion_status FROM games WHERE id = 'g1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "unplayed");
+
+        let settings = get_app_settings(&conn).unwrap();
+        assert_eq!(settings.cover_aspect_ratio, "igdb");
+        assert_eq!(
+            settings.source_metadata_routes["steam"].logo_artwork.as_deref(),
+            Some("steamgriddb")
+        );
+        assert_eq!(
+            settings.source_metadata_routes["gog"].logo_artwork.as_deref(),
+            Some("steamgriddb")
+        );
+        assert_eq!(
+            settings.source_metadata_routes["emulator"].logo_artwork.as_deref(),
+            Some("launchbox")
+        );
+
+        // Second run must be a no-op because marker key is set.
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![r#"{"cover_aspect_ratio":"2:3","source_metadata_routes":{"steam":{"primary":"steam","fallback":"igdb","artwork":"same","logo_artwork":""}}}"#],
+        )
+        .unwrap();
+        migrate_v0_14_updates(&conn).unwrap();
+        let settings_after = get_app_settings(&conn).unwrap();
+        assert_eq!(settings_after.cover_aspect_ratio, "2:3");
+        assert_eq!(
+            settings_after.source_metadata_routes["steam"].logo_artwork.as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn list_missing_file_sources_filters_uri_and_existing_paths() {
+        let conn = open_in_memory().unwrap();
+        let existing_file = std::env::temp_dir().join(format!("arcus_exists_{}.exe", Uuid::new_v4()));
+        std::fs::write(&existing_file, b"ok").unwrap();
+        let missing_file = std::env::temp_dir().join(format!("arcus_missing_{}.iso", Uuid::new_v4()));
+        let _ = std::fs::remove_file(&missing_file);
+
+        for (id, title) in [("g1", "Existing"), ("g2", "Missing ROM"), ("g3", "Steam URI")] {
+            conn.execute(
+                "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+                 VALUES (?1, ?2, ?2, 'km_only', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+                params![id, title],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, executable_path)
+             VALUES ('s1', 'g1', 'custom', 'PC', ?1)",
+            params![existing_file.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, rom_path)
+             VALUES ('s2', 'g2', 'emulator', 'PS2', ?1)",
+            params![missing_file.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, executable_path)
+             VALUES ('s3', 'g3', 'steam', 'PC', 'steam://rungameid/12345')",
+            [],
+        )
+        .unwrap();
+
+        let missing = list_missing_file_sources(&conn).unwrap();
+        let _ = std::fs::remove_file(&existing_file);
+
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].source_id, "s2");
+        assert_eq!(missing[0].game_id, "g2");
+        assert_eq!(missing[0].game_title, "Missing ROM");
+        assert_eq!(missing[0].source_type, "emulator");
+        assert_eq!(missing[0].platform, "PS2");
+        assert_eq!(missing[0].executable_path, missing_file.to_string_lossy().to_string());
+    }
+
+    #[test]
+    fn daily_auto_backup_creates_dedups_forces_and_prunes() {
+        let root = std::env::temp_dir().join(format!("arcus_backup_test_{}", Uuid::new_v4()));
+        let db_file = root.join("arcus.db");
+        let backup_dir = root.join("backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+
+        let conn = open_db(&db_file).unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g1', 'Test Game', 'test game', 'km_only', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Seed 6 older auto-backups so pruning to keep=5 is verified.
+        for day in ["2025-01-01", "2025-01-02", "2025-01-03", "2025-01-04", "2025-01-05", "2025-01-06"] {
+            std::fs::write(backup_dir.join(format!("arcus-auto-{day}.db")), b"old").unwrap();
+        }
+
+        let created = run_daily_auto_backup(&db_file, &backup_dir, 5, false).unwrap();
+        assert!(created.is_some());
+        let entry = created.unwrap();
+        assert!(entry.size_bytes > 0);
+
+        let listed = list_auto_backups(&backup_dir).unwrap();
+        assert_eq!(listed.len(), 5);
+        assert_eq!(listed[0].file_name, entry.file_name);
+
+        // Dedup same day when force == false.
+        let skipped = run_daily_auto_backup(&db_file, &backup_dir, 5, false).unwrap();
+        assert!(skipped.is_none());
+
+        // Overwrite when force == true.
+        let forced = run_daily_auto_backup(&db_file, &backup_dir, 5, true).unwrap();
+        assert!(forced.is_some());
+        let listed_after_force = list_auto_backups(&backup_dir).unwrap();
+        assert_eq!(listed_after_force.len(), 5);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

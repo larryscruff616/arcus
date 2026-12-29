@@ -21,19 +21,25 @@ import type {
   Category,
   CategoryItem,
   CompletionStatus,
+  ControllerFilterMode,
   CoverAspectRatio,
   CoverFitMode,
+  EditionTag,
   Emulator,
   Game,
   LauncherType,
   LibraryFilterState,
+  LibrarySortField,
+  LibraryViewMode,
   MetadataSourceId,
+  ParsedShortcutItem,
   Series,
   SidebarLayoutSettings,
   SmartCategoryRules,
   StoreLauncherType,
   StoreSyncStatus,
   SyncStatus,
+  VisibilityFilterMode,
 } from '../types/arcus';
 import { arcusApi, isTauriRuntime } from '../lib/api';
 import {
@@ -62,13 +68,13 @@ export type ActiveView =
 
 export type SettingsTab =
   | 'general'
-  | 'collections'
-  | 'sync'
-  | 'metadata'
+  | 'appearance'
+  | 'stores'
   | 'emulators'
+  | 'metadata'
+  | 'collections'
   | 'generations'
-  | 'backup'
-  | 'blacklist';
+  | 'data';
 
 export type ActiveModal =
   | { type: 'none' }
@@ -81,7 +87,10 @@ export type ActiveModal =
   | { type: 'add_manual_game' }
   | { type: 'create_sub_series'; parentSeriesId: string }
   | { type: 'create_category'; initialRules?: SmartCategoryRules }
-  | { type: 'search_metadata'; gameId: string; initialSource: MetadataSourceId };
+  | { type: 'search_metadata'; gameId: string; initialSource: MetadataSourceId }
+  | { type: 'shortcut_import'; items: ParsedShortcutItem[] }
+  | { type: 'missing_files' }
+  | { type: 'duplicate_finder' };
 
 export type ContextMenuState =
   | { kind: 'game'; x: number; y: number; gameId: string }
@@ -127,6 +136,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   library_view_mode: 'series_merged',
   close_to_tray: true,
   start_with_windows: false,
+  start_minimized: false,
+  auto_daily_backup: false,
+  saved_library_filters_json: null,
   on_game_launch: 'minimize_to_tray',
   restore_after_game_exit: true,
   gog_launch_via_galaxy: false,
@@ -170,14 +182,153 @@ const DEFAULT_FILTERS: LibraryFilterState = {
   edition_tags: [],
   favorites_only: false,
   show_hidden: false,
+  visibility_mode: 'visible',
+  metadata_filter: 'all',
   category_id: null,
   sort_by: 'title',
   view_mode: 'series_merged',
 };
 
+interface PersistedLibraryFiltersPayload {
+  filters: {
+    visibility_mode: VisibilityFilterMode;
+    platforms: string[];
+    generation_ids: string[];
+    edition_tags: EditionTag[];
+    controller_mode: ControllerFilterMode;
+    completion_statuses: CompletionStatus[];
+    sources: LauncherType[];
+  };
+  sort_by: LibrarySortField;
+  view_mode: LibraryViewMode;
+}
+
+const VALID_VISIBILITY_MODES = new Set<VisibilityFilterMode>(['visible', 'hidden', 'both']);
+const VALID_CONTROLLER_MODES = new Set<ControllerFilterMode>(['both', 'controller', 'km_only']);
+const VALID_COMPLETION_STATUSES = new Set<CompletionStatus>(['unplayed', 'playing', 'completed']);
+const VALID_EDITION_TAGS = new Set<EditionTag>(['remaster', 'remake']);
+const VALID_SORT_FIELDS = new Set<LibrarySortField>([
+  'title',
+  'release_date_desc',
+  'release_date_asc',
+  'recently_added',
+  'recently_played',
+]);
+const VALID_VIEW_MODES = new Set<LibraryViewMode>(['series_merged', 'flat']);
+const VALID_LAUNCHER_TYPES = new Set<LauncherType>([
+  'steam',
+  'epic',
+  'gog',
+  'ea',
+  'xbox',
+  'ubisoft',
+  'emulator',
+  'custom',
+]);
+
+function buildPersistedFiltersJson(f: LibraryFilterState): string {
+  const visMode: VisibilityFilterMode =
+    f.visibility_mode && VALID_VISIBILITY_MODES.has(f.visibility_mode)
+      ? f.visibility_mode
+      : f.show_hidden
+        ? 'both'
+        : 'visible';
+  const payload: PersistedLibraryFiltersPayload = {
+    filters: {
+      visibility_mode: visMode,
+      platforms: Array.isArray(f.platforms) ? f.platforms : [],
+      generation_ids: Array.isArray(f.generation_ids) ? f.generation_ids : [],
+      edition_tags: Array.isArray(f.edition_tags) ? f.edition_tags : [],
+      controller_mode: f.controller_mode,
+      completion_statuses: Array.isArray(f.completion_statuses)
+        ? f.completion_statuses.filter((s) => VALID_COMPLETION_STATUSES.has(s))
+        : [],
+      sources: Array.isArray(f.sources) ? f.sources : [],
+    },
+    sort_by: VALID_SORT_FIELDS.has(f.sort_by) ? f.sort_by : 'title',
+    view_mode: VALID_VIEW_MODES.has(f.view_mode) ? f.view_mode : 'series_merged',
+  };
+  return JSON.stringify(payload);
+}
+
+function parsePersistedFilters(
+  rawJson: string | null | undefined,
+  validGenerationIds: Set<string>,
+  fallbackViewMode: LibraryViewMode
+): Partial<LibraryFilterState> | null {
+  if (!rawJson || typeof rawJson !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const obj = parsed as Partial<PersistedLibraryFiltersPayload>;
+  const rawF = obj.filters && typeof obj.filters === 'object' ? obj.filters : undefined;
+
+  const visMode: VisibilityFilterMode =
+    rawF?.visibility_mode && VALID_VISIBILITY_MODES.has(rawF.visibility_mode)
+      ? rawF.visibility_mode
+      : 'visible';
+  const controllerMode: ControllerFilterMode =
+    rawF?.controller_mode && VALID_CONTROLLER_MODES.has(rawF.controller_mode)
+      ? rawF.controller_mode
+      : 'both';
+  const platforms = Array.isArray(rawF?.platforms)
+    ? rawF.platforms.filter((p): p is string => typeof p === 'string' && p.length > 0)
+    : [];
+  const generation_ids = Array.isArray(rawF?.generation_ids)
+    ? rawF.generation_ids.filter(
+        (id): id is string => typeof id === 'string' && validGenerationIds.has(id)
+      )
+    : [];
+  const edition_tags = Array.isArray(rawF?.edition_tags)
+    ? rawF.edition_tags.filter(
+        (t): t is EditionTag => typeof t === 'string' && VALID_EDITION_TAGS.has(t as EditionTag)
+      )
+    : [];
+  const completion_statuses = Array.isArray(rawF?.completion_statuses)
+    ? rawF.completion_statuses.filter(
+        (s): s is CompletionStatus =>
+          typeof s === 'string' && VALID_COMPLETION_STATUSES.has(s as CompletionStatus)
+      )
+    : [];
+  const sources = Array.isArray(rawF?.sources)
+    ? rawF.sources.filter(
+        (s): s is LauncherType => typeof s === 'string' && VALID_LAUNCHER_TYPES.has(s as LauncherType)
+      )
+    : [];
+  const sort_by: LibrarySortField =
+    obj.sort_by && VALID_SORT_FIELDS.has(obj.sort_by) ? obj.sort_by : 'title';
+  const view_mode: LibraryViewMode =
+    obj.view_mode && VALID_VIEW_MODES.has(obj.view_mode) ? obj.view_mode : fallbackViewMode;
+
+  return {
+    visibility_mode: visMode,
+    show_hidden: visMode === 'hidden' || visMode === 'both',
+    platforms,
+    generation_ids,
+    edition_tags,
+    controller_mode: controllerMode,
+    completion_statuses,
+    sources,
+    sort_by,
+    view_mode,
+    search_query: '',
+    metadata_filter: 'all',
+  };
+}
+
 function normalizeGame(g: Game): Game {
+  const rawStatus = g.completion_status as string;
+  const completion_status: CompletionStatus =
+    rawStatus === 'dropped' || !VALID_COMPLETION_STATUSES.has(rawStatus as CompletionStatus)
+      ? 'unplayed'
+      : g.completion_status;
   return {
     ...g,
+    completion_status,
     controller_support: normalizeControllerSupport(g.controller_support),
     sources: g.sources ?? [],
   };
@@ -200,10 +351,14 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
   if (incoming.source_metadata_routes) {
     for (const key of METADATA_ROUTING_KEYS) {
       if (incoming.source_metadata_routes[key]) {
-        sourceMetadataRoutes[key] = {
+        const merged = {
           ...DEFAULT_SOURCE_METADATA_ROUTES[key],
           ...incoming.source_metadata_routes[key],
         };
+        if (!merged.logo_artwork) {
+          merged.logo_artwork = 'steamgriddb';
+        }
+        sourceMetadataRoutes[key] = merged;
       }
     }
   }
@@ -246,6 +401,12 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
   return {
     ...DEFAULT_SETTINGS,
     ...incoming,
+    start_minimized: Boolean(incoming.start_minimized),
+    auto_daily_backup: Boolean(incoming.auto_daily_backup),
+    saved_library_filters_json:
+      typeof incoming.saved_library_filters_json === 'string'
+        ? incoming.saved_library_filters_json
+        : null,
     metadata_sources: metadataSources,
     source_metadata_routes: sourceMetadataRoutes,
     generations,
@@ -272,13 +433,7 @@ function normalizeSettings(incoming: AppSettings | undefined): AppSettings {
       typeof incoming.restore_after_game_exit === 'boolean'
         ? incoming.restore_after_game_exit
         : true,
-    cover_aspect_ratio:
-      incoming.cover_aspect_ratio === 'igdb' ||
-      incoming.cover_aspect_ratio === '3:4' ||
-      incoming.cover_aspect_ratio === '2:3' ||
-      incoming.cover_aspect_ratio === '1:1'
-        ? incoming.cover_aspect_ratio
-        : 'igdb',
+    cover_aspect_ratio: 'igdb',
     cover_fit_mode:
       incoming.cover_fit_mode === 'auto' ||
       incoming.cover_fit_mode === 'cover' ||
@@ -400,6 +555,11 @@ interface ToastsContextValue {
   dismissToast: (id: string) => void;
 }
 
+interface CollectionDropHoverContextValue {
+  hoveredCollectionDropId: string | null;
+  setHoveredCollectionDropId: (id: string | null) => void;
+}
+
 interface ArcusCoreContextValue {
   // Hydration status
   isLoading: boolean;
@@ -416,6 +576,11 @@ interface ArcusCoreContextValue {
   isPreviousViewSeriesHub: (seriesId: string, parentSeriesId?: string | null) => boolean;
   activeSettingsTab: SettingsTab;
   setActiveSettingsTab: (tab: SettingsTab) => void;
+  settingsModalOpen: boolean;
+  openSettingsModal: (tab?: SettingsTab) => void;
+  closeSettingsModal: () => void;
+  devMode: boolean;
+  toggleDevMode: () => void;
   canGoBack: boolean;
   canGoForward: boolean;
   goBack: () => void;
@@ -560,6 +725,7 @@ const SyncContext = createContext<SyncContextValue | null>(null);
 const ContextMenuContext = createContext<ContextMenuContextValue | null>(null);
 const BannerSettingsContext = createContext<BannerSettingsContextValue | null>(null);
 const ToastsContext = createContext<ToastsContextValue | null>(null);
+const CollectionDropHoverContext = createContext<CollectionDropHoverContextValue | null>(null);
 
 function errMessage(err: unknown): string {
   if (typeof err === 'string') return err;
@@ -630,6 +796,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>({ type: 'none' });
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [devMode, setDevMode] = useState(false);
+  const [hoveredCollectionDropId, setHoveredCollectionDropId] = useState<string | null>(null);
   const [removeConfirm, setRemoveConfirm] = useState<{ gameIds: string[] } | null>(null);
   const [isEditingSidebar, setIsEditingSidebar] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -637,6 +806,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [settingsLoadedFromBackend, setSettingsLoadedFromBackend] = useState(false);
 
   // Refs kept in sync every render so hot-path callbacks stay referentially stable
   const gamesRef = useRef<Game[]>(games);
@@ -662,9 +832,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   selectedSeriesIdRef.current = selectedSeriesId;
   const filtersRef = useRef<LibraryFilterState>(filters);
   filtersRef.current = filters;
+  const hasHydratedFiltersRef = useRef(false);
+  const lastSavedFiltersJsonRef = useRef<string | null>(null);
   const isEditingSidebarRef = useRef<boolean>(isEditingSidebar);
   isEditingSidebarRef.current = isEditingSidebar;
-  const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null;
+  const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null || settingsModalOpen;
   const hasOpenModalRef = useRef<boolean>(hasOpenModal);
   hasOpenModalRef.current = hasOpenModal;
   const lastReconcileRef = useRef<number>(0);
@@ -693,6 +865,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const refreshLibrary = useCallback(async () => {
     if (!isTauriRuntime()) {
+      setSettingsLoadedFromBackend(true);
       setIsLoading(false);
       return;
     }
@@ -717,7 +890,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           setBlacklist(payload.blacklist ?? []);
           const normSettings = normalizeSettings(payload.settings);
           setSettings(normSettings);
-          setFilters((f) => ({ ...f, view_mode: normSettings.library_view_mode }));
+          settingsRef.current = normSettings;
+          if (!hasHydratedFiltersRef.current && !normSettings.saved_library_filters_json) {
+            setFilters((f) => ({ ...f, view_mode: normSettings.library_view_mode }));
+          }
+          setSettingsLoadedFromBackend(true);
           if (payload.sync_status) {
             setSyncStatus(payload.sync_status);
           }
@@ -745,6 +922,83 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     refreshInFlightRef.current = promise;
     return promise;
   }, [pushToast]);
+
+  // Hydrate persisted library filters ONCE after settings & generations have loaded
+  useEffect(() => {
+    if (hasHydratedFiltersRef.current) return;
+    if (!settingsLoadedFromBackend) return;
+    const validGenIds = new Set(settings.generations.map((g) => g.id));
+    const restored = parsePersistedFilters(
+      settings.saved_library_filters_json,
+      validGenIds,
+      settings.library_view_mode
+    );
+    hasHydratedFiltersRef.current = true;
+    if (restored) {
+      const merged: LibraryFilterState = {
+        ...filtersRef.current,
+        ...restored,
+      };
+      lastSavedFiltersJsonRef.current = buildPersistedFiltersJson(merged);
+      setFilters(merged);
+    } else {
+      lastSavedFiltersJsonRef.current = buildPersistedFiltersJson(filtersRef.current);
+    }
+  }, [settingsLoadedFromBackend, settings.saved_library_filters_json, settings.generations, settings.library_view_mode]);
+
+  // Persist library filters with 500ms debounce and flush on beforeunload
+  useEffect(() => {
+    if (!hasHydratedFiltersRef.current) return;
+    const nextJson = buildPersistedFiltersJson(filters);
+    if (nextJson === lastSavedFiltersJsonRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      if (!hasHydratedFiltersRef.current) return;
+      const latestJson = buildPersistedFiltersJson(filtersRef.current);
+      if (latestJson === lastSavedFiltersJsonRef.current) return;
+      lastSavedFiltersJsonRef.current = latestJson;
+      const updatedSettings: AppSettings = {
+        ...settingsRef.current,
+        saved_library_filters_json: latestJson,
+      };
+      settingsRef.current = updatedSettings;
+      if (isTauriRuntime()) {
+        void arcusApi.saveSettings(updatedSettings).catch(() => {});
+      }
+    }, 500);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    filters.visibility_mode,
+    filters.show_hidden,
+    filters.platforms,
+    filters.generation_ids,
+    filters.edition_tags,
+    filters.controller_mode,
+    filters.completion_statuses,
+    filters.sources,
+    filters.sort_by,
+    filters.view_mode,
+  ]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      if (!hasHydratedFiltersRef.current) return;
+      const latestJson = buildPersistedFiltersJson(filtersRef.current);
+      if (latestJson === lastSavedFiltersJsonRef.current) return;
+      lastSavedFiltersJsonRef.current = latestJson;
+      const updatedSettings: AppSettings = {
+        ...settingsRef.current,
+        saved_library_filters_json: latestJson,
+      };
+      settingsRef.current = updatedSettings;
+      if (isTauriRuntime()) {
+        void arcusApi.saveSettings(updatedSettings).catch(() => {});
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   const refreshBannerManifest = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -1092,21 +1346,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const navigateHome = useCallback(() => {
-    if (activeView !== 'home') {
-      const lastHome = [...history]
-        .slice(0, historyIndex + 1)
-        .reverse()
-        .find((h) => h.view === 'home');
-      if (lastHome && (lastHome.scrollTop ?? 0) > 0) {
-        setPendingViewScrollRestore({
-          view: 'home',
-          seriesId: null,
-          scrollTop: lastHome.scrollTop ?? 0,
-        });
-      }
-    }
-    pushNav({ view: 'home', selectedGameId: null, selectedSeriesId: null, activeSettingsTab });
-  }, [activeView, activeSettingsTab, history, historyIndex, pushNav]);
+    navigateLibrary();
+  }, [navigateLibrary]);
 
   const navigateSeriesList = useCallback(() => {
     if (activeView !== 'series') {
@@ -1232,20 +1473,52 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [activeSettingsTab, pushNav, selectedSeriesId]
   );
 
-  const navigateSettings = useCallback(
+  const openSettingsModal = useCallback(
     (tab?: SettingsTab) => {
-      pushNav({
-        view: 'settings',
-        selectedGameId,
-        selectedSeriesId,
-        activeSettingsTab: tab ?? activeSettingsTab,
-      });
+      if (tab) {
+        setActiveSettingsTab(tab);
+      }
+      setSettingsModalOpen(true);
     },
-    [activeSettingsTab, pushNav, selectedGameId, selectedSeriesId]
+    [setActiveSettingsTab]
   );
 
+  const closeSettingsModal = useCallback(() => {
+    setSettingsModalOpen(false);
+  }, []);
+
+  const navigateSettings = useCallback(
+    (tab?: SettingsTab) => {
+      openSettingsModal(tab);
+    },
+    [openSettingsModal]
+  );
+
+  const toggleDevMode = useCallback(() => {
+    setDevMode((prev) => {
+      const next = !prev;
+      if (!next) {
+        setFilters((f) =>
+          f.metadata_filter && f.metadata_filter !== 'all'
+            ? { ...f, metadata_filter: 'all' }
+            : f
+        );
+      }
+      return next;
+    });
+  }, []);
+
   const updateFilters = useCallback((patch: Partial<LibraryFilterState>) => {
-    setFilters((prev) => ({ ...prev, ...patch }));
+    setFilters((prev) => {
+      const next: LibraryFilterState = { ...prev, ...patch };
+      if (patch.visibility_mode !== undefined) {
+        next.show_hidden =
+          patch.visibility_mode === 'hidden' || patch.visibility_mode === 'both';
+      } else if (patch.show_hidden !== undefined) {
+        next.visibility_mode = patch.show_hidden ? 'both' : 'visible';
+      }
+      return next;
+    });
   }, []);
 
   const resetFilters = useCallback(() => {
@@ -2249,6 +2522,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [toasts, pushToast, dismissToast]
   );
 
+  const collectionDropHoverValue = useMemo<CollectionDropHoverContextValue>(
+    () => ({
+      hoveredCollectionDropId,
+      setHoveredCollectionDropId,
+    }),
+    [hoveredCollectionDropId]
+  );
+
   const coreValue = useMemo<ArcusCoreContextValue>(
     () => ({
       isLoading,
@@ -2263,6 +2544,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       isPreviousViewSeriesHub,
       activeSettingsTab,
       setActiveSettingsTab,
+      settingsModalOpen,
+      openSettingsModal,
+      closeSettingsModal,
+      devMode,
+      toggleDevMode,
       canGoBack,
       canGoForward,
       goBack,
@@ -2371,6 +2657,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       isPreviousViewSeriesHub,
       activeSettingsTab,
       setActiveSettingsTab,
+      settingsModalOpen,
+      openSettingsModal,
+      closeSettingsModal,
+      devMode,
+      toggleDevMode,
       canGoBack,
       canGoForward,
       goBack,
@@ -2470,13 +2761,21 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         <SyncContext.Provider value={syncValue}>
           <ContextMenuContext.Provider value={contextMenuValue}>
             <ToastsContext.Provider value={toastsValue}>
-              {children}
+              <CollectionDropHoverContext.Provider value={collectionDropHoverValue}>
+                {children}
+              </CollectionDropHoverContext.Provider>
             </ToastsContext.Provider>
           </ContextMenuContext.Provider>
         </SyncContext.Provider>
       </BannerSettingsContext.Provider>
     </ArcusCoreContext.Provider>
   );
+}
+
+export function useCollectionDropHover(): CollectionDropHoverContextValue {
+  const ctx = useContext(CollectionDropHoverContext);
+  if (!ctx) throw new Error('useCollectionDropHover must be used within ArcusProvider');
+  return ctx;
 }
 
 export function useArcusSync(): SyncContextValue {

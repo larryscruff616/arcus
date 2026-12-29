@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Check,
+  CheckCircle2,
   ChevronRight,
   CloudDownload,
   Eye,
   EyeOff,
-  FolderKanban,
   FolderOpen,
   GitMerge,
   Layers,
@@ -15,13 +16,13 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import type { MetadataSourceId } from '../types/arcus';
+import type { CompletionStatus, MetadataSourceId } from '../types/arcus';
 import {
   type ContextMenuState,
   useArcusCore,
   useArcusContextMenu,
 } from '../store/ArcusStore';
-import { compareNamesAZ, LAUNCHER_LABELS, sortSeriesFlatAZ } from '../lib/format';
+import { LAUNCHER_LABELS, sortSeriesFlatAZ, STATUS_LABELS } from '../lib/format';
 import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
 
 const METADATA_SOURCES: { id: MetadataSourceId; label: string }[] = [
@@ -32,17 +33,21 @@ const METADATA_SOURCES: { id: MetadataSourceId; label: string }[] = [
   { id: 'steamgriddb', label: 'SteamGridDB' },
 ];
 
+const COMPLETION_STATUS_OPTIONS: CompletionStatus[] = [
+  'unplayed',
+  'playing',
+  'completed',
+];
+
+type SubmenuKind = 'none' | 'play' | 'series' | 'status' | 'metadata';
+
 export function ContextMenu() {
   const { contextMenu, closeContextMenu } = useArcusContextMenu();
 
-  if (!contextMenu) return null;
+  if (!contextMenu || contextMenu.kind === 'category') return null;
 
   const targetId =
-    contextMenu.kind === 'game'
-      ? contextMenu.gameId
-      : contextMenu.kind === 'series'
-      ? contextMenu.seriesId
-      : contextMenu.categoryId;
+    contextMenu.kind === 'game' ? contextMenu.gameId : contextMenu.seriesId;
 
   return (
     <ContextMenuPanel
@@ -57,13 +62,12 @@ function ContextMenuPanel({
   contextMenu,
   closeContextMenu,
 }: {
-  contextMenu: ContextMenuState;
+  contextMenu: Exclude<ContextMenuState, { kind: 'category' }>;
   closeContextMenu: () => void;
 }) {
   const {
     games,
     series,
-    categories,
     selectedKeys,
     selectedGameIds,
     isGameInstalled,
@@ -74,17 +78,14 @@ function ContextMenuPanel({
     setActiveModal,
     moveGamesToSeries,
     createSeries,
-    addGamesToCategory,
-    createCategory,
-    deleteCategory,
+    bulkUpdateGames,
     toggleHideGame,
     hideSeries,
     getSeriesMembers,
     requestRemoveGames,
   } = useArcusCore();
 
-  const [submenu, setSubmenu] = useState<'none' | 'play' | 'series' | 'category' | 'metadata'>('none');
-  const [confirmDeleteCategory, setConfirmDeleteCategory] = useState(false);
+  const [submenu, setSubmenu] = useState<SubmenuKind>('none');
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({
     left: contextMenu.x,
     top: contextMenu.y,
@@ -98,7 +99,7 @@ function ContextMenuPanel({
   const menuRef = useRef<HTMLDivElement>(null);
   const playRowRef = useRef<HTMLDivElement>(null);
   const seriesRowRef = useRef<HTMLDivElement>(null);
-  const categoryRowRef = useRef<HTMLDivElement>(null);
+  const statusRowRef = useRef<HTMLDivElement>(null);
   const metadataRowRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<number | null>(null);
@@ -111,7 +112,7 @@ function ContextMenuPanel({
   }, []);
 
   const scheduleCloseSubmenu = useCallback(
-    (expected: 'play' | 'series' | 'category' | 'metadata') => {
+    (expected: Exclude<SubmenuKind, 'none'>) => {
       cancelCloseSubmenu();
       closeTimerRef.current = window.setTimeout(() => {
         closeTimerRef.current = null;
@@ -163,8 +164,8 @@ function ContextMenuPanel({
         ? playRowRef.current
         : submenu === 'series'
         ? seriesRowRef.current
-        : submenu === 'category'
-        ? categoryRowRef.current
+        : submenu === 'status'
+        ? statusRowRef.current
         : submenu === 'metadata'
         ? metadataRowRef.current
         : null;
@@ -228,77 +229,12 @@ function ContextMenuPanel({
     }));
   }, [series]);
 
-  const categoryItems = useMemo<CollectionPickerItem[]>(() => {
-    return [...categories]
-      .sort((a, b) => compareNamesAZ(a.name, b.name))
-      .map((cat) => ({
-        id: cat.id,
-        label: cat.name,
-        disabled: Boolean(cat.is_smart_filter),
-        badge: cat.is_smart_filter ? 'Smart' : undefined,
-      }));
-  }, [categories]);
-
   const submenuWrapperClass = `fixed z-50 ${submenuPos?.side === 'left' ? 'pr-1' : 'pl-1'}`;
   const submenuWrapperStyle: React.CSSProperties = {
     left: submenuPos?.left ?? -9999,
     top: submenuPos?.top ?? -9999,
     opacity: submenuPos ? 1 : 0,
   };
-
-  if (contextMenu.kind === 'category') {
-    const targetCategory = categories.find((c) => c.id === contextMenu.categoryId);
-    if (!targetCategory) return null;
-
-    return (
-      <div
-        ref={menuRef}
-        data-context-menu="true"
-        className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
-        style={{ left: menuPos.left, top: menuPos.top }}
-        onClick={(e) => e.stopPropagation()}
-        onContextMenu={(e) => e.preventDefault()}
-      >
-        <div className="mb-1 truncate border-b border-white/6 px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
-          {targetCategory.name}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            setActiveModal({ type: 'edit_category', categoryId: targetCategory.id });
-            closeContextMenu();
-          }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
-        >
-          <Pencil className="h-3.5 w-3.5 text-slate-400" />
-          Edit / Rename Category
-        </button>
-
-        <div className="my-1 h-px bg-white/6" />
-
-        <button
-          type="button"
-          onClick={() => {
-            if (!confirmDeleteCategory) {
-              setConfirmDeleteCategory(true);
-              return;
-            }
-            void deleteCategory(targetCategory.id);
-            closeContextMenu();
-          }}
-          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-            confirmDeleteCategory
-              ? 'bg-rose-500/22 font-semibold text-rose-200 hover:bg-rose-500/30'
-              : 'text-rose-400 hover:bg-rose-500/12'
-          }`}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          {confirmDeleteCategory ? 'Confirm Delete?' : 'Delete Category'}
-        </button>
-      </div>
-    );
-  }
 
   let game: (typeof games)[number] | undefined;
   let isBulk = false;
@@ -320,7 +256,7 @@ function ContextMenuPanel({
         <div
           ref={menuRef}
           data-context-menu="true"
-          className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+          className="arcus-animate-in fixed z-50 w-56 rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
           style={{ left: menuPos.left, top: menuPos.top }}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
@@ -335,7 +271,7 @@ function ContextMenuPanel({
               setActiveModal({ type: 'edit_series', seriesId: targetSeries.id });
               closeContextMenu();
             }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+            className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
           >
             <Pencil className="h-3.5 w-3.5 text-slate-400" />
             Edit Collection
@@ -351,7 +287,7 @@ function ContextMenuPanel({
                 });
                 closeContextMenu();
               }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+              className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
             >
               <Search className="h-3.5 w-3.5 text-slate-400" />
               {`Search Metadata (${members.length} ${members.length === 1 ? 'Game' : 'Games'})...`}
@@ -364,7 +300,7 @@ function ContextMenuPanel({
               void hideSeries(targetSeries.id, !allHidden);
               closeContextMenu();
             }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+            className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
           >
             {allHidden ? (
               <Eye className="h-3.5 w-3.5 text-slate-400" />
@@ -396,15 +332,21 @@ function ContextMenuPanel({
     ? (game.sources ?? []).find((s) => s.is_default && isStoreInstalled(s)) ??
       (game.sources ?? []).find(isStoreInstalled)
     : undefined;
-  const referenceGame = game ?? games.find((g) => targetIds.includes(g.id));
+  const targetGames = games.filter((g) => targetIds.includes(g.id));
+  const referenceGame = game ?? targetGames[0];
   const targetIsHidden = referenceGame?.is_hidden ?? false;
+  const commonCompletionStatus: CompletionStatus | null =
+    targetGames.length > 0 &&
+    targetGames.every((g) => g.completion_status === targetGames[0].completion_status)
+      ? targetGames[0].completion_status
+      : null;
 
   return (
     <>
       <div
         ref={menuRef}
         data-context-menu="true"
-        className="arcus-animate-in fixed z-50 w-56 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+        className="arcus-animate-in fixed z-50 w-56 rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
         style={{ left: menuPos.left, top: menuPos.top }}
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => e.preventDefault()}
@@ -430,7 +372,7 @@ function ContextMenuPanel({
                   cancelCloseSubmenu();
                   setSubmenu((cur) => (cur === 'play' ? 'none' : 'play'));
                 }}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors ${
+                className={`flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors ${
                   submenu === 'play' ? 'bg-[#06C8C8]/16' : 'hover:bg-[#06C8C8]/12'
                 }`}
               >
@@ -453,7 +395,7 @@ function ContextMenuPanel({
                 void (installed ? launchGame(game.id) : installGame(game.id));
                 closeContextMenu();
               }}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/12"
+              className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/12"
             >
               {installed ? <Play className="h-3.5 w-3.5" /> : <CloudDownload className="h-3.5 w-3.5" />}
               {installed ? 'Play' : 'Install'}
@@ -472,7 +414,7 @@ function ContextMenuPanel({
             }
             closeContextMenu();
           }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
         >
           <Pencil className="h-3.5 w-3.5 text-slate-400" />
           {isBulk ? `Edit ${targetIds.length} Games` : 'Edit Game'}
@@ -486,7 +428,7 @@ function ContextMenuPanel({
               setActiveModal({ type: 'merge_games', gameIds: targetIds });
               closeContextMenu();
             }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+            className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
           >
             <GitMerge className="h-3.5 w-3.5 text-slate-400" />
             Merge Games...
@@ -502,7 +444,7 @@ function ContextMenuPanel({
               setActiveModal({ type: 'bulk_search_metadata', gameIds: targetIds });
               closeContextMenu();
             }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+            className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
           >
             <Search className="h-3.5 w-3.5 text-slate-400" />
             Search Metadata...
@@ -523,7 +465,7 @@ function ContextMenuPanel({
                 cancelCloseSubmenu();
                 setSubmenu((cur) => (cur === 'metadata' ? 'none' : 'metadata'));
               }}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+              className={`flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-xs transition-colors ${
                 submenu === 'metadata'
                   ? 'bg-white/8 text-white'
                   : 'text-slate-200 hover:bg-white/6'
@@ -537,6 +479,36 @@ function ContextMenuPanel({
             </button>
           </div>
         )}
+
+        {/* Completion Status submenu trigger */}
+        <div
+          ref={statusRowRef}
+          className="relative"
+          onMouseEnter={() => {
+            cancelCloseSubmenu();
+            setSubmenu('status');
+          }}
+          onMouseLeave={() => scheduleCloseSubmenu('status')}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              cancelCloseSubmenu();
+              setSubmenu((cur) => (cur === 'status' ? 'none' : 'status'));
+            }}
+            className={`flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-xs transition-colors ${
+              submenu === 'status'
+                ? 'bg-white/8 text-white'
+                : 'text-slate-200 hover:bg-white/6'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <CheckCircle2 className="h-3.5 w-3.5 text-slate-400" />
+              Completion Status
+            </span>
+            <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+          </button>
+        </div>
 
         {/* Add to Collection submenu trigger */}
         <div
@@ -554,7 +526,7 @@ function ContextMenuPanel({
               cancelCloseSubmenu();
               setSubmenu((cur) => (cur === 'series' ? 'none' : 'series'));
             }}
-            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+            className={`flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-xs transition-colors ${
               submenu === 'series'
                 ? 'bg-white/8 text-white'
                 : 'text-slate-200 hover:bg-white/6'
@@ -568,36 +540,6 @@ function ContextMenuPanel({
           </button>
         </div>
 
-        {/* Add to Category submenu trigger */}
-        <div
-          ref={categoryRowRef}
-          className="relative"
-          onMouseEnter={() => {
-            cancelCloseSubmenu();
-            setSubmenu('category');
-          }}
-          onMouseLeave={() => scheduleCloseSubmenu('category')}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              cancelCloseSubmenu();
-              setSubmenu((cur) => (cur === 'category' ? 'none' : 'category'));
-            }}
-            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-              submenu === 'category'
-                ? 'bg-white/8 text-white'
-                : 'text-slate-200 hover:bg-white/6'
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <FolderKanban className="h-3.5 w-3.5 text-slate-400" />
-              Add to Category
-            </span>
-            <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
-          </button>
-        </div>
-
         {!isBulk && game && installed && (
           <button
             type="button"
@@ -606,7 +548,7 @@ function ContextMenuPanel({
               void openInstallFolder(game.id);
               closeContextMenu();
             }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+            className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
           >
             <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
             Open Install Folder
@@ -621,7 +563,7 @@ function ContextMenuPanel({
               void uninstallGame(game.id, uninstallableSource.id);
               closeContextMenu();
             }}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+            className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
           >
             <PackageX className="h-3.5 w-3.5 text-slate-400" />
             Uninstall
@@ -637,7 +579,7 @@ function ContextMenuPanel({
             void toggleHideGame(targetIds, !targetIsHidden);
             closeContextMenu();
           }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
+          className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/6"
         >
           {targetIsHidden ? (
             <Eye className="h-3.5 w-3.5 text-slate-400" />
@@ -654,7 +596,7 @@ function ContextMenuPanel({
             requestRemoveGames(targetIds);
             closeContextMenu();
           }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 transition-colors hover:bg-rose-500/12"
+          className="flex w-full items-center gap-2.5 rounded-none px-2.5 py-1.5 text-xs text-rose-400 transition-colors hover:bg-rose-500/12"
         >
           <Trash2 className="h-3.5 w-3.5" />
           Remove
@@ -674,7 +616,7 @@ function ContextMenuPanel({
             onContextMenu={(e) => e.preventDefault()}
           >
             {submenu === 'play' && !isBulk && game && (
-              <div className="w-60 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div className="w-60 rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
                 {(game.sources ?? []).map((s) => {
                   const label =
                     s.edition_label?.trim() ||
@@ -689,7 +631,7 @@ function ContextMenuPanel({
                           : installGame(game.id, s.id));
                         closeContextMenu();
                       }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
+                      className="flex w-full items-center gap-2 rounded-none px-2.5 py-1.5 text-left text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
                     >
                       {s.is_installed ? (
                         <Play className="h-3.5 w-3.5 shrink-0 text-[#2DD4BF]" />
@@ -704,7 +646,7 @@ function ContextMenuPanel({
             )}
 
             {submenu === 'metadata' && !isBulk && game && (
-              <div className="w-44 rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+              <div className="w-44 rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
                 {METADATA_SOURCES.map((src) => (
                   <button
                     key={src.id}
@@ -717,11 +659,40 @@ function ContextMenuPanel({
                       });
                       closeContextMenu();
                     }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
+                    className="flex w-full items-center gap-2 rounded-none px-2.5 py-1.5 text-xs text-slate-200 transition-colors hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]"
                   >
                     {src.label}
                   </button>
                 ))}
+              </div>
+            )}
+
+            {submenu === 'status' && (
+              <div className="w-44 rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl">
+                {COMPLETION_STATUS_OPTIONS.map((st) => {
+                  const isActive = commonCompletionStatus === st;
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => {
+                        void bulkUpdateGames({
+                          game_ids: targetIds,
+                          completion_status: st,
+                        });
+                        closeContextMenu();
+                      }}
+                      className={`flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-xs transition-colors ${
+                        isActive
+                          ? 'bg-[#06C8C8]/16 text-[#2DD4BF]'
+                          : 'text-slate-200 hover:bg-[#06C8C8]/12 hover:text-[#2DD4BF]'
+                      }`}
+                    >
+                      <span>{STATUS_LABELS[st]}</span>
+                      {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -749,27 +720,6 @@ function ContextMenuPanel({
                   }
                 }}
                 emptyLabel="No collections yet"
-                className="w-60 max-h-[calc(100vh-16px)]"
-                listClassName="h-[min(248px,calc(100vh-120px))]"
-              />
-            )}
-
-            {submenu === 'category' && (
-              <CollectionPicker
-                items={categoryItems}
-                placeholder="Search or create category..."
-                onSelect={(catId) => {
-                  void addGamesToCategory(targetIds, catId);
-                  closeContextMenu();
-                }}
-                onCreate={async (name) => {
-                  const created = await createCategory(name);
-                  if (created) {
-                    void addGamesToCategory(targetIds, created.id);
-                    closeContextMenu();
-                  }
-                }}
-                emptyLabel="No categories yet"
                 className="w-60 max-h-[calc(100vh-16px)]"
                 listClassName="h-[min(248px,calc(100vh-120px))]"
               />

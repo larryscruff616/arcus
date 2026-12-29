@@ -58,7 +58,7 @@ pub struct Game {
     pub developer: Option<String>,
     pub publisher: Option<String>,
     pub controller_support: String, // "controller" | "km_only"
-    pub completion_status: String,  // "unplayed" | "playing" | "completed" | "dropped"
+    pub completion_status: String,  // "unplayed" | "playing" | "completed"
     pub is_favorite: bool,
     pub is_hidden: bool,
     pub poster_path: Option<String>,
@@ -514,11 +514,21 @@ pub fn compute_game_generation(
     }
 }
 
+fn default_logo_artwork() -> Option<String> {
+    Some("steamgriddb".to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceMetadataRoute {
     pub primary: String,          // "gog" | "steam" | "igdb" | "launchbox"
     pub fallback: Option<String>, // None | "gog" | "steam" | "igdb" | "launchbox"
     pub artwork: String,          // "same" | "steamgriddb" | "gog" | "steam" | "igdb" | "launchbox"
+    #[serde(default)]
+    pub cover_artwork: Option<String>,
+    #[serde(default)]
+    pub hero_artwork: Option<String>,
+    #[serde(default = "default_logo_artwork")]
+    pub logo_artwork: Option<String>,
 }
 
 pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> {
@@ -529,6 +539,9 @@ pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> 
             primary: "gog".to_string(),
             fallback: Some("steam".to_string()),
             artwork: "same".to_string(),
+            cover_artwork: None,
+            hero_artwork: None,
+            logo_artwork: default_logo_artwork(),
         },
     );
     routes.insert(
@@ -537,6 +550,9 @@ pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> 
             primary: "steam".to_string(),
             fallback: Some("igdb".to_string()),
             artwork: "same".to_string(),
+            cover_artwork: None,
+            hero_artwork: None,
+            logo_artwork: default_logo_artwork(),
         },
     );
     for key in ["epic", "ea", "xbox", "ubisoft", "custom"] {
@@ -546,6 +562,9 @@ pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> 
                 primary: "steam".to_string(),
                 fallback: Some("launchbox".to_string()),
                 artwork: "same".to_string(),
+                cover_artwork: None,
+                hero_artwork: None,
+                logo_artwork: default_logo_artwork(),
             },
         );
     }
@@ -555,6 +574,9 @@ pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> 
             primary: "igdb".to_string(),
             fallback: Some("launchbox".to_string()),
             artwork: "same".to_string(),
+            cover_artwork: None,
+            hero_artwork: None,
+            logo_artwork: default_logo_artwork(),
         },
     );
     routes
@@ -748,6 +770,12 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub restore_after_game_exit: bool,
     #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub auto_daily_backup: bool,
+    #[serde(default)]
+    pub saved_library_filters_json: Option<String>,
+    #[serde(default)]
     pub has_igdb_credentials: bool,
     #[serde(default)]
     pub has_steamgriddb_key: bool,
@@ -784,6 +812,9 @@ impl Default for AppSettings {
             show_collection_stack_edge: true,
             show_collection_game_count: true,
             restore_after_game_exit: true,
+            start_minimized: false,
+            auto_daily_backup: false,
+            saved_library_filters_json: None,
             has_igdb_credentials: false,
             has_steamgriddb_key: false,
         }
@@ -1025,6 +1056,10 @@ pub struct CreateManualGameRequest {
     pub working_dir: Option<String>,
     pub platform_label: Option<String>,
     pub series_id: Option<String>,
+    #[serde(default)]
+    pub launcher_type: Option<String>,
+    #[serde(default)]
+    pub external_app_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1083,6 +1118,24 @@ pub struct BackupResult {
     pub backup_path: String,
     pub included_artwork: bool,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoBackupEntry {
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissingFileEntry {
+    pub source_id: String,
+    pub game_id: String,
+    pub game_title: String,
+    pub source_type: String,
+    pub platform: String,
+    pub executable_path: String,
 }
 
 #[cfg(test)]

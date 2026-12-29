@@ -32,7 +32,11 @@ export type ControllerSupport = 'controller' | 'km_only';
 /** Filter option for the Library toolbar Controller dropdown (single-select). */
 export type ControllerFilterMode = 'both' | 'controller' | 'km_only';
 
-export type CompletionStatus = 'unplayed' | 'playing' | 'completed' | 'dropped';
+export type CompletionStatus = 'unplayed' | 'playing' | 'completed';
+
+export type VisibilityFilterMode = 'visible' | 'hidden' | 'both';
+
+export type MetadataDevFilter = 'all' | 'missing_cover' | 'missing_metadata';
 
 export type EditionTag = 'remaster' | 'remake';
 
@@ -52,7 +56,8 @@ export type LibrarySortField =
   | 'title'
   | 'release_date_desc'
   | 'release_date_asc'
-  | 'recently_added';
+  | 'recently_added'
+  | 'recently_played';
 
 export type MetadataProviderId = 'steam' | 'igdb' | 'launchbox' | 'gog';
 
@@ -74,6 +79,9 @@ export interface SourceMetadataRoute {
   primary: MetadataProviderId;
   fallback: MetadataProviderId | null;
   artwork: ArtworkProviderId;
+  cover_artwork?: ArtworkProviderId | null;
+  hero_artwork?: ArtworkProviderId | null;
+  logo_artwork?: ArtworkProviderId | null;
 }
 
 export interface GenerationRule {
@@ -332,6 +340,9 @@ export interface AppSettings {
   show_collection_stack_edge?: boolean;
   show_collection_game_count?: boolean;
   restore_after_game_exit?: boolean;
+  start_minimized?: boolean;
+  auto_daily_backup?: boolean;
+  saved_library_filters_json?: string | null;
   stores: Record<StoreLauncherType, StoreConnectionSettings>;
   has_igdb_credentials: boolean;
   has_steamgriddb_key: boolean;
@@ -412,6 +423,34 @@ export interface BackupResult {
   backup_path: string;
   included_artwork: boolean;
   size_bytes: number;
+}
+
+export interface AutoBackupEntry {
+  file_name: string;
+  path: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface MissingFileEntry {
+  source_id: string;
+  game_id: string;
+  game_title: string;
+  source_type: string;
+  platform: string;
+  executable_path: string;
+}
+
+export interface ParsedShortcutItem {
+  source_path: string;
+  title: string;
+  launch_target: string;
+  launch_args: string;
+  working_dir: string | null;
+  source_type: string;
+  shortcut_kind: string;
+  store_app_id: string | null;
+  suggested_platform: string;
 }
 
 export interface FetchedMetadata {
@@ -525,6 +564,8 @@ export interface LibraryFilterState {
   completion_statuses: CompletionStatus[];
   favorites_only: boolean;
   show_hidden: boolean;
+  visibility_mode?: VisibilityFilterMode;
+  metadata_filter?: MetadataDevFilter;
   category_id: string | null;
   sort_by: LibrarySortField;
   view_mode: LibraryViewMode;

@@ -24,13 +24,14 @@ import { useArcus } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
 import type {
-  ArtworkKind,
   BulkUpdateGamesRequest,
   CompletionStatus,
   ControllerSupport,
   EditionTag,
   Game,
 } from '../types/arcus';
+
+type SupportedArtworkKind = 'poster' | 'hero' | 'logo';
 import {
   compareNamesAZ,
   computeGameGeneration,
@@ -183,12 +184,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const {
     games,
     series,
-    categories,
     emulators,
     settings,
-    getGameCategoryIds,
     createSeries,
-    createCategory,
     updateGame,
     bulkUpdateGames,
     splitGameSource,
@@ -270,7 +268,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [releaseDate, setReleaseDate] = useState(singleGame?.release_date ?? '');
   const [description, setDescription] = useState(singleGame?.description ?? '');
   const [posterPath, setPosterPath] = useState<string | null>(singleGame?.poster_path ?? null);
-  const [iconPath, setIconPath] = useState<string | null>(singleGame?.icon_path ?? null);
   const [heroPath, setHeroPath] = useState<string | null>(singleGame?.hero_path ?? null);
   const [logoPath, setLogoPath] = useState<string | null>(singleGame?.logo_path ?? null);
 
@@ -326,9 +323,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [touchedFranchiseLock, setTouchedFranchiseLock] = useState(false);
   const [touchedSeries, setTouchedSeries] = useState(false);
   const [touchedSeriesLock, setTouchedSeriesLock] = useState(false);
-  const [touchedCategories, setTouchedCategories] = useState(false);
 
-  // Collection & Categories state
+  // Collection state
   const currentSeriesObj = singleGame?.series_id
     ? series.find((s) => s.id === singleGame.series_id)
     : null;
@@ -340,15 +336,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [collectionLock, setCollectionLock] = useState<TriLock>(
     isBulk ? seriesLockInit : singleGame?.is_series_manual_override ? 'locked' : 'unlocked'
   );
-  const [selectedCategories, setSelectedCategories] = useState<string[]>(
-    singleGame ? getGameCategoryIds(singleGame.id) : []
-  );
 
   // Indeterminate checkbox refs for bulk tri-state locks
   const franchiseLockRef = useRef<HTMLInputElement | null>(null);
   const collectionLockRef = useRef<HTMLInputElement | null>(null);
 
-  // Obsidian picker dropdown popover state (Franchise, Main Collection, Sub-Collection, Categories)
+  // Obsidian picker dropdown popover state (Franchise, Main Collection, Sub-Collection)
   const [franchiseDropdownOpen, setFranchiseDropdownOpen] = useState(false);
   const franchiseTriggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -358,15 +351,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [subDropdownOpen, setSubDropdownOpen] = useState(false);
   const subTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const [catDropdownOpen, setCatDropdownOpen] = useState(false);
-  const catTriggerRef = useRef<HTMLButtonElement | null>(null);
-
   const handleSaveRef = useRef<() => Promise<void>>(async () => {});
 
   // Metadata & media search modals and inline URL prompt
   const [showMetaSearch, setShowMetaSearch] = useState(false);
-  const [mediaSearchKind, setMediaSearchKind] = useState<ArtworkKind | null>(null);
-  const [urlPromptKind, setUrlPromptKind] = useState<ArtworkKind | null>(null);
+  const [mediaSearchKind, setMediaSearchKind] = useState<SupportedArtworkKind | null>(null);
+  const [urlPromptKind, setUrlPromptKind] = useState<SupportedArtworkKind | null>(null);
   const [urlInput, setUrlInput] = useState('');
   const [sourceLabelDrafts, setSourceLabelDrafts] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {};
@@ -468,17 +458,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       .map((s) => ({ id: s.id, label: s.name }));
   }, [series, mainSeriesId]);
 
-  const categoryItems = useMemo<CollectionPickerItem[]>(() => {
-    return [...categories]
-      .sort((a, b) => compareNamesAZ(a.name, b.name))
-      .map((cat) => ({
-        id: cat.id,
-        label: cat.name,
-        disabled: Boolean(cat.is_smart_filter),
-        badge: cat.is_smart_filter ? 'Smart' : undefined,
-      }));
-  }, [categories]);
-
   const selectedFranchiseLabel = useMemo(() => {
     if (franchise === '__unchanged__') return 'Keep Unchanged (Mixed)';
     if (!franchise) return 'None';
@@ -515,11 +494,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         setSubDropdownOpen(false);
         return;
       }
-      if (catDropdownOpen) {
-        e.stopPropagation();
-        setCatDropdownOpen(false);
-        return;
-      }
       onClose();
     };
     window.addEventListener('keydown', onKey);
@@ -529,14 +503,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     franchiseDropdownOpen,
     mainDropdownOpen,
     subDropdownOpen,
-    catDropdownOpen,
     showMetaSearch,
     mediaSearchKind,
   ]);
 
   useEffect(() => {
     const anyDropdownOpen =
-      franchiseDropdownOpen || mainDropdownOpen || subDropdownOpen || catDropdownOpen;
+      franchiseDropdownOpen || mainDropdownOpen || subDropdownOpen;
     if (saving || showMetaSearch || mediaSearchKind || urlPromptKind || anyDropdownOpen) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -559,7 +532,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     franchiseDropdownOpen,
     mainDropdownOpen,
     subDropdownOpen,
-    catDropdownOpen,
   ]);
 
   if (targetGames.length === 0) return null;
@@ -573,18 +545,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return toSmartTitleCase(trimmed);
   };
 
-  const handleToggleCategory = (catId: string) => {
-    setTouchedCategories(true);
-    setSelectedCategories((prev) =>
-      prev.includes(catId) ? prev.filter((id) => id !== catId) : [...prev, catId]
-    );
-  };
-
   const handleToggleFranchiseDropdown = () => {
     if (!franchiseDropdownOpen) {
       setMainDropdownOpen(false);
       setSubDropdownOpen(false);
-      setCatDropdownOpen(false);
     }
     setFranchiseDropdownOpen((open) => !open);
   };
@@ -593,7 +557,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (!mainDropdownOpen) {
       setFranchiseDropdownOpen(false);
       setSubDropdownOpen(false);
-      setCatDropdownOpen(false);
     }
     setMainDropdownOpen((open) => !open);
   };
@@ -603,18 +566,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (!subDropdownOpen) {
       setFranchiseDropdownOpen(false);
       setMainDropdownOpen(false);
-      setCatDropdownOpen(false);
     }
     setSubDropdownOpen((open) => !open);
-  };
-
-  const handleToggleCatDropdown = () => {
-    if (!catDropdownOpen) {
-      setFranchiseDropdownOpen(false);
-      setMainDropdownOpen(false);
-      setSubDropdownOpen(false);
-    }
-    setCatDropdownOpen((open) => !open);
   };
 
   const handleSelectFranchise = (name: string) => {
@@ -673,14 +626,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     }
   };
 
-  const handleQuickCreateCategory = async (name: string) => {
-    const created = await createCategory(name);
-    if (created) {
-      setTouchedCategories(true);
-      setSelectedCategories((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
-    }
-  };
-
   const handleSave = async () => {
     setSaving(true);
     try {
@@ -727,9 +672,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           collectionLock !== 'mixed'
         ) {
           req.lock_series = collectionLock === 'locked';
-        }
-        if (touchedCategories) {
-          req.category_ids_add = selectedCategories;
         }
         await bulkUpdateGames(req);
         clearSelection();
@@ -792,11 +734,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           series_id: finalSeriesId,
           is_series_manual_override: finalSeriesLocked,
           poster_path: posterPath,
-          icon_path: iconPath,
           hero_path: heroPath,
           logo_path: logoPath,
-        },
-        selectedCategories
+        }
       );
       onClose();
     } catch {
@@ -805,14 +745,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   };
   handleSaveRef.current = handleSave;
 
-  const applyArtworkPath = (kind: ArtworkKind, fullPath: string) => {
+  const applyArtworkPath = (kind: SupportedArtworkKind, fullPath: string) => {
     if (kind === 'poster') setPosterPath(fullPath);
-    if (kind === 'icon') setIconPath(fullPath);
     if (kind === 'hero') setHeroPath(fullPath);
     if (kind === 'logo') setLogoPath(fullPath);
   };
 
-  const handleLocalFile = async (kind: ArtworkKind) => {
+  const handleLocalFile = async (kind: SupportedArtworkKind) => {
     if (!singleGame) return;
     try {
       const file = await arcusApi.pickFile(`Select ${kind} image`, [
@@ -867,7 +806,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in flex h-[min(720px,88vh)] w-[min(920px,92vw)] flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex h-[min(720px,88vh)] w-[min(920px,92vw)] flex-col overflow-hidden rounded-none border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -877,7 +816,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               {isBulk ? `Edit ${targetGames.length} Games` : `Edit Game — ${singleGame?.title}`}
             </h2>
             {isBulk && (
-              <span className="rounded-full border border-[#06C8C8]/35 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+              <span className="rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
                 Bulk Mode
               </span>
             )}
@@ -885,7 +824,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-white/6 hover:text-white"
+            className="rounded-none p-1 text-slate-400 hover:bg-white/6 hover:text-white"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -899,7 +838,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             {(
               [
                 { id: 'general', label: 'General', disabled: false },
-                { id: 'collection', label: 'Collection & Categories', disabled: false },
+                { id: 'collection', label: 'Collection', disabled: false },
                 { id: 'artwork', label: 'Metadata', disabled: isBulk },
                 { id: 'sources', label: 'Sources', disabled: isBulk },
               ] as { id: ModalTab; label: string; disabled: boolean }[]
@@ -910,7 +849,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 disabled={item.disabled}
                 onClick={() => !item.disabled && setTab(item.id)}
                 title={item.disabled ? 'Unavailable in multi-game edit' : undefined}
-                className={`relative flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
+                className={`relative flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
                   item.disabled
                     ? 'cursor-not-allowed text-slate-600'
                     : tab === item.id
@@ -920,7 +859,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               >
                 <span className="flex items-center gap-2">
                   {tab === item.id && !item.disabled && (
-                    <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-full bg-[#06C8C8]" />
+                    <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-none bg-[#06C8C8]" />
                   )}
                   <span className="truncate">{item.label}</span>
                 </span>
@@ -944,7 +883,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     <button
                       type="button"
                       onClick={() => setShowMetaSearch(true)}
-                      className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/50"
+                      className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/50"
                     >
                       <Search className="h-3.5 w-3.5" />
                       Search Metadata
@@ -969,7 +908,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setTitle(toSmartTitleCase(title));
                       }
                     }}
-                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 </label>
 
@@ -995,7 +934,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setSortTitle(toSmartTitleCase(sortTitle));
                         }
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
                   <label className="block">
@@ -1008,7 +947,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       value={isBulk ? '' : releaseDate}
                       placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
                       onChange={(e) => setReleaseDate(e.target.value)}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
                 </div>
@@ -1030,7 +969,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setDeveloper(toSmartTitleCase(developer));
                         }
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                   </label>
                   <label className="block">
@@ -1049,7 +988,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setPublisher(toSmartTitleCase(publisher));
                         }
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                   </label>
                 </div>
@@ -1072,7 +1011,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setFranchiseLock(e.target.checked ? 'locked' : 'unlocked');
                           setTouchedFranchiseLock(true);
                         }}
-                        className="h-3.5 w-3.5 rounded accent-[#06C8C8]"
+                        className="h-3.5 w-3.5 rounded-none accent-[#06C8C8]"
                       />
                       Lock
                     </label>
@@ -1082,7 +1021,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       ref={franchiseTriggerRef}
                       type="button"
                       onClick={handleToggleFranchiseDropdown}
-                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
+                      className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
                     >
                       <span
                         className={`truncate ${
@@ -1145,7 +1084,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setControllerSupport(e.target.value);
                         setTouchedCtrl(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && ctrlInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
@@ -1168,12 +1107,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setCompletionStatus(e.target.value);
                         setTouchedStatus(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && statusInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
                       )}
-                      {(['unplayed', 'playing', 'completed', 'dropped'] as CompletionStatus[]).map((st) => (
+                      {(['unplayed', 'playing', 'completed'] as CompletionStatus[]).map((st) => (
                         <option key={st} value={st}>
                           {STATUS_LABELS[st]}
                         </option>
@@ -1193,7 +1132,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setGenerationId(e.target.value);
                         setTouchedGen(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && genInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
@@ -1219,7 +1158,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setEditionTag(e.target.value);
                         setTouchedEdition(true);
                       }}
-                      className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     >
                       {isBulk && editionInit.mixed && (
                         <option value="__mixed__">— Mixed —</option>
@@ -1235,7 +1174,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 </div>
 
                 {/* Additional Generations (Issue #14) */}
-                <div className="rounded-lg border border-white/[0.06] bg-[#131722] px-3 py-2">
+                <div className="rounded-none border border-white/[0.06] bg-[#131722] px-3 py-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-slate-400">
                       Additional Generations
@@ -1247,7 +1186,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         handleAddExtraGeneration(e.target.value);
                         e.target.value = '';
                       }}
-                      className="rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
+                      className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <option value="">+ Add Generation</option>
                       {availableExtraGenerations.map((rule) => (
@@ -1266,13 +1205,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         return (
                           <span
                             key={genId}
-                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
+                            className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
                           >
                             <span className="max-w-[180px] truncate">{label}</span>
                             <button
                               type="button"
                               onClick={() => handleRemoveExtraGeneration(genId)}
-                              className="rounded-full p-0.5 hover:bg-[#06C8C8]/25 hover:text-white"
+                              className="rounded-none p-0.5 hover:bg-[#06C8C8]/25 hover:text-white"
                               aria-label={`Remove ${label}`}
                             >
                               <X className="h-3 w-3" />
@@ -1300,7 +1239,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     value={isBulk ? '' : description}
                     placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
                     onChange={(e) => setDescription(e.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 </label>
               </div>
@@ -1308,7 +1247,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
             {tab === 'collection' && (
               <div className="space-y-3">
-                <div className="rounded-xl border border-white/[0.08] bg-[#131722] p-3">
+                <div className="rounded-none border border-white/[0.08] bg-[#131722] p-3">
                   <div className="mb-2.5 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-[12px] font-semibold text-slate-200">
                       <Layers className="h-3.5 w-3.5 text-[#06C8C8]" />
@@ -1326,7 +1265,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           setCollectionLock(e.target.checked ? 'locked' : 'unlocked');
                           setTouchedSeriesLock(true);
                         }}
-                        className="h-3.5 w-3.5 rounded accent-[#06C8C8]"
+                        className="h-3.5 w-3.5 rounded-none accent-[#06C8C8]"
                       />
                       Lock
                     </label>
@@ -1343,7 +1282,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           ref={mainTriggerRef}
                           type="button"
                           onClick={handleToggleMainDropdown}
-                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
+                          className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
                         >
                           <span
                             className={`truncate ${
@@ -1423,7 +1362,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           type="button"
                           disabled={!canPickSub}
                           onClick={handleToggleSubDropdown}
-                          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
+                          className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <span
                             className={`truncate ${
@@ -1476,77 +1415,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                     </div>
                   </div>
                 </div>
-
-                {/* User Categories */}
-                <div className="rounded-xl border border-white/[0.08] bg-[#131722] p-3">
-                  <div className="mb-2 text-[12px] font-semibold text-slate-200">
-                    {isBulk ? 'Add Selected Games to Categories' : 'Categories (User Sidebar Playlists)'}
-                  </div>
-
-                  {selectedCategories.length > 0 && (
-                    <div className="mb-2 flex flex-wrap gap-1.5">
-                      {selectedCategories.map((catId) => {
-                        const cat = categories.find((c) => c.id === catId);
-                        if (!cat) return null;
-                        return (
-                          <span
-                            key={cat.id}
-                            className="inline-flex items-center gap-1 rounded-full border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
-                          >
-                            <span className="max-w-[180px] truncate">{cat.name}</span>
-                            <button
-                              type="button"
-                              onClick={() => handleToggleCategory(cat.id)}
-                              className="rounded-full p-0.5 hover:bg-[#06C8C8]/25 hover:text-white"
-                              aria-label={`Remove ${cat.name}`}
-                            >
-                              <X className="h-3 w-3" />
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <div className="relative">
-                    <button
-                      ref={catTriggerRef}
-                      type="button"
-                      onClick={handleToggleCatDropdown}
-                      className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-200 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
-                    >
-                      <span className={selectedCategories.length === 0 ? 'text-slate-400' : 'text-slate-100'}>
-                        {selectedCategories.length === 0
-                          ? 'Select categories...'
-                          : `${selectedCategories.length} ${selectedCategories.length === 1 ? 'category' : 'categories'} selected`}
-                      </span>
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
-                          catDropdownOpen ? 'rotate-180' : ''
-                        }`}
-                      />
-                    </button>
-
-                    <PortalDropdown
-                      anchorRef={catTriggerRef}
-                      open={catDropdownOpen}
-                      onClose={() => setCatDropdownOpen(false)}
-                    >
-                      <CollectionPicker
-                        items={categoryItems}
-                        placeholder="Search or create category..."
-                        selectedIds={selectedCategories}
-                        multiSelect
-                        onSelect={handleToggleCategory}
-                        onCreate={handleQuickCreateCategory}
-                        emptyLabel="No categories yet"
-                        autoFocusSearch
-                        className="w-full"
-                        listClassName="max-h-[min(320px,40vh)]"
-                      />
-                    </PortalDropdown>
-                  </div>
-                </div>
               </div>
             )}
 
@@ -1554,7 +1422,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               <div className="space-y-3">
                 {/* Inline URL input prompt */}
                 {urlPromptKind && (
-                  <div className="flex items-center gap-2 rounded-xl border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-2.5">
+                  <div className="flex items-center gap-2 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-2.5">
                     <Link2 className="h-4 w-4 shrink-0 text-[#2DD4BF]" />
                     <input
                       value={urlInput}
@@ -1564,16 +1432,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           ? 'cover art'
                           : urlPromptKind === 'hero'
                           ? 'background image'
-                          : urlPromptKind === 'logo'
-                          ? 'clear logo'
-                          : 'icon'
+                          : 'clear logo'
                       }...`}
-                      className="flex-1 rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
                     />
                     <button
                       type="button"
                       onClick={() => void handleApplyUrl()}
-                      className="rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                      className="rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
                     >
                       Download
                     </button>
@@ -1583,7 +1449,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         setUrlPromptKind(null);
                         setUrlInput('');
                       }}
-                      className="rounded-lg p-1 text-slate-400 hover:text-white"
+                      className="rounded-none p-1 text-slate-400 hover:text-white"
                       aria-label="Close URL prompt"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1592,18 +1458,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 )}
 
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-[220px_1fr]">
-                  {/* Left column: Cover Art (2:3) + Icon */}
+                  {/* Left column: Cover Art (2:3) */}
                   <div className="space-y-3">
                     <div className="space-y-2">
                       <span className="block text-[11px] font-medium text-slate-400">
                         Cover Art (2:3)
                       </span>
-                      <div className="aspect-[2/3] overflow-hidden rounded-xl border border-white/10 bg-[#0E1015]">
+                      <div className="aspect-[264/374] overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
                         {posterPath ? (
                           <img
                             src={toAssetUrl(posterPath)}
                             alt=""
-                            className="h-full w-full object-cover"
+                            className="h-full w-full object-contain"
                           />
                         ) : (
                           <div className="flex h-full items-center justify-center text-slate-600">
@@ -1615,21 +1481,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         <button
                           type="button"
                           onClick={() => setMediaSearchKind('poster')}
-                          className="flex items-center gap-1 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                          className="flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
                         >
                           <Search className="h-3 w-3" /> Search
                         </button>
                         <button
                           type="button"
                           onClick={() => setUrlPromptKind('poster')}
-                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleLocalFile('poster')}
-                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
@@ -1637,58 +1503,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           <button
                             type="button"
                             onClick={() => setPosterPath(null)}
-                            className="flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
-                          >
-                            <Trash2 className="h-3 w-3" /> Clear
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="space-y-2.5">
-                      <span className="block text-[11px] font-medium text-slate-400">
-                        Icon
-                      </span>
-                      <div className="flex items-center justify-center rounded-xl border border-white/10 bg-[#0E1015] p-4">
-                        <div className="flex h-24 w-24 items-center justify-center overflow-hidden rounded-xl border border-white/[0.06] bg-[#131722]">
-                          {iconPath ? (
-                            <img
-                              src={toAssetUrl(iconPath)}
-                              alt=""
-                              className="h-full w-full object-contain"
-                            />
-                          ) : (
-                            <ImageIcon className="h-6 w-6 text-slate-600" />
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setMediaSearchKind('icon')}
-                          className="flex items-center gap-1 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
-                        >
-                          <Search className="h-3 w-3" /> Search
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setUrlPromptKind('icon')}
-                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
-                        >
-                          <Link2 className="h-3 w-3" /> From URL
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleLocalFile('icon')}
-                          className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
-                        >
-                          <FolderOpen className="h-3 w-3" /> Local File
-                        </button>
-                        {iconPath && (
-                          <button
-                            type="button"
-                            onClick={() => setIconPath(null)}
-                            className="flex items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                            className="flex items-center gap-1 rounded-none border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
                           >
                             <Trash2 className="h-3 w-3" /> Clear
                           </button>
@@ -1703,7 +1518,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <span className="block text-[11px] font-medium text-slate-400">
                         Background Image (16:9)
                       </span>
-                      <div className="aspect-video overflow-hidden rounded-xl border border-white/10 bg-[#0E1015]">
+                      <div className="aspect-video overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
                         {heroPath ? (
                           <img
                             src={toAssetUrl(heroPath)}
@@ -1720,21 +1535,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         <button
                           type="button"
                           onClick={() => setMediaSearchKind('hero')}
-                          className="flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                          className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
                         >
                           <Search className="h-3 w-3" /> Search
                         </button>
                         <button
                           type="button"
                           onClick={() => setUrlPromptKind('hero')}
-                          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleLocalFile('hero')}
-                          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
@@ -1742,7 +1557,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           <button
                             type="button"
                             onClick={() => setHeroPath(null)}
-                            className="flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                            className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
                           >
                             <Trash2 className="h-3 w-3" /> Clear
                           </button>
@@ -1754,7 +1569,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <span className="block text-[11px] font-medium text-slate-400">
                         Clear Logo
                       </span>
-                      <div className="flex h-20 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#0E1015] px-4">
+                      <div className="flex h-20 items-center justify-center overflow-hidden rounded-none border border-white/10 bg-[#0E1015] px-4">
                         {logoPath ? (
                           <img
                             src={toAssetUrl(logoPath)}
@@ -1769,21 +1584,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         <button
                           type="button"
                           onClick={() => setMediaSearchKind('logo')}
-                          className="flex items-center gap-1.5 rounded-lg border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                          className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
                         >
                           <Search className="h-3 w-3" /> Search
                         </button>
                         <button
                           type="button"
                           onClick={() => setUrlPromptKind('logo')}
-                          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleLocalFile('logo')}
-                          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
@@ -1791,7 +1606,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           <button
                             type="button"
                             onClick={() => setLogoPath(null)}
-                            className="flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                            className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
                           >
                             <Trash2 className="h-3 w-3" /> Clear
                           </button>
@@ -1809,14 +1624,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   Linked launcher editions and ROM paths for this game.
                 </p>
                 {(singleGame.sources ?? []).length === 0 ? (
-                  <p className="rounded-xl border border-dashed border-white/10 p-4 text-center text-[12px] text-slate-500">
+                  <p className="rounded-none border border-dashed border-white/10 p-4 text-center text-[12px] text-slate-500">
                     No sources linked to this game.
                   </p>
                 ) : (
                   (singleGame.sources ?? []).map((src) => (
                     <div
                       key={src.id}
-                      className="rounded-xl border border-white/[0.08] bg-[#131722] p-3"
+                      className="rounded-none border border-white/[0.08] bg-[#131722] p-3"
                     >
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
@@ -1824,12 +1639,12 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           <span className="text-[13px] font-semibold text-slate-100">
                             {LAUNCHER_LABELS[src.launcher_type]}
                           </span>
-                          <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
+                          <span className="rounded-none bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
                             {src.platform_label}
                           </span>
                         </div>
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          className={`rounded-none px-2 py-0.5 text-[10px] font-semibold ${
                             src.is_installed
                               ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]'
                               : 'border border-white/10 bg-white/5 text-slate-400'
@@ -1883,14 +1698,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                                 e.currentTarget.blur();
                               }
                             }}
-                            className="min-w-0 flex-1 rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
+                            className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60"
                           />
                         </label>
                         {(singleGame.sources?.length ?? 0) > 1 && (
                           <button
                             type="button"
                             onClick={() => void splitGameSource(src.id)}
-                            className="flex shrink-0 items-center gap-1 rounded-md border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
+                            className="flex shrink-0 items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
                           >
                             <Split className="h-3 w-3" />
                             Split into Separate Game
@@ -1925,7 +1740,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                                     );
                                   }
                                 }}
-                                className="min-w-0 max-w-[320px] rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                className="min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                               >
                                 {!hasSelectedEmu && (
                                   <option value="">Select emulator...</option>
@@ -1966,7 +1781,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                                       );
                                     }
                                   }}
-                                  className="min-w-0 max-w-[320px] rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                                  className="min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                                 >
                                   <option value="">
                                     Auto (Match by Platform: {src.platform_label})
@@ -2013,7 +1828,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                                 );
                               }
                             }}
-                            className="rounded-md border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
+                            className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
                           >
                             <option value="">Auto (Global)</option>
                             <option value="skip">Always Skip</option>
@@ -2037,7 +1852,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               onClose();
               requestRemoveGames(targetGames.map((g) => g.id));
             }}
-            className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+            className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Remove
@@ -2047,7 +1862,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D]"
+              className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D]"
             >
               Cancel
             </button>
@@ -2055,7 +1870,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               type="button"
               disabled={saving}
               onClick={() => void handleSave()}
-              className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:opacity-50"
+              className="rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:opacity-50"
             >
               {saving
                 ? 'Saving...'
@@ -2095,7 +1910,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           setTouchedFranchiseLock(false);
           setEditionTag(updated.edition_tag ?? '');
           setPosterPath(updated.poster_path);
-          setIconPath(updated.icon_path ?? null);
           setHeroPath(updated.hero_path);
           setLogoPath(updated.logo_path);
         }}

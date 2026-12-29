@@ -39,7 +39,7 @@ export function StoreBadge({ store, size = 'md' }: { store: LauncherType; size?:
     emulator: 'bg-[#06C8C8]/15 text-[#2DD4BF] border-[#06C8C8]/30',
     custom: 'bg-amber-500/15 text-amber-300 border-amber-400/25',
   };
-  const dim = size === 'lg' ? 'h-10 w-10 rounded-xl' : size === 'sm' ? 'h-6 w-6 rounded-md' : 'h-8 w-8 rounded-lg';
+  const dim = size === 'lg' ? 'h-10 w-10 rounded-none' : size === 'sm' ? 'h-6 w-6 rounded-none' : 'h-8 w-8 rounded-none';
   const iconDim = size === 'lg' ? 'h-5 w-5' : size === 'sm' ? 'h-3.5 w-3.5' : 'h-4 w-4';
   return (
     <span className={`inline-flex shrink-0 items-center justify-center border ${dim} ${palette[store]}`}>

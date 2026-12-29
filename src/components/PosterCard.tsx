@@ -1,8 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play } from 'lucide-react';
+import { Check, CloudDownload, EyeOff, Link2Off, Pencil, Play, Plus } from 'lucide-react';
 import type { CoverAspectRatio, CoverFitMode, Game, Series } from '../types/arcus';
-import { useArcusBannerSettings } from '../store/ArcusStore';
+import { useArcusBannerSettings, useCollectionDropHover } from '../store/ArcusStore';
 import {
   compareNamesAZ,
   getCoverAspectClass,
@@ -95,6 +95,16 @@ function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: Thum
   );
 }
 
+function CollectionDropOverlay({ seriesId }: { seriesId: string }) {
+  const { hoveredCollectionDropId } = useCollectionDropHover();
+  if (hoveredCollectionDropId !== seriesId) return null;
+  return (
+    <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-none border-2 border-white bg-white/28">
+      <Plus className="h-12 w-12 stroke-[2.75] text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.55)]" />
+    </div>
+  );
+}
+
 interface SeriesCardProps {
   seriesItem: Series;
   posters: string[];
@@ -102,6 +112,7 @@ interface SeriesCardProps {
   subtitle?: string;
   installed?: boolean;
   selected?: boolean;
+  focused?: boolean;
   isHidden?: boolean;
   memberGames?: Game[];
   playMenuGames?: Game[];
@@ -109,6 +120,7 @@ interface SeriesCardProps {
   isGameInstalledFn?: (game: Game) => boolean;
   onPlayGame?: (gameId: string) => void;
   onInstallGame?: (gameId: string) => void;
+  onEdit?: () => void;
   draggable?: boolean;
   onClick: (e: React.MouseEvent) => void;
   onContextMenu?: (e: React.MouseEvent) => void;
@@ -126,6 +138,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   subtitle,
   installed = true,
   selected = false,
+  focused = false,
   isHidden = false,
   memberGames,
   playMenuGames,
@@ -133,6 +146,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   isGameInstalledFn,
   onPlayGame,
   onInstallGame,
+  onEdit,
   draggable = false,
   onClick,
   onContextMenu,
@@ -321,8 +335,13 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
           </>
         )}
         <div
-          className={`arcus-card relative flex w-full flex-col overflow-hidden ${
-            selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
+          data-collection-drop-id={seriesItem.id}
+          className={`arcus-card relative flex w-full flex-col overflow-hidden rounded-none ${
+            selected
+              ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]'
+              : focused
+              ? 'border-[#06C8C8]/80 ring-2 ring-[#06C8C8]/55'
+              : ''
           }`}
         >
           {bannerUrl && (
@@ -379,43 +398,62 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
               </div>
             )}
 
+            {/* Isolated drag-over target overlay for collections only */}
+            <CollectionDropOverlay seriesId={seriesItem.id} />
+
             {/* Multi-select checkmark badge */}
             {selected && (
-              <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
+              <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
                 <Check className="h-3.5 w-3.5 stroke-[3]" />
               </span>
             )}
 
             {/* Hidden indicator */}
             {isHidden && !selected && (
-              <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
+              <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-none bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
                 <EyeOff className="h-3 w-3" />
                 Hidden
               </span>
             )}
 
-            {/* Hover Play button bottom-center gradient strip for collections */}
-            {hasPlayMenu && (
+            {/* Hover Play + Edit bottom-center gradient strip for collections */}
+            {(hasPlayMenu || onEdit) && (
               <div
                 className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-center bg-gradient-to-t from-black/75 via-black/30 to-transparent pb-2 pt-6 transition-opacity duration-150 ${
                   menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                 }`}
               >
                 <div className="pointer-events-auto flex items-center gap-2.5">
-                  <button
-                    ref={playBtnRef}
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMenuOpen((prev) => !prev);
-                    }}
-                    className="flex items-center justify-center p-0.5 text-[#06C8C8] drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] transition-transform duration-150 hover:scale-115 hover:text-[#2DD4BF]"
-                    title={`Play a game in ${seriesItem.name}`}
-                    aria-haspopup="menu"
-                    aria-expanded={menuOpen}
-                  >
-                    <Play className="h-[18px] w-[18px] fill-current" strokeWidth={2.5} strokeLinejoin="round" />
-                  </button>
+                  {hasPlayMenu && (
+                    <button
+                      ref={playBtnRef}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuOpen((prev) => !prev);
+                      }}
+                      className="flex items-center justify-center p-0.5 text-[#06C8C8] drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)] transition-transform duration-150 hover:scale-115 hover:text-[#2DD4BF]"
+                      title={`Play a game in ${seriesItem.name}`}
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen}
+                    >
+                      <Play className="h-[18px] w-[18px] fill-current" strokeWidth={2.5} strokeLinejoin="round" />
+                    </button>
+                  )}
+
+                  {onEdit && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onEdit();
+                      }}
+                      className="flex h-[18px] w-[18px] items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] shadow-[0_2px_6px_rgba(0,0,0,0.85)] transition-transform duration-150 hover:scale-115 hover:bg-[#2DD4BF]"
+                      title={`Edit ${seriesItem.name}`}
+                    >
+                      <Pencil className="h-2.5 w-2.5 stroke-[2.5]" />
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -428,7 +466,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                   e.stopPropagation();
                   onUnmerge();
                 }}
-                className="absolute right-2 bottom-2 z-20 flex items-center gap-1 rounded-full border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+                className="absolute right-2 bottom-2 z-20 flex items-center gap-1 rounded-none border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
                 title="Promote sub-collection to top-level Collection in Library"
               >
                 <Link2Off className="h-3 w-3" />
@@ -463,7 +501,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                 ? { left: `${menuPos.left}px`, top: `${menuPos.top}px` }
                 : { left: '-9999px', top: '-9999px' }
             }
-            className="fixed z-[65] max-h-80 w-max min-w-[240px] max-w-[min(420px,calc(100vw-16px))] overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+            className="fixed z-[65] max-h-80 w-max min-w-[240px] max-w-[min(420px,calc(100vw-16px))] overflow-y-auto rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
@@ -503,7 +541,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                               onInstallGame?.(g.id);
                             }
                           }}
-                          className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                          className="flex w-full items-start gap-2 rounded-none px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
                         >
                           {gameInstalled ? (
                             <Play className="mt-[2px] h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />
@@ -538,6 +576,7 @@ interface GameCardProps {
   game: Game;
   installed: boolean;
   selected?: boolean;
+  focused?: boolean;
   subtitle?: string;
   draggable?: boolean;
   onClick: (e: React.MouseEvent) => void;
@@ -555,6 +594,7 @@ export const GamePosterCard = memo(function GamePosterCard({
   game,
   installed,
   selected = false,
+  focused = false,
   subtitle,
   draggable = false,
   onClick,
@@ -676,8 +716,12 @@ export const GamePosterCard = memo(function GamePosterCard({
     >
       <div className="pt-2">
         <div
-          className={`arcus-card relative flex w-full flex-col overflow-hidden ${
-            selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]' : ''
+          className={`arcus-card relative flex w-full flex-col overflow-hidden rounded-none ${
+            selected
+              ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]'
+              : focused
+              ? 'border-[#06C8C8]/80 ring-2 ring-[#06C8C8]/55'
+              : ''
           }`}
         >
           {/* Real Banner Depot WebP Platform Banner stacked above cover art (6:1 ratio) */}
@@ -712,14 +756,14 @@ export const GamePosterCard = memo(function GamePosterCard({
 
             {/* Multi-select checkmark badge */}
             {selected && (
-              <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
+              <span className="absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] shadow-[0_0_12px_rgba(6,200,200,0.7)]">
                 <Check className="h-3.5 w-3.5 stroke-[3]" />
               </span>
             )}
 
             {/* Hidden indicator */}
             {game.is_hidden && !selected && (
-              <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
+              <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-none bg-black/75 px-2 py-0.5 text-[10px] font-medium text-slate-300 backdrop-blur">
                 <EyeOff className="h-3 w-3" />
                 Hidden
               </span>
@@ -767,7 +811,7 @@ export const GamePosterCard = memo(function GamePosterCard({
                     e.stopPropagation();
                     onEdit();
                   }}
-                  className="flex h-[18px] w-[18px] items-center justify-center rounded-[3px] bg-[#06C8C8] text-[#081214] shadow-[0_2px_6px_rgba(0,0,0,0.85)] transition-transform duration-150 hover:scale-115 hover:bg-[#2DD4BF]"
+                  className="flex h-[18px] w-[18px] items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] shadow-[0_2px_6px_rgba(0,0,0,0.85)] transition-transform duration-150 hover:scale-115 hover:bg-[#2DD4BF]"
                   title={`Edit ${game.title}`}
                 >
                   <Pencil className="h-2.5 w-2.5 stroke-[2.5]" />
@@ -801,7 +845,7 @@ export const GamePosterCard = memo(function GamePosterCard({
                 ? { left: `${gamePlayMenuPos.left}px`, top: `${gamePlayMenuPos.top}px` }
                 : { left: '-9999px', top: '-9999px' }
             }
-            className="fixed z-[65] max-h-72 w-max min-w-[240px] max-w-[min(420px,calc(100vw-16px))] overflow-y-auto rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
+            className="fixed z-[65] max-h-72 w-max min-w-[240px] max-w-[min(420px,calc(100vw-16px))] overflow-y-auto rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl select-none"
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
@@ -828,7 +872,7 @@ export const GamePosterCard = memo(function GamePosterCard({
                         onInstallSource?.(src.id);
                       }
                     }}
-                    className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
+                    className="flex w-full items-start gap-2 rounded-none px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-white/8"
                   >
                     {src.is_installed ? (
                       <Play className="mt-[2px] h-3.5 w-3.5 shrink-0 fill-current text-[#2DD4BF]" />

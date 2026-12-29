@@ -7,12 +7,13 @@ use crate::launchers;
 use crate::metadata;
 use crate::models::{
     compute_game_generation, default_source_metadata_routes, normalize_controller_support,
-    AppSettings, AppUpdateInfo, ArtworkCandidates, ArtworkPaths, BackupResult, BannerManifest,
-    BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem, BulkSelectedMetadataRequest,
-    BulkUpdateGamesRequest, Category, CreateManualGameRequest, DetectedEmulator, DiscoveredGame,
-    Emulator, EmulatorUpdateInfo, FetchedMetadata, Game, GameSource, GenerationRule,
-    LibraryPayload, MetadataSearchResult, RetroArchCoreInfo, Series, SourceMetadataRoute,
-    StoreConnectionSettings, StoreSyncStatus, SyncStatus,
+    AppSettings, AppUpdateInfo, ArtworkCandidates, ArtworkPaths, AutoBackupEntry, BackupResult,
+    BannerManifest, BannerUpdateStatus, BlacklistGameEntry, BlacklistedItem,
+    BulkSelectedMetadataRequest, BulkUpdateGamesRequest, Category, CreateManualGameRequest,
+    DetectedEmulator, DiscoveredGame, Emulator, EmulatorUpdateInfo, FetchedMetadata, Game,
+    GameSource, GenerationRule, LibraryPayload, MetadataSearchResult, MissingFileEntry,
+    RetroArchCoreInfo, Series, SourceMetadataRoute, StoreConnectionSettings, StoreSyncStatus,
+    SyncStatus,
 };
 use crate::smart_match;
 use crate::updater;
@@ -84,6 +85,13 @@ fn resolve_route_for_launcher(
 
 fn db_path() -> PathBuf {
     db::default_db_path()
+}
+
+pub fn auto_backups_dir() -> PathBuf {
+    db::default_db_path()
+        .parent()
+        .map(|p| p.join("auto-backups"))
+        .unwrap_or_else(|| db::app_data_dir().join("auto-backups"))
 }
 
 fn open_default_db() -> Result<rusqlite::Connection, String> {
@@ -180,6 +188,27 @@ pub fn pick_file(title: String, extensions: Vec<String>) -> Result<Option<String
         }
     }
     Ok(dialog.pick_file().map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub fn pick_files(title: String, extensions: Vec<String>) -> Result<Vec<String>, String> {
+    let mut dialog = rfd::FileDialog::new().set_title(&title);
+    if !extensions.is_empty() {
+        let ext_refs: Vec<&str> = extensions
+            .iter()
+            .map(|e| e.trim_start_matches('.'))
+            .filter(|e| !e.is_empty())
+            .collect();
+        if !ext_refs.is_empty() {
+            dialog = dialog.add_filter("Supported Files", &ext_refs);
+        }
+    }
+    Ok(dialog
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect())
 }
 
 #[tauri::command]
@@ -417,6 +446,7 @@ pub fn launch_game(
     let pid = launchers::launch_source(&source, emulator.as_ref(), &launch_opts)?;
 
     let _ = db::record_game_launched(&conn, &game_id);
+    emit_library_updated(&app);
     let _ = crate::jump_list::update_jump_list(&conn);
     crate::rebuild_tray_menu(&app);
 
@@ -783,6 +813,104 @@ pub fn open_install_folder(path: String) -> Result<(), String> {
             .map_err(|e| format!("Failed to open folder: {}", e))?;
         Ok(())
     }
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn open_pcgamingwiki(
+    title: String,
+    release_year: Option<i32>,
+    steam_app_id: Option<String>,
+    gog_product_id: Option<String>,
+) -> Result<Option<String>, String> {
+    let resolved = metadata::resolve_pcgamingwiki_url(
+        &title,
+        release_year,
+        steam_app_id.as_deref(),
+        gog_product_id.as_deref(),
+    )
+    .await?;
+
+    if let Some(url) = resolved {
+        if !url.starts_with("https://www.pcgamingwiki.com/wiki/") {
+            return Err("Refusing to open unexpected non-PCGamingWiki URL".to_string());
+        }
+        open_external_url(&url)?;
+        Ok(Some(url))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn parse_shortcuts(paths: Vec<String>) -> Result<Vec<launchers::ParsedShortcutItem>, String> {
+    Ok(launchers::parse_shortcut_files(&paths))
+}
+
+#[tauri::command]
+pub fn scan_custom_games_folder(
+    folder_path: String,
+) -> Result<Vec<launchers::ParsedShortcutItem>, String> {
+    let conn = open_default_db()?;
+    let mut stmt = conn
+        .prepare("SELECT rom_path, executable_path FROM game_sources")
+        .map_err(|e| format!("Failed to query existing game sources: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })
+        .map_err(|e| format!("Failed to read existing game source paths: {e}"))?;
+
+    let mut existing = Vec::new();
+    for row in rows {
+        let (rom_path, exe_path) =
+            row.map_err(|e| format!("Failed to decode game source path row: {e}"))?;
+        if let Some(p) = rom_path.filter(|s| !s.trim().is_empty()) {
+            existing.push(p);
+        }
+        if let Some(p) = exe_path.filter(|s| !s.trim().is_empty()) {
+            existing.push(p);
+        }
+    }
+
+    launchers::scan_custom_games_folder(Path::new(&folder_path), &existing)
+}
+
+#[tauri::command]
+pub fn check_missing_files() -> Result<Vec<MissingFileEntry>, String> {
+    let conn = open_default_db()?;
+    db::list_missing_file_sources(&conn)
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,19 +1527,8 @@ async fn enrich_new_games_with_metadata(
                         None
                     }
                 };
-                let icon_fut = async {
-                    if let Some(ref url) = meta.icon_url {
-                        artwork::import_artwork_from_url(url, "icon", &game_id)
-                            .await
-                            .ok()
-                            .map(|p| p.full_path)
-                    } else {
-                        None
-                    }
-                };
-
-                let (poster_path, hero_path, logo_path, icon_path) =
-                    tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut);
+                let (poster_path, hero_path, logo_path) =
+                    tokio::join!(poster_fut, hero_fut, logo_fut);
 
                 if let Ok(conn) = open_default_db() {
                     if let Ok(Some(mut g)) = db::get_game(&conn, &game_id) {
@@ -1454,9 +1571,6 @@ async fn enrich_new_games_with_metadata(
                         }
                         if g.logo_path.is_none() {
                             g.logo_path = logo_path;
-                        }
-                        if g.icon_path.is_none() {
-                            g.icon_path = icon_path;
                         }
                         if !g.is_generation_manual_override {
                             g.generation_id = compute_game_generation(
@@ -2243,7 +2357,6 @@ pub async fn bulk_update_metadata(
                     g.poster_path.is_none(),
                     g.hero_path.is_none(),
                     g.logo_path.is_none(),
-                    g.icon_path.is_none(),
                 ))
             })();
 
@@ -2258,7 +2371,6 @@ pub async fn bulk_update_metadata(
                 missing_poster,
                 missing_hero,
                 missing_logo,
-                missing_icon,
             )) = loaded
             else {
                 let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2296,7 +2408,6 @@ pub async fn bulk_update_metadata(
                 let want_poster = overwrite_artwork || missing_poster;
                 let want_hero = overwrite_artwork || missing_hero;
                 let want_logo = overwrite_artwork || missing_logo;
-                let want_icon = overwrite_artwork || missing_icon;
 
                 let poster_fut = async {
                     if want_poster {
@@ -2348,23 +2459,8 @@ pub async fn bulk_update_metadata(
                         None
                     }
                 };
-                let icon_fut = async {
-                    if want_icon {
-                        if let Some(ref url) = meta.icon_url {
-                            artwork::import_artwork_from_url(url, "icon", &game_id)
-                                .await
-                                .ok()
-                                .map(|p| p.full_path)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                let (poster_path, hero_path, logo_path, icon_path) =
-                    tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut);
+                let (poster_path, hero_path, logo_path) =
+                    tokio::join!(poster_fut, hero_fut, logo_fut);
 
                 if let Ok(conn) = open_default_db() {
                     if let Ok(Some(mut g)) = db::get_game(&conn, &game_id) {
@@ -2408,9 +2504,6 @@ pub async fn bulk_update_metadata(
                         }
                         if (overwrite_artwork || g.logo_path.is_none()) && logo_path.is_some() {
                             g.logo_path = logo_path;
-                        }
-                        if (overwrite_artwork || g.icon_path.is_none()) && icon_path.is_some() {
-                            g.icon_path = icon_path;
                         }
                         if !g.is_generation_manual_override {
                             g.generation_id = compute_game_generation(
@@ -2550,8 +2643,7 @@ pub async fn bulk_update_selected_metadata(
     let want_poster = fields.contains("poster");
     let want_hero = fields.contains("hero");
     let want_logo = fields.contains("logo");
-    let want_icon = fields.contains("icon");
-    let need_artwork = want_poster || want_hero || want_logo || want_icon;
+    let need_artwork = want_poster || want_hero || want_logo;
 
     let prep_res = (|| -> Result<_, String> {
         let conn = open_default_db()?;
@@ -2682,7 +2774,6 @@ pub async fn bulk_update_selected_metadata(
                     g.poster_path.is_none(),
                     g.hero_path.is_none(),
                     g.logo_path.is_none(),
-                    g.icon_path.is_none(),
                 ))
             })();
 
@@ -2697,7 +2788,6 @@ pub async fn bulk_update_selected_metadata(
                 missing_poster,
                 missing_hero,
                 missing_logo,
-                missing_icon,
             )) = loaded
             else {
                 let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2739,7 +2829,6 @@ pub async fn bulk_update_selected_metadata(
                 let dl_poster = want_poster && (overwrite_existing || missing_poster);
                 let dl_hero = want_hero && (overwrite_existing || missing_hero);
                 let dl_logo = want_logo && (overwrite_existing || missing_logo);
-                let dl_icon = want_icon && (overwrite_existing || missing_icon);
 
                 let poster_url = if src == "steamgriddb" {
                     art.posters
@@ -2770,16 +2859,6 @@ pub async fn bulk_update_selected_metadata(
                     meta.steam_logo_url
                         .as_deref()
                         .or_else(|| art.logos.first().map(|c| c.url.as_str()))
-                };
-                let icon_url = if src == "steamgriddb" {
-                    art.icons
-                        .first()
-                        .map(|c| c.url.as_str())
-                        .or(meta.icon_url.as_deref())
-                } else {
-                    meta.icon_url
-                        .as_deref()
-                        .or_else(|| art.icons.first().map(|c| c.url.as_str()))
                 };
 
                 let poster_fut = async {
@@ -2832,23 +2911,8 @@ pub async fn bulk_update_selected_metadata(
                         None
                     }
                 };
-                let icon_fut = async {
-                    if dl_icon {
-                        if let Some(url) = icon_url {
-                            artwork::import_artwork_from_url(url, "icon", &game_id)
-                                .await
-                                .ok()
-                                .map(|p| p.full_path)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                let (poster_path, hero_path, logo_path, icon_path) =
-                    tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut);
+                let (poster_path, hero_path, logo_path) =
+                    tokio::join!(poster_fut, hero_fut, logo_fut);
 
                 if let Ok(conn) = open_default_db() {
                     if let Ok(Some(mut game)) = db::get_game(&conn, &game_id) {
@@ -2950,12 +3014,6 @@ pub async fn bulk_update_selected_metadata(
                             && logo_path.is_some()
                         {
                             game.logo_path = logo_path;
-                        }
-                        if want_icon
-                            && (overwrite_existing || game.icon_path.is_none())
-                            && icon_path.is_some()
-                        {
-                            game.icon_path = icon_path;
                         }
 
                         let existing_franchise_blank = game
@@ -3093,78 +3151,62 @@ pub async fn apply_metadata_search_result(
     let want_poster = wants("poster", apply_media);
     let want_hero = wants("hero", apply_media);
     let want_logo = wants("logo", apply_media);
-    let want_icon = wants("icon", apply_media);
 
-    let (poster_path, hero_path, logo_path, icon_path) =
-        if want_poster || want_hero || want_logo || want_icon {
-            let poster_fut = async {
-                if want_poster {
-                    if let Some(ref url) = enriched.cover_url {
-                        match artwork::import_artwork_from_url(url, "poster", &game_id).await {
-                            Ok(p) => Some(p.full_path),
-                            Err(_) if url.ends_with("library_600x900_2x.jpg") => {
-                                let fallback_url =
-                                    url.replace("library_600x900_2x.jpg", "library_600x900.jpg");
-                                artwork::import_artwork_from_url(&fallback_url, "poster", &game_id)
-                                    .await
-                                    .ok()
-                                    .map(|p| p.full_path)
-                            }
-                            Err(_) => None,
+    let (poster_path, hero_path, logo_path) = if want_poster || want_hero || want_logo {
+        let poster_fut = async {
+            if want_poster {
+                if let Some(ref url) = enriched.cover_url {
+                    match artwork::import_artwork_from_url(url, "poster", &game_id).await {
+                        Ok(p) => Some(p.full_path),
+                        Err(_) if url.ends_with("library_600x900_2x.jpg") => {
+                            let fallback_url =
+                                url.replace("library_600x900_2x.jpg", "library_600x900.jpg");
+                            artwork::import_artwork_from_url(&fallback_url, "poster", &game_id)
+                                .await
+                                .ok()
+                                .map(|p| p.full_path)
                         }
-                    } else {
-                        None
+                        Err(_) => None,
                     }
                 } else {
                     None
                 }
-            };
-            let hero_fut = async {
-                if want_hero {
-                    if let Some(ref url) = enriched.hero_url {
-                        artwork::import_artwork_from_url(url, "hero", &game_id)
-                            .await
-                            .ok()
-                            .map(|p| p.full_path)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            let logo_fut = async {
-                if want_logo {
-                    if let Some(ref url) = enriched.logo_url {
-                        artwork::import_artwork_from_url(url, "logo", &game_id)
-                            .await
-                            .ok()
-                            .map(|p| p.full_path)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            let icon_fut = async {
-                if want_icon {
-                    if let Some(ref url) = enriched.icon_url {
-                        artwork::import_artwork_from_url(url, "icon", &game_id)
-                            .await
-                            .ok()
-                            .map(|p| p.full_path)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            tokio::join!(poster_fut, hero_fut, logo_fut, icon_fut)
-        } else {
-            (None, None, None, None)
+            } else {
+                None
+            }
         };
+        let hero_fut = async {
+            if want_hero {
+                if let Some(ref url) = enriched.hero_url {
+                    artwork::import_artwork_from_url(url, "hero", &game_id)
+                        .await
+                        .ok()
+                        .map(|p| p.full_path)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let logo_fut = async {
+            if want_logo {
+                if let Some(ref url) = enriched.logo_url {
+                    artwork::import_artwork_from_url(url, "logo", &game_id)
+                        .await
+                        .ok()
+                        .map(|p| p.full_path)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        tokio::join!(poster_fut, hero_fut, logo_fut)
+    } else {
+        (None, None, None)
+    };
 
     let conn = open_default_db()?;
     let mut game = db::get_game(&conn, &game_id)?.ok_or_else(|| "Game not found".to_string())?;
@@ -3246,11 +3288,6 @@ pub async fn apply_metadata_search_result(
     if want_logo {
         if let Some(l) = logo_path {
             game.logo_path = Some(l);
-        }
-    }
-    if want_icon {
-        if let Some(i) = icon_path {
-            game.icon_path = Some(i);
         }
     }
 
@@ -3362,6 +3399,45 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
     Ok(settings)
 }
 
+fn apply_windows_autostart(enabled: bool, start_minimized: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::ErrorKind;
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (run_key, _) = hkcu
+            .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+            .map_err(|e| format!("Failed to open Windows Run registry key: {e}"))?;
+
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
+            let exe_str = exe.to_string_lossy();
+            let value = if start_minimized {
+                format!("\"{exe_str}\" --minimized")
+            } else {
+                format!("\"{exe_str}\"")
+            };
+            run_key
+                .set_value("Arcus", &value)
+                .map_err(|e| format!("Failed to write Windows autostart value: {e}"))?;
+        } else if let Err(e) = run_key.delete_value("Arcus") {
+            if e.kind() != ErrorKind::NotFound {
+                return Err(format!("Failed to remove Windows autostart value: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (enabled, start_minimized);
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub fn save_app_settings(settings: AppSettings) -> Result<(), String> {
     let conn = open_default_db()?;
@@ -3369,6 +3445,10 @@ pub fn save_app_settings(settings: AppSettings) -> Result<(), String> {
         .map(|prev| prev.generations != settings.generations)
         .unwrap_or(false);
     db::save_app_settings(&conn, &settings)?;
+    if let Err(err) = apply_windows_autostart(settings.start_with_windows, settings.start_minimized)
+    {
+        eprintln!("Warning: failed to update Windows autostart setting: {err}");
+    }
     if generations_changed {
         let _ = db::recompute_all_generations(&conn, &settings.generations);
     }
@@ -3400,6 +3480,20 @@ pub fn backup_library(dest_path: String, include_artwork: bool) -> Result<Backup
 #[tauri::command]
 pub fn restore_library(src_path: String) -> Result<u64, String> {
     db::restore_database(Path::new(&src_path), &db_path())
+}
+
+#[tauri::command]
+pub fn list_auto_backups() -> Result<Vec<AutoBackupEntry>, String> {
+    db::list_auto_backups(&auto_backups_dir())
+}
+
+#[tauri::command]
+pub fn run_auto_backup_now() -> Result<Option<AutoBackupEntry>, String> {
+    let src = db_path();
+    if !src.exists() {
+        let _ = open_default_db()?;
+    }
+    db::run_daily_auto_backup(&src, &auto_backups_dir(), 5, true)
 }
 
 // ---------------------------------------------------------------------------

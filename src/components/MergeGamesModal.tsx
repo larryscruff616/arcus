@@ -86,7 +86,7 @@ export function MergeGamesModal({
       onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in flex w-full max-w-xl flex-col overflow-hidden rounded-xl border border-white/12 bg-[#0E1015] shadow-2xl"
+        className="arcus-animate-in flex w-full max-w-xl flex-col overflow-hidden rounded-none border border-white/12 bg-[#0E1015] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -101,7 +101,7 @@ export function MergeGamesModal({
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:opacity-40"
+            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:opacity-40"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -127,7 +127,7 @@ export function MergeGamesModal({
               return (
                 <div
                   key={game.id}
-                  className={`rounded-xl border transition-colors ${
+                  className={`rounded-none border transition-colors ${
                     isPrimary
                       ? 'border-[#06C8C8]/60 bg-[#06C8C8]/[0.06]'
                       : 'border-white/[0.08] bg-[#131722]'
@@ -139,19 +139,19 @@ export function MergeGamesModal({
                     className="flex w-full items-center gap-3 px-3 py-2 text-left"
                   >
                     <span
-                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-none border ${
                         isPrimary ? 'border-[#06C8C8]' : 'border-white/25'
                       }`}
                     >
-                      {isPrimary && <span className="h-2 w-2 rounded-full bg-[#06C8C8]" />}
+                      {isPrimary && <span className="h-2 w-2 rounded-none bg-[#06C8C8]" />}
                     </span>
 
-                    <div className="h-10 w-7 shrink-0 overflow-hidden rounded border border-white/10 bg-[#0E1015]">
+                    <div className="aspect-[264/374] w-8 shrink-0 overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
                       {posterUrl ? (
                         <img
                           src={posterUrl}
                           alt={game.title}
-                          className="h-full w-full object-cover"
+                          className="h-full w-full object-contain"
                         />
                       ) : (
                         <div className="flex h-full w-full items-center justify-center text-slate-600">
@@ -166,7 +166,7 @@ export function MergeGamesModal({
                           {game.title}
                         </span>
                         {isPrimary && (
-                          <span className="shrink-0 rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+                          <span className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
                             Primary Game
                           </span>
                         )}
@@ -176,7 +176,7 @@ export function MergeGamesModal({
                           {platforms.map((platform) => (
                             <span
                               key={platform}
-                              className="rounded bg-white/6 px-1.5 py-0.5 text-[10px] text-slate-300"
+                              className="rounded-none bg-white/6 px-1.5 py-0.5 text-[10px] text-slate-300"
                             >
                               {platform}
                             </span>
@@ -196,7 +196,7 @@ export function MergeGamesModal({
                         {sources.map((src) => (
                           <div
                             key={src.id}
-                            className="flex flex-wrap items-center gap-2 rounded-lg bg-[#0E1015]/70 px-2 py-1.5"
+                            className="flex flex-wrap items-center gap-2 rounded-none bg-[#0E1015]/70 px-2 py-1.5"
                           >
                             <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-slate-300">
                               <StoreIcon
@@ -204,7 +204,7 @@ export function MergeGamesModal({
                                 className="h-3.5 w-3.5 text-[#06C8C8]"
                               />
                               <span>{LAUNCHER_LABELS[src.launcher_type]}</span>
-                              <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400">
+                              <span className="rounded-none bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400">
                                 {src.platform_label}
                               </span>
                             </div>
@@ -222,7 +222,7 @@ export function MergeGamesModal({
                                   }))
                                 }
                                 placeholder={game.title}
-                                className="min-w-0 flex-1 rounded border border-white/10 bg-[#161B26] px-2 py-0.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
+                                className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-0.5 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]"
                               />
                             </label>
                           </div>
@@ -246,7 +246,7 @@ export function MergeGamesModal({
               type="button"
               disabled={submitting}
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:opacity-40"
+              className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:opacity-40"
             >
               Cancel
             </button>
@@ -254,7 +254,7 @@ export function MergeGamesModal({
               type="button"
               disabled={submitting || !primaryId || targetGames.length < 2}
               onClick={() => void handleMerge()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
             >
               {submitting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

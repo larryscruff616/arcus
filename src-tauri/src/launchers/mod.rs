@@ -11,6 +11,8 @@ pub mod sublauncher;
 pub mod ubisoft;
 pub mod xbox;
 
+pub use custom::{parse_shortcut_files, scan_custom_games_folder, ParsedShortcutItem};
+
 use crate::models::{
     DetectedEmulator, DiscoveredGame, Emulator, EmulatorUpdateInfo, GameSource, RetroArchCoreInfo,
 };

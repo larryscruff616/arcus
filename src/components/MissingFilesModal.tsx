@@ -1,0 +1,207 @@
+import { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Edit3, Loader2, RefreshCw, Trash2, X } from 'lucide-react';
+import { arcusApi } from '../lib/api';
+import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
+import type { MissingFileEntry } from '../types/arcus';
+
+export function MissingFilesModal({ onClose }: { onClose: () => void }) {
+  const { setActiveModal, requestRemoveGames, games } = useArcusCore();
+  const { pushToast } = useArcusToasts();
+
+  const [entries, setEntries] = useState<MissingFileEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const runCheck = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await arcusApi.checkMissingFiles();
+      setEntries(Array.isArray(result) ? result : []);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message);
+      setEntries([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void runCheck();
+  }, [runCheck]);
+
+  // Prune rows whose game has already been removed from the library.
+  useEffect(() => {
+    if (loading) return;
+    const gameIdSet = new Set(games.map((g) => g.id));
+    setEntries((prev) => prev.filter((entry) => gameIdSet.has(entry.game_id)));
+  }, [games, loading]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
+
+  const handleEditGame = (gameId: string) => {
+    setActiveModal({ type: 'edit_game', gameId });
+  };
+
+  const handleRemoveEntry = async (entry: MissingFileEntry) => {
+    if (!games.some((g) => g.id === entry.game_id)) {
+      pushToast('This game is no longer in your library.', 'info');
+      setEntries((prev) => prev.filter((item) => item.source_id !== entry.source_id));
+      return;
+    }
+    requestRemoveGames([entry.game_id]);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      onContextMenu={(e) => e.preventDefault()}
+      onWheel={(e) => e.stopPropagation()}
+    >
+      <div
+        className="arcus-animate-in flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-none border border-white/12 bg-[#0E1015] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex shrink-0 items-center justify-between border-b border-white/8 bg-[#131722] px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+            <h2 className="text-[13px] font-semibold text-slate-100">
+              Missing Files Checker
+            </h2>
+            {!loading && !error && (
+              <span className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                {entries.length} {entries.length === 1 ? 'issue' : 'issues'}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void runCheck()}
+              className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+              Re-check
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100"
+              aria-label="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="min-h-[220px] flex-1 overflow-y-auto p-4">
+          {loading ? (
+            <div className="flex h-48 flex-col items-center justify-center gap-2 text-[12px] text-slate-400">
+              <Loader2 className="h-5 w-5 animate-spin text-[#06C8C8]" />
+              Checking installed executables and ROM paths...
+            </div>
+          ) : error ? (
+            <div className="flex h-48 flex-col items-center justify-center gap-2 px-4 text-center">
+              <p className="text-[12px] font-medium text-rose-400">Check failed</p>
+              <p className="text-[11px] text-slate-400">{error}</p>
+            </div>
+          ) : entries.length === 0 ? (
+            <div className="flex h-48 flex-col items-center justify-center gap-2 text-center">
+              <CheckCircle2 className="h-6 w-6 text-[#06C8C8]" />
+              <p className="text-[13px] font-semibold text-slate-100">
+                All game files look good.
+              </p>
+              <p className="text-[11px] text-slate-400">
+                No missing executables or broken ROM paths were detected.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto border border-white/10 bg-[#131722]">
+              <table className="w-full border-collapse text-left text-[12px]">
+                <thead>
+                  <tr className="border-b border-white/10 bg-[#161B26] text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    <th className="px-3 py-2">Game</th>
+                    <th className="px-3 py-2">Source</th>
+                    <th className="px-3 py-2">Platform</th>
+                    <th className="px-3 py-2">Missing Path</th>
+                    <th className="px-3 py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.06]">
+                  {entries.map((entry) => (
+                    <tr
+                      key={entry.source_id}
+                      className="transition-colors hover:bg-white/[0.03]"
+                    >
+                      <td className="px-3 py-2 font-medium text-slate-100">
+                        {entry.game_title}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-slate-300 uppercase text-[11px]">
+                        {entry.source_type}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <span className="rounded-none border border-white/10 bg-[#0E1015] px-1.5 py-0.5 text-[10px] text-slate-300">
+                          {entry.platform}
+                        </span>
+                      </td>
+                      <td className="max-w-[300px] truncate px-3 py-2 font-mono text-[11px] text-rose-300/90" title={entry.executable_path}>
+                        {entry.executable_path}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleEditGame(entry.game_id)}
+                            className="inline-flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            Edit Game
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveEntry(entry)}
+                            className="inline-flex items-center gap-1 rounded-none border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Remove
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex shrink-0 items-center justify-between border-t border-white/8 bg-[#131722] px-4 py-2.5">
+          <span className="text-[11px] text-slate-400">
+            Arcus never deletes files from disk when removing entries.
+          </span>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-none border border-white/10 bg-[#161B26] px-3 py-1 text-[12px] font-medium text-slate-200 transition-colors hover:bg-white/6 hover:text-white"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

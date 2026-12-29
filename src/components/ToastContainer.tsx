@@ -22,7 +22,7 @@ export function ToastContainer() {
         return (
           <div
             key={toast.id}
-            className="arcus-animate-in pointer-events-auto flex w-80 items-start gap-2.5 rounded-xl border border-white/12 bg-[#161B26]/95 p-3.5 shadow-2xl backdrop-blur"
+            className="arcus-animate-in pointer-events-auto flex w-80 items-start gap-2.5 rounded-none border border-white/12 bg-[#161B26]/95 p-3.5 shadow-2xl backdrop-blur"
           >
             {icon}
             <div className="min-w-0 flex-1">
@@ -33,7 +33,7 @@ export function ToastContainer() {
             <button
               type="button"
               onClick={() => dismissToast(toast.id)}
-              className="rounded p-0.5 text-slate-500 hover:bg-white/5 hover:text-slate-200"
+              className="rounded-none p-0.5 text-slate-500 hover:bg-white/5 hover:text-slate-200"
               aria-label="Dismiss notification"
             >
               <X className="h-3.5 w-3.5" />

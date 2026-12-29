@@ -527,18 +527,36 @@ pub fn rebuild_tray_menu(app: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use tauri::Manager;
+    use tauri::{Emitter, Manager};
 
     jump_list::set_app_user_model_id();
 
     // Ensure local SQLite schema is initialized, clear stale sync states, and refresh Jump List
-    if let Ok(conn) = db::open_db(&db::default_db_path()) {
+    let startup_settings = if let Ok(conn) = db::open_db(&db::default_db_path()) {
         let _ = db::reset_stale_sync_states(&conn);
         let _ = jump_list::update_jump_list(&conn);
+        db::get_app_settings(&conn).ok().unwrap_or_default()
+    } else {
+        models::AppSettings::default()
+    };
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    if startup_settings.auto_daily_backup {
+        std::thread::spawn(|| {
+            let _ = db::run_daily_auto_backup(
+                &db::default_db_path(),
+                &commands::auto_backups_dir(),
+                5,
+                false,
+            );
+        });
     }
 
+    let close_to_tray_on_startup = startup_settings.close_to_tray;
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let app_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
                 .ok()
                 .or_else(|| app.default_window_icon().cloned());
@@ -547,7 +565,16 @@ pub fn run() {
                 if let Some(ref icon) = app_icon {
                     let _ = main_win.set_icon(icon.clone());
                 }
-                let _ = main_win.maximize();
+                if start_minimized {
+                    if !close_to_tray_on_startup {
+                        let _ = main_win.minimize();
+                        let _ = main_win.show();
+                    }
+                } else {
+                    let _ = main_win.show();
+                    let _ = main_win.maximize();
+                    let _ = main_win.set_focus();
+                }
             }
 
             let menu = build_tray_menu(app.handle())?;
@@ -562,6 +589,7 @@ pub fn run() {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
+                            let _ = win.maximize();
                             let _ = win.set_focus();
                         }
                     } else if id == "quit" {
@@ -590,6 +618,7 @@ pub fn run() {
                                     .is_ok()
                                     {
                                         let _ = db::record_game_launched(&conn, game_id);
+                                        let _ = app.emit("library-updated", ());
                                         let _ = jump_list::update_jump_list(&conn);
                                         rebuild_tray_menu(app);
                                     }
@@ -609,6 +638,7 @@ pub fn run() {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
+                            let _ = win.maximize();
                             let _ = win.set_focus();
                         }
                     }
@@ -646,6 +676,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::health_check,
             commands::pick_file,
+            commands::pick_files,
             commands::pick_folder,
             commands::load_library,
             commands::search_games,
@@ -671,6 +702,10 @@ pub fn run() {
             commands::uninstall_game,
             commands::reconcile_store_installs,
             commands::open_install_folder,
+            commands::open_pcgamingwiki,
+            commands::parse_shortcuts,
+            commands::scan_custom_games_folder,
+            commands::check_missing_files,
             commands::create_series,
             commands::update_series,
             commands::unmerge_sub_series,
@@ -732,6 +767,8 @@ pub fn run() {
             commands::install_app_update,
             commands::backup_library,
             commands::restore_library,
+            commands::list_auto_backups,
+            commands::run_auto_backup_now,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Arcus");

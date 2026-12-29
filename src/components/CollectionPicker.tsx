@@ -110,7 +110,7 @@ export function CollectionPicker({
 
   return (
     <div
-      className={`flex flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] p-1.5 shadow-2xl ${className}`}
+      className={`flex flex-col overflow-hidden rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl ${className}`}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
@@ -125,7 +125,7 @@ export function CollectionPicker({
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
-            className="min-w-0 flex-1 rounded-md border border-white/10 bg-[#0E1015] py-1 pr-2 pl-6.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60 select-text"
+            className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] py-1 pr-2 pl-6.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60 select-text"
           />
         </div>
         {onCreate && (
@@ -140,7 +140,7 @@ export function CollectionPicker({
                 ? `Create "${formattedCreateName}"`
                 : 'Type a name to create'
             }
-            className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md bg-[#06C8C8] text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-35"
+            className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-35"
           >
             {creating ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -162,7 +162,7 @@ export function CollectionPicker({
           <button
             type="button"
             onClick={onSelectUnchanged}
-            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+            className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
               unchangedActive
                 ? 'bg-[#06C8C8]/12 text-[#2DD4BF]'
                 : 'text-slate-300 hover:bg-white/6'
@@ -177,7 +177,7 @@ export function CollectionPicker({
           <button
             type="button"
             onClick={onSelectStandalone}
-            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+            className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
               standaloneActive
                 ? 'bg-[#06C8C8]/12 text-[#2DD4BF]'
                 : 'text-slate-300 hover:bg-white/6'
@@ -204,7 +204,7 @@ export function CollectionPicker({
                 type="button"
                 disabled={disabled}
                 onClick={() => !disabled && onSelect(item.id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
                   item.isSub ? 'pl-5' : ''
                 } ${
                   disabled
@@ -217,7 +217,7 @@ export function CollectionPicker({
                 <span className="flex min-w-0 items-center gap-2">
                   {multiSelect && (
                     <span
-                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-none border ${
                         disabled
                           ? 'border-white/10 bg-white/[0.03]'
                           : active
@@ -233,7 +233,7 @@ export function CollectionPicker({
                   </span>
                 </span>
                 {item.badge ? (
-                  <span className="shrink-0 rounded border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]/80">
+                  <span className="shrink-0 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]/80">
                     {item.badge}
                   </span>
                 ) : (

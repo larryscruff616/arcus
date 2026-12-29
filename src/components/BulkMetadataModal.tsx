@@ -36,7 +36,6 @@ const ARTWORK_FIELDS: FieldDef[] = [
   { key: 'poster', label: 'Cover Art', isArtwork: true },
   { key: 'hero', label: 'Background Image', isArtwork: true },
   { key: 'logo', label: 'Clear Logo', isArtwork: true },
-  { key: 'icon', label: 'Icon', isArtwork: true },
 ];
 
 const ALL_FIELDS: FieldDef[] = [...DATA_FIELDS, ...ARTWORK_FIELDS];
@@ -129,7 +128,7 @@ export function BulkMetadataModal({
       onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in flex w-[min(540px,92vw)] flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
+        className="arcus-animate-in flex w-[min(540px,92vw)] flex-col overflow-hidden rounded-none border border-white/12 bg-[#161B26] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -144,7 +143,7 @@ export function BulkMetadataModal({
             type="button"
             disabled={running}
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:opacity-40"
+            className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:opacity-40"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -154,8 +153,8 @@ export function BulkMetadataModal({
         {/* Body */}
         <div className="space-y-4 p-4">
           {hasSeriesSelected && (
-            <p className="rounded-lg border border-white/8 bg-[#0E1015]/60 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
-              {`Collections themselves are not updated (cover art is user-supplied only) — metadata will be fetched for the ${gameIds.length} ${gameIds.length === 1 ? 'game' : 'games'} inside.`}
+            <p className="rounded-none border border-white/8 bg-[#0E1015]/60 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+              {`Collections themselves are not updated — metadata will be fetched for the ${gameIds.length} ${gameIds.length === 1 ? 'game' : 'games'} inside.`}
             </p>
           )}
 
@@ -172,7 +171,7 @@ export function BulkMetadataModal({
               value={source}
               disabled={running}
               onChange={(e) => handleSourceChange(e.target.value as 'default' | MetadataSourceId)}
-              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:opacity-50"
+              className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:opacity-50"
             >
               {BULK_SOURCE_OPTIONS.map((opt) => (
                 <option key={opt.id} value={opt.id} className="bg-[#161B26]">
@@ -193,7 +192,7 @@ export function BulkMetadataModal({
                   type="button"
                   disabled={running}
                   onClick={handleSelectAll}
-                  className="rounded border border-white/12 bg-[#0E1015] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-[#06C8C8]/40 hover:text-white disabled:opacity-40"
+                  className="rounded-none border border-white/12 bg-[#0E1015] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-[#06C8C8]/40 hover:text-white disabled:opacity-40"
                 >
                   Select All
                 </button>
@@ -201,7 +200,7 @@ export function BulkMetadataModal({
                   type="button"
                   disabled={running}
                   onClick={handleSelectNone}
-                  className="rounded border border-white/12 bg-[#0E1015] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white disabled:opacity-40"
+                  className="rounded-none border border-white/12 bg-[#0E1015] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white disabled:opacity-40"
                 >
                   Select None
                 </button>
@@ -214,7 +213,7 @@ export function BulkMetadataModal({
               </p>
             )}
 
-            <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg border border-white/8 bg-[#0E1015]/60 p-3">
+            <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-none border border-white/8 bg-[#0E1015]/60 p-3">
               <div className="space-y-1.5">
                 <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
                   Data
@@ -234,7 +233,7 @@ export function BulkMetadataModal({
                         checked={checked}
                         disabled={disabled}
                         onChange={() => toggleField(field.key)}
-                        className="h-3.5 w-3.5 rounded border-white/20 bg-[#161B26] text-[#06C8C8] accent-[#06C8C8] disabled:opacity-40"
+                        className="h-3.5 w-3.5 rounded-none border-white/20 bg-[#161B26] text-[#06C8C8] accent-[#06C8C8] disabled:opacity-40"
                       />
                       <span>{field.label}</span>
                     </label>
@@ -261,7 +260,7 @@ export function BulkMetadataModal({
                         checked={checked}
                         disabled={disabled}
                         onChange={() => toggleField(field.key)}
-                        className="h-3.5 w-3.5 rounded border-white/20 bg-[#161B26] text-[#06C8C8] accent-[#06C8C8] disabled:opacity-40"
+                        className="h-3.5 w-3.5 rounded-none border-white/20 bg-[#161B26] text-[#06C8C8] accent-[#06C8C8] disabled:opacity-40"
                       />
                       <span>{field.label}</span>
                     </label>
@@ -277,7 +276,7 @@ export function BulkMetadataModal({
           </div>
 
           {/* Overwrite toggle */}
-          <div className="space-y-1 rounded-lg border border-white/8 bg-[#0E1015]/40 px-3 py-2">
+          <div className="space-y-1 rounded-none border border-white/8 bg-[#0E1015]/40 px-3 py-2">
             <label
               className={`flex items-center gap-2 text-[12px] ${
                 running ? 'cursor-not-allowed text-slate-500' : 'cursor-pointer text-slate-200'
@@ -288,7 +287,7 @@ export function BulkMetadataModal({
                 checked={overwriteExisting}
                 disabled={running}
                 onChange={(e) => setOverwriteExisting(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-white/20 bg-[#161B26] text-[#06C8C8] accent-[#06C8C8] disabled:opacity-40"
+                className="h-3.5 w-3.5 rounded-none border-white/20 bg-[#161B26] text-[#06C8C8] accent-[#06C8C8] disabled:opacity-40"
               />
               <span className="font-medium">Overwrite existing values</span>
             </label>
@@ -299,7 +298,7 @@ export function BulkMetadataModal({
 
           {/* Progress */}
           {running && (
-            <div className="space-y-1.5 rounded-lg border border-[#06C8C8]/25 bg-[#06C8C8]/8 p-3">
+            <div className="space-y-1.5 rounded-none border border-[#06C8C8]/25 bg-[#06C8C8]/8 p-3">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="flex min-w-0 items-center gap-1.5 truncate font-medium text-[#2DD4BF]">
                   <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
@@ -311,9 +310,9 @@ export function BulkMetadataModal({
                   {progressCurrent}/{progressTotal}
                 </span>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0E1015]">
+              <div className="h-1.5 w-full overflow-hidden rounded-none bg-[#0E1015]">
                 <div
-                  className="h-full rounded-full bg-[#06C8C8] transition-all duration-200"
+                  className="h-full rounded-none bg-[#06C8C8] transition-all duration-200"
                   style={{ width: `${progressPercent}%` }}
                 />
               </div>
@@ -327,7 +326,7 @@ export function BulkMetadataModal({
             <button
               type="button"
               onClick={() => void cancelSync()}
-              className="rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-[12px] font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
+              className="rounded-none border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-[12px] font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
             >
               Cancel
             </button>
@@ -335,7 +334,7 @@ export function BulkMetadataModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+              className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
             >
               Cancel
             </button>
@@ -344,7 +343,7 @@ export function BulkMetadataModal({
             type="button"
             disabled={selectedFields.length === 0 || running}
             onClick={() => void handleSubmit()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {running && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             Start Search

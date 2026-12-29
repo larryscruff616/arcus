@@ -1,25 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Filter, Grid2x2, Link2, Link2Off, Tag, Trash2, Upload, X } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
-import { arcusApi } from '../lib/api';
+import { useEffect, useRef, useState } from 'react';
 import {
-  CONTROLLER_LABELS,
-  EDITION_TAG_LABELS,
-  evaluateSmartCategory,
-  STATUS_LABELS,
-  toSmartTitleCase,
-} from '../lib/format';
-import type {
-  CompletionStatus,
-  ControllerFilterMode,
-  EditionTag,
-  SeriesSortMode,
-  SmartCategoryRules,
-} from '../types/arcus';
+  Grid2x2,
+  Link2,
+  Link2Off,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { useArcus, useCollectionDropHover } from '../store/ArcusStore';
+import { arcusApi } from '../lib/api';
+import { toAssetUrl } from '../lib/artwork';
+import { toSmartTitleCase } from '../lib/format';
+import type { SeriesSortMode } from '../types/arcus';
+import { MediaSearchModal } from './MetadataSearchModal';
+
+type SeriesArtworkKind = 'poster' | 'hero' | 'logo';
 
 /**
- * Shared editor modal for Collections, Sub-Collections, and Categories.
- * Collection artwork uses 2x2 Collage / Image URL / Local File.
+ * Editor modal for Collections and Sub-Collections.
+ * Supports Cover (poster), Hero Backdrop, and Clear Logo artwork via
+ * SteamGridDB search, local file upload, image URL, 2x2 collage, and cover drag-and-drop.
  */
 export function EditSeriesModal({
   seriesId,
@@ -36,6 +38,7 @@ export function EditSeriesModal({
     refreshLibrary,
     pushToast,
   } = useArcus();
+  const { hoveredCollectionDropId } = useCollectionDropHover();
   const target = series.find((s) => s.id === seriesId);
 
   const [name, setName] = useState(target?.name ?? '');
@@ -43,15 +46,34 @@ export function EditSeriesModal({
   const [sortMode, setSortMode] = useState<SeriesSortMode>(target?.sort_mode ?? 'release_date');
   const [posterPath, setPosterPath] = useState<string | null>(target?.poster_path ?? null);
   const [heroPath, setHeroPath] = useState<string | null>(target?.hero_path ?? null);
+  const [logoPath, setLogoPath] = useState<string | null>(target?.logo_path ?? null);
+  const [logoFailed, setLogoFailed] = useState(false);
   const [urlInput, setUrlInput] = useState('');
-  const [urlTarget, setUrlTarget] = useState<'poster' | 'hero' | null>(null);
+  const [urlTarget, setUrlTarget] = useState<SeriesArtworkKind | null>(null);
+  const [mediaSearchKind, setMediaSearchKind] = useState<SeriesArtworkKind | null>(null);
   const [busy, setBusy] = useState(false);
 
   const saveRef = useRef<() => void>(() => {});
 
+  // Keep local artwork previews synced if an external drag-and-drop updates target.poster_path
+  useEffect(() => {
+    if (target?.poster_path && target.poster_path !== posterPath) {
+      setPosterPath(target.poster_path);
+    }
+  }, [target?.poster_path]);
+
+  useEffect(() => {
+    setLogoFailed(false);
+  }, [logoPath]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (mediaSearchKind !== null) {
+        return;
+      }
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
         return;
       }
@@ -66,15 +88,26 @@ export function EditSeriesModal({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, name, urlTarget, onClose]);
+  }, [busy, mediaSearchKind, name, urlTarget, onClose]);
 
   if (!target) return null;
 
   const isSubCollection = Boolean(target.parent_series_id);
+  const isDropHovered = hoveredCollectionDropId === target.id;
+  const coverPreviewUrl = posterPath ? toAssetUrl(posterPath) : undefined;
+  const heroPreviewUrl = heroPath ? toAssetUrl(heroPath) : undefined;
+  const logoPreviewUrl = logoPath ? toAssetUrl(logoPath) : undefined;
 
-  const handleLocalFile = async (kind: 'poster' | 'hero') => {
+  const setArtworkPath = (kind: SeriesArtworkKind, path: string | null) => {
+    if (kind === 'poster') setPosterPath(path);
+    else if (kind === 'hero') setHeroPath(path);
+    else setLogoPath(path);
+  };
+
+  const handleLocalFile = async (kind: SeriesArtworkKind) => {
     try {
-      const file = await arcusApi.pickFile(`Select collection ${kind} image`, [
+      const label = kind === 'poster' ? 'cover' : kind === 'hero' ? 'hero backdrop' : 'clear logo';
+      const file = await arcusApi.pickFile(`Select collection ${label} image`, [
         'png',
         'jpg',
         'jpeg',
@@ -83,10 +116,8 @@ export function EditSeriesModal({
       if (!file) return;
       setBusy(true);
       const paths = await arcusApi.importArtworkLocal(target.id, kind, file);
-      if (kind === 'poster') setPosterPath(paths.full_path);
-      else setHeroPath(paths.full_path);
+      setArtworkPath(kind, paths.full_path);
       await refreshLibrary();
-      pushToast(`Imported local ${kind} image`, 'success');
     } catch (err) {
       pushToast(`Artwork import failed: ${String(err)}`, 'error');
     } finally {
@@ -103,10 +134,8 @@ export function EditSeriesModal({
         urlTarget,
         urlInput.trim()
       );
-      if (urlTarget === 'poster') setPosterPath(paths.full_path);
-      else setHeroPath(paths.full_path);
+      setArtworkPath(urlTarget, paths.full_path);
       await refreshLibrary();
-      pushToast(`Downloaded ${urlTarget} from URL`, 'success');
       setUrlTarget(null);
       setUrlInput('');
     } catch (err) {
@@ -122,7 +151,6 @@ export function EditSeriesModal({
       const paths = await arcusApi.generateSeriesCollage(target.id);
       setPosterPath(paths.full_path || null);
       await refreshLibrary();
-      pushToast('Generated 2×2 collection collage', 'success');
     } catch (err) {
       pushToast(`Collage generation failed: ${String(err)}`, 'error');
     } finally {
@@ -141,6 +169,7 @@ export function EditSeriesModal({
       sort_mode: sortMode,
       poster_path: posterPath,
       hero_path: heroPath,
+      logo_path: logoPath,
       is_manual_override: true,
     });
     onClose();
@@ -150,765 +179,409 @@ export function EditSeriesModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onContextMenu={(e) => e.preventDefault()}
-      onWheel={(e) => e.stopPropagation()}
-    >
+    <>
       <div
-        className="arcus-animate-in flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        onContextMenu={(e) => e.preventDefault()}
+        onWheel={(e) => e.stopPropagation()}
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
-          <h2 className="text-[13px] font-semibold text-slate-100">
-            Edit {isSubCollection ? 'Sub-Collection' : 'Collection'}: {target.name}
-          </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-white/6 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+        <div
+          className="arcus-animate-in flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-none border border-white/12 bg-[#161B26] shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* Header */}
+          <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#131722] px-4 py-2.5">
+            <h2 className="truncate text-[13px] font-semibold text-slate-100">
+              Edit {isSubCollection ? 'Sub-Collection' : 'Collection'}: {target.name}
+            </h2>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/8 hover:text-white"
+              aria-label="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-        <div className="space-y-3 overflow-y-auto p-4">
-          <div className="grid grid-cols-2 gap-3">
-            <label className="col-span-2 block">
+          {/* Body */}
+          <div className="space-y-4 overflow-y-auto p-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-medium text-slate-400">
+                  Name
+                </span>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  onBlur={() => setName((prev) => toSmartTitleCase(prev))}
+                  className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/70"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-medium text-slate-400">
+                  Default Sort Mode
+                </span>
+                <select
+                  value={sortMode}
+                  onChange={(e) => setSortMode(e.target.value as SeriesSortMode)}
+                  className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/70"
+                >
+                  <option value="release_date">Release Date</option>
+                  <option value="chronological">Numbered / Chronological</option>
+                  <option value="custom">Custom (Drag &amp; Drop)</option>
+                </select>
+              </label>
+            </div>
+
+            <label className="block">
               <span className="mb-1 block text-[11px] font-medium text-slate-400">
-                Name
+                Overview
               </span>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                onBlur={() => setName((prev) => toSmartTitleCase(prev))}
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+              <textarea
+                rows={2}
+                value={overview}
+                onChange={(e) => setOverview(e.target.value)}
+                className="w-full resize-none rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/70"
               />
             </label>
 
-            <label className="col-span-2 block">
-              <span className="mb-1 block text-[11px] font-medium text-slate-400">
-                Default Sort Mode
-              </span>
-              <select
-                value={sortMode}
-                onChange={(e) => setSortMode(e.target.value as SeriesSortMode)}
-                className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-              >
-                <option value="release_date">Release Date</option>
-                <option value="chronological">Numbered / Chronological</option>
-                <option value="custom">Custom (Drag & Drop)</option>
-              </select>
-            </label>
-          </div>
-
-          <label className="block">
-            <span className="mb-1 block text-[11px] font-medium text-slate-400">
-              Overview
-            </span>
-            <textarea
-              rows={2}
-              value={overview}
-              onChange={(e) => setOverview(e.target.value)}
-              className="w-full resize-none rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-200 outline-none focus:border-[#06C8C8]/60"
-            />
-          </label>
-
-          {/* Artwork — strictly 2x2 Collage / Image URL / Local File (NO SteamGridDB) */}
-          <div className="rounded-xl border border-white/[0.08] bg-[#0E1015]/70 p-3">
-            <span className="mb-2 block text-[11px] font-medium text-slate-400">
-              Collection Artwork
-            </span>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <p className="mb-1.5 text-[11px] text-slate-300">
-                  Poster: {posterPath ? 'Custom Image' : '2×2 Collage (Default)'}
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleCollage()}
-                    className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] ${
-                      !posterPath
-                        ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
-                        : 'border border-white/10 bg-[#161B26] text-slate-300'
-                    }`}
-                  >
-                    <Grid2x2 className="h-3.5 w-3.5" /> 2×2 Collage
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setUrlTarget('poster');
-                      setUrlInput('');
-                    }}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
-                  >
-                    <Link2 className="h-3.5 w-3.5" /> Image URL
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleLocalFile('poster')}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
-                  >
-                    <Upload className="h-3.5 w-3.5" /> Local File
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <p className="mb-1.5 text-[11px] text-slate-300">
-                  Hero Backdrop: {heroPath ? 'Custom Image' : 'Dark Gradient (Default)'}
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setHeroPath(null)}
-                    className="rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
-                  >
-                    Reset
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setUrlTarget('hero');
-                      setUrlInput('');
-                    }}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
-                  >
-                    <Link2 className="h-3.5 w-3.5" /> Image URL
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleLocalFile('hero')}
-                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-300 hover:border-white/25"
-                  >
-                    <Upload className="h-3.5 w-3.5" /> Local File
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {urlTarget && (
-              <div className="mt-2.5 flex gap-2">
-                <input
-                  value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder={`Paste ${urlTarget} image URL...`}
-                  className="flex-1 rounded-lg border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
-                />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleApplyUrl()}
-                  className="rounded-lg bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
-                >
-                  Apply
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            {isSubCollection && (
-              <button
-                type="button"
-                onClick={() => {
-                  void unmergeSubSeries(target.id);
-                  onClose();
-                }}
-                className="flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1 text-[12px] font-medium text-amber-300 hover:bg-amber-500/20"
-              >
-                <Link2Off className="h-3.5 w-3.5" />
-                Unmerge to Top-Level
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                void deleteSeries(target.id);
-                onClose();
-              }}
-              className="flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Delete
-            </button>
-          </div>
-
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleSave()}
-              className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
-            >
-              Save Changes
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function hasAnySmartRule(rules?: SmartCategoryRules | null): boolean {
-  if (!rules) return false;
-  if (rules.platforms && rules.platforms.length > 0) return true;
-  if (rules.controller_mode && rules.controller_mode !== 'both') return true;
-  if (rules.completion_statuses && rules.completion_statuses.length > 0) return true;
-  if (rules.generation_ids && rules.generation_ids.length > 0) return true;
-  if (rules.edition_tags && rules.edition_tags.length > 0) return true;
-  return false;
-}
-
-function parseCategoryRules(json: string | null | undefined): SmartCategoryRules {
-  if (!json) return {};
-  try {
-    const parsed = JSON.parse(json) as SmartCategoryRules;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-export function CategoryEditorModal({
-  categoryId,
-  initialRules,
-  onClose,
-}: {
-  categoryId?: string;
-  initialRules?: SmartCategoryRules;
-  onClose: () => void;
-}) {
-  const {
-    games,
-    categories,
-    settings,
-    createCategory,
-    updateCategory,
-    deleteCategory,
-  } = useArcus();
-
-  const isEditing = Boolean(categoryId);
-  const target = isEditing ? categories.find((c) => c.id === categoryId) : undefined;
-
-  const startingRules = useMemo(() => {
-    if (isEditing && target?.is_smart_filter) {
-      return parseCategoryRules(target.filter_rules_json);
-    }
-    return initialRules ?? {};
-  }, [isEditing, target, initialRules]);
-
-  const [name, setName] = useState(target?.name ?? '');
-  const [mode, setMode] = useState<'manual' | 'smart'>(
-    isEditing
-      ? target?.is_smart_filter
-        ? 'smart'
-        : 'manual'
-      : hasAnySmartRule(initialRules)
-      ? 'smart'
-      : 'manual'
-  );
-  const [pinToHome, setPinToHome] = useState(target?.pin_to_home ?? false);
-  const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(
-    startingRules.platforms ?? []
-  );
-  const [controllerMode, setControllerMode] = useState<ControllerFilterMode>(
-    startingRules.controller_mode ?? 'both'
-  );
-  const [selectedStatuses, setSelectedStatuses] = useState<CompletionStatus[]>(
-    startingRules.completion_statuses ?? []
-  );
-  const [selectedGenerations, setSelectedGenerations] = useState<string[]>(
-    startingRules.generation_ids ?? []
-  );
-  const [selectedEditionTags, setSelectedEditionTags] = useState<EditionTag[]>(
-    startingRules.edition_tags ?? []
-  );
-  const [saving, setSaving] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const saveRef = useRef<() => void>(() => {});
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-        return;
-      }
-      if (e.key === 'Enter' && !e.shiftKey && !saving && name.trim()) {
-        const active = document.activeElement;
-        if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'BUTTON')) {
-          return;
-        }
-        e.preventDefault();
-        saveRef.current();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [name, onClose, saving]);
-
-  const availablePlatforms = useMemo(() => {
-    const set = new Set<string>();
-    for (const g of games) {
-      for (const s of g.sources ?? []) {
-        const label = s.platform_label?.trim();
-        if (label) set.add(label);
-      }
-    }
-    for (const p of selectedPlatforms) {
-      const label = p.trim();
-      if (label) set.add(label);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [games, selectedPlatforms]);
-
-  const serializedRules = useMemo(() => {
-    if (mode !== 'smart') return null;
-    const rules: SmartCategoryRules = {};
-    if (selectedPlatforms.length > 0) rules.platforms = selectedPlatforms;
-    if (controllerMode !== 'both') rules.controller_mode = controllerMode;
-    if (selectedStatuses.length > 0) rules.completion_statuses = selectedStatuses;
-    if (selectedGenerations.length > 0) rules.generation_ids = selectedGenerations;
-    if (selectedEditionTags.length > 0) rules.edition_tags = selectedEditionTags;
-    return JSON.stringify(rules);
-  }, [
-    mode,
-    selectedPlatforms,
-    controllerMode,
-    selectedStatuses,
-    selectedGenerations,
-    selectedEditionTags,
-  ]);
-
-  const matchingCount = useMemo(() => {
-    if (mode !== 'smart') return 0;
-    let count = 0;
-    for (const g of games) {
-      if (g.is_hidden) continue;
-      if (evaluateSmartCategory(g, serializedRules, settings.generations)) {
-        count += 1;
-      }
-    }
-    return count;
-  }, [mode, games, serializedRules, settings.generations]);
-
-  if (isEditing && !target) return null;
-
-  const togglePlatform = (platform: string) => {
-    setSelectedPlatforms((prev) =>
-      prev.includes(platform) ? prev.filter((p) => p !== platform) : [...prev, platform]
-    );
-  };
-
-  const toggleStatus = (status: CompletionStatus) => {
-    setSelectedStatuses((prev) =>
-      prev.includes(status) ? prev.filter((s) => s !== status) : [...prev, status]
-    );
-  };
-
-  const toggleGeneration = (genId: string) => {
-    setSelectedGenerations((prev) =>
-      prev.includes(genId) ? prev.filter((id) => id !== genId) : [...prev, genId]
-    );
-  };
-
-  const toggleEditionTag = (tag: EditionTag) => {
-    setSelectedEditionTags((prev) =>
-      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
-    );
-  };
-
-  const handleSave = async () => {
-    const formatted = toSmartTitleCase(name);
-    if (!formatted || saving) return;
-    setSaving(true);
-    try {
-      const isSmartFilter = mode === 'smart';
-      if (isEditing && target) {
-        await updateCategory({
-          ...target,
-          name: formatted,
-          is_smart_filter: isSmartFilter,
-          filter_rules_json: isSmartFilter ? serializedRules : null,
-          pin_to_home: pinToHome,
-        });
-      } else {
-        await createCategory(formatted, {
-          isSmartFilter,
-          filterRulesJson: isSmartFilter ? serializedRules : null,
-          pinToHome,
-        });
-      }
-      onClose();
-    } finally {
-      setSaving(false);
-    }
-  };
-  saveRef.current = () => {
-    void handleSave();
-  };
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onContextMenu={(e) => e.preventDefault()}
-      onWheel={(e) => e.stopPropagation()}
-    >
-      <div
-        className="arcus-animate-in flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-white/12 bg-[#161B26] shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[13px] font-semibold text-slate-100">
-              {isEditing ? 'Edit Category' : 'New Category'}
-            </h2>
-            {mode === 'smart' && (
-              <span className="rounded-full border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
-                Matches {matchingCount} {matchingCount === 1 ? 'game' : 'games'}
-              </span>
-            )}
-          </div>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="space-y-3 overflow-y-auto p-4">
-          <label className="block">
-            <span className="mb-1 block text-[11px] font-medium text-slate-400">
-              Category Name
-            </span>
-            <input
-              autoFocus={!isEditing}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              onBlur={() => setName((prev) => toSmartTitleCase(prev))}
-              placeholder={mode === 'smart' ? 'e.g. Controller Retro Classics' : 'e.g. Weekend Replay'}
-              className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
-            />
-          </label>
-
-          {/* Category Type Segmented Toggle */}
-          <div>
-            <span className="mb-1 block text-[11px] font-medium text-slate-400">
-              Category Type
-            </span>
-            <div className="grid grid-cols-2 gap-1 rounded-lg border border-white/[0.08] bg-[#0E1015] p-1">
-              <button
-                type="button"
-                onClick={() => setMode('manual')}
-                className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                  mode === 'manual'
-                    ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Tag className="h-3.5 w-3.5" />
-                Manual
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('smart')}
-                className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                  mode === 'smart'
-                    ? 'bg-[#06C8C8]/18 text-[#2DD4BF]'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Filter className="h-3.5 w-3.5" />
-                Smart Filter
-              </button>
-            </div>
-          </div>
-
-          {mode === 'smart' && (
-            <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#131722] p-3">
-              {/* Platforms */}
-              <div>
-                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
-                  Platforms
+            {/* Collection Artwork */}
+            <div className="space-y-3 rounded-none border border-white/[0.08] bg-[#0E1015]/70 p-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-slate-300">
+                  Collection Artwork
                 </span>
-                {availablePlatforms.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    No platforms detected yet in your library.
-                  </p>
-                ) : (
-                  <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto pr-1">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedPlatforms([])}
-                      className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                        selectedPlatforms.length === 0
-                          ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                          : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                      }`}
-                    >
-                      All
-                    </button>
-                    {availablePlatforms.map((platform) => {
-                      const active = selectedPlatforms.includes(platform);
-                      return (
-                        <button
-                          key={platform}
-                          type="button"
-                          onClick={() => togglePlatform(platform)}
-                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                            active
-                              ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                              : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                          }`}
-                        >
-                          {platform}
-                        </button>
-                      );
-                    })}
+                <span className="text-[10px] text-slate-500">
+                  Tip: Drop an image file directly onto the Cover preview
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-[120px_minmax(0,1fr)]">
+                {/* Cover Preview (Drop Target) */}
+                <div>
+                  <span className="mb-1.5 block text-[11px] text-slate-400">Cover</span>
+                  <div
+                    data-collection-drop-id={target.id}
+                    className="relative aspect-[264/374] w-[120px] overflow-hidden rounded-none border border-white/15 bg-[#161B26]"
+                  >
+                    {coverPreviewUrl ? (
+                      <img
+                        src={coverPreviewUrl}
+                        alt={target.name}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center p-2 text-center text-[10px] font-medium text-slate-500">
+                        2×2 Collage (Default)
+                      </div>
+                    )}
+
+                    {isDropHovered && (
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-none border-2 border-white bg-white/28 backdrop-blur-[1px]">
+                        <Plus className="h-7 w-7 stroke-[2.75] text-white drop-shadow" />
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-
-              {/* Input */}
-              <div>
-                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
-                  Input
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      { id: 'both', label: 'Both' },
-                      { id: 'controller', label: CONTROLLER_LABELS.controller },
-                      { id: 'km_only', label: CONTROLLER_LABELS.km_only },
-                    ] as { id: ControllerFilterMode; label: string }[]
-                  ).map((opt) => {
-                    const active = controllerMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setControllerMode(opt.id)}
-                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                          active
-                            ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                            : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
                 </div>
-              </div>
 
-              {/* Status */}
-              <div>
-                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
-                  Status
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedStatuses([])}
-                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      selectedStatuses.length === 0
-                        ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                        : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                    }`}
-                  >
-                    All
-                  </button>
-                  {(['unplayed', 'playing', 'completed', 'dropped'] as CompletionStatus[]).map(
-                    (st) => {
-                      const active = selectedStatuses.includes(st);
-                      return (
+                {/* Cover Actions + Hero + Clear Logo */}
+                <div className="min-w-0 space-y-3.5">
+                  {/* Cover Controls */}
+                  <div>
+                    <p className="mb-1.5 text-[11px] text-slate-300">
+                      Cover: <span className="text-slate-400">{posterPath ? 'Custom Image' : '2×2 Collage (Default)'}</span>
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setMediaSearchKind('poster')}
+                        className="flex items-center gap-1 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/12 px-2 py-1 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20 disabled:opacity-50"
+                      >
+                        <Search className="h-3 w-3" />
+                        Search Artwork
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleCollage()}
+                        className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-300 hover:border-white/25 disabled:opacity-50"
+                      >
+                        <Grid2x2 className="h-3 w-3" />
+                        2×2 Collage
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setUrlTarget('poster');
+                          setUrlInput('');
+                        }}
+                        className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-300 hover:border-white/25 disabled:opacity-50"
+                      >
+                        <Link2 className="h-3 w-3" />
+                        URL
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleLocalFile('poster')}
+                        className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-300 hover:border-white/25 disabled:opacity-50"
+                      >
+                        <Upload className="h-3 w-3" />
+                        Upload
+                      </button>
+                      {posterPath && (
                         <button
-                          key={st}
                           type="button"
-                          onClick={() => toggleStatus(st)}
-                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                            active
-                              ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                              : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                          }`}
+                          disabled={busy}
+                          onClick={() => setPosterPath(null)}
+                          className="rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
                         >
-                          {STATUS_LABELS[st]}
+                          Remove
                         </button>
-                      );
-                    }
-                  )}
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Hero Backdrop Preview & Controls */}
+                  <div className="border-t border-white/[0.06] pt-3">
+                    <p className="mb-1.5 text-[11px] text-slate-300">
+                      Hero Backdrop:{' '}
+                      <span className="text-slate-400">
+                        {heroPath ? 'Custom Image' : 'Auto Fallback (First Game)'}
+                      </span>
+                    </p>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="h-12 w-24 shrink-0 overflow-hidden rounded-none border border-white/12 bg-[#161B26]">
+                        {heroPreviewUrl ? (
+                          <img
+                            src={heroPreviewUrl}
+                            alt=""
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-500">
+                            Auto
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setMediaSearchKind('hero')}
+                          className="flex items-center gap-1 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/12 px-2 py-1 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20 disabled:opacity-50"
+                        >
+                          <Search className="h-3 w-3" />
+                          Search Artwork
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setUrlTarget('hero');
+                            setUrlInput('');
+                          }}
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-300 hover:border-white/25 disabled:opacity-50"
+                        >
+                          <Link2 className="h-3 w-3" />
+                          URL
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleLocalFile('hero')}
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-300 hover:border-white/25 disabled:opacity-50"
+                        >
+                          <Upload className="h-3 w-3" />
+                          Upload
+                        </button>
+                        {heroPath && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setHeroPath(null)}
+                            className="rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Clear Logo Preview & Controls */}
+                  <div className="border-t border-white/[0.06] pt-3">
+                    <p className="mb-1.5 text-[11px] text-slate-300">
+                      Clear Logo:{' '}
+                      <span className="text-slate-400">
+                        {logoPath ? 'Custom Image' : 'Title Text (Default)'}
+                      </span>
+                    </p>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex h-12 w-24 shrink-0 items-center justify-center overflow-hidden rounded-none border border-white/12 bg-[#161B26] p-1">
+                        {logoPreviewUrl && !logoFailed ? (
+                          <img
+                            src={logoPreviewUrl}
+                            alt=""
+                            onError={() => setLogoFailed(true)}
+                            className="max-h-full max-w-full object-contain"
+                          />
+                        ) : (
+                          <span className="text-[10px] text-slate-500">None</span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setMediaSearchKind('logo')}
+                          className="flex items-center gap-1 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/12 px-2 py-1 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20 disabled:opacity-50"
+                        >
+                          <Search className="h-3 w-3" />
+                          Search Artwork
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setUrlTarget('logo');
+                            setUrlInput('');
+                          }}
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-300 hover:border-white/25 disabled:opacity-50"
+                        >
+                          <Link2 className="h-3 w-3" />
+                          URL
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleLocalFile('logo')}
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-300 hover:border-white/25 disabled:opacity-50"
+                        >
+                          <Upload className="h-3 w-3" />
+                          Upload
+                        </button>
+                        {logoPath && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setLogoPath(null)}
+                            className="rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] text-slate-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              {/* Generation */}
-              <div>
-                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
-                  Generation
-                </span>
-                <div className="flex flex-wrap gap-1.5">
+              {urlTarget && (
+                <div className="flex gap-2 border-t border-white/[0.06] pt-3">
+                  <input
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    placeholder={`Paste ${
+                      urlTarget === 'poster'
+                        ? 'cover'
+                        : urlTarget === 'hero'
+                          ? 'hero backdrop'
+                          : 'clear logo'
+                    } image URL...`}
+                    className="flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1.5 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+                  />
                   <button
                     type="button"
-                    onClick={() => setSelectedGenerations([])}
-                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      selectedGenerations.length === 0
-                        ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                        : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                    }`}
-                  >
-                    All
-                  </button>
-                  {settings.generations.map((gen) => {
-                    const active = selectedGenerations.includes(gen.id);
-                    return (
-                      <button
-                        key={gen.id}
-                        type="button"
-                        onClick={() => toggleGeneration(gen.id)}
-                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                          active
-                            ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                            : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        {gen.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Release Type */}
-              <div>
-                <span className="mb-1.5 block text-[11px] font-medium text-slate-400">
-                  Release Type
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedEditionTags([])}
-                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      selectedEditionTags.length === 0
-                        ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                        : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                    }`}
-                  >
-                    All
-                  </button>
-                  {(['remaster', 'remake'] as EditionTag[]).map((tag) => {
-                    const active = selectedEditionTags.includes(tag);
-                    return (
-                      <button
-                        key={tag}
-                        type="button"
-                        onClick={() => toggleEditionTag(tag)}
-                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                          active
-                            ? 'border-[#06C8C8]/60 bg-[#06C8C8]/16 text-[#2DD4BF]'
-                            : 'border-white/10 bg-[#0E1015] text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        {EDITION_TAG_LABELS[tag]}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          )}
-
-          <label className="flex cursor-pointer items-center gap-2 text-[12px] text-slate-300">
-            <input
-              type="checkbox"
-              checked={pinToHome}
-              onChange={(e) => setPinToHome(e.target.checked)}
-              className="h-3.5 w-3.5 accent-[#06C8C8]"
-            />
-            Pin this category as a shelf on Home view
-          </label>
-        </div>
-
-        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            {isEditing && target && (
-              confirmDelete ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void deleteCategory(target.id);
-                      onClose();
-                    }}
-                    className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-200 hover:bg-rose-500/30"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Confirm Delete
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(false)}
-                    className="rounded-lg border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:bg-[#232B3D]"
+                    disabled={busy}
+                    onClick={() => setUrlTarget(null)}
+                    className="rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-300 hover:bg-[#232B3D]"
                   >
                     Cancel
                   </button>
-                </>
-              ) : (
+                  <button
+                    type="button"
+                    disabled={busy || !urlInput.trim()}
+                    onClick={() => void handleApplyUrl()}
+                    className="rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:opacity-50"
+                  >
+                    Apply
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Footer */}
+          <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-[#131722] px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              {isSubCollection && (
                 <button
                   type="button"
-                  onClick={() => setConfirmDelete(true)}
-                  className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] text-rose-400 hover:bg-rose-500/12"
+                  onClick={() => {
+                    void unmergeSubSeries(target.id);
+                    onClose();
+                  }}
+                  className="flex items-center gap-1.5 rounded-none border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[12px] font-medium text-amber-300 hover:bg-amber-500/20"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  Delete
+                  <Link2Off className="h-3.5 w-3.5" />
+                  Unmerge to Top-Level
                 </button>
-              )
-            )}
-          </div>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] text-slate-200 hover:bg-[#232B3D]"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={!name.trim() || saving}
-              onClick={() => void handleSave()}
-              className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
-            >
-              {saving ? 'Saving...' : isEditing ? 'Save' : 'Create Category'}
-            </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  void deleteSeries(target.id);
+                  onClose();
+                }}
+                className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSave()}
+                className="rounded-none bg-[#06C8C8] px-3.5 py-1.5 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
+              >
+                Save Changes
+              </button>
+            </div>
           </div>
         </div>
       </div>
-    </div>
-  );
-}
 
-export function EditCategoryModal({
-  categoryId,
-  onClose,
-}: {
-  categoryId: string;
-  onClose: () => void;
-}) {
-  return <CategoryEditorModal categoryId={categoryId} onClose={onClose} />;
+      {mediaSearchKind && (
+        <MediaSearchModal
+          gameId={target.id}
+          gameTitle={name.trim() || target.name}
+          steamAppId={null}
+          kind={mediaSearchKind}
+          entityKind="series"
+          initialSource="steamgriddb"
+          onSelected={(paths) => {
+            setArtworkPath(mediaSearchKind, paths.full_path);
+          }}
+          onClose={() => setMediaSearchKind(null)}
+        />
+      )}
+    </>
+  );
 }
 
 export function SimpleNameModal({
@@ -938,6 +611,8 @@ export function SimpleNameModal({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
         return;
       }
@@ -956,17 +631,22 @@ export function SimpleNameModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onContextMenu={(e) => e.preventDefault()}
       onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className="arcus-animate-in w-full max-w-sm overflow-hidden rounded-xl border border-white/12 bg-[#161B26] p-4 shadow-2xl"
+        className="arcus-animate-in w-full max-w-sm overflow-hidden rounded-none border border-white/12 bg-[#161B26] p-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-2.5 flex items-center justify-between">
           <h3 className="text-[13px] font-semibold text-slate-100">{title}</h3>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-none p-1 text-slate-400 hover:bg-white/8 hover:text-white"
+            aria-label="Close"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -975,20 +655,20 @@ export function SimpleNameModal({
           value={value}
           onChange={(e) => setValue(e.target.value)}
           placeholder={placeholder}
-          className="w-full rounded-lg border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
+          className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1.5 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]"
         />
         <div className="mt-3 flex justify-end gap-2">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] text-slate-200"
+            className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[12px] text-slate-200 hover:bg-[#232B3D]"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={submit}
-            className="rounded-lg bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
+            className="rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
           >
             {confirmLabel}
           </button>

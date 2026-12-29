@@ -258,7 +258,6 @@ export const STATUS_LABELS: Record<CompletionStatus, string> = {
   unplayed: 'Unplayed',
   playing: 'Playing',
   completed: 'Completed',
-  dropped: 'Dropped',
 };
 
 export const EDITION_TAG_LABELS: Record<EditionTag, string> = {
@@ -306,14 +305,14 @@ export const DEFAULT_METADATA_SOURCES: MetadataSourceConfig[] = [
 ];
 
 export const DEFAULT_SOURCE_METADATA_ROUTES: Record<MetadataRoutingKey, SourceMetadataRoute> = {
-  gog: { primary: 'gog', fallback: 'steam', artwork: 'same' },
-  steam: { primary: 'steam', fallback: 'igdb', artwork: 'same' },
-  epic: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
-  ea: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
-  xbox: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
-  ubisoft: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
-  emulator: { primary: 'igdb', fallback: 'launchbox', artwork: 'same' },
-  custom: { primary: 'steam', fallback: 'launchbox', artwork: 'same' },
+  gog: { primary: 'gog', fallback: 'steam', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
+  steam: { primary: 'steam', fallback: 'igdb', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
+  epic: { primary: 'steam', fallback: 'launchbox', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
+  ea: { primary: 'steam', fallback: 'launchbox', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
+  xbox: { primary: 'steam', fallback: 'launchbox', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
+  ubisoft: { primary: 'steam', fallback: 'launchbox', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
+  emulator: { primary: 'igdb', fallback: 'launchbox', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
+  custom: { primary: 'steam', fallback: 'launchbox', artwork: 'same', cover_artwork: null, hero_artwork: null, logo_artwork: 'steamgriddb' },
 };
 
 export const DEFAULT_COLLECTION_VISIBILITY: CollectionVisibilitySettings = {
@@ -709,6 +708,8 @@ export function hasActiveLibraryFilters(filters: LibraryFilterState): boolean {
     !filters.show_installed ||
     !filters.show_uninstalled ||
     filters.controller_mode !== 'both' ||
+    (filters.visibility_mode !== undefined && filters.visibility_mode !== 'visible') ||
+    (filters.metadata_filter !== undefined && filters.metadata_filter !== 'all') ||
     filters.sources.length > 0 ||
     filters.platforms.length > 0 ||
     filters.completion_statuses.length > 0 ||
@@ -731,7 +732,22 @@ export function doesGameMatchLibraryFilters(
   filters: LibraryFilterState,
   ctx: LibraryFilterMatchContext
 ): boolean {
-  if (!ctx.ignoreHidden && !filters.show_hidden && game.is_hidden) return false;
+  if (!ctx.ignoreHidden) {
+    const visMode = filters.visibility_mode ?? (filters.show_hidden ? 'both' : 'visible');
+    if (visMode === 'visible' && game.is_hidden) return false;
+    if (visMode === 'hidden' && !game.is_hidden) return false;
+  }
+  if (filters.metadata_filter === 'missing_cover' && Boolean(game.poster_path)) {
+    return false;
+  }
+  if (
+    filters.metadata_filter === 'missing_metadata' &&
+    Boolean(game.description?.trim()) &&
+    Boolean(game.release_date?.trim()) &&
+    Boolean(game.developer?.trim())
+  ) {
+    return false;
+  }
   const installed = ctx.isGameInstalled(game);
   if (!filters.show_installed && installed) return false;
   if (!filters.show_uninstalled && !installed) return false;
@@ -798,6 +814,16 @@ export function describeActiveLibraryFilters(
     labels.push('Uninstalled only');
   } else if (filters.show_installed && !filters.show_uninstalled) {
     labels.push('Installed only');
+  }
+  if (filters.visibility_mode === 'hidden') {
+    labels.push('Hidden only');
+  } else if (filters.visibility_mode === 'both') {
+    labels.push('Visible + Hidden');
+  }
+  if (filters.metadata_filter === 'missing_cover') {
+    labels.push('Missing cover');
+  } else if (filters.metadata_filter === 'missing_metadata') {
+    labels.push('Missing metadata');
   }
   if (filters.controller_mode !== 'both') {
     labels.push(CONTROLLER_LABELS[filters.controller_mode]);
