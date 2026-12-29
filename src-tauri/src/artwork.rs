@@ -48,6 +48,9 @@ fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
 }
 
 fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPaths, String> {
+    if !matches!(kind, "poster" | "hero" | "logo" | "icon" | "banner" | "collage") {
+        return Err(format!("Invalid artwork kind: {kind}"));
+    }
     let (full_dir, thumb_dir) = ensure_cache_dirs()?;
     let full_path = full_dir.join(format!("{}-{}.webp", kind, stem));
     let thumb_path = thumb_dir.join(format!("{}-{}.webp", kind, stem));
@@ -156,7 +159,7 @@ pub async fn import_artwork_from_url(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let resp = client
+    let mut resp = client
         .get(trimmed)
         .send()
         .await
@@ -170,12 +173,16 @@ pub async fn import_artwork_from_url(
         }
     }
 
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read artwork bytes: {}", e))?;
-    if bytes.len() > MAX_ARTWORK_BYTES {
-        return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
+        .map_err(|e| format!("Failed to read artwork bytes: {}", e))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
+            return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     let img = image::load_from_memory(&bytes)
@@ -206,7 +213,7 @@ pub async fn import_auto_poster_from_url(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let resp = client
+    let mut resp = client
         .get(trimmed)
         .send()
         .await
@@ -220,12 +227,16 @@ pub async fn import_auto_poster_from_url(
         }
     }
 
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read poster bytes: {}", e))?;
-    if bytes.len() > MAX_ARTWORK_BYTES {
-        return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
+        .map_err(|e| format!("Failed to read poster bytes: {}", e))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
+            return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     let img = image::load_from_memory(&bytes)
@@ -249,11 +260,11 @@ pub fn composite_collage_poster(
 ) -> Result<ArtworkPaths, String> {
     let valid_imgs: Vec<DynamicImage> = poster_paths
         .iter()
-        .take(4)
         .filter_map(|p| {
             let bytes = std::fs::read(p).ok()?;
             image::load_from_memory(&bytes).ok()
         })
+        .take(4)
         .collect();
 
     if valid_imgs.is_empty() {
@@ -654,5 +665,48 @@ mod tests {
         assert_eq!((thumb_2_3.width(), thumb_2_3.height()), (300, 450));
         let _ = std::fs::remove_file(&paths_2_3.full_path);
         let _ = std::fs::remove_file(&paths_2_3.thumb_path);
+    }
+
+    #[test]
+    fn save_two_tier_rejects_path_traversal_kind() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 255])));
+        let err = save_two_tier(img, "../../evil", "test-stem").unwrap_err();
+        assert!(
+            err.contains("Invalid artwork kind"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn composite_collage_skips_unreadable_before_take_four() {
+        let tmp = std::env::temp_dir().join(format!("arcus_collage_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let colors = [
+            [255u8, 0, 0, 255],
+            [0u8, 255, 0, 255],
+            [0u8, 0, 255, 255],
+            [255u8, 255, 0, 255],
+        ];
+        let mut poster_paths = vec![tmp.join("missing.png").to_string_lossy().to_string()];
+        for (idx, rgba) in colors.iter().enumerate() {
+            let p = tmp.join(format!("p{idx}.png"));
+            let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 96, image::Rgba(*rgba)));
+            img.save_with_format(&p, image::ImageFormat::Png).unwrap();
+            poster_paths.push(p.to_string_lossy().to_string());
+        }
+
+        let entity_id = format!("collage-skip-{}", &Uuid::new_v4().to_string()[..8]);
+        let paths = composite_collage_poster(&poster_paths, &entity_id)
+            .expect("collage should skip missing file and use 4 valid images");
+        let full = image::open(&paths.full_path).unwrap().to_rgba8();
+        assert_eq!((full.width(), full.height()), (POSTER_FULL_W, POSTER_FULL_H));
+        // Bottom-right quadrant should be filled with the 4th valid image (yellow), not dark bg.
+        let br = full.get_pixel(POSTER_FULL_W - 20, POSTER_FULL_H - 20);
+        assert!(br[0] > 200 && br[1] > 200 && br[2] < 80, "expected yellow quadrant, got {:?}", br);
+
+        let _ = std::fs::remove_file(&paths.full_path);
+        let _ = std::fs::remove_file(&paths.thumb_path);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

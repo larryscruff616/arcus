@@ -330,12 +330,14 @@ export function MetadataSearchModal({
 
   const reqIdRef = useRef(0);
   const sgdbReqIdRef = useRef(0);
+  const enrichReqIdRef = useRef(0);
   const queryRef = useRef(query);
   queryRef.current = query;
 
   const runSearch = useCallback(async (searchQuery: string, searchSource: MetadataSourceId) => {
     const trimmed = searchQuery.trim();
     sgdbReqIdRef.current += 1;
+    enrichReqIdRef.current += 1;
     setEnriching(false);
     setSgdbGame(null);
     setSgdbArtwork(null);
@@ -402,9 +404,11 @@ export function MetadataSearchModal({
         return;
       }
 
+      const enrichReqId = ++enrichReqIdRef.current;
       setEnriching(true);
       try {
         const enriched = await arcusApi.enrichMetadataSearchResult(item);
+        if (enrichReqId !== enrichReqIdRef.current) return;
         const initController = enriched.controller_support
           ? normalizeControllerSupport(enriched.controller_support)
           : '';
@@ -416,9 +420,12 @@ export function MetadataSearchModal({
         setChoices(computeDefaultChoices(game, enriched));
         setStep('compare');
       } catch (err) {
+        if (enrichReqId !== enrichReqIdRef.current) return;
         pushToast(`Failed to load details: ${errMessage(err)}`, 'error');
       } finally {
-        setEnriching(false);
+        if (enrichReqId === enrichReqIdRef.current) {
+          setEnriching(false);
+        }
       }
     },
     [enriching, game, pushToast]
@@ -923,6 +930,7 @@ export function MetadataSearchModal({
                 type="button"
                 onClick={() => {
                   sgdbReqIdRef.current += 1;
+                  enrichReqIdRef.current += 1;
                   setStep('search');
                 }}
                 className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
@@ -1309,7 +1317,10 @@ export function MetadataSearchModal({
               <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/8 bg-[#131722] px-4 py-2.5">
                 <button
                   type="button"
-                  onClick={() => setStep('search')}
+                  onClick={() => {
+                    enrichReqIdRef.current += 1;
+                    setStep('search');
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
@@ -1364,7 +1375,6 @@ export function MediaSearchModal({
   onSelected,
   onClose,
 }: MediaSearchModalProps) {
-  const { refreshLibrary } = useArcusCore();
   const { pushToast } = useArcusToasts();
 
   const [query, setQuery] = useState(() => stripTrademarkSymbols(gameTitle));
@@ -1494,9 +1504,8 @@ export function MediaSearchModal({
       setDownloadingUrl(cand.url);
       try {
         const paths = await arcusApi.importArtworkUrl(gameId, kind, cand.url);
-        await refreshLibrary();
         onSelected(paths);
-        pushToast(`Updated ${ARTWORK_KIND_LABELS[kind].toLowerCase()} artwork`, 'success');
+        pushToast(`Selected ${ARTWORK_KIND_LABELS[kind].toLowerCase()} artwork — save changes to apply`, 'info');
         onClose();
       } catch (err) {
         pushToast(`Failed to download artwork: ${errMessage(err)}`, 'error');
@@ -1504,7 +1513,7 @@ export function MediaSearchModal({
         setDownloadingUrl(null);
       }
     },
-    [downloadingUrl, gameId, kind, onClose, onSelected, pushToast, refreshLibrary]
+    [downloadingUrl, gameId, kind, onClose, onSelected, pushToast]
   );
 
   const gridClass =

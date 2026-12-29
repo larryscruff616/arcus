@@ -2876,7 +2876,7 @@
       "product_name_hints": [
         "Vita3K"
       ],
-      "default_args": "--fullscreen \"{rom_path}\"",
+      "default_args": "-r \"{title_id}\"",
       "platforms": [
         "Sony PlayStation Vita"
       ],

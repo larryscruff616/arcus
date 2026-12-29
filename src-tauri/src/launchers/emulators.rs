@@ -278,8 +278,6 @@ pub struct ParamSfoInfo {
     pub category: Option<String>,
 }
 
-const PLAYABLE_SFO_CATEGORIES: &[&str] = &["HG", "DG", "2P", "2G", "1P", "PE", "MN"];
-
 fn clean_sfo_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     if trimmed.is_empty() {
@@ -409,13 +407,17 @@ pub fn parse_param_sfo(bytes: &[u8]) -> Option<ParamSfoInfo> {
     })
 }
 
-fn is_playable_sfo_category(category: Option<&str>) -> bool {
-    category
-        .map(|c| {
-            let upper = c.trim().to_ascii_uppercase();
-            PLAYABLE_SFO_CATEGORIES.contains(&upper.as_str())
-        })
-        .unwrap_or(false)
+const RPCS3_PLAYABLE_SFO_CATEGORIES: &[&str] = &["HG", "DG", "2P", "2G", "1P", "PE", "MN"];
+const VITA_PS4_PLAYABLE_SFO_CATEGORIES: &[&str] = &["GD"];
+
+fn is_playable_sfo_category(emu: DigitalGameEmulator, category: &str) -> bool {
+    let upper = category.trim().to_ascii_uppercase();
+    match emu {
+        DigitalGameEmulator::Rpcs3 => RPCS3_PLAYABLE_SFO_CATEGORIES.contains(&upper.as_str()),
+        DigitalGameEmulator::Vita3k | DigitalGameEmulator::ShadPs4 => {
+            VITA_PS4_PLAYABLE_SFO_CATEGORIES.contains(&upper.as_str())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,6 +503,7 @@ fn scan_digital_games(
 ) -> (Vec<DiscoveredGame>, Vec<PathBuf>) {
     let mut digital_games = Vec::new();
     let mut iso_files = Vec::new();
+    let mut rpcs3_by_dir: HashMap<PathBuf, (bool, DiscoveredGame)> = HashMap::new();
     let mut seen_game_dirs: HashSet<PathBuf> = HashSet::new();
 
     for folder in folders {
@@ -557,6 +560,12 @@ fn scan_digital_games(
                     let Some(game_dir) = usrdir.parent() else {
                         continue;
                     };
+                    let dir_key = normalize_path_key(game_dir);
+                    if let Some(&(existing_is_eboot, _)) = rpcs3_by_dir.get(&dir_key) {
+                        if existing_is_eboot || !is_eboot {
+                            continue;
+                        }
+                    }
                     let Some(sfo_path) = find_child_case_insensitive(game_dir, "PARAM.SFO") else {
                         continue;
                     };
@@ -569,11 +578,11 @@ fn scan_digital_games(
                     let Some(info) = parse_param_sfo(&bytes) else {
                         continue;
                     };
-                    if !is_playable_sfo_category(info.category.as_deref()) {
-                        continue;
-                    }
-                    let dir_key = normalize_path_key(game_dir);
-                    if !seen_game_dirs.insert(dir_key) {
+                    if !info
+                        .category
+                        .as_deref()
+                        .is_some_and(|c| is_playable_sfo_category(kind, c))
+                    {
                         continue;
                     }
                     let title = info
@@ -583,26 +592,32 @@ fn scan_digital_games(
                     let rom_path_str = path.to_string_lossy().to_string();
                     let install_size_bytes = std::fs::metadata(path).ok().map(|m| m.len() as i64);
 
-                    digital_games.push(DiscoveredGame {
-                        title,
-                        launcher_type: "emulator".to_string(),
-                        external_app_id: info.title_id.or_else(|| Some(rom_path_str.clone())),
-                        edition_label: None,
-                        platform_label: platform_name.to_string(),
-                        emulator_id: Some(emulator_id.to_string()),
-                        emulator_profile_id: Some(platform_id.to_string()),
-                        rom_path: Some(rom_path_str),
-                        install_dir: Some(game_dir.to_string_lossy().to_string()),
-                        executable_path: None,
-                        launch_uri: None,
-                        install_uri: None,
-                        launch_args: None,
-                        is_installed: true,
-                        install_size_bytes,
-                        release_date: None,
-                        controller_support: Some("controller".to_string()),
-                        multi_disc_group_key: None,
-                    });
+                    rpcs3_by_dir.insert(
+                        dir_key,
+                        (
+                            is_eboot,
+                            DiscoveredGame {
+                                title,
+                                launcher_type: "emulator".to_string(),
+                                external_app_id: info.title_id.or_else(|| Some(rom_path_str.clone())),
+                                edition_label: None,
+                                platform_label: platform_name.to_string(),
+                                emulator_id: Some(emulator_id.to_string()),
+                                emulator_profile_id: Some(platform_id.to_string()),
+                                rom_path: Some(rom_path_str),
+                                install_dir: Some(game_dir.to_string_lossy().to_string()),
+                                executable_path: None,
+                                launch_uri: None,
+                                install_uri: None,
+                                launch_args: None,
+                                is_installed: true,
+                                install_size_bytes,
+                                release_date: None,
+                                controller_support: Some("controller".to_string()),
+                                multi_disc_group_key: None,
+                            },
+                        ),
+                    );
                 }
                 DigitalGameEmulator::Vita3k | DigitalGameEmulator::ShadPs4 => {
                     let valid_boot = match kind {
@@ -625,7 +640,11 @@ fn scan_digital_games(
                     let Some(info) = parse_param_sfo(&bytes) else {
                         continue;
                     };
-                    if !is_playable_sfo_category(info.category.as_deref()) {
+                    if !info
+                        .category
+                        .as_deref()
+                        .is_some_and(|c| is_playable_sfo_category(kind, c))
+                    {
                         continue;
                     }
                     let dir_key = normalize_path_key(game_dir);
@@ -662,6 +681,10 @@ fn scan_digital_games(
                 }
             }
         }
+    }
+
+    for (_, game) in rpcs3_by_dir.into_values() {
+        digital_games.push(game);
     }
 
     (digital_games, iso_files)
@@ -798,8 +821,10 @@ pub fn filter_and_group_roms_with_profile(
     platform_name: &str,
     group_multi_disc: bool,
 ) -> Vec<DiscoveredGame> {
-    // 1. Track cue/gdi/ccd stems per directory so matching .bin files are hidden.
+    // 1. Track cue/gdi/ccd stems per directory AND explicit FILE/track references inside
+    // .cue/.gdi sheets so Redump multi-track .bin files are hidden.
     let mut sheet_stems: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut sheet_referenced: HashSet<PathBuf> = HashSet::new();
     let mut m3u_referenced: HashSet<PathBuf> = HashSet::new();
     let mut m3u_files: Vec<PathBuf> = Vec::new();
 
@@ -817,7 +842,49 @@ pub fn filter_and_group_roms_with_profile(
             .unwrap_or_default();
 
         if matches!(ext.as_str(), ".cue" | ".gdi" | ".ccd") {
-            sheet_stems.insert((parent, stem));
+            sheet_stems.insert((parent.clone(), stem));
+            if ext == ".cue" {
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    for line in content.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("FILE") {
+                            continue;
+                        }
+                        if !trimmed.as_bytes()[4].is_ascii_whitespace() {
+                            continue;
+                        }
+                        let rest = trimmed[4..].trim_start();
+                        let referenced = if let Some(after_quote) = rest.strip_prefix('"') {
+                            after_quote.split('"').next().unwrap_or("")
+                        } else {
+                            rest.split_whitespace().next().unwrap_or("")
+                        };
+                        let ref_trim = referenced.trim();
+                        if !ref_trim.is_empty() {
+                            sheet_referenced.insert(normalize_path_key(&parent.join(ref_trim)));
+                        }
+                    }
+                }
+            } else if ext == ".gdi" {
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    for line in content.lines().skip(1) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let referenced = if let Some(start_q) = trimmed.find('"') {
+                            let after = &trimmed[start_q + 1..];
+                            after.split('"').next().unwrap_or("")
+                        } else {
+                            trimmed.split_whitespace().nth(4).unwrap_or("")
+                        };
+                        let ref_trim = referenced.trim();
+                        if !ref_trim.is_empty() {
+                            sheet_referenced.insert(normalize_path_key(&parent.join(ref_trim)));
+                        }
+                    }
+                }
+            }
         } else if ext == ".m3u" {
             m3u_files.push(path.clone());
             if let Ok(content) = std::fs::read_to_string(path) {
@@ -833,7 +900,7 @@ pub fn filter_and_group_roms_with_profile(
         }
     }
 
-    // 2. Filter out .bin files with a matching .cue/.gdi/.ccd and files owned by an .m3u.
+    // 2. Filter out .bin/.raw files superseded by a .cue/.gdi/.ccd sheet and files owned by an .m3u.
     let mut candidates: Vec<PathBuf> = Vec::new();
     for path in files {
         let ext = path
@@ -847,11 +914,15 @@ pub fn filter_and_group_roms_with_profile(
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
+        let path_key = normalize_path_key(path);
 
         if ext == ".bin" && sheet_stems.contains(&(parent.clone(), stem)) {
             continue;
         }
-        if group_multi_disc && ext != ".m3u" && m3u_referenced.contains(&normalize_path_key(path)) {
+        if matches!(ext.as_str(), ".bin" | ".raw") && sheet_referenced.contains(&path_key) {
+            continue;
+        }
+        if group_multi_disc && ext != ".m3u" && m3u_referenced.contains(&path_key) {
             continue;
         }
         candidates.push(path.clone());
@@ -1102,11 +1173,11 @@ pub fn clean_rom_title(stem: &str) -> String {
     }
 }
 
-/// Expands Arcus placeholders (`{rom_path}`, `{rom_dir}`, `{rom_name}`) and
+/// Expands Arcus placeholders (`{rom_path}`, `{rom_dir}`, `{rom_name}`, `{title_id}`) and
 /// Playnite placeholders (`{ImagePath}`, `{ImageName}`, `{ImageNameNoExt}`,
 /// `{EmulatorDir}`) in an emulator launch argument template.
 pub fn expand_rom_args(template: &str, rom_path: &str) -> String {
-    expand_rom_args_with_dir(template, rom_path, None)
+    expand_rom_args_with_context(template, rom_path, None, None)
 }
 
 /// Expands Arcus and Playnite placeholders in an emulator launch argument
@@ -1115,6 +1186,18 @@ pub fn expand_rom_args_with_dir(
     template: &str,
     rom_path: &str,
     emulator_dir: Option<&str>,
+) -> String {
+    expand_rom_args_with_context(template, rom_path, emulator_dir, None)
+}
+
+/// Expands Arcus and Playnite placeholders in an emulator launch argument
+/// template, resolving `{EmulatorDir}` and `{title_id}` (falling back to the
+/// ROM filename stem when `title_id` is absent or blank).
+pub fn expand_rom_args_with_context(
+    template: &str,
+    rom_path: &str,
+    emulator_dir: Option<&str>,
+    title_id: Option<&str>,
 ) -> String {
     let trimmed = template.trim();
     if trimmed.is_empty() {
@@ -1137,10 +1220,15 @@ pub fn expand_rom_args_with_dir(
         .unwrap_or("")
         .to_string();
     let emu_dir = emulator_dir.unwrap_or("").trim();
+    let resolved_title_id = title_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&rom_name);
 
     let has_placeholder = trimmed.contains("{rom_path}")
         || trimmed.contains("{rom_dir}")
         || trimmed.contains("{rom_name}")
+        || trimmed.contains("{title_id}")
         || trimmed.contains("{ImagePath}")
         || trimmed.contains("{ImageName}")
         || trimmed.contains("{ImageNameNoExt}")
@@ -1150,6 +1238,7 @@ pub fn expand_rom_args_with_dir(
         .replace("{rom_path}", rom_path)
         .replace("{rom_dir}", &rom_dir)
         .replace("{rom_name}", &rom_name)
+        .replace("{title_id}", resolved_title_id)
         .replace("{ImagePath}", rom_path)
         .replace("{ImageName}", &image_name)
         .replace("{ImageNameNoExt}", &rom_name)
@@ -1195,6 +1284,9 @@ fn canonical_platform_alias(raw: &str) -> String {
         "nds" | "ds" | "nintendo ds" => "nintendo ds".to_string(),
         "gc" | "gamecube" => "gamecube".to_string(),
         "md" | "mega drive" | "genesis" => "genesis".to_string(),
+        "turbografx-16" | "turbografx 16" | "tg16" | "tg-16" | "pc engine" => {
+            "turbografx-16".to_string()
+        }
         other => other.to_string(),
     }
 }
@@ -1515,7 +1607,7 @@ const RETROARCH_CORES: &[RetroArchCoreDef] = &[
         name: "Beetle PCE",
         core_file: "mednafen_pce_libretro.dll",
         platforms: &[
-            "NEC TurboGrafx 16",
+            "NEC TurboGrafx-16",
             "NEC TurboGrafx-CD",
             "NEC SuperGrafx",
         ],
@@ -1525,7 +1617,7 @@ const RETROARCH_CORES: &[RetroArchCoreDef] = &[
         id: "mednafen_pce_fast_libretro",
         name: "Beetle PCE Fast",
         core_file: "mednafen_pce_fast_libretro.dll",
-        platforms: &["NEC TurboGrafx 16", "NEC TurboGrafx-CD"],
+        platforms: &["NEC TurboGrafx-16", "NEC TurboGrafx-CD"],
         file_extensions: &[".pce", ".chd", ".cue", ".ccd", ".m3u", ".zip", ".7z"],
     },
     RetroArchCoreDef {
@@ -1957,7 +2049,7 @@ fn unambiguous_platform_for_ext(ext: &str) -> Option<&'static str> {
         ".ws" => Some("Bandai WonderSwan"),
         ".wsc" => Some("Bandai WonderSwan Color"),
         ".gcm" | ".gcz" => Some("Nintendo GameCube"),
-        ".wbfs" | ".wad" => Some("Nintendo Wii"),
+        ".wbfs" => Some("Nintendo Wii"),
         ".a52" => Some("Atari 5200"),
         ".mx1" => Some("Microsoft MSX"),
         ".mx2" => Some("Microsoft MSX2"),
@@ -2931,6 +3023,15 @@ mod tests {
 
         let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
         assert_eq!(titles, vec!["Metal Gear Solid 4", "Playable Disc"]);
+        let digital = games.iter().find(|g| g.title == "Playable Disc").unwrap();
+        assert!(
+            digital
+                .rom_path
+                .as_deref()
+                .unwrap()
+                .ends_with("EBOOT.BIN"),
+            "RPCS3 must prefer EBOOT.BIN over ISO.BIN.EDAT"
+        );
     }
 
     #[test]
@@ -2940,18 +3041,20 @@ mod tests {
         std::fs::create_dir_all(v_ok.join("sce_sys")).unwrap();
         std::fs::write(
             v_ok.join("sce_sys").join("param.sfo"),
-            build_param_sfo(&[("CATEGORY", "HG"), ("TITLE", "Persona 4 Golden"), ("TITLE_ID", "PCSE00001")]),
+            build_param_sfo(&[("CATEGORY", "GD"), ("TITLE", "Persona 4 Golden"), ("TITLE_ID", "PCSE00001")]),
         ).unwrap();
         std::fs::write(v_ok.join("eboot.bin"), b"bin").unwrap();
         std::fs::write(tmp_vita.join("stray.bin"), b"nope").unwrap();
 
-        let v_skip = tmp_vita.join("PCSE00002");
-        std::fs::create_dir_all(v_skip.join("sce_sys")).unwrap();
-        std::fs::write(
-            v_skip.join("sce_sys").join("param.sfo"),
-            build_param_sfo(&[("CATEGORY", "GD"), ("TITLE", "Patch Only"), ("TITLE_ID", "PCSE00002")]),
-        ).unwrap();
-        std::fs::write(v_skip.join("eboot.bin"), b"bin").unwrap();
+        for bad_cat in ["GP", "AC", "GDA", "GDC", "HG"] {
+            let v_skip = tmp_vita.join(format!("SKIP_{bad_cat}"));
+            std::fs::create_dir_all(v_skip.join("sce_sys")).unwrap();
+            std::fs::write(
+                v_skip.join("sce_sys").join("param.sfo"),
+                build_param_sfo(&[("CATEGORY", bad_cat), ("TITLE", "Skip Me"), ("TITLE_ID", "PCSE00002")]),
+            ).unwrap();
+            std::fs::write(v_skip.join("eboot.bin"), b"bin").unwrap();
+        }
 
         let vita_games = scan_emulator_roms(&make_digital_emulator(
             "vita3k",
@@ -2963,25 +3066,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_vita);
         assert_eq!(vita_games.len(), 1);
         assert_eq!(vita_games[0].title, "Persona 4 Golden");
+        assert_eq!(vita_games[0].external_app_id.as_deref(), Some("PCSE00001"));
 
         let tmp_ps4 = std::env::temp_dir().join(format!("arcus_ps4_{}", uuid::Uuid::new_v4()));
         let p_ok = tmp_ps4.join("CUSA00900");
         std::fs::create_dir_all(p_ok.join("sce_sys")).unwrap();
         std::fs::write(
             p_ok.join("sce_sys").join("param.sfo"),
-            build_param_sfo(&[("CATEGORY", "DG"), ("TITLE", "Bloodborne"), ("TITLE_ID", "CUSA00900")]),
+            build_param_sfo(&[("CATEGORY", "GD"), ("TITLE", "Bloodborne"), ("TITLE_ID", "CUSA00900")]),
         ).unwrap();
         std::fs::write(p_ok.join("EBOOT.BIN"), b"bin").unwrap();
         std::fs::write(p_ok.join("ISO.BIN.EDAT"), b"edat").unwrap();
         std::fs::write(p_ok.join("random.bin"), b"nope").unwrap();
 
-        let p_skip = tmp_ps4.join("CUSA00901");
-        std::fs::create_dir_all(p_skip.join("sce_sys")).unwrap();
-        std::fs::write(
-            p_skip.join("sce_sys").join("param.sfo"),
-            build_param_sfo(&[("CATEGORY", "PP"), ("TITLE", "Ignored App"), ("TITLE_ID", "CUSA00901")]),
-        ).unwrap();
-        std::fs::write(p_skip.join("EBOOT.BIN"), b"bin").unwrap();
+        for bad_cat in ["GP", "AC", "GDA", "GDC", "PP"] {
+            let p_skip = tmp_ps4.join(format!("SKIP_{bad_cat}"));
+            std::fs::create_dir_all(p_skip.join("sce_sys")).unwrap();
+            std::fs::write(
+                p_skip.join("sce_sys").join("param.sfo"),
+                build_param_sfo(&[("CATEGORY", bad_cat), ("TITLE", "Ignored App"), ("TITLE_ID", "CUSA00901")]),
+            ).unwrap();
+            std::fs::write(p_skip.join("EBOOT.BIN"), b"bin").unwrap();
+        }
 
         let ps4_games = scan_emulator_roms(&make_digital_emulator(
             "shadps4",
@@ -2993,5 +3099,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_ps4);
         assert_eq!(ps4_games.len(), 1);
         assert_eq!(ps4_games[0].title, "Bloodborne");
+    }
+
+    #[test]
+    fn expands_title_id_placeholder_with_stem_fallback() {
+        assert_eq!(
+            expand_rom_args_with_context(
+                "-r \"{title_id}\"",
+                "/vita/PCSE00001/eboot.bin",
+                None,
+                Some("PCSE00001"),
+            ),
+            "-r \"PCSE00001\""
+        );
+        assert_eq!(
+            expand_rom_args_with_context(
+                "-r \"{title_id}\"",
+                "/vita/PCSE00001.vpk",
+                None,
+                None,
+            ),
+            "-r \"PCSE00001\""
+        );
+    }
+
+    #[test]
+    fn cue_and_gdi_sheets_hide_multitrack_bin_files() {
+        let tmp = std::env::temp_dir().join(format!("arcus_cue_multi_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cue = tmp.join("Castlevania - Symphony of the Night (USA).cue");
+        let t1 = tmp.join("Castlevania - Symphony of the Night (USA) (Track 1).bin");
+        let t2 = tmp.join("Castlevania - Symphony of the Night (USA) (Track 2).bin");
+        std::fs::write(
+            &cue,
+            "FILE \"Castlevania - Symphony of the Night (USA) (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\nFILE \"Castlevania - Symphony of the Night (USA) (Track 2).bin\" BINARY\n  TRACK 02 AUDIO\n",
+        )
+        .unwrap();
+        std::fs::write(&t1, b"").unwrap();
+        std::fs::write(&t2, b"").unwrap();
+
+        let gdi = tmp.join("Shenmue (USA).gdi");
+        let gt1 = tmp.join("track01.bin");
+        let gt2 = tmp.join("track02.raw");
+        std::fs::write(
+            &gdi,
+            "2\n1 0 4 2352 track01.bin 0\n2 450 0 2352 track02.raw 0\n",
+        )
+        .unwrap();
+        std::fs::write(&gt1, b"").unwrap();
+        std::fs::write(&gt2, b"").unwrap();
+
+        let games = filter_and_group_roms(
+            &[cue.clone(), t1, t2, gdi.clone(), gt1, gt2],
+            "duckstation",
+            "Sony PlayStation",
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["Castlevania - Symphony of the Night", "Shenmue"]);
+    }
+
+    #[test]
+    fn wad_is_ambiguous_and_turbografx_aliases_match() {
+        assert_eq!(
+            infer_platform_from_rom_path(Path::new("doom2.wad"), "PC (DOS)"),
+            "PC (DOS)"
+        );
+        assert_eq!(
+            canonical_platform_alias("NEC TurboGrafx-16"),
+            canonical_platform_alias("NEC TurboGrafx 16")
+        );
+        assert_eq!(canonical_platform_alias("NEC TurboGrafx 16"), "turbografx-16");
     }
 }

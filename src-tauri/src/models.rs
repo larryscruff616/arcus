@@ -429,18 +429,18 @@ pub fn parse_date_to_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     if s.len() >= 10 {
         let bytes = s.as_bytes();
         if bytes[4] == b'-' && bytes[7] == b'-' {
-            let y: i32 = s[0..4].parse().ok()?;
-            let m: u32 = s[5..7].parse().ok()?;
-            let d: u32 = s[8..10].parse().ok()?;
+            let y: i32 = s.get(0..4)?.parse().ok()?;
+            let m: u32 = s.get(5..7)?.parse().ok()?;
+            let d: u32 = s.get(8..10)?.parse().ok()?;
             if (1..=12).contains(&m) && (1..=31).contains(&d) {
                 return Some((y, m, d));
             }
         }
         // DD/MM/YYYY
         if bytes[2] == b'/' && bytes[5] == b'/' {
-            let d: u32 = s[0..2].parse().ok()?;
-            let m: u32 = s[3..5].parse().ok()?;
-            let y: i32 = s[6..10].parse().ok()?;
+            let d: u32 = s.get(0..2)?.parse().ok()?;
+            let m: u32 = s.get(3..5)?.parse().ok()?;
+            let y: i32 = s.get(6..10)?.parse().ok()?;
             if (1..=12).contains(&m) && (1..=31).contains(&d) {
                 return Some((y, m, d));
             }
@@ -1150,6 +1150,7 @@ mod tests {
         assert_eq!(parse_date_to_ymd("1995"), Some((1995, 1, 1)));
         assert_eq!(parse_date_to_ymd("  "), None);
         assert_eq!(parse_date_to_ymd("not-a-date"), None);
+        assert_eq!(parse_date_to_ymd("2020-01-1日"), None);
     }
 
     #[test]

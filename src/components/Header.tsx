@@ -190,16 +190,26 @@ export function Header() {
     if (!isTauriRuntime()) return;
     const win = getCurrentWindow();
     let unlisten: (() => void) | undefined;
-    void win.isMaximized().then(setIsMaximized).catch(() => {});
+    let cancelled = false;
+    void win.isMaximized().then((max) => {
+      if (!cancelled) setIsMaximized(max);
+    }).catch(() => {});
     void win
       .onResized(() => {
-        void win.isMaximized().then(setIsMaximized).catch(() => {});
+        void win.isMaximized().then((max) => {
+          if (!cancelled) setIsMaximized(max);
+        }).catch(() => {});
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, []);
@@ -333,14 +343,17 @@ export function Header() {
       .filter((s) => s.name.toLowerCase().includes(q))
       .slice(0, 4);
     const matchedGames = games
-      .filter(
-        (g) =>
+      .filter((g) => {
+        if (visibilityMode === 'visible' && g.is_hidden) return false;
+        if (visibilityMode === 'hidden' && !g.is_hidden) return false;
+        return (
           g.title.toLowerCase().includes(q) ||
           (g.sources ?? []).some((s) => s.platform_label.toLowerCase().includes(q))
-      )
+        );
+      })
       .slice(0, 6);
     return { matchedSeries, matchedGames };
-  }, [filters.search_query, games, series]);
+  }, [filters.search_query, games, series, visibilityMode]);
 
   const showSearchDropdown =
     searchFocused &&

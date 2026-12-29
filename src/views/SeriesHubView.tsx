@@ -118,6 +118,7 @@ export function SeriesListView() {
     settings,
     selectedKeys,
     activeModal,
+    settingsModalOpen,
     removeConfirm,
     viewScrollTopRef,
     pendingViewScrollRestore,
@@ -193,7 +194,7 @@ export function SeriesListView() {
     const el = scrollContainerRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.shiftKey) {
+      if (e.shiftKey) {
         e.preventDefault();
         const raw = e.deltaY !== 0 ? e.deltaY : e.deltaX;
         const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
@@ -234,7 +235,7 @@ export function SeriesListView() {
         return { s, rawMembers, visibleMembers, posters, allHidden };
       })
       .filter((entry) => {
-        if (!showHidden && entry.visibleMembers.length < 2) {
+        if (!showHidden && entry.allHidden) {
           return false;
         }
         return true;
@@ -263,7 +264,7 @@ export function SeriesListView() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (activeModal.type !== 'none' || removeConfirm !== null) return;
+      if (activeModal.type !== 'none' || settingsModalOpen || removeConfirm !== null) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -280,14 +281,18 @@ export function SeriesListView() {
       } else if (e.key === 'Delete' && selectedSeriesGameIds.length > 0) {
         e.preventDefault();
         requestRemoveGames(selectedSeriesGameIds);
-      } else if (e.key === 'Escape' && selectedKeys.length > 0 && !contextMenu) {
-        clearSelection();
+      } else if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+        if (selectedKeys.length > 0 && !contextMenu) {
+          clearSelection();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     activeModal.type,
+    settingsModalOpen,
     removeConfirm,
     contextMenu,
     selectedKeys.length,
@@ -449,6 +454,7 @@ export function SeriesHubView({
     settings,
     selectedKeys,
     activeModal,
+    settingsModalOpen,
     removeConfirm,
     viewScrollTopRef,
     pendingViewScrollRestore,
@@ -625,14 +631,20 @@ export function SeriesHubView({
       : allowedCategoryGameIds
         ? list.filter((g) => allowedCategoryGameIds.has(g.id))
         : list;
-    return showHidden ? pool : pool.filter((g) => !g.is_hidden);
+    if (!showHidden) {
+      return pool.filter((g) => !g.is_hidden);
+    }
+    if (libraryFilters?.visibility_mode === 'hidden') {
+      return pool.filter((g) => g.is_hidden);
+    }
+    return pool;
   };
 
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.shiftKey) {
+      if (e.shiftKey) {
         e.preventDefault();
         const raw = e.deltaY !== 0 ? e.deltaY : e.deltaX;
         const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
@@ -646,6 +658,13 @@ export function SeriesHubView({
   const [draggedGameId, setDraggedGameId] = useState<string | null>(null);
   const [draggedSubId, setDraggedSubId] = useState<string | null>(null);
   const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!draggedGameId) return;
+    const onDragEnd = () => setDraggedGameId(null);
+    window.addEventListener('dragend', onDragEnd);
+    return () => window.removeEventListener('dragend', onDragEnd);
+  }, [draggedGameId]);
 
   const subSeriesList = useMemo(
     () => (currentSeries ? getSubSeries(currentSeries.id) : []),
@@ -699,9 +718,11 @@ export function SeriesHubView({
           : allowedCategoryGameIds
             ? rawSubGames.filter((g) => allowedCategoryGameIds.has(g.id))
             : rawSubGames;
-        const visibleSubGames = showHidden
-          ? scopedSubGames
-          : scopedSubGames.filter((g) => !g.is_hidden);
+        const visibleSubGames = !showHidden
+          ? scopedSubGames.filter((g) => !g.is_hidden)
+          : libraryFilters?.visibility_mode === 'hidden'
+            ? scopedSubGames.filter((g) => g.is_hidden)
+            : scopedSubGames;
         const allHidden = scopedSubGames.length > 0 && scopedSubGames.every((g) => g.is_hidden);
         return { sub, rawSubGames: scopedSubGames, visibleSubGames, allHidden };
       })
@@ -795,9 +816,18 @@ export function SeriesHubView({
       return copy.sort((a, b) => a.series_position - b.series_position);
     }
     if (activeSort === 'release_date') {
-      return copy.sort((a, b) => (a.release_date ?? '').localeCompare(b.release_date ?? ''));
+      return copy.sort((a, b) => {
+        const ta = a.release_date ? new Date(a.release_date).getTime() : Number.NaN;
+        const tb = b.release_date ? new Date(b.release_date).getTime() : Number.NaN;
+        const aValid = Number.isFinite(ta);
+        const bValid = Number.isFinite(tb);
+        if (aValid && bValid && ta !== tb) return ta - tb;
+        if (aValid && !bValid) return -1;
+        if (!aValid && bValid) return 1;
+        return compareNamesAZ(a.sort_title || a.title, b.sort_title || b.title);
+      });
     }
-    return copy.sort((a, b) => a.sort_title.localeCompare(b.sort_title));
+    return copy.sort((a, b) => compareNamesAZ(a.sort_title, b.sort_title));
   };
 
   const mainGames = currentSeries ? sortGames(directMembers) : [];
@@ -822,7 +852,7 @@ export function SeriesHubView({
   useEffect(() => {
     if (!currentSeries) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (activeModal.type !== 'none' || removeConfirm !== null) return;
+      if (activeModal.type !== 'none' || settingsModalOpen || removeConfirm !== null) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -839,8 +869,11 @@ export function SeriesHubView({
       } else if (e.key === 'Delete' && selectedGameIds.length > 0) {
         e.preventDefault();
         requestRemoveGames(selectedGameIds);
-      } else if (e.key === 'Escape' && selectedKeys.length > 0 && !contextMenu) {
-        clearSelection();
+      } else if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+        if (selectedKeys.length > 0 && !contextMenu) {
+          clearSelection();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -848,6 +881,7 @@ export function SeriesHubView({
   }, [
     currentSeries,
     activeModal.type,
+    settingsModalOpen,
     removeConfirm,
     contextMenu,
     selectedKeys.length,
@@ -900,6 +934,29 @@ export function SeriesHubView({
     }
     setLocalSortOverride(null);
     void updateSeries({ ...currentSeries, sort_mode: mode });
+  };
+
+  const handleGameDropOnTarget = (targetSeriesId: string, targetGameId?: string) => {
+    if (!draggedGameId) return;
+    if (draggedGameId === targetGameId) {
+      setDraggedGameId(null);
+      return;
+    }
+    const targetMembers =
+      targetSeriesId === currentSeries.id
+        ? rawDirectMembers
+        : getSeriesMembers(targetSeriesId, false);
+    const belongsToTarget = targetMembers.some((g) => g.id === draggedGameId);
+    if (!belongsToTarget) {
+      void moveGamesToSeries([draggedGameId], targetSeriesId);
+    } else if (targetGameId) {
+      if (localSortOverride !== null) setLocalSortOverride(null);
+      if (currentSeries.sort_mode !== 'custom') {
+        void updateSeries({ ...currentSeries, sort_mode: 'custom' });
+      }
+      void reorderGameInSeries(targetSeriesId, draggedGameId, targetGameId);
+    }
+    setDraggedGameId(null);
   };
 
   return (
@@ -1096,10 +1153,10 @@ export function SeriesHubView({
             <section
               onDragOver={(e) => e.preventDefault()}
               onDrop={() => {
-                if (draggedGameId && !mainGames.some((g) => g.id === draggedGameId)) {
+                if (draggedGameId && !rawDirectMembers.some((g) => g.id === draggedGameId)) {
                   void moveGamesToSeries([draggedGameId], currentSeries.id);
-                  setDraggedGameId(null);
                 }
+                setDraggedGameId(null);
               }}
               className="rounded-none border border-dashed border-[#06C8C8]/50 bg-[#06C8C8]/6 px-4 py-3 text-center text-xs font-medium text-[#2DD4BF]"
             >
@@ -1110,10 +1167,10 @@ export function SeriesHubView({
           <section
             onDragOver={(e) => e.preventDefault()}
             onDrop={() => {
-              if (draggedGameId && !mainGames.some((g) => g.id === draggedGameId)) {
+              if (draggedGameId && !rawDirectMembers.some((g) => g.id === draggedGameId)) {
                 void moveGamesToSeries([draggedGameId], currentSeries.id);
-                setDraggedGameId(null);
               }
+              setDraggedGameId(null);
             }}
           >
             <div className="mb-3 flex items-center justify-between gap-2">
@@ -1158,10 +1215,7 @@ export function SeriesHubView({
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={(e) => {
                         e.stopPropagation();
-                        if (draggedGameId && draggedGameId !== game.id) {
-                          void reorderGameInSeries(currentSeries.id, draggedGameId, game.id);
-                        }
-                        setDraggedGameId(null);
+                        handleGameDropOnTarget(currentSeries.id, game.id);
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1203,7 +1257,18 @@ export function SeriesHubView({
             const collapsed = collapsedSubs[sub.id] ?? false;
             const subDisplayName = toSmartTitleCase(sub.name) || sub.name;
             return (
-              <section key={sub.id}>
+              <section
+                key={sub.id}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (draggedGameId) {
+                    if (!getSeriesMembers(sub.id, false).some((g) => g.id === draggedGameId)) {
+                      void moveGamesToSeries([draggedGameId], sub.id);
+                    }
+                    setDraggedGameId(null);
+                  }
+                }}
+              >
                 <div
                   className="mb-3 flex items-center justify-between"
                   draggable
@@ -1217,9 +1282,16 @@ export function SeriesHubView({
                   }}
                   onDragEnd={() => setDraggedSubId(null)}
                   onDragOver={(e) => e.preventDefault()}
-                  onDrop={() => {
+                  onDrop={(e) => {
                     if (draggedSubId && draggedSubId !== sub.id) {
+                      e.stopPropagation();
                       moveSubSeriesOrder(draggedSubId, sub.id);
+                    } else if (draggedGameId) {
+                      e.stopPropagation();
+                      if (!getSeriesMembers(sub.id, false).some((g) => g.id === draggedGameId)) {
+                        void moveGamesToSeries([draggedGameId], sub.id);
+                      }
+                      setDraggedGameId(null);
                     }
                     setDraggedSubId(null);
                   }}
@@ -1299,13 +1371,9 @@ export function SeriesHubView({
                             setDraggedGameId(game.id);
                           }}
                           onDragOver={(e) => e.preventDefault()}
-                          onDrop={() => {
-                            if (draggedGameId) {
-                              if (draggedGameId !== game.id) {
-                                void reorderGameInSeries(sub.id, draggedGameId, game.id);
-                              }
-                              setDraggedGameId(null);
-                            }
+                          onDrop={(e) => {
+                            e.stopPropagation();
+                            handleGameDropOnTarget(sub.id, game.id);
                           }}
                           onClick={(e) => {
                             e.stopPropagation();

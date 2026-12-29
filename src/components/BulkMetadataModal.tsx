@@ -72,9 +72,12 @@ export function BulkMetadataModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !running) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
-        onClose();
+        if (!running) {
+          onClose();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);

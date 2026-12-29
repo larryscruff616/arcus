@@ -90,16 +90,52 @@ pub fn finalize_store_auth(app: &AppHandle, store: &str, label: &str) {
     }
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn extract_param_from_str(haystack: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=");
     let start = haystack.find(&needle)? + needle.len();
     let rest = &haystack[start..];
-    let end = rest.find('&').unwrap_or(rest.len());
-    let val = rest[..end].trim();
-    if val.is_empty() {
+    let end = rest.find(['&', '#']).unwrap_or(rest.len());
+    let raw = rest[..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
         None
     } else {
-        Some(val.to_string())
+        Some(trimmed.to_string())
     }
 }
 
@@ -134,6 +170,7 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
 
     let title = format!("Connect {} — Arcus", store_display_name(&store_key));
     let completed = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(AtomicBool::new(false));
 
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed_url))
         .title(title)
@@ -161,6 +198,7 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
     let nav_store = store_key.clone();
     let nav_label = label.clone();
     let nav_done = Arc::clone(&completed);
+    let nav_in_flight = Arc::clone(&in_flight);
 
     builder = builder.on_navigation(move |url| {
         if nav_done.load(Ordering::SeqCst) {
@@ -174,16 +212,18 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                     && url.path().contains("on_login_success")
                 {
                     if let Some(code) = extract_query_param(url, "code") {
-                        if !nav_done.swap(true, Ordering::SeqCst) {
+                        if !nav_in_flight.swap(true, Ordering::SeqCst) {
                             let app_c = nav_app.clone();
                             let label_c = nav_label.clone();
                             let done_c = Arc::clone(&nav_done);
+                            let in_flight_c = Arc::clone(&nav_in_flight);
                             tauri::async_runtime::spawn(async move {
-                                if exchange_gog_code(&code).await.is_ok() {
+                                if exchange_gog_code(&code).await.is_ok()
+                                    && !done_c.swap(true, Ordering::SeqCst)
+                                {
                                     finalize_store_auth(&app_c, "gog", &label_c);
-                                } else {
-                                    done_c.store(false, Ordering::SeqCst);
                                 }
+                                in_flight_c.store(false, Ordering::SeqCst);
                             });
                         }
                         return false;
@@ -193,16 +233,18 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
             "ea" => {
                 if url_str.starts_with("nucleus:rest") && url_str.contains("access_token=") {
                     if let Some(token) = extract_param_from_str(url_str, "access_token") {
-                        if !nav_done.swap(true, Ordering::SeqCst) {
+                        if !nav_in_flight.swap(true, Ordering::SeqCst) {
                             let app_c = nav_app.clone();
                             let label_c = nav_label.clone();
                             let done_c = Arc::clone(&nav_done);
+                            let in_flight_c = Arc::clone(&nav_in_flight);
                             tauri::async_runtime::spawn(async move {
-                                if credentials::save_secret("ea_access_token", &token).is_ok() {
+                                if credentials::save_secret("ea_access_token", &token).is_ok()
+                                    && !done_c.swap(true, Ordering::SeqCst)
+                                {
                                     finalize_store_auth(&app_c, "ea", &label_c);
-                                } else {
-                                    done_c.store(false, Ordering::SeqCst);
                                 }
+                                in_flight_c.store(false, Ordering::SeqCst);
                             });
                         }
                         return false;
@@ -214,12 +256,18 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                     && url.path().contains("oauth20_desktop.srf")
                 {
                     if let Some(msa_token) = extract_fragment_param(url, "access_token") {
-                        if !nav_done.swap(true, Ordering::SeqCst) {
+                        if !nav_in_flight.swap(true, Ordering::SeqCst) {
                             let app_c = nav_app.clone();
                             let label_c = nav_label.clone();
+                            let done_c = Arc::clone(&nav_done);
+                            let in_flight_c = Arc::clone(&nav_in_flight);
                             tauri::async_runtime::spawn(async move {
-                                handle_xbox_msa_token(&msa_token).await;
-                                finalize_store_auth(&app_c, "xbox", &label_c);
+                                if handle_xbox_msa_token(&msa_token).await.is_ok()
+                                    && !done_c.swap(true, Ordering::SeqCst)
+                                {
+                                    finalize_store_auth(&app_c, "xbox", &label_c);
+                                }
+                                in_flight_c.store(false, Ordering::SeqCst);
                             });
                         }
                         return false;
@@ -241,12 +289,16 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
     let poll_store = store_key;
     let poll_label = label;
     let poll_done = Arc::clone(&completed);
+    let poll_in_flight = Arc::clone(&in_flight);
 
     tauri::async_runtime::spawn(async move {
         for _ in 0..500 {
             tokio::time::sleep(Duration::from_millis(1200)).await;
             if poll_done.load(Ordering::SeqCst) {
                 break;
+            }
+            if poll_in_flight.load(Ordering::SeqCst) {
+                continue;
             }
             let Some(win) = poll_app.get_webview_window(&poll_label) else {
                 // Window closed by user.
@@ -524,8 +576,7 @@ async fn poll_xbox(win: &WebviewWindow) -> bool {
     };
     if url.host_str() == Some("login.live.com") && url.path().contains("oauth20_desktop.srf") {
         if let Some(msa_token) = extract_fragment_param(&url, "access_token") {
-            handle_xbox_msa_token(&msa_token).await;
-            return true;
+            return handle_xbox_msa_token(&msa_token).await.is_ok();
         }
     }
     false
@@ -538,15 +589,13 @@ struct XboxAuthResponse {
     display_claims: Option<serde_json::Value>,
 }
 
-async fn handle_xbox_msa_token(msa_token: &str) {
-    let _ = credentials::save_secret("xbox_msa_token", msa_token);
+async fn handle_xbox_msa_token(msa_token: &str) -> Result<(), String> {
+    credentials::save_secret("xbox_msa_token", msa_token)?;
 
-    let Ok(client) = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-    else {
-        return;
-    };
+        .map_err(|e| format!("Failed to build Xbox HTTP client: {e}"))?;
 
     // 1) Exchange MSA token for Xbox Live User Token
     let user_body = serde_json::json!({
@@ -558,24 +607,27 @@ async fn handle_xbox_msa_token(msa_token: &str) {
         "RelyingParty": "http://auth.xboxlive.com",
         "TokenType": "JWT"
     });
-    let Ok(user_resp) = client
+    let user_resp = client
         .post("https://user.auth.xboxlive.com/user/authenticate")
         .header("Accept", "application/json")
         .json(&user_body)
         .send()
         .await
-    else {
-        return;
-    };
+        .map_err(|e| format!("Xbox user authenticate failed: {e}"))?;
     if !user_resp.status().is_success() {
-        return;
+        return Err(format!(
+            "Xbox user authenticate returned HTTP {}",
+            user_resp.status()
+        ));
     }
-    let Ok(user_auth) = user_resp.json::<XboxAuthResponse>().await else {
-        return;
-    };
-    let Some(user_token) = user_auth.token.filter(|s| !s.trim().is_empty()) else {
-        return;
-    };
+    let user_auth = user_resp
+        .json::<XboxAuthResponse>()
+        .await
+        .map_err(|e| format!("Failed to parse Xbox user auth response: {e}"))?;
+    let user_token = user_auth
+        .token
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Xbox user auth response missing token".to_string())?;
 
     // 2) Exchange Xbox Live User Token for XSTS Token
     let xsts_body = serde_json::json!({
@@ -586,24 +638,28 @@ async fn handle_xbox_msa_token(msa_token: &str) {
         "RelyingParty": "http://xboxlive.com",
         "TokenType": "JWT"
     });
-    let Ok(xsts_resp) = client
+    let xsts_resp = client
         .post("https://xsts.auth.xboxlive.com/xsts/authorize")
         .header("Accept", "application/json")
         .json(&xsts_body)
         .send()
         .await
-    else {
-        return;
-    };
+        .map_err(|e| format!("Xbox XSTS authorize failed: {e}"))?;
     if !xsts_resp.status().is_success() {
-        return;
+        return Err(format!(
+            "Xbox XSTS authorize returned HTTP {}",
+            xsts_resp.status()
+        ));
     }
-    let Ok(xsts_auth) = xsts_resp.json::<XboxAuthResponse>().await else {
-        return;
-    };
-    if let Some(xsts_token) = xsts_auth.token.filter(|s| !s.trim().is_empty()) {
-        let _ = credentials::save_secret("xbox_xsts_token", &xsts_token);
-    }
+    let xsts_auth = xsts_resp
+        .json::<XboxAuthResponse>()
+        .await
+        .map_err(|e| format!("Failed to parse Xbox XSTS response: {e}"))?;
+    let xsts_token = xsts_auth
+        .token
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Xbox XSTS response missing token".to_string())?;
+    credentials::save_secret("xbox_xsts_token", &xsts_token)?;
     if let Some(xui0) = xsts_auth
         .display_claims
         .as_ref()
@@ -616,16 +672,17 @@ async fn handle_xbox_msa_token(msa_token: &str) {
             .and_then(|u| u.as_str())
             .filter(|s| !s.trim().is_empty())
         {
-            let _ = credentials::save_secret("xbox_uhs", uhs);
+            credentials::save_secret("xbox_uhs", uhs)?;
         }
         if let Some(xid) = xui0
             .get("xid")
             .and_then(|u| u.as_str())
             .filter(|s| !s.trim().is_empty())
         {
-            let _ = credentials::save_secret("xbox_xuid", xid);
+            credentials::save_secret("xbox_xuid", xid)?;
         }
     }
+    Ok(())
 }
 
 async fn poll_ubisoft(win: &WebviewWindow) -> bool {
@@ -633,6 +690,9 @@ async fn poll_ubisoft(win: &WebviewWindow) -> bool {
         .url()
         .map(|u| u.path().contains("/ready"))
         .unwrap_or(false);
+    if !on_ready {
+        return false;
+    }
 
     let Ok(parsed_base) = "https://connect.ubisoft.com".parse::<Url>() else {
         return false;
@@ -651,6 +711,5 @@ async fn poll_ubisoft(win: &WebviewWindow) -> bool {
         }
     }
 
-    let _ = on_ready;
     false
 }

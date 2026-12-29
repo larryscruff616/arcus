@@ -7,6 +7,14 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+fn unescape_xml_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 /// Parses basic fields from an EA `InstallerData.xml` file.
 pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Option<DiscoveredGame> {
     fn tag_re(tag: &'static str) -> Regex {
@@ -33,7 +41,7 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
         .captures(xml)
         .or_else(|| game_title_re.captures(xml))
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string())
+        .map(|m| unescape_xml_entities(m.as_str().trim()))
         .filter(|s| !s.is_empty())?;
 
     Some(DiscoveredGame {
@@ -296,5 +304,18 @@ mod tests {
             game.launch_uri.as_deref(),
             Some("origin2://game/launch?offerIds=Origin.OFR.50.0004260")
         );
+
+        let xml_entities = r#"
+        <DiPManifest>
+            <contentIDs>
+                <contentID>Origin.OFR.50.0009999</contentID>
+            </contentIDs>
+            <gameTitles>
+                <gameTitle locale="en_US">Command &amp; Conquer: &quot;Generals&apos; &lt;Edition&gt;&quot;</gameTitle>
+            </gameTitles>
+        </DiPManifest>
+        "#;
+        let game2 = parse_installer_data_xml(xml_entities, None).unwrap();
+        assert_eq!(game2.title, "Command & Conquer: \"Generals' <Edition>\"");
     }
 }

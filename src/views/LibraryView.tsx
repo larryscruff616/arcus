@@ -20,7 +20,7 @@ type GridItem =
       kind: 'series';
       key: string;
       sortTitle: string;
-      releaseTs: number;
+      releaseTs: number | null;
       addedTs: number;
       lastPlayedTs: number;
       series: Series;
@@ -34,7 +34,7 @@ type GridItem =
       kind: 'game';
       key: string;
       sortTitle: string;
-      releaseTs: number;
+      releaseTs: number | null;
       addedTs: number;
       lastPlayedTs: number;
       game: Game;
@@ -47,6 +47,12 @@ function ts(iso: string | null | undefined): number {
   if (!iso) return 0;
   const n = new Date(iso).getTime();
   return Number.isNaN(n) ? 0 : n;
+}
+
+function parseReleaseTs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const n = new Date(iso).getTime();
+  return Number.isFinite(n) ? n : null;
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -135,7 +141,7 @@ export function LibraryView() {
     const el = scrollParentRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.shiftKey) {
+      if (e.shiftKey) {
         e.preventDefault();
         const raw = e.deltaY !== 0 ? e.deltaY : e.deltaX;
         const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
@@ -227,9 +233,11 @@ export function LibraryView() {
             ? directFallbackPosters
             : matchingPosters;
 
-        const releaseDates = matching.map((g) => ts(g.release_date)).filter(Boolean);
-        const newestRelease = releaseDates.length ? Math.max(...releaseDates) : 0;
-        const oldestRelease = releaseDates.length ? Math.min(...releaseDates) : 0;
+        const releaseDates = matching
+          .map((g) => parseReleaseTs(g.release_date))
+          .filter((n): n is number => n !== null);
+        const newestRelease = releaseDates.length ? Math.max(...releaseDates) : null;
+        const oldestRelease = releaseDates.length ? Math.min(...releaseDates) : null;
         const added = Math.max(0, ...matching.map((g) => ts(g.added_at)));
         const maxLastPlayed = Math.max(0, ...matching.map((g) => ts(g.last_played_at)));
 
@@ -257,7 +265,7 @@ export function LibraryView() {
           kind: 'game',
           key: `game:${g.id}`,
           sortTitle: g.sort_title || g.title,
-          releaseTs: ts(g.release_date),
+          releaseTs: parseReleaseTs(g.release_date),
           addedTs: ts(g.added_at),
           lastPlayedTs: ts(g.last_played_at),
           game: g,
@@ -271,7 +279,7 @@ export function LibraryView() {
           kind: 'game',
           key: `game:${g.id}`,
           sortTitle: g.sort_title || g.title,
-          releaseTs: ts(g.release_date),
+          releaseTs: parseReleaseTs(g.release_date),
           addedTs: ts(g.added_at),
           lastPlayedTs: ts(g.last_played_at),
           game: g,
@@ -284,10 +292,16 @@ export function LibraryView() {
       switch (effectiveFilters.sort_by) {
         case 'recently_played':
           return b.lastPlayedTs - a.lastPlayedTs || a.sortTitle.localeCompare(b.sortTitle);
-        case 'release_date_desc':
-          return b.releaseTs - a.releaseTs || a.sortTitle.localeCompare(b.sortTitle);
-        case 'release_date_asc':
-          return a.releaseTs - b.releaseTs || a.sortTitle.localeCompare(b.sortTitle);
+        case 'release_date_desc': {
+          const ra = a.releaseTs ?? Number.NEGATIVE_INFINITY;
+          const rb = b.releaseTs ?? Number.NEGATIVE_INFINITY;
+          return (ra === rb ? 0 : rb - ra) || a.sortTitle.localeCompare(b.sortTitle);
+        }
+        case 'release_date_asc': {
+          const ra = a.releaseTs ?? Number.POSITIVE_INFINITY;
+          const rb = b.releaseTs ?? Number.POSITIVE_INFINITY;
+          return (ra === rb ? 0 : ra - rb) || a.sortTitle.localeCompare(b.sortTitle);
+        }
         case 'recently_added':
           return b.addedTs - a.addedTs || a.sortTitle.localeCompare(b.sortTitle);
         case 'title':
@@ -331,7 +345,7 @@ export function LibraryView() {
   const cardWidth = settings.poster_zoom;
   const gap = cardWidth < 110 ? 10 : cardWidth < 150 ? 14 : 18;
   const showAlphabetStrip = games.length > 0 && filters.sort_by === 'title';
-  const horizontalPad = showAlphabetStrip ? 48 : 48;
+  const horizontalPad = showAlphabetStrip ? 68 : 48;
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
@@ -390,6 +404,7 @@ export function LibraryView() {
         return;
       }
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (selectedKeys.length > 0 && !contextMenu) {
           clearSelection();
         } else if (focusedKey) {

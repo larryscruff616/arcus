@@ -567,8 +567,8 @@ pub fn run() {
                 }
                 if start_minimized {
                     if !close_to_tray_on_startup {
-                        let _ = main_win.minimize();
                         let _ = main_win.show();
+                        let _ = main_win.minimize();
                     }
                 } else {
                     let _ = main_win.show();

@@ -267,7 +267,6 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
         " beta",
         "(beta)",
         "- beta",
-        " test",
     ];
     if phrase_keywords.iter().any(|kw| lower.contains(kw)) {
         return true;
@@ -275,7 +274,7 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
 
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest"))
+        .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest" | "test"))
 }
 
 /// Parses a single `appmanifest_*.acf` file into a `DiscoveredGame`, skipping
@@ -972,6 +971,7 @@ mod tests {
         assert!(!is_steam_non_game("2215430", "Ghost of Tsushima"));
         assert!(!is_steam_non_game("123456", "Demon's Souls"));
         assert!(!is_steam_non_game("123457", "Alphabet"));
+        assert!(!is_steam_non_game("205650", "The Testament of Sherlock Holmes"));
     }
 
     #[test]

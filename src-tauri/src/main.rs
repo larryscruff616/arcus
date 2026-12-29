@@ -1,7 +1,62 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(all(target_os = "windows", feature = "gui"))]
+struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(all(target_os = "windows", feature = "gui"))]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "gui"))]
+fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let mutex_name: Vec<u16> = "Local\\ArcusLauncherSingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = "Arcus"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        std::process::exit(0);
+    }
+
+    Some(SingleInstanceGuard(handle))
+}
+
 fn main() {
+    arcus_lib::jump_list::set_app_user_model_id();
+
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--launch-game") {
         if let Some(game_id) = args.get(pos + 1) {
@@ -34,6 +89,9 @@ fn main() {
             return;
         }
     }
+
+    #[cfg(all(target_os = "windows", feature = "gui"))]
+    let _single_instance = acquire_single_instance_mutex();
 
     #[cfg(feature = "gui")]
     arcus_lib::run()

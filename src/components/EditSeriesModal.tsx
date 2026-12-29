@@ -72,8 +72,13 @@ export function EditSeriesModal({
         return;
       }
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         e.preventDefault();
         e.stopPropagation();
+        if (urlTarget) {
+          setUrlTarget(null);
+          return;
+        }
         onClose();
         return;
       }

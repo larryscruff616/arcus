@@ -10,26 +10,150 @@ fn prefixed_target(key: &str) -> String {
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::path::PathBuf;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_NOT_FOUND, FILETIME};
     use windows_sys::Win32::Security::Credentials::{
         CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
         CRED_TYPE_GENERIC,
     };
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    const CRED_DPAPI_THRESHOLD: usize = 2400;
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn dpapi_file_path(target: &str) -> PathBuf {
+        let raw_key = target.strip_prefix(super::TARGET_PREFIX).unwrap_or(target);
+        let sanitized: String = raw_key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        crate::db::app_data_dir()
+            .join("secrets")
+            .join(format!("{sanitized}.dpapi"))
+    }
+
+    fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: plaintext.len() as u32,
+            pbData: plaintext.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CryptProtectData failed (error {err})"));
+        }
+        let encrypted = if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+        };
+        if !output.pbData.is_null() {
+            unsafe {
+                LocalFree(output.pbData as *mut std::ffi::c_void);
+            }
+        }
+        Ok(encrypted)
+    }
+
+    fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: ciphertext.len() as u32,
+            pbData: ciphertext.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CryptUnprotectData failed (error {err})"));
+        }
+        let plaintext = if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+        };
+        if !output.pbData.is_null() {
+            unsafe {
+                LocalFree(output.pbData as *mut std::ffi::c_void);
+            }
+        }
+        Ok(plaintext)
+    }
+
+    fn delete_cred_manager_entry(target: &str) -> Result<(), String> {
+        let target_w = to_wide_null(target);
+        let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NOT_FOUND {
+                return Ok(());
+            }
+            return Err(format!("CredDeleteW failed for '{target}' (error {err})"));
+        }
+        Ok(())
+    }
+
     pub fn save_secret(target: &str, value: &str) -> Result<(), String> {
-        let mut target_w = to_wide_null(target);
         let blob = value.as_bytes();
+        let file_path = dpapi_file_path(target);
+
+        if blob.len() > CRED_DPAPI_THRESHOLD {
+            let encrypted = dpapi_encrypt(blob)?;
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create secrets directory: {e}"))?;
+            }
+            std::fs::write(&file_path, &encrypted)
+                .map_err(|e| format!("Failed to write DPAPI secret for '{target}': {e}"))?;
+            let _ = delete_cred_manager_entry(target);
+            return Ok(());
+        }
+
+        let mut target_w = to_wide_null(target);
         let cred = CREDENTIALW {
             Flags: 0,
             Type: CRED_TYPE_GENERIC,
             TargetName: target_w.as_mut_ptr(),
             Comment: ptr::null_mut(),
-            LastWritten: windows_sys::Win32::Foundation::FILETIME {
+            LastWritten: FILETIME {
                 dwLowDateTime: 0,
                 dwHighDateTime: 0,
             },
@@ -47,6 +171,9 @@ mod platform {
             let err = unsafe { GetLastError() };
             return Err(format!("CredWriteW failed for '{target}' (error {err})"));
         }
+        if file_path.exists() {
+            let _ = std::fs::remove_file(&file_path);
+        }
         Ok(())
     }
 
@@ -54,47 +181,57 @@ mod platform {
         let target_w = to_wide_null(target);
         let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
         let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_NOT_FOUND {
-                return Ok(None);
+        if ok != 0 {
+            let result = unsafe {
+                let cred = &*cred_ptr;
+                if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                    Ok(Some(String::new()))
+                } else {
+                    let bytes = std::slice::from_raw_parts(
+                        cred.CredentialBlob,
+                        cred.CredentialBlobSize as usize,
+                    );
+                    String::from_utf8(bytes.to_vec())
+                        .map(Some)
+                        .map_err(|e| format!("Credential '{target}' is not valid UTF-8: {e}"))
+                }
+            };
+
+            unsafe {
+                CredFree(cred_ptr as *const std::ffi::c_void);
             }
+
+            return result;
+        }
+
+        let err = unsafe { GetLastError() };
+        if err != ERROR_NOT_FOUND {
             return Err(format!("CredReadW failed for '{target}' (error {err})"));
         }
 
-        let result = unsafe {
-            let cred = &*cred_ptr;
-            if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
-                Ok(Some(String::new()))
-            } else {
-                let bytes = std::slice::from_raw_parts(
-                    cred.CredentialBlob,
-                    cred.CredentialBlobSize as usize,
-                );
-                String::from_utf8(bytes.to_vec())
-                    .map(Some)
-                    .map_err(|e| format!("Credential '{target}' is not valid UTF-8: {e}"))
-            }
-        };
-
-        unsafe {
-            CredFree(cred_ptr as *const std::ffi::c_void);
+        let file_path = dpapi_file_path(target);
+        if file_path.exists() {
+            let encrypted = std::fs::read(&file_path)
+                .map_err(|e| format!("Failed to read DPAPI secret for '{target}': {e}"))?;
+            let plaintext = dpapi_decrypt(&encrypted)?;
+            return String::from_utf8(plaintext)
+                .map(Some)
+                .map_err(|e| format!("DPAPI secret '{target}' is not valid UTF-8: {e}"));
         }
 
-        result
+        Ok(None)
     }
 
     pub fn delete_secret(target: &str) -> Result<(), String> {
-        let target_w = to_wide_null(target);
-        let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_NOT_FOUND {
-                return Ok(());
-            }
-            return Err(format!("CredDeleteW failed for '{target}' (error {err})"));
-        }
-        Ok(())
+        let cred_res = delete_cred_manager_entry(target);
+        let file_path = dpapi_file_path(target);
+        let file_res = if file_path.exists() {
+            std::fs::remove_file(&file_path)
+                .map_err(|e| format!("Failed to delete DPAPI secret for '{target}': {e}"))
+        } else {
+            Ok(())
+        };
+        cred_res.and(file_res)
     }
 }
 

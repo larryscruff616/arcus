@@ -127,19 +127,21 @@ pub fn parse_canonical_number(token: &str) -> Option<i32> {
 /// e.g. `"Final Fantasy II"` === `"Final Fantasy 2"` === `"Final Fantasy Two"` -> `"final fantasy 2"`.
 pub fn normalize_title_for_comparison(raw: &str) -> String {
     let cleaned = clean_title(raw);
+    let folded = crate::metadata::fold_diacritics(&cleaned);
     static RE_NON_ALNUM: OnceLock<Regex> = OnceLock::new();
-    let re = RE_NON_ALNUM.get_or_init(|| Regex::new(r"[^a-zA-Z0-9\s]+").unwrap());
-    let flat = re.replace_all(&cleaned, " ");
+    let re = RE_NON_ALNUM.get_or_init(|| Regex::new(r"[^\p{L}\p{N}\s]+").unwrap());
+    let flat = re.replace_all(&folded, " ");
     flat.split_whitespace()
         .map(|tok| {
-            // Avoid turning standalone pronoun "I" into a number.
+            // Avoid turning standalone pronoun "I" or letter suffix "X" (e.g. "Mega Man X")
+            // into a number.
             if let Some(n) = parse_canonical_number(tok) {
-                if tok.eq_ignore_ascii_case("i") {
-                    return tok.to_ascii_lowercase();
+                if tok.eq_ignore_ascii_case("i") || tok.eq_ignore_ascii_case("x") {
+                    return tok.to_lowercase();
                 }
                 return n.to_string();
             }
-            tok.to_ascii_lowercase()
+            tok.to_lowercase()
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -241,5 +243,27 @@ mod tests {
         assert_eq!(clean_title("DOOM® Eternal™ © ℠"), "DOOM Eternal");
         assert_eq!(extract_release_year(Some("2024-03-20")), Some(2024));
         assert_eq!(extract_release_year(None), None);
+    }
+
+    #[test]
+    fn unicode_diacritics_cjk_and_mega_man_x() {
+        assert_eq!(
+            normalize_title_for_comparison("Pokémon"),
+            normalize_title_for_comparison("Pokemon")
+        );
+        assert_eq!(normalize_title_for_comparison("Pokémon"), "pokemon");
+
+        let cjk = normalize_title_for_comparison("ゼルダの伝説");
+        assert!(!cjk.is_empty());
+        assert_eq!(cjk, "ゼルダの伝説");
+
+        let cyrillic = normalize_title_for_comparison("Метро 2033");
+        assert_eq!(cyrillic, "метро 2033");
+
+        let mmx = normalize_title_for_comparison("Mega Man X");
+        let mm10 = normalize_title_for_comparison("Mega Man 10");
+        assert_ne!(mmx, mm10);
+        assert_eq!(mmx, "mega man x");
+        assert_eq!(mm10, "mega man 10");
     }
 }

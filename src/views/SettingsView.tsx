@@ -87,12 +87,16 @@ const COLLECTION_VISIBILITY_OPTIONS: { key: CollectionVisibilityToggleKey; label
   { key: 'show_in_search', label: 'Search Results' },
 ];
 
-function parseJsonStringArray(raw: string | null | undefined): string[] {
+function parseJsonStringArray(
+  raw: string | null | undefined,
+  keepEmpty = false
+): string[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((v) => String(v)).filter((v) => v.length > 0);
+    const mapped = parsed.map((v) => String(v));
+    return keepEmpty ? mapped : mapped.filter((v) => v.length > 0);
   } catch {
     return [];
   }
@@ -153,6 +157,9 @@ function findMatchingRetroArchCore(
   plat: EmulatorPlatform,
   cores: RetroArchCoreInfo[]
 ): RetroArchCoreInfo | null {
+  if (plat.profile_name === null) {
+    return null;
+  }
   if (plat.profile_name) {
     const byName = cores.find((c) => c.name === plat.profile_name);
     if (byName) return byName;
@@ -292,6 +299,8 @@ export function SettingsView() {
     deleteSeries,
     deleteUnusedSeries,
     setActiveModal,
+    activeModal,
+    removeConfirm,
     bannerManifest,
     refreshBannerManifest,
     refreshLibrary,
@@ -396,7 +405,17 @@ export function SettingsView() {
   const profileExtDraftsRef = useRef<Record<string, string>>({});
   const emuDirtyRef = useRef(false);
   const savingEmuRef = useRef(false);
-  const queuedAutoSaveRef = useRef(false);
+  const queuedAutoSaveRef = useRef<
+    Map<
+      string,
+      {
+        draft: Emulator;
+        extsDraft: string;
+        exclsDraft: Record<string, string>;
+        profExtDrafts: Record<string, string>;
+      }
+    >
+  >(new Map());
   const autoSaveTimerRef = useRef<number | null>(null);
   const draftVersionRef = useRef(0);
   const saveEmulatorRef = useRef(saveEmulator);
@@ -1056,7 +1075,12 @@ export function SettingsView() {
   ): Promise<Emulator | null> => {
     if (!draft) return null;
     if (savingEmuRef.current) {
-      queuedAutoSaveRef.current = true;
+      queuedAutoSaveRef.current.set(draft.id, {
+        draft: cloneEmulatorDraft(draft),
+        extsDraft,
+        exclsDraft: { ...exclsDraft },
+        profExtDrafts: { ...profExtDrafts },
+      });
       return null;
     }
     const versionAtStart = draftVersionRef.current;
@@ -1068,10 +1092,8 @@ export function SettingsView() {
     );
     savingEmuRef.current = true;
     setSavingEmu(true);
-    let succeeded = false;
     try {
       await saveEmulatorRef.current(finalEmu);
-      succeeded = true;
       if (lastSyncedEmuRef.current.id === finalEmu.id) {
         lastSyncedEmuRef.current = {
           id: finalEmu.id,
@@ -1087,20 +1109,22 @@ export function SettingsView() {
       }
       return finalEmu;
     } catch (err) {
-      queuedAutoSaveRef.current = false;
+      queuedAutoSaveRef.current.delete(draft.id);
       pushToast(`Failed to save emulator: ${String(err)}`, 'error');
       return null;
     } finally {
       savingEmuRef.current = false;
       setSavingEmu(false);
-      if (succeeded && queuedAutoSaveRef.current) {
-        queuedAutoSaveRef.current = false;
-        if (emuDirtyRef.current && emuDraftRef.current) {
+      if (queuedAutoSaveRef.current.size > 0) {
+        const nextEntry = queuedAutoSaveRef.current.entries().next();
+        if (!nextEntry.done) {
+          const [nextId, queued] = nextEntry.value;
+          queuedAutoSaveRef.current.delete(nextId);
           void saveDraftDirect(
-            emuDraftRef.current,
-            extensionsDraftRef.current,
-            excludeDraftsRef.current,
-            profileExtDraftsRef.current
+            queued.draft,
+            queued.extsDraft,
+            queued.exclsDraft,
+            queued.profExtDrafts
           );
         }
       }
@@ -1514,7 +1538,7 @@ export function SettingsView() {
       if (!folder) return;
       const latestPlat =
         (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
-      const current = parseJsonStringArray(latestPlat.rom_folders_json);
+      const current = parseJsonStringArray(latestPlat.rom_folders_json, true);
       const next = [...current];
       if (index < next.length) {
         next[index] = folder;
@@ -1539,7 +1563,7 @@ export function SettingsView() {
       if (!folder) return;
       const latestPlat =
         (emuDraftRef.current.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
-      const current = parseJsonStringArray(latestPlat.rom_folders_json);
+      const current = parseJsonStringArray(latestPlat.rom_folders_json, true);
       if (current.some((f) => f.toLowerCase() === folder.toLowerCase())) {
         return;
       }
@@ -1556,7 +1580,7 @@ export function SettingsView() {
   const handleUpdateRomFolder = (plat: EmulatorPlatform, index: number, value: string) => {
     const latestPlat =
       (emuDraftRef.current?.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
-    const current = parseJsonStringArray(latestPlat.rom_folders_json);
+    const current = parseJsonStringArray(latestPlat.rom_folders_json, true);
     const next = [...current];
     next[index] = value;
     updatePlatformDraft(
@@ -1569,7 +1593,7 @@ export function SettingsView() {
   const handleRemoveRomFolder = (plat: EmulatorPlatform, index: number) => {
     const latestPlat =
       (emuDraftRef.current?.platforms ?? []).find((p) => p.id === plat.id) ?? plat;
-    const current = parseJsonStringArray(latestPlat.rom_folders_json);
+    const current = parseJsonStringArray(latestPlat.rom_folders_json, true);
     const next = current.filter((_, i) => i !== index);
     updatePlatformDraft(
       plat.id,
@@ -1634,6 +1658,8 @@ export function SettingsView() {
   };
 
   const handleDeleteEmu = async (emuId: string) => {
+    if (savingEmuRef.current) return;
+    queuedAutoSaveRef.current.delete(emuId);
     if (selectedEmuId === emuId && autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
@@ -1698,6 +1724,7 @@ export function SettingsView() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (activeModal.type !== 'none' || removeConfirm !== null) return;
       if (corePickerOpen) {
         e.stopPropagation();
         setCorePickerOpen(false);
@@ -1721,6 +1748,8 @@ export function SettingsView() {
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
+    activeModal.type,
+    removeConfirm,
     corePickerOpen,
     presetDropdownOpen,
     confirmDeleteEmuId,
@@ -3561,7 +3590,7 @@ export function SettingsView() {
                         ) : (
                           <div className="space-y-2.5">
                             {(emuDraft.platforms ?? []).map((plat) => {
-                              const romFolders = parseJsonStringArray(plat.rom_folders_json);
+                              const romFolders = parseJsonStringArray(plat.rom_folders_json, true);
                               const matchedCore = selectedIsRetroArch
                                 ? findMatchingRetroArchCore(plat, retroArchCores)
                                 : null;
@@ -3915,8 +3944,9 @@ export function SettingsView() {
                             <>
                               <button
                                 type="button"
+                                disabled={savingEmu}
                                 onClick={() => void handleDeleteEmu(emuDraft.id)}
-                                className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                className="rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30 disabled:opacity-50"
                               >
                                 Confirm Delete
                               </button>
@@ -3931,8 +3961,9 @@ export function SettingsView() {
                           ) : (
                             <button
                               type="button"
+                              disabled={savingEmu}
                               onClick={() => setConfirmDeleteEmuId(emuDraft.id)}
-                              className="inline-flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20"
+                              className="inline-flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                               Delete Emulator

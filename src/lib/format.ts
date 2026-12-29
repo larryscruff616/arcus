@@ -231,15 +231,6 @@ export const METADATA_ROUTING_KEYS: MetadataRoutingKey[] = [
   'custom',
 ];
 
-export const STORE_LOGIN_URLS: Record<StoreLauncherType, string> = {
-  steam: 'https://store.steampowered.com/login/',
-  epic: 'https://www.epicgames.com/id/login',
-  gog: 'https://login.gog.com/',
-  ea: 'https://signin.ea.com/',
-  xbox: 'https://login.live.com/',
-  ubisoft: 'https://connect.ubisoft.com/',
-};
-
 export function normalizeControllerSupport(raw: string | null | undefined): ControllerSupport {
   if (!raw) return 'km_only';
   const norm = raw.trim().toLowerCase();

@@ -28,7 +28,29 @@ const PLAYNITE_EMULATORS_RAW_BASE: &str =
     "https://raw.githubusercontent.com/JosefNemec/Playnite/master/source/Playnite/Emulation/Emulators";
 
 static SYNC_CANCEL: AtomicBool = AtomicBool::new(false);
+static JOB_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static ACTIVE_INSTALL_WATCHERS: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+
+struct JobGuard;
+
+impl JobGuard {
+    fn try_acquire() -> Result<Self, String> {
+        if JOB_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Ok(Self)
+        } else {
+            Err("Another sync or metadata job is already running".to_string())
+        }
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        JOB_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 fn try_register_watcher(key: String) -> bool {
     let set = ACTIVE_INSTALL_WATCHERS.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
@@ -178,48 +200,60 @@ pub fn health_check() -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn pick_file(title: String, extensions: Vec<String>) -> Result<Option<String>, String> {
-    let mut dialog = rfd::FileDialog::new().set_title(&title);
-    if !extensions.is_empty() {
-        let ext_refs: Vec<&str> = extensions
-            .iter()
-            .map(|e| e.trim_start_matches('.'))
-            .filter(|e| !e.is_empty())
-            .collect();
-        if !ext_refs.is_empty() {
-            dialog = dialog.add_filter("Supported Files", &ext_refs);
+pub async fn pick_file(title: String, extensions: Vec<String>) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&title);
+        if !extensions.is_empty() {
+            let ext_refs: Vec<&str> = extensions
+                .iter()
+                .map(|e| e.trim_start_matches('.'))
+                .filter(|e| !e.is_empty())
+                .collect();
+            if !ext_refs.is_empty() {
+                dialog = dialog.add_filter("Supported Files", &ext_refs);
+            }
         }
-    }
-    Ok(dialog.pick_file().map(|p| p.to_string_lossy().to_string()))
+        dialog.pick_file().map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to join file dialog task: {e}"))
 }
 
 #[tauri::command]
-pub fn pick_files(title: String, extensions: Vec<String>) -> Result<Vec<String>, String> {
-    let mut dialog = rfd::FileDialog::new().set_title(&title);
-    if !extensions.is_empty() {
-        let ext_refs: Vec<&str> = extensions
-            .iter()
-            .map(|e| e.trim_start_matches('.'))
-            .filter(|e| !e.is_empty())
-            .collect();
-        if !ext_refs.is_empty() {
-            dialog = dialog.add_filter("Supported Files", &ext_refs);
+pub async fn pick_files(title: String, extensions: Vec<String>) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&title);
+        if !extensions.is_empty() {
+            let ext_refs: Vec<&str> = extensions
+                .iter()
+                .map(|e| e.trim_start_matches('.'))
+                .filter(|e| !e.is_empty())
+                .collect();
+            if !ext_refs.is_empty() {
+                dialog = dialog.add_filter("Supported Files", &ext_refs);
+            }
         }
-    }
-    Ok(dialog
-        .pick_files()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect())
+        dialog
+            .pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("Failed to join files dialog task: {e}"))
 }
 
 #[tauri::command]
-pub fn pick_folder(title: String) -> Result<Option<String>, String> {
-    Ok(rfd::FileDialog::new()
-        .set_title(&title)
-        .pick_folder()
-        .map(|p| p.to_string_lossy().to_string()))
+pub async fn pick_folder(title: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title(&title)
+            .pick_folder()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to join folder dialog task: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -460,8 +494,11 @@ pub fn launch_game(
 
     if let Some(win) = app.get_webview_window("main") {
         match settings.on_game_launch.as_str() {
-            "minimize" | "minimize_to_tray" => {
+            "minimize" => {
                 let _ = win.minimize();
+            }
+            "minimize_to_tray" => {
+                let _ = win.hide();
             }
             _ => {}
         }
@@ -792,17 +829,29 @@ pub fn open_install_folder(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg(target)
-            .spawn()
-            .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+        if target.is_file() {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", target.to_string_lossy()))
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(target)
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+        }
         return Ok(());
     }
 
     #[cfg(target_os = "macos")]
     {
+        let open_target = if target.is_file() {
+            target.parent().unwrap_or(target)
+        } else {
+            target
+        };
         std::process::Command::new("open")
-            .arg(target)
+            .arg(open_target)
             .spawn()
             .map_err(|e| format!("Failed to open Finder: {}", e))?;
         return Ok(());
@@ -810,8 +859,13 @@ pub fn open_install_folder(path: String) -> Result<(), String> {
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
+        let open_target = if target.is_file() {
+            target.parent().unwrap_or(target)
+        } else {
+            target
+        };
         std::process::Command::new("xdg-open")
-            .arg(target)
+            .arg(open_target)
             .spawn()
             .map_err(|e| format!("Failed to open folder: {}", e))?;
         Ok(())
@@ -1041,7 +1095,14 @@ pub async fn disconnect_store(app: AppHandle, store: String) -> Result<(), Strin
     credentials::clear_store_credentials(&key);
 
     let profile_dir = db::app_data_dir().join("auth_profiles").join(&key);
-    let _ = std::fs::remove_dir_all(&profile_dir);
+    std::thread::spawn(move || {
+        for _ in 0..5 {
+            if !profile_dir.exists() || std::fs::remove_dir_all(&profile_dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
 
     let conn = open_default_db()?;
     let mut settings = db::get_app_settings(&conn)?;
@@ -1070,12 +1131,26 @@ pub fn save_store_connection(
     let key = store.trim().to_ascii_lowercase();
     if let Some(ref t) = token {
         if !t.trim().is_empty() {
-            credentials::save_secret(&format!("{}_token", key), t.trim())?;
+            let token_key = match key.as_str() {
+                "steam" => "steam_web_token".to_string(),
+                "gog" => "gog_access_token".to_string(),
+                "ea" => "ea_access_token".to_string(),
+                "epic" => "epic_access_token".to_string(),
+                "xbox" => "xbox_xsts_token".to_string(),
+                "ubisoft" => "ubisoft_access_token".to_string(),
+                other => format!("{other}_token"),
+            };
+            credentials::save_secret(&token_key, t.trim())?;
         }
     }
     if let Some(ref acct) = account_id {
         if !acct.trim().is_empty() {
-            credentials::save_secret(&format!("{}_account_id", key), acct.trim())?;
+            let acct_key = match key.as_str() {
+                "gog" => "gog_user_id".to_string(),
+                "xbox" => "xbox_xuid".to_string(),
+                other => format!("{other}_account_id"),
+            };
+            credentials::save_secret(&acct_key, acct.trim())?;
         }
     }
     if !connected {
@@ -1278,45 +1353,48 @@ pub async fn scan_emulator_roms(app: AppHandle, emulator_id: String) -> Result<i
     emit_library_updated(&app);
 
     if !ids_to_enrich.is_empty() {
-        SYNC_CANCEL.store(false, Ordering::SeqCst);
-        let total = ids_to_enrich.len() as i32;
-        let fetching_status = StoreSyncStatus {
-            store: "emulator".to_string(),
-            phase: "fetching_metadata".to_string(),
-            is_running: true,
-            progress_current: 0,
-            progress_total: total,
-            last_synced_at: None,
-            game_count: imported,
-            error_message: None,
-            detail_message: None,
-        };
-        persist_and_emit_sync_status(&app, &fetching_status);
-
-        let app_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = enrich_new_games_with_metadata(
-                &app_handle,
-                "emulator",
-                &ids_to_enrich,
-                &routes,
-                &generations,
-            )
-            .await;
-            let done = StoreSyncStatus {
+        if let Ok(job_guard) = JobGuard::try_acquire() {
+            SYNC_CANCEL.store(false, Ordering::SeqCst);
+            let total = ids_to_enrich.len() as i32;
+            let fetching_status = StoreSyncStatus {
                 store: "emulator".to_string(),
-                phase: "complete".to_string(),
-                is_running: false,
-                progress_current: total,
+                phase: "fetching_metadata".to_string(),
+                is_running: true,
+                progress_current: 0,
                 progress_total: total,
-                last_synced_at: Some(Utc::now().to_rfc3339()),
+                last_synced_at: None,
                 game_count: imported,
                 error_message: None,
                 detail_message: None,
             };
-            persist_and_emit_sync_status(&app_handle, &done);
-            emit_library_updated(&app_handle);
-        });
+            persist_and_emit_sync_status(&app, &fetching_status);
+
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _guard = job_guard;
+                let _ = enrich_new_games_with_metadata(
+                    &app_handle,
+                    "emulator",
+                    &ids_to_enrich,
+                    &routes,
+                    &generations,
+                )
+                .await;
+                let done = StoreSyncStatus {
+                    store: "emulator".to_string(),
+                    phase: "complete".to_string(),
+                    is_running: false,
+                    progress_current: total,
+                    progress_total: total,
+                    last_synced_at: Some(Utc::now().to_rfc3339()),
+                    game_count: imported,
+                    error_message: None,
+                    detail_message: None,
+                };
+                persist_and_emit_sync_status(&app_handle, &done);
+                emit_library_updated(&app_handle);
+            });
+        }
     }
 
     Ok(imported)
@@ -1848,6 +1926,7 @@ pub async fn sync_store(
     store: String,
     include_owned: bool,
 ) -> Result<StoreSyncStatus, String> {
+    let _job_guard = JobGuard::try_acquire()?;
     sync_store_inner(app, store, include_owned, true).await
 }
 
@@ -1856,6 +1935,7 @@ pub async fn sync_all_stores(
     app: AppHandle,
     include_owned: bool,
 ) -> Result<Vec<StoreSyncStatus>, String> {
+    let _job_guard = JobGuard::try_acquire()?;
     SYNC_CANCEL.store(false, Ordering::SeqCst);
 
     let (enabled_stores, has_emulators) = {
@@ -1945,7 +2025,7 @@ pub async fn import_artwork_url(
 #[tauri::command]
 pub fn generate_series_collage(series_id: String) -> Result<ArtworkPaths, String> {
     let conn = open_default_db()?;
-    let posters = db::get_series_member_posters(&conn, &series_id, 4)?;
+    let posters = db::get_series_member_posters(&conn, &series_id, 12)?;
     let paths = artwork::composite_collage_poster(&posters, &series_id)?;
     let mut all_series = db::list_series(&conn)?;
     if let Some(s) = all_series.iter_mut().find(|s| s.id == series_id) {
@@ -1958,7 +2038,7 @@ pub fn generate_series_collage(series_id: String) -> Result<ArtworkPaths, String
 #[tauri::command]
 pub fn generate_category_collage(category_id: String) -> Result<ArtworkPaths, String> {
     let conn = open_default_db()?;
-    let posters = db::get_category_member_posters(&conn, &category_id, 4)?;
+    let posters = db::get_category_member_posters(&conn, &category_id, 12)?;
     let paths = artwork::composite_collage_poster(&posters, &category_id)?;
     let mut cats = db::list_categories(&conn)?;
     if let Some(c) = cats.iter_mut().find(|c| c.id == category_id) {
@@ -2082,7 +2162,23 @@ pub async fn refetch_game_metadata(
         None
     };
 
-    let mut updated = game;
+    let conn = open_default_db()?;
+    let mut updated =
+        db::get_game(&conn, &game_id)?.ok_or_else(|| "Game not found".to_string())?;
+    let fresh_primary_src = updated.sources.as_ref().and_then(|srcs| {
+        srcs.iter()
+            .find(|s| s.is_default)
+            .or_else(|| srcs.first())
+    });
+    let fresh_platform_label = fresh_primary_src
+        .map(|s| s.platform_label.as_str())
+        .unwrap_or(&platform_label);
+    let fresh_is_rom = updated
+        .sources
+        .as_ref()
+        .map(|srcs| srcs.iter().any(|s| s.launcher_type == "emulator"))
+        .unwrap_or(is_rom);
+
     if let Some(ref d) = meta.description {
         updated.description = Some(d.clone());
     }
@@ -2110,15 +2206,14 @@ pub async fn refetch_game_metadata(
     }
     if !updated.is_generation_manual_override {
         updated.generation_id = compute_game_generation(
-            is_rom,
-            &platform_label,
+            fresh_is_rom,
+            fresh_platform_label,
             updated.release_date.as_deref(),
             &generations,
         );
     }
     updated.metadata_json = serde_json::to_string(&meta).ok();
 
-    let conn = open_default_db()?;
     apply_franchise_and_collection(&conn, &mut updated, meta.franchise_name.as_deref())?;
     emit_library_updated(&app);
     Ok(meta)
@@ -2184,6 +2279,7 @@ pub async fn bulk_update_metadata(
     target_value: String,
     overwrite_artwork: bool,
 ) -> Result<StoreSyncStatus, String> {
+    let _job_guard = JobGuard::try_acquire()?;
     SYNC_CANCEL.store(false, Ordering::SeqCst);
 
     let kind_norm = target_kind.trim().to_ascii_lowercase();
@@ -2597,6 +2693,7 @@ pub async fn bulk_update_selected_metadata(
     app: AppHandle,
     request: BulkSelectedMetadataRequest,
 ) -> Result<StoreSyncStatus, String> {
+    let _job_guard = JobGuard::try_acquire()?;
     SYNC_CANCEL.store(false, Ordering::SeqCst);
 
     let status_key = "bulk_selected".to_string();
@@ -3363,9 +3460,16 @@ pub fn blacklist_game(
     title: String,
 ) -> Result<BlacklistedItem, String> {
     let conn = open_default_db()?;
-    let item = db::add_blacklisted_item(&conn, &source_type, &identifier, &title)?;
-    db::delete_game_from_db(&conn, &game_id)?;
-    Ok(item)
+    let entry = BlacklistGameEntry {
+        game_id,
+        source_type,
+        identifier,
+        title,
+    };
+    let mut created = db::blacklist_games_batch(&conn, &[entry])?;
+    created
+        .pop()
+        .ok_or_else(|| "Failed to create blacklist entry".to_string())
 }
 
 #[tauri::command]
@@ -3440,19 +3544,20 @@ fn apply_windows_autostart(enabled: bool, start_minimized: bool) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn save_app_settings(settings: AppSettings) -> Result<(), String> {
+pub fn save_app_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
     let conn = open_default_db()?;
     let generations_changed = db::get_app_settings(&conn)
         .map(|prev| prev.generations != settings.generations)
         .unwrap_or(false);
     db::save_app_settings(&conn, &settings)?;
-    if let Err(err) = apply_windows_autostart(settings.start_with_windows, settings.start_minimized)
-    {
-        eprintln!("Warning: failed to update Windows autostart setting: {err}");
-    }
     if generations_changed {
-        let _ = db::recompute_all_generations(&conn, &settings.generations);
+        if let Ok(updated) = db::recompute_all_generations(&conn, &settings.generations) {
+            if updated > 0 {
+                emit_library_updated(&app);
+            }
+        }
     }
+    apply_windows_autostart(settings.start_with_windows, settings.start_minimized)?;
     Ok(())
 }
 
@@ -3463,6 +3568,42 @@ pub fn recompute_generations() -> Result<usize, String> {
     db::recompute_all_generations(&conn, &settings.generations)
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create directory {}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| format!("Failed to read directory {}: {e}", src.display()))?
+    {
+        let entry = entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Failed to inspect {}: {e}", from.display()))?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| {
+                format!(
+                    "Failed to copy {} to {}: {e}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn sibling_artwork_dir(backup_path: &Path) -> Option<PathBuf> {
+    let stem = backup_path.file_stem()?.to_string_lossy();
+    if stem.is_empty() {
+        return None;
+    }
+    let parent = backup_path.parent().unwrap_or_else(|| Path::new("."));
+    Some(parent.join(format!("{stem}_artwork")))
+}
+
 #[tauri::command]
 pub fn backup_library(dest_path: String, include_artwork: bool) -> Result<BackupResult, String> {
     let src = db_path();
@@ -3471,16 +3612,36 @@ pub fn backup_library(dest_path: String, include_artwork: bool) -> Result<Backup
     }
     let dest = PathBuf::from(&dest_path);
     let size_bytes = db::backup_database(&src, &dest)?;
+    let mut included_artwork = false;
+    if include_artwork {
+        let art_src = artwork::artwork_cache_dir();
+        if art_src.exists() && art_src.is_dir() {
+            if let Some(art_dest) = sibling_artwork_dir(&dest) {
+                copy_dir_recursive(&art_src, &art_dest)?;
+                included_artwork = true;
+            }
+        }
+    }
     Ok(BackupResult {
         backup_path: dest_path,
-        included_artwork: include_artwork,
+        included_artwork,
         size_bytes,
     })
 }
 
 #[tauri::command]
 pub fn restore_library(src_path: String) -> Result<u64, String> {
-    db::restore_database(Path::new(&src_path), &db_path())
+    SYNC_CANCEL.store(true, Ordering::SeqCst);
+    let _job = JobGuard::acquire()?;
+    let src = Path::new(&src_path);
+    let size_bytes = db::restore_database(src, &db_path())?;
+    if let Some(art_src) = sibling_artwork_dir(src) {
+        if art_src.exists() && art_src.is_dir() {
+            let art_dest = artwork::artwork_cache_dir();
+            copy_dir_recursive(&art_src, &art_dest)?;
+        }
+    }
+    Ok(size_bytes)
 }
 
 #[tauri::command]

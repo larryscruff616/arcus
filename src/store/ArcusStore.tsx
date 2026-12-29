@@ -7,8 +7,8 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   AppSettings,
   AppUpdateInfo,
@@ -35,7 +35,6 @@ import type {
   ParsedShortcutItem,
   Series,
   SidebarLayoutSettings,
-  SmartCategoryRules,
   StoreLauncherType,
   StoreSyncStatus,
   SyncStatus,
@@ -83,10 +82,8 @@ export type ActiveModal =
   | { type: 'bulk_search_metadata'; gameIds: string[] }
   | { type: 'merge_games'; gameIds: string[] }
   | { type: 'edit_series'; seriesId: string }
-  | { type: 'edit_category'; categoryId: string }
   | { type: 'add_manual_game' }
   | { type: 'create_sub_series'; parentSeriesId: string }
-  | { type: 'create_category'; initialRules?: SmartCategoryRules }
   | { type: 'search_metadata'; gameId: string; initialSource: MetadataSourceId }
   | { type: 'shortcut_import'; items: ParsedShortcutItem[] }
   | { type: 'missing_files' }
@@ -200,7 +197,7 @@ interface PersistedLibraryFiltersPayload {
     sources: LauncherType[];
   };
   sort_by: LibrarySortField;
-  view_mode: LibraryViewMode;
+  view_mode?: LibraryViewMode;
 }
 
 const VALID_VISIBILITY_MODES = new Set<VisibilityFilterMode>(['visible', 'hidden', 'both']);
@@ -246,7 +243,6 @@ function buildPersistedFiltersJson(f: LibraryFilterState): string {
       sources: Array.isArray(f.sources) ? f.sources : [],
     },
     sort_by: VALID_SORT_FIELDS.has(f.sort_by) ? f.sort_by : 'title',
-    view_mode: VALID_VIEW_MODES.has(f.view_mode) ? f.view_mode : 'series_merged',
   };
   return JSON.stringify(payload);
 }
@@ -533,7 +529,6 @@ interface ContextMenuContextValue {
   contextMenu: ContextMenuState | null;
   openContextMenu: (x: number, y: number, gameId: string) => void;
   openSeriesContextMenu: (x: number, y: number, seriesId: string) => void;
-  openCategoryContextMenu: (x: number, y: number, categoryId: string) => void;
   closeContextMenu: () => void;
 }
 
@@ -593,7 +588,6 @@ interface ArcusCoreContextValue {
   clearPendingViewScrollRestore: () => void;
 
   navigateLibrary: (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => void;
-  navigateHome: () => void;
   navigateSeriesList: () => void;
   navigateSeriesHub: (
     seriesId: string,
@@ -633,13 +627,6 @@ interface ArcusCoreContextValue {
   requestRemoveGames: (gameIds: string[]) => void;
   closeRemoveConfirm: () => void;
 
-  // Sidebar Edit Mode & Collapse
-  isEditingSidebar: boolean;
-  setIsEditingSidebar: (editing: boolean) => void;
-  updateSidebarLayout: (layout: SidebarLayoutSettings) => Promise<void>;
-  sidebarCollapsed: boolean;
-  toggleSidebarCollapsed: () => void;
-
   // App Updates
   appUpdate: AppUpdateInfo | null;
   checkingUpdate: boolean;
@@ -652,7 +639,6 @@ interface ArcusCoreContextValue {
   getSubSeries: (parentId: string) => Series[];
   getGameCategoryIds: (gameId: string) => string[];
   getCategoryGames: (categoryId: string, includeHidden?: boolean) => Game[];
-  getCategoryGameCount: (categoryId: string) => number;
   isGameInstalled: (game: Game) => boolean;
 
   // Real IPC Mutations
@@ -674,7 +660,6 @@ interface ArcusCoreContextValue {
     request: BulkSelectedMetadataRequest
   ) => Promise<StoreSyncStatus | null>;
   setGameStatus: (gameId: string, status: CompletionStatus) => Promise<void>;
-  toggleFavorite: (gameId: string) => Promise<void>;
   toggleHideGame: (gameIds: string[], hidden: boolean) => Promise<void>;
   hideSeries: (seriesId: string, hidden: boolean) => Promise<void>;
   removeOrBlacklistGames: (gameIds: string[], blacklist: boolean) => Promise<void>;
@@ -690,14 +675,6 @@ interface ArcusCoreContextValue {
   moveGamesToSeries: (gameIds: string[], seriesId: string | null) => Promise<void>;
   reorderGameInSeries: (seriesId: string, draggedId: string, targetId: string) => Promise<void>;
   reorderSubSeries: (parentSeriesId: string, orderedSubIds: string[]) => Promise<void>;
-
-  createCategory: (
-    name: string,
-    opts?: { isSmartFilter?: boolean; filterRulesJson?: string | null; pinToHome?: boolean }
-  ) => Promise<Category | null>;
-  updateCategory: (cat: Category) => Promise<void>;
-  deleteCategory: (categoryId: string) => Promise<void>;
-  addGamesToCategory: (gameIds: string[], categoryId: string) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   toggleStoreEnabled: (store: StoreLauncherType, enabled: boolean) => Promise<void>;
@@ -788,11 +765,20 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     () => initialCache?.bannerManifest ?? null
   );
 
-  const [filters, setFilters] = useState<LibraryFilterState>(() =>
-    initialCache
-      ? { ...DEFAULT_FILTERS, view_mode: initialCache.settings.library_view_mode }
-      : DEFAULT_FILTERS
-  );
+  const [filters, setFilters] = useState<LibraryFilterState>(() => {
+    if (!initialCache) return DEFAULT_FILTERS;
+    const base: LibraryFilterState = {
+      ...DEFAULT_FILTERS,
+      view_mode: initialCache.settings.library_view_mode,
+    };
+    const validGenIds = new Set(initialCache.settings.generations.map((g) => g.id));
+    const restored = parsePersistedFilters(
+      initialCache.settings.saved_library_filters_json,
+      validGenIds,
+      initialCache.settings.library_view_mode
+    );
+    return restored ? { ...base, ...restored } : base;
+  });
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [lastSelectedKey, setLastSelectedKey] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>({ type: 'none' });
@@ -800,7 +786,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const [devMode, setDevMode] = useState(false);
   const [hoveredCollectionDropId, setHoveredCollectionDropId] = useState<string | null>(null);
   const [removeConfirm, setRemoveConfirm] = useState<{ gameIds: string[] } | null>(null);
-  const [isEditingSidebar, setIsEditingSidebar] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
@@ -826,6 +811,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const lastSelectedKeyRef = useRef<string | null>(lastSelectedKey);
   lastSelectedKeyRef.current = lastSelectedKey;
   const lastSelectionActionRef = useRef<'select' | 'deselect'>('select');
+  const activeViewRef = useRef<ActiveView>(activeView);
+  activeViewRef.current = activeView;
   const selectedGameIdRef = useRef<string | null>(selectedGameId);
   selectedGameIdRef.current = selectedGameId;
   const selectedSeriesIdRef = useRef<string | null>(selectedSeriesId);
@@ -833,9 +820,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const filtersRef = useRef<LibraryFilterState>(filters);
   filtersRef.current = filters;
   const hasHydratedFiltersRef = useRef(false);
-  const lastSavedFiltersJsonRef = useRef<string | null>(null);
-  const isEditingSidebarRef = useRef<boolean>(isEditingSidebar);
-  isEditingSidebarRef.current = isEditingSidebar;
+  const lastSavedFiltersJsonRef = useRef<string | null>(
+    initialCache?.settings.saved_library_filters_json ?? null
+  );
+  const filterSaveTimerRef = useRef<number | null>(null);
+  const settingsSaveTimerRef = useRef<number | null>(null);
+  const pendingSettingsToSaveRef = useRef<AppSettings | null>(null);
+  const settingsSaveInFlightRef = useRef<Promise<void> | null>(null);
   const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null || settingsModalOpen;
   const hasOpenModalRef = useRef<boolean>(hasOpenModal);
   hasOpenModalRef.current = hasOpenModal;
@@ -923,6 +914,85 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     return promise;
   }, [pushToast]);
 
+  const enqueueSettingsSave = useCallback(
+    (snapshot: AppSettings) => {
+      pendingSettingsToSaveRef.current = snapshot;
+      if (!isTauriRuntime()) return;
+      if (settingsSaveInFlightRef.current) return;
+      const drain = async () => {
+        try {
+          while (pendingSettingsToSaveRef.current !== null) {
+            const nextSnapshot = pendingSettingsToSaveRef.current;
+            pendingSettingsToSaveRef.current = null;
+            await arcusApi.saveSettings(nextSnapshot);
+          }
+        } catch (err) {
+          pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
+        } finally {
+          settingsSaveInFlightRef.current = null;
+          if (pendingSettingsToSaveRef.current !== null) {
+            void drain();
+          }
+        }
+      };
+      settingsSaveInFlightRef.current = drain();
+    },
+    [pushToast]
+  );
+
+  const scheduleSettingsSave = useCallback(
+    (snapshot: AppSettings) => {
+      pendingSettingsToSaveRef.current = snapshot;
+      if (!isTauriRuntime()) return;
+      if (settingsSaveTimerRef.current !== null) {
+        window.clearTimeout(settingsSaveTimerRef.current);
+      }
+      settingsSaveTimerRef.current = window.setTimeout(() => {
+        settingsSaveTimerRef.current = null;
+        if (pendingSettingsToSaveRef.current !== null) {
+          enqueueSettingsSave(pendingSettingsToSaveRef.current);
+        }
+      }, 120);
+    },
+    [enqueueSettingsSave]
+  );
+
+  const flushPendingSettingsSave = useCallback(() => {
+    if (settingsSaveTimerRef.current !== null) {
+      window.clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = null;
+    }
+    if (pendingSettingsToSaveRef.current !== null) {
+      enqueueSettingsSave(pendingSettingsToSaveRef.current);
+    }
+  }, [enqueueSettingsSave]);
+
+  const flushPendingFilterSave = useCallback(() => {
+    if (filterSaveTimerRef.current !== null) {
+      window.clearTimeout(filterSaveTimerRef.current);
+      filterSaveTimerRef.current = null;
+    }
+    if (!hasHydratedFiltersRef.current) return;
+    const latestJson = buildPersistedFiltersJson(filtersRef.current);
+    if (latestJson === lastSavedFiltersJsonRef.current) return;
+    lastSavedFiltersJsonRef.current = latestJson;
+    const updatedSettings: AppSettings = {
+      ...settingsRef.current,
+      saved_library_filters_json: latestJson,
+    };
+    settingsRef.current = updatedSettings;
+    setSettings((prev) =>
+      prev.saved_library_filters_json === latestJson
+        ? prev
+        : { ...prev, saved_library_filters_json: latestJson }
+    );
+    if (settingsSaveTimerRef.current !== null) {
+      window.clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = null;
+    }
+    enqueueSettingsSave(updatedSettings);
+  }, [enqueueSettingsSave]);
+
   // Hydrate persisted library filters ONCE after settings & generations have loaded
   useEffect(() => {
     if (hasHydratedFiltersRef.current) return;
@@ -946,29 +1016,28 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     }
   }, [settingsLoadedFromBackend, settings.saved_library_filters_json, settings.generations, settings.library_view_mode]);
 
-  // Persist library filters with 500ms debounce and flush on beforeunload
+  // Persist library filters with 500ms debounce and flush on beforeunload / close
   useEffect(() => {
     if (!hasHydratedFiltersRef.current) return;
     const nextJson = buildPersistedFiltersJson(filters);
     if (nextJson === lastSavedFiltersJsonRef.current) return;
 
-    const timer = window.setTimeout(() => {
-      if (!hasHydratedFiltersRef.current) return;
-      const latestJson = buildPersistedFiltersJson(filtersRef.current);
-      if (latestJson === lastSavedFiltersJsonRef.current) return;
-      lastSavedFiltersJsonRef.current = latestJson;
-      const updatedSettings: AppSettings = {
-        ...settingsRef.current,
-        saved_library_filters_json: latestJson,
-      };
-      settingsRef.current = updatedSettings;
-      if (isTauriRuntime()) {
-        void arcusApi.saveSettings(updatedSettings).catch(() => {});
-      }
+    if (filterSaveTimerRef.current !== null) {
+      window.clearTimeout(filterSaveTimerRef.current);
+    }
+    filterSaveTimerRef.current = window.setTimeout(() => {
+      filterSaveTimerRef.current = null;
+      flushPendingFilterSave();
     }, 500);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      if (filterSaveTimerRef.current !== null) {
+        window.clearTimeout(filterSaveTimerRef.current);
+        filterSaveTimerRef.current = null;
+      }
+    };
   }, [
+    flushPendingFilterSave,
     filters.visibility_mode,
     filters.show_hidden,
     filters.platforms,
@@ -978,27 +1047,35 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     filters.completion_statuses,
     filters.sources,
     filters.sort_by,
-    filters.view_mode,
   ]);
 
   useEffect(() => {
-    const onBeforeUnload = () => {
-      if (!hasHydratedFiltersRef.current) return;
-      const latestJson = buildPersistedFiltersJson(filtersRef.current);
-      if (latestJson === lastSavedFiltersJsonRef.current) return;
-      lastSavedFiltersJsonRef.current = latestJson;
-      const updatedSettings: AppSettings = {
-        ...settingsRef.current,
-        saved_library_filters_json: latestJson,
-      };
-      settingsRef.current = updatedSettings;
-      if (isTauriRuntime()) {
-        void arcusApi.saveSettings(updatedSettings).catch(() => {});
-      }
+    const flushAllPending = () => {
+      flushPendingFilterSave();
+      flushPendingSettingsSave();
     };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, []);
+    window.addEventListener('beforeunload', flushAllPending);
+
+    let cancelled = false;
+    let unlistenClose: (() => void) | undefined;
+    if (isTauriRuntime()) {
+      void getCurrentWindow()
+        .onCloseRequested(() => {
+          flushAllPending();
+        })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenClose = fn;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('beforeunload', flushAllPending);
+      if (unlistenClose) unlistenClose();
+    };
+  }, [flushPendingFilterSave, flushPendingSettingsSave]);
 
   const refreshBannerManifest = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -1167,9 +1244,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         return [...sliced.slice(-49), entry];
       });
       setHistoryIndex((i) => Math.min(49, i + 1));
-      if (next.view !== 'library') {
+      if (
+        next.view !== activeViewRef.current ||
+        next.selectedSeriesId !== selectedSeriesIdRef.current
+      ) {
         setSelectedKeys([]);
         setLastSelectedKey(null);
+        lastSelectedKeyRef.current = null;
+        lastSelectionActionRef.current = 'select';
       }
     },
     [historyIndex]
@@ -1195,6 +1277,16 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       );
     }
     setHistoryIndex(targetIdx);
+    if (
+      target &&
+      outgoing &&
+      (target.view !== outgoing.view || target.selectedSeriesId !== outgoing.selectedSeriesId)
+    ) {
+      setSelectedKeys([]);
+      setLastSelectedKey(null);
+      lastSelectedKeyRef.current = null;
+      lastSelectionActionRef.current = 'select';
+    }
     if (target?.view === 'library') {
       setPendingLibraryScrollRestore(target.libraryScrollTop ?? 0);
     } else if (
@@ -1227,6 +1319,16 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       );
     }
     setHistoryIndex(targetIdx);
+    if (
+      target &&
+      outgoing &&
+      (target.view !== outgoing.view || target.selectedSeriesId !== outgoing.selectedSeriesId)
+    ) {
+      setSelectedKeys([]);
+      setLastSelectedKey(null);
+      lastSelectedKeyRef.current = null;
+      lastSelectionActionRef.current = 'select';
+    }
     if (target?.view === 'library') {
       setPendingLibraryScrollRestore(target.libraryScrollTop ?? 0);
     } else if (
@@ -1345,23 +1447,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [activeView, activeSettingsTab, history, historyIndex, pushNav]
   );
 
-  const navigateHome = useCallback(() => {
-    navigateLibrary();
-  }, [navigateLibrary]);
-
   const navigateSeriesList = useCallback(() => {
-    if (activeView !== 'series') {
-      const lastSeries = [...history]
-        .slice(0, historyIndex + 1)
-        .reverse()
-        .find((h) => h.view === 'series');
-      if (lastSeries && (lastSeries.scrollTop ?? 0) > 0) {
-        setPendingViewScrollRestore({
-          view: 'series',
-          seriesId: null,
-          scrollTop: lastSeries.scrollTop ?? 0,
-        });
-      }
+    if (activeView === 'series') return;
+    const lastSeries = [...history]
+      .slice(0, historyIndex + 1)
+      .reverse()
+      .find((h) => h.view === 'series');
+    if (lastSeries && (lastSeries.scrollTop ?? 0) > 0) {
+      setPendingViewScrollRestore({
+        view: 'series',
+        seriesId: null,
+        scrollTop: lastSeries.scrollTop ?? 0,
+      });
     }
     pushNav({ view: 'series', selectedGameId: null, selectedSeriesId: null, activeSettingsTab });
   }, [activeView, activeSettingsTab, history, historyIndex, pushNav]);
@@ -1584,11 +1681,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [categories, categoryItems, games, settings.generations]
   );
 
-  const getCategoryGameCount = useCallback(
-    (categoryId: string) => getCategoryGames(categoryId).length,
-    [getCategoryGames]
-  );
-
   // Multi-select supporting both 'game:<id>' and 'series:<id>'
   const toggleSelectKey = useCallback(
     (key: string, opts?: { ctrl?: boolean; shift?: boolean; visibleKeys?: string[] }) => {
@@ -1683,10 +1775,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const openSeriesContextMenu = useCallback((x: number, y: number, seriesId: string) => {
     setContextMenu({ kind: 'series', x, y, seriesId });
-  }, []);
-
-  const openCategoryContextMenu = useCallback((x: number, y: number, categoryId: string) => {
-    setContextMenu({ kind: 'category', x, y, categoryId });
   }, []);
 
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
@@ -1829,22 +1917,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       } catch (err) {
         await refreshLibrary();
         pushToast(`Failed to update status: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const toggleFavorite = useCallback(
-    async (gameId: string) => {
-      const target = gamesRef.current.find((g) => g.id === gameId);
-      if (!target) return;
-      const updated = { ...target, is_favorite: !target.is_favorite };
-      setGames((prev) => prev.map((g) => (g.id === gameId ? updated : g)));
-      try {
-        await arcusApi.updateGame(updated);
-      } catch (err) {
-        await refreshLibrary();
-        pushToast(`Failed to toggle favorite: ${errMessage(err)}`, 'error');
       }
     },
     [refreshLibrary, pushToast]
@@ -2157,133 +2229,40 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [refreshLibrary, pushToast]
   );
 
-  const createCategory = useCallback(
-    async (
-      name: string,
-      opts?: { isSmartFilter?: boolean; filterRulesJson?: string | null; pinToHome?: boolean }
-    ): Promise<Category | null> => {
-      try {
-        const formattedName = toSmartTitleCase(name);
-        const isSmartFilter = Boolean(opts?.isSmartFilter);
-        const filterRulesJson = opts?.filterRulesJson ?? null;
-        const pinToHome = Boolean(opts?.pinToHome);
-        let created: Category;
-        if (isSmartFilter || filterRulesJson !== null) {
-          if (!isTauriRuntime()) {
-            throw new Error('Tauri desktop runtime is required for "create_category".');
-          }
-          created = await invoke<Category>('create_category', {
-            name: formattedName,
-            isSmartFilter,
-            filterRulesJson,
-            pinToHome,
-          });
-        } else {
-          created = await arcusApi.createCategory(formattedName, pinToHome);
-        }
-        setCategories((prev) => [...prev, created]);
-        pushToast(`Created category "${formattedName}"`, 'success');
-        return created;
-      } catch (err) {
-        pushToast(`Failed to create category: ${errMessage(err)}`, 'error');
-        return null;
-      }
-    },
-    [pushToast]
-  );
-
-  const updateCategory = useCallback(
-    async (cat: Category) => {
-      const nextCat: Category = { ...cat, name: toSmartTitleCase(cat.name) };
-      setCategories((prev) => prev.map((c) => (c.id === cat.id ? nextCat : c)));
-      pushToast(`Updated category "${nextCat.name}"`, 'success');
-      try {
-        await arcusApi.updateCategory(nextCat);
-      } catch (err) {
-        await refreshLibrary();
-        pushToast(`Failed to update category: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const deleteCategory = useCallback(
-    async (categoryId: string) => {
-      setCategories((prev) => prev.filter((c) => c.id !== categoryId));
-      setCategoryItems((prev) => prev.filter((ci) => ci.category_id !== categoryId));
-      if (filtersRef.current.category_id === categoryId) {
-        setFilters((f) => ({ ...f, category_id: null }));
-      }
-      pushToast('Deleted category', 'info');
-      try {
-        await arcusApi.deleteCategory(categoryId);
-      } catch (err) {
-        await refreshLibrary();
-        pushToast(`Failed to delete category: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const addGamesToCategory = useCallback(
-    async (gameIds: string[], categoryId: string) => {
-      try {
-        await arcusApi.addGamesToCategory(gameIds, categoryId);
-        await refreshLibrary();
-        clearSelection();
-        const catName = categoriesRef.current.find((c) => c.id === categoryId)?.name ?? 'Category';
-        pushToast(`Added ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} to ${catName}`, 'success');
-      } catch (err) {
-        pushToast(`Failed to add to category: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, clearSelection, pushToast]
-  );
-
   const updateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
-      const next: AppSettings = { ...settingsRef.current, ...patch };
+      const nextSavedFilters =
+        patch.saved_library_filters_json !== undefined
+          ? patch.saved_library_filters_json
+          : lastSavedFiltersJsonRef.current ?? settingsRef.current.saved_library_filters_json;
+      if (patch.saved_library_filters_json !== undefined) {
+        lastSavedFiltersJsonRef.current = patch.saved_library_filters_json;
+      }
+      const next: AppSettings = {
+        ...settingsRef.current,
+        ...patch,
+        saved_library_filters_json: nextSavedFilters,
+      };
       settingsRef.current = next;
       setSettings(next);
       if (patch.library_view_mode) {
         setFilters((f) => ({ ...f, view_mode: patch.library_view_mode! }));
       }
-      if (!isTauriRuntime()) return;
-      try {
-        await arcusApi.saveSettings(next);
-      } catch (err) {
-        pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
-      }
+      scheduleSettingsSave(next);
     },
-    [pushToast]
-  );
-
-  const sidebarCollapsed = settings.sidebar_collapsed;
-
-  const toggleSidebarCollapsed = useCallback(() => {
-    const nextCollapsed = !settingsRef.current.sidebar_collapsed;
-    if (nextCollapsed && isEditingSidebarRef.current) {
-      setIsEditingSidebar(false);
-    }
-    void updateSettings({ sidebar_collapsed: nextCollapsed });
-  }, [updateSettings]);
-
-  const updateSidebarLayout = useCallback(
-    async (layout: SidebarLayoutSettings) => {
-      await updateSettings({ sidebar_layout: layout });
-    },
-    [updateSettings]
+    [scheduleSettingsSave]
   );
 
   const toggleStoreEnabled = useCallback(
     async (store: StoreLauncherType, enabled: boolean) => {
+      const currentStores = settingsRef.current.stores;
       const nextStores = {
-        ...settings.stores,
-        [store]: { ...settings.stores[store], enabled },
+        ...currentStores,
+        [store]: { ...currentStores[store], enabled },
       };
       await updateSettings({ stores: nextStores });
     },
-    [settings.stores, updateSettings]
+    [updateSettings]
   );
 
   const connectStore = useCallback(
@@ -2476,14 +2455,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       contextMenu,
       openContextMenu,
       openSeriesContextMenu,
-      openCategoryContextMenu,
       closeContextMenu,
     }),
     [
       contextMenu,
       openContextMenu,
       openSeriesContextMenu,
-      openCategoryContextMenu,
       closeContextMenu,
     ]
   );
@@ -2560,7 +2537,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       pendingViewScrollRestore,
       clearPendingViewScrollRestore,
       navigateLibrary,
-      navigateHome,
       navigateSeriesList,
       navigateSeriesHub,
       clearSeriesHubCategory,
@@ -2589,11 +2565,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       removeConfirm,
       requestRemoveGames,
       closeRemoveConfirm,
-      isEditingSidebar,
-      setIsEditingSidebar,
-      updateSidebarLayout,
-      sidebarCollapsed,
-      toggleSidebarCollapsed,
       appUpdate,
       checkingUpdate,
       installingUpdate,
@@ -2603,7 +2574,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       getSubSeries,
       getGameCategoryIds,
       getCategoryGames,
-      getCategoryGameCount,
       isGameInstalled,
       addManualGame,
       updateGame,
@@ -2613,7 +2583,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       bulkUpdateMetadata,
       bulkUpdateSelectedMetadata,
       setGameStatus,
-      toggleFavorite,
       toggleHideGame,
       hideSeries,
       removeOrBlacklistGames,
@@ -2628,10 +2597,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       moveGamesToSeries,
       reorderGameInSeries,
       reorderSubSeries,
-      createCategory,
-      updateCategory,
-      deleteCategory,
-      addGamesToCategory,
       updateSettings,
       toggleStoreEnabled,
       connectStore,
@@ -2671,7 +2636,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       pendingViewScrollRestore,
       clearPendingViewScrollRestore,
       navigateLibrary,
-      navigateHome,
       navigateSeriesList,
       navigateSeriesHub,
       clearSeriesHubCategory,
@@ -2699,10 +2663,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       removeConfirm,
       requestRemoveGames,
       closeRemoveConfirm,
-      isEditingSidebar,
-      updateSidebarLayout,
-      sidebarCollapsed,
-      toggleSidebarCollapsed,
       appUpdate,
       checkingUpdate,
       installingUpdate,
@@ -2712,7 +2672,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       getSubSeries,
       getGameCategoryIds,
       getCategoryGames,
-      getCategoryGameCount,
       isGameInstalled,
       addManualGame,
       updateGame,
@@ -2722,7 +2681,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       bulkUpdateMetadata,
       bulkUpdateSelectedMetadata,
       setGameStatus,
-      toggleFavorite,
       toggleHideGame,
       hideSeries,
       removeOrBlacklistGames,
@@ -2737,10 +2695,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       moveGamesToSeries,
       reorderGameInSeries,
       reorderSubSeries,
-      createCategory,
-      updateCategory,
-      deleteCategory,
-      addGamesToCategory,
       updateSettings,
       toggleStoreEnabled,
       connectStore,

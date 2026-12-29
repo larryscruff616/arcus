@@ -10,11 +10,12 @@ export function RemoveConfirmModal() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         closeRemoveConfirm();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [removeConfirm, closeRemoveConfirm]);
 
   if (!removeConfirm || removeConfirm.gameIds.length === 0) return null;
@@ -28,7 +29,7 @@ export function RemoveConfirmModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
       onContextMenu={(e) => e.preventDefault()}
       onWheel={(e) => e.stopPropagation()}
       role="dialog"

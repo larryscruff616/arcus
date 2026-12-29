@@ -469,14 +469,14 @@ pub async fn fetch_game_metadata(
     Ok(meta)
 }
 
-async fn query_single_metadata_source(
+async fn query_single_metadata_source_with_art(
     source: &str,
     cleaned_title: &str,
     release_year: Option<i32>,
     steam_app_id: Option<&str>,
     gog_product_id: Option<&str>,
     is_rom: bool,
-) -> Option<FetchedMetadata> {
+) -> Option<(FetchedMetadata, ArtworkCandidates)> {
     match source.trim().to_ascii_lowercase().as_str() {
         "igdb" => {
             if let (Ok(Some(client_id)), Ok(Some(client_secret))) = (
@@ -492,14 +492,13 @@ async fn query_single_metadata_source(
                     )
                     .await
                     .ok()
-                    .flatten()
-                    .map(|(m, _)| m);
+                    .flatten();
                 }
             }
             None
         }
         "steam" | "steam_store" => {
-            if let Some(app_id) = steam_app_id.filter(|s| !s.trim().is_empty()) {
+            let meta = if let Some(app_id) = steam_app_id.filter(|s| !s.trim().is_empty()) {
                 fetch_steam_appdetails(app_id.trim()).await.ok().flatten()
             } else if !is_rom {
                 match search_steam_app_id(cleaned_title).await.ok().flatten() {
@@ -508,27 +507,46 @@ async fn query_single_metadata_source(
                 }
             } else {
                 None
-            }
+            };
+            meta.map(|m| {
+                let art = steam_cdn_candidates(m.external_id.as_deref().or(steam_app_id));
+                (m, art)
+            })
         }
         "launchbox" => fetch_from_launchbox(cleaned_title)
             .await
             .ok()
-            .flatten()
-            .map(|(m, _)| m),
+            .flatten(),
         "gog" => {
             if let Some(pid) = gog_product_id.filter(|s| !s.trim().is_empty()) {
-                if let Ok(Some((m, _))) = fetch_gog_product_details(pid.trim()).await {
-                    return Some(m);
+                if let Ok(Some(pair)) = fetch_gog_product_details(pid.trim()).await {
+                    return Some(pair);
                 }
             }
-            fetch_from_gog(cleaned_title)
-                .await
-                .ok()
-                .flatten()
-                .map(|(m, _)| m)
+            fetch_from_gog(cleaned_title).await.ok().flatten()
         }
         _ => None,
     }
+}
+
+async fn query_single_metadata_source(
+    source: &str,
+    cleaned_title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+    is_rom: bool,
+) -> Option<FetchedMetadata> {
+    query_single_metadata_source_with_art(
+        source,
+        cleaned_title,
+        release_year,
+        steam_app_id,
+        gog_product_id,
+        is_rom,
+    )
+    .await
+    .map(|(m, _)| m)
 }
 
 fn resolve_artwork_provider(
@@ -595,6 +613,42 @@ pub async fn fetch_game_metadata_with_route(
     is_rom: bool,
     route: &crate::models::SourceMetadataRoute,
 ) -> Result<FetchedMetadata, String> {
+    fetch_game_metadata_with_route_and_art(
+        title,
+        release_year,
+        steam_app_id,
+        gog_product_id,
+        is_rom,
+        route,
+    )
+    .await
+    .map(|(meta, _)| meta)
+}
+
+async fn fetch_artwork_by_source_with_ids(
+    cleaned_title: &str,
+    source: &str,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+) -> Result<ArtworkCandidates, String> {
+    if source.trim().eq_ignore_ascii_case("gog") {
+        if let Some(pid) = gog_product_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(Some((_, art))) = fetch_gog_product_details(pid).await {
+                return Ok(art);
+            }
+        }
+    }
+    fetch_artwork_by_source(cleaned_title, source, steam_app_id).await
+}
+
+async fn fetch_game_metadata_with_route_and_art(
+    title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+    is_rom: bool,
+    route: &crate::models::SourceMetadataRoute,
+) -> Result<(FetchedMetadata, ArtworkCandidates), String> {
     let cleaned = clean_game_title(title);
     let mut meta = FetchedMetadata {
         title: Some(cleaned.clone()),
@@ -617,7 +671,10 @@ pub async fn fetch_game_metadata_with_route(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != &primary_key);
 
-    if let Some(pm) = query_single_metadata_source(
+    let mut fetched_art: std::collections::HashMap<String, ArtworkCandidates> =
+        std::collections::HashMap::new();
+
+    if let Some((pm, p_art)) = query_single_metadata_source_with_art(
         &primary_key,
         &cleaned,
         release_year,
@@ -627,6 +684,7 @@ pub async fn fetch_game_metadata_with_route(
     )
     .await
     {
+        fetched_art.insert(primary_key.clone(), p_art);
         merge_missing(&mut meta, pm, is_rom);
     }
 
@@ -639,7 +697,7 @@ pub async fn fetch_game_metadata_with_route(
             if fb_key == "igdb" {
                 tried_igdb = true;
             }
-            if let Some(fm) = query_single_metadata_source(
+            if let Some((fm, f_art)) = query_single_metadata_source_with_art(
                 fb_key,
                 &cleaned,
                 release_year,
@@ -649,6 +707,7 @@ pub async fn fetch_game_metadata_with_route(
             )
             .await
             {
+                fetched_art.insert(fb_key.clone(), f_art);
                 merge_missing(&mut meta, fm, is_rom);
             }
         }
@@ -661,22 +720,50 @@ pub async fn fetch_game_metadata_with_route(
         &logo_provider,
         Some(primary_key.as_str()),
     );
-    let mut fetched_art: std::collections::HashMap<String, ArtworkCandidates> =
-        std::collections::HashMap::new();
     for provider in providers_to_fetch {
-        if let Ok(candidates) = fetch_artwork_by_source(&cleaned, &provider, steam_app_id).await {
+        if fetched_art.contains_key(&provider) {
+            continue;
+        }
+        if let Ok(candidates) =
+            fetch_artwork_by_source_with_ids(&cleaned, &provider, steam_app_id, gog_product_id)
+                .await
+        {
             fetched_art.insert(provider, candidates);
         }
     }
 
+    let combined_art = ArtworkCandidates {
+        posters: if cover_provider == "none" {
+            Vec::new()
+        } else {
+            fetched_art
+                .get(&cover_provider)
+                .map(|c| c.posters.clone())
+                .unwrap_or_default()
+        },
+        heroes: if hero_provider == "none" {
+            Vec::new()
+        } else {
+            fetched_art
+                .get(&hero_provider)
+                .map(|c| c.heroes.clone())
+                .unwrap_or_default()
+        },
+        logos: if logo_provider == "none" {
+            Vec::new()
+        } else {
+            fetched_art
+                .get(&logo_provider)
+                .map(|c| c.logos.clone())
+                .unwrap_or_default()
+        },
+        icons: Vec::new(),
+    };
+
     if cover_provider == "none" {
         meta.steam_poster_url = None;
     } else if cover_provider != primary_key {
-        if let Some(url) = fetched_art
-            .get(&cover_provider)
-            .and_then(|c| c.posters.first())
-            .map(|c| c.url.clone())
-        {
+        if let Some(url) = combined_art.posters.first().map(|c| c.url.clone()) {
             meta.steam_poster_url = Some(url);
         }
     }
@@ -684,11 +771,7 @@ pub async fn fetch_game_metadata_with_route(
     if hero_provider == "none" {
         meta.steam_hero_url = None;
     } else if hero_provider != primary_key {
-        if let Some(url) = fetched_art
-            .get(&hero_provider)
-            .and_then(|c| c.heroes.first())
-            .map(|c| c.url.clone())
-        {
+        if let Some(url) = combined_art.heroes.first().map(|c| c.url.clone()) {
             meta.steam_hero_url = Some(url);
         }
     }
@@ -696,18 +779,15 @@ pub async fn fetch_game_metadata_with_route(
     if logo_provider == "none" {
         meta.steam_logo_url = None;
     } else if logo_provider != primary_key {
-        if let Some(url) = fetched_art
-            .get(&logo_provider)
-            .and_then(|c| c.logos.first())
-            .map(|c| c.url.clone())
-        {
+        if let Some(url) = combined_art.logos.first().map(|c| c.url.clone()) {
             meta.steam_logo_url = Some(url);
         }
     }
     meta.icon_url = None;
 
-    // Only call PCGamingWiki when controller support is completely missing.
-    if !is_rom && meta.controller_support.is_none() {
+    // Cross-check PCGamingWiki whenever controller support is not confirmed as "controller"
+    // (matches fetch_game_metadata so Steam "km_only" defaults still get PCGW verification).
+    if !is_rom && meta.controller_support.as_deref() != Some("controller") {
         if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
             meta.controller_support = Some(support);
         }
@@ -799,7 +879,7 @@ pub async fn fetch_game_metadata_with_route(
         }
     });
 
-    Ok(meta)
+    Ok((meta, combined_art))
 }
 
 fn merge_missing(dst: &mut FetchedMetadata, src: FetchedMetadata, is_rom: bool) {
@@ -999,9 +1079,42 @@ pub async fn test_steamgriddb_connection() -> Result<bool, String> {
 #[derive(Deserialize)]
 struct TwitchTokenResponse {
     access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+struct CachedTwitchToken {
+    client_id: String,
+    access_token: String,
+    expires_at: std::time::Instant,
+}
+
+fn twitch_token_cache() -> &'static tokio::sync::Mutex<Option<CachedTwitchToken>> {
+    static CACHE: OnceLock<tokio::sync::Mutex<Option<CachedTwitchToken>>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+async fn invalidate_twitch_token(client_id: &str) {
+    let mut guard = twitch_token_cache().lock().await;
+    if guard
+        .as_ref()
+        .map(|t| t.client_id == client_id)
+        .unwrap_or(false)
+    {
+        *guard = None;
+    }
 }
 
 async fn fetch_twitch_token(client_id: &str, client_secret: &str) -> Result<String, String> {
+    let mut guard = twitch_token_cache().lock().await;
+    let now = std::time::Instant::now();
+    let refresh_margin = std::time::Duration::from_secs(60);
+    if let Some(cached) = guard.as_ref() {
+        if cached.client_id == client_id && cached.expires_at > now + refresh_margin {
+            return Ok(cached.access_token.clone());
+        }
+    }
+
     let client = http_client()?;
     let resp = client
         .post("https://id.twitch.tv/oauth2/token")
@@ -1021,7 +1134,73 @@ async fn fetch_twitch_token(client_id: &str, client_secret: &str) -> Result<Stri
         .json()
         .await
         .map_err(|e| format!("Failed to parse Twitch token response: {e}"))?;
-    Ok(body.access_token)
+    let ttl_secs = body.expires_in.unwrap_or(3600);
+    let token = body.access_token;
+    *guard = Some(CachedTwitchToken {
+        client_id: client_id.to_string(),
+        access_token: token.clone(),
+        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
+    });
+    Ok(token)
+}
+
+fn parse_retry_after_capped(headers: &reqwest::header::HeaderMap, fallback_ms: u64) -> std::time::Duration {
+    let max_delay = std::time::Duration::from_secs(5);
+    if let Some(secs) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return std::time::Duration::from_secs(secs).min(max_delay);
+    }
+    std::time::Duration::from_millis(fallback_ms).min(max_delay)
+}
+
+async fn post_igdb_games_with_retry(
+    client: &reqwest::Client,
+    client_id: &str,
+    client_secret: &str,
+    query: &str,
+    context: &str,
+) -> Result<Vec<IgdbGame>, String> {
+    const BACKOFF_MS: [u64; 3] = [350, 700, 1400];
+    let mut token = fetch_twitch_token(client_id, client_secret).await?;
+    let mut refreshed_on_401 = false;
+    let mut rate_limit_attempt = 0usize;
+
+    loop {
+        let resp = client
+            .post("https://api.igdb.com/v4/games")
+            .header("Client-ID", client_id)
+            .bearer_auth(&token)
+            .body(query.to_string())
+            .send()
+            .await
+            .map_err(|e| format!("IGDB {context} failed: {e}"))?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_on_401 {
+            refreshed_on_401 = true;
+            invalidate_twitch_token(client_id).await;
+            token = fetch_twitch_token(client_id, client_secret).await?;
+            continue;
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS && rate_limit_attempt < BACKOFF_MS.len()
+        {
+            let delay = parse_retry_after_capped(resp.headers(), BACKOFF_MS[rate_limit_attempt]);
+            rate_limit_attempt += 1;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("IGDB returned HTTP {status}"));
+        }
+
+        return resp
+            .json::<Vec<IgdbGame>>()
+            .await
+            .map_err(|e| format!("Failed to parse IGDB {context} response: {e}"));
+    }
 }
 
 #[derive(Deserialize)]
@@ -1106,7 +1285,6 @@ async fn fetch_from_igdb(
     title: &str,
     release_year: Option<i32>,
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
-    let token = fetch_twitch_token(client_id, client_secret).await?;
     let client = http_client()?;
     let run_query = |search_term: &str| {
         let escaped = search_term.replace('"', "\\\"");
@@ -1114,24 +1292,8 @@ async fn fetch_from_igdb(
             r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 25;"#
         );
         let client = client.clone();
-        let token = token.clone();
         async move {
-            let resp = client
-                .post("https://api.igdb.com/v4/games")
-                .header("Client-ID", client_id)
-                .bearer_auth(token)
-                .body(query)
-                .send()
-                .await
-                .map_err(|e| format!("IGDB query failed: {e}"))?;
-
-            if !resp.status().is_success() {
-                return Err(format!("IGDB returned HTTP {}", resp.status()));
-            }
-
-            resp.json::<Vec<IgdbGame>>()
-                .await
-                .map_err(|e| format!("Failed to parse IGDB response: {e}"))
+            post_igdb_games_with_retry(&client, client_id, client_secret, &query, "query").await
         }
     };
 
@@ -2034,43 +2196,97 @@ async fn fetch_from_gog(
         .get("id")
         .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
 
-    let mut description = None;
-    let mut release_date = product
+    let catalog_title = product.get("title").and_then(|v| v.as_str()).map(String::from);
+    let catalog_release_date = product
         .get("releaseDate")
         .and_then(|v| v.as_str())
         .and_then(normalize_release_date_iso);
-    let mut controller_support = parse_gog_features_controller_support(product);
-    let mut art = ArtworkCandidates::default();
+    let catalog_controller_support = parse_gog_features_controller_support(product);
+    let catalog_developer = product
+        .get("developers")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let catalog_publisher = product
+        .get("publishers")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let catalog_franchise_name = product.get("series").and_then(|s| {
+        s.as_str()
+            .or_else(|| s.get("name").and_then(|n| n.as_str()))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    });
+
     if let Some(ref pid) = product_id {
-        let detail_url = format!("https://api.gog.com/products/{pid}?expand=description&locale=en");
-        if let Ok(dr) = client
-            .get(&detail_url)
-            .header("Cookie", "gog_lc=US_USD_en-US")
-            .send()
-            .await
-        {
-            if dr.status().is_success() {
-                if let Ok(dv) = dr.json::<serde_json::Value>().await {
-                    description = dv
-                        .pointer("/description/lead")
-                        .or_else(|| dv.pointer("/description/full"))
-                        .and_then(|v| v.as_str())
-                        .map(remove_gog_description_promos)
-                        .map(|s| strip_html_tags(&s))
-                        .filter(|s| !s.is_empty());
-                    if release_date.is_none() {
-                        release_date = dv
-                            .get("release_date")
-                            .and_then(|v| v.as_str())
-                            .and_then(normalize_release_date_iso);
-                    }
-                    if controller_support.is_none() {
-                        controller_support = parse_gog_features_controller_support(&dv);
-                    }
+        if let Ok(Some((mut meta, mut art))) = fetch_gog_product_details(pid).await {
+            if meta.title.is_none() {
+                meta.title = catalog_title;
+            }
+            if meta.release_date.is_none() {
+                meta.release_date = catalog_release_date;
+                meta.release_year = meta
+                    .release_date
+                    .as_deref()
+                    .and_then(extract_year_from_str);
+            }
+            if meta.controller_support.is_none() {
+                meta.controller_support = catalog_controller_support;
+            }
+            if meta.developer.is_none() {
+                meta.developer = catalog_developer;
+            }
+            if meta.publisher.is_none() {
+                meta.publisher = catalog_publisher;
+            }
+            if meta.franchise_name.is_none() {
+                meta.franchise_name = catalog_franchise_name;
+            }
+            if art.posters.is_empty() {
+                if let Some(cover) = product
+                    .get("coverVertical")
+                    .or_else(|| product.get("boxArtImage"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
+                {
+                    art.posters.push(ArtworkCandidate {
+                        url: normalize_gog_img(cover),
+                        thumb_url: None,
+                        width: None,
+                        height: None,
+                        source: "gog".to_string(),
+                    });
+                    meta.steam_poster_url = art.posters.first().map(|c| c.url.clone());
                 }
             }
+            if art.heroes.is_empty() {
+                if let Some(hero) = product
+                    .get("coverHorizontal")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
+                {
+                    art.heroes.push(ArtworkCandidate {
+                        url: normalize_gog_img(hero),
+                        thumb_url: None,
+                        width: None,
+                        height: None,
+                        source: "gog".to_string(),
+                    });
+                    meta.steam_hero_url = art.heroes.first().map(|c| c.url.clone());
+                }
+            }
+            return Ok(Some((meta, art)));
         }
     }
+
+    let description = None;
+    let release_date = catalog_release_date;
+    let controller_support = catalog_controller_support;
+    let mut art = ArtworkCandidates::default();
 
     let release_year = release_date.as_deref().and_then(extract_year_from_str);
 
@@ -2419,6 +2635,18 @@ pub async fn fetch_steamgriddb_artwork_by_game_id(
     Ok(fetch_sgdb_assets_for_game_id(&client, api_key.trim(), trimmed).await)
 }
 
+fn select_sgdb_match_id(cleaned_query: &str, results: &[SgdbGame]) -> Option<u64> {
+    results
+        .iter()
+        .find(|g| {
+            g.name
+                .as_deref()
+                .map(|n| is_title_match(cleaned_query, n))
+                .unwrap_or(false)
+        })
+        .map(|g| g.id)
+}
+
 async fn fetch_sgdb_with_key(
     api_key: &str,
     title: &str,
@@ -2432,7 +2660,7 @@ async fn fetch_sgdb_with_key(
             .send()
             .await
             .ok();
-        if let Some(r) = resp {
+        if let Some(r) = resp.filter(|r| r.status().is_success()) {
             r.json::<serde_json::Value>()
                 .await
                 .ok()
@@ -2457,22 +2685,21 @@ async fn fetch_sgdb_with_key(
                 .send()
                 .await
                 .map_err(|e| format!("SteamGridDB search failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "SteamGridDB search returned HTTP {}",
+                    resp.status()
+                ));
+            }
             let body: SgdbSearchResponse = resp
                 .json()
                 .await
                 .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
-            match body.data.and_then(|d| {
-                let first = d.first().map(|g| g.id);
-                d.into_iter()
-                    .find(|g| {
-                        g.name
-                            .as_deref()
-                            .map(|n| is_title_match(&cleaned, n))
-                            .unwrap_or(false)
-                    })
-                    .map(|g| g.id)
-                    .or(first)
-            }) {
+            match body
+                .data
+                .as_deref()
+                .and_then(|d| select_sgdb_match_id(&cleaned, d))
+            {
                 Some(id) => id,
                 None => return Ok(ArtworkCandidates::default()),
             }
@@ -2666,6 +2893,7 @@ fn extract_pcgw_page_from_cargo_rows(
             .get("_pageName")
             .or_else(|| obj.get("Page"))
             .or_else(|| obj.get("PageName"))
+            .or_else(|| obj.get(" pageName"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -2758,7 +2986,7 @@ async fn query_pcgw_infobox_where(
         .query(&[
             ("action", "cargoquery"),
             ("tables", "Infobox_game"),
-            ("fields", "_pageName,Released"),
+            ("fields", "_pageName=Page,Released"),
             ("where", where_clause),
             ("format", "json"),
             ("limit", "10"),
@@ -2958,27 +3186,19 @@ async fn search_metadata_by_source_once(
                     "IGDB Client ID / Secret not configured in Settings -> Metadata".to_string(),
                 );
             };
-            let token = fetch_twitch_token(client_id.trim(), client_secret.trim()).await?;
             let client = http_client()?;
             let escaped = trimmed.replace('"', "\\\"");
             let body = format!(
                 r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 150;"#
             );
-            let resp = client
-                .post("https://api.igdb.com/v4/games")
-                .header("Client-ID", client_id.trim())
-                .bearer_auth(token)
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| format!("IGDB search failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("IGDB returned HTTP {}", resp.status()));
-            }
-            let games: Vec<IgdbGame> = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed to parse IGDB search response: {e}"))?;
+            let games = post_igdb_games_with_retry(
+                &client,
+                client_id.trim(),
+                client_secret.trim(),
+                &body,
+                "search",
+            )
+            .await?;
 
             let mut is_variant_ids = std::collections::HashSet::new();
             let mut results: Vec<MetadataSearchResult> = games
@@ -3514,10 +3734,22 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                                 .and_then(|d| d.into_iter().next())
                                 .map(|a| a.url)
                         };
+                        let fetch_cover = async {
+                            let primary = fetch_first(format!(
+                                "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,342x482,660x930"
+                            ))
+                            .await;
+                            if primary.is_some() {
+                                primary
+                            } else {
+                                fetch_first(format!(
+                                    "https://www.steamgriddb.com/api/v2/grids/game/{gid}"
+                                ))
+                                .await
+                            }
+                        };
                         let (cover, hero, logo) = tokio::join!(
-                            fetch_first(format!(
-                                "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900"
-                            )),
+                            fetch_cover,
                             fetch_first(format!(
                                 "https://www.steamgriddb.com/api/v2/heroes/game/{gid}"
                             )),
@@ -3613,7 +3845,7 @@ pub async fn fetch_selected_source_metadata(
 
     match source.trim().to_ascii_lowercase().as_str() {
         "default" => {
-            let mut meta = fetch_game_metadata_with_route(
+            let (mut meta, art) = fetch_game_metadata_with_route_and_art(
                 title,
                 release_year,
                 steam_app_id,
@@ -3630,54 +3862,14 @@ pub async fn fetch_selected_source_metadata(
                     }
                 }
             }
-            let art = if need_artwork {
-                let (cover_provider, hero_provider, logo_provider) =
-                    resolve_artwork_field_providers(route);
-                let providers = unique_artwork_providers_to_fetch(
-                    &cover_provider,
-                    &hero_provider,
-                    &logo_provider,
-                    None,
-                );
-                let mut fetched: std::collections::HashMap<String, ArtworkCandidates> =
-                    std::collections::HashMap::new();
-                for provider in providers {
-                    if let Ok(c) = fetch_artwork_by_source(&cleaned, &provider, steam_app_id).await
-                    {
-                        fetched.insert(provider, c);
-                    }
-                }
-                ArtworkCandidates {
-                    posters: if cover_provider == "none" {
-                        Vec::new()
-                    } else {
-                        fetched
-                            .get(&cover_provider)
-                            .map(|c| c.posters.clone())
-                            .unwrap_or_default()
-                    },
-                    heroes: if hero_provider == "none" {
-                        Vec::new()
-                    } else {
-                        fetched
-                            .get(&hero_provider)
-                            .map(|c| c.heroes.clone())
-                            .unwrap_or_default()
-                    },
-                    logos: if logo_provider == "none" {
-                        Vec::new()
-                    } else {
-                        fetched
-                            .get(&logo_provider)
-                            .map(|c| c.logos.clone())
-                            .unwrap_or_default()
-                    },
-                    icons: Vec::new(),
-                }
-            } else {
-                ArtworkCandidates::default()
-            };
-            Ok((meta, art))
+            Ok((
+                meta,
+                if need_artwork {
+                    art
+                } else {
+                    ArtworkCandidates::default()
+                },
+            ))
         }
         "gog" => {
             let details = if let Some(pid) = gog_product_id.map(str::trim).filter(|s| !s.is_empty())
@@ -4475,5 +4667,47 @@ mod tests {
             select_pcgw_search_match("Okami", &accented, None),
             Some("Ōkami".to_string())
         );
+    }
+
+    #[test]
+    fn pcgw_extracts_spaced_page_name_and_sgdb_rejects_unrelated_hits() {
+        let rows = vec![serde_json::json!({
+            "title": {
+                " pageName": "Hades II",
+                "Released": "September 25, 2025"
+            }
+        })];
+        assert_eq!(
+            extract_pcgw_page_from_cargo_rows(&rows, Some(2025)),
+            Some("Hades II".to_string())
+        );
+
+        let unrelated_sgdb = vec![
+            SgdbGame {
+                id: 1001,
+                name: Some("Completely Different Game".to_string()),
+                release_date: None,
+            },
+            SgdbGame {
+                id: 1002,
+                name: Some("Hades II".to_string()),
+                release_date: None,
+            },
+        ];
+        assert_eq!(select_sgdb_match_id("Hades", &unrelated_sgdb), None);
+
+        let matching_sgdb = vec![
+            SgdbGame {
+                id: 2001,
+                name: Some("Hades: Soundtrack".to_string()),
+                release_date: None,
+            },
+            SgdbGame {
+                id: 2002,
+                name: Some("Hades".to_string()),
+                release_date: None,
+            },
+        ];
+        assert_eq!(select_sgdb_match_id("Hades", &matching_sgdb), Some(2002));
     }
 }

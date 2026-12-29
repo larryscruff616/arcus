@@ -271,6 +271,8 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setMenuOpen(false);
       }
     };
@@ -284,12 +286,12 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     };
 
     document.addEventListener('mousedown', handleMouseDown);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('blur', handleBlur);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('blur', handleBlur);
       window.removeEventListener('scroll', handleScroll, true);
     };
@@ -466,7 +468,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
                   e.stopPropagation();
                   onUnmerge();
                 }}
-                className="absolute right-2 bottom-2 z-20 flex items-center gap-1 rounded-none border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+                className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-none border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
                 title="Promote sub-collection to top-level Collection in Library"
               >
                 <Link2Off className="h-3 w-3" />
@@ -665,6 +667,8 @@ export const GamePosterCard = memo(function GamePosterCard({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setGamePlayMenuOpen(false);
       }
     };
@@ -678,12 +682,12 @@ export const GamePosterCard = memo(function GamePosterCard({
     };
 
     document.addEventListener('mousedown', handleMouseDown);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('blur', handleBlur);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('blur', handleBlur);
       window.removeEventListener('scroll', handleScroll, true);
     };

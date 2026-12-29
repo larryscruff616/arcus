@@ -84,6 +84,9 @@ function ArcusShell() {
     openSettingsModal,
     closeSettingsModal,
     removeConfirm,
+    closeRemoveConfirm,
+    contextMenu,
+    closeContextMenu,
     toggleDevMode,
     updateFilters,
     updateSettings,
@@ -121,6 +124,12 @@ function ArcusShell() {
   const settingsModalOpenRef = useRef(settingsModalOpen);
   settingsModalOpenRef.current = settingsModalOpen;
 
+  const removeConfirmRef = useRef(removeConfirm);
+  removeConfirmRef.current = removeConfirm;
+
+  const contextMenuRef = useRef(contextMenu);
+  contextMenuRef.current = contextMenu;
+
   const searchQueryRef = useRef(filters.search_query);
   searchQueryRef.current = filters.search_query;
 
@@ -148,6 +157,16 @@ function ArcusShell() {
 
     void getCurrentWebview()
       .onDragDropEvent(async (event) => {
+        if (
+          activeModalRef.current.type !== 'none' ||
+          settingsModalOpenRef.current ||
+          removeConfirmRef.current !== null
+        ) {
+          draggedPathsRef.current = [];
+          setHoveredCollectionDropId(null);
+          return;
+        }
+
         const payload = event.payload;
 
         if (payload.type === 'enter') {
@@ -213,6 +232,7 @@ function ArcusShell() {
               await arcusApi.updateSeries({
                 ...targetSeries,
                 poster_path: imported.full_path,
+                is_manual_override: true,
               });
               await refreshLibrary();
               pushToast(`Updated cover for ${targetSeries.name}`, 'success');
@@ -296,6 +316,9 @@ function ArcusShell() {
 
       // Ctrl+1 -> Library
       if (mod && !e.altKey && !e.shiftKey && e.key === '1') {
+        if (activeModalRef.current.type !== 'none' || removeConfirmRef.current !== null) {
+          return;
+        }
         e.preventDefault();
         closeSettingsModal();
         navigateLibrary();
@@ -304,6 +327,9 @@ function ArcusShell() {
 
       // Ctrl+2 -> Collections
       if (mod && !e.altKey && !e.shiftKey && e.key === '2') {
+        if (activeModalRef.current.type !== 'none' || removeConfirmRef.current !== null) {
+          return;
+        }
         e.preventDefault();
         closeSettingsModal();
         navigateSeriesList();
@@ -319,6 +345,13 @@ function ArcusShell() {
 
       // Ctrl+F -> focus Top Bar search input
       if (mod && !e.altKey && e.key.toLowerCase() === 'f') {
+        if (
+          activeModalRef.current.type !== 'none' ||
+          removeConfirmRef.current !== null ||
+          settingsModalOpenRef.current
+        ) {
+          return;
+        }
         e.preventDefault();
         const searchInput = document.querySelector<HTMLInputElement>('[data-search-input="true"]');
         if (searchInput) {
@@ -331,6 +364,18 @@ function ArcusShell() {
       // Esc back-stack
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
+
+        // 0. Close open context menu or remove confirmation dialog first
+        if (contextMenuRef.current !== null) {
+          e.preventDefault();
+          closeContextMenu();
+          return;
+        }
+        if (removeConfirmRef.current !== null) {
+          e.preventDefault();
+          closeRemoveConfirm();
+          return;
+        }
 
         // 1. Close open header dropdown menus
         const menuCloseEvent = new CustomEvent('arcus:close-header-menus', {
@@ -385,6 +430,8 @@ function ArcusShell() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     clearSelection,
+    closeContextMenu,
+    closeRemoveConfirm,
     closeSettingsModal,
     goBack,
     navigateLibrary,
@@ -416,7 +463,7 @@ function ArcusShell() {
             />
           )}
           {activeView === 'game_detail' && selectedGameId && (
-            <GameDetailView gameId={selectedGameId} />
+            <GameDetailView key={selectedGameId} gameId={selectedGameId} />
           )}
         </div>
 
@@ -435,7 +482,6 @@ function ArcusShell() {
 
       {/* Interactive overlays */}
       <ContextMenu />
-      <RemoveConfirmModal />
       <ToastContainer />
 
       {/* Modals */}
@@ -525,6 +571,9 @@ function ArcusShell() {
           />
         );
       })()}
+
+      {/* Confirmation dialog renders above activeModal dialogs */}
+      <RemoveConfirmModal />
     </div>
   );
 }

@@ -326,8 +326,16 @@ async fn refresh_epic_token(refresh_token: &str) -> Result<String, String> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EpicLibraryResponse {
     records: Option<Vec<EpicLibraryItem>>,
+    response_metadata: Option<EpicResponseMetadata>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EpicResponseMetadata {
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -372,127 +380,172 @@ struct EpicAsset {
     catalog_item_id: Option<String>,
 }
 
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn is_valid_epic_fallback_asset(namespace: &str, app_name: &str) -> bool {
+    !app_name.trim().is_empty() && !namespace.trim().eq_ignore_ascii_case("ue")
+}
+
 async fn fetch_owned_games(
     token: &str,
     refresh_token: Option<&str>,
     _account_id: &str,
 ) -> Result<Vec<DiscoveredGame>, String> {
+    use std::collections::HashSet;
+
+    const MAX_EPIC_LIBRARY_PAGES: usize = 50;
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
     let mut active_token = token.to_string();
+    let mut refreshed_once = false;
 
-    // 1) Preferred: library-service items endpoint with metadata for real titles
-    let lib_url =
+    // 1) Preferred: paginated library-service items endpoint with metadata for real titles
+    let lib_base_url =
         "https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true";
-    let mut lib_resp = client
-        .get(lib_url)
-        .bearer_auth(&active_token)
-        .send()
-        .await;
+    let mut lib_out: Vec<DiscoveredGame> = Vec::new();
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
 
-    if let Ok(ref r) = lib_resp {
-        if r.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Some(rt) = refresh_token {
-                if let Ok(new_tok) = refresh_epic_token(rt).await {
-                    active_token = new_tok;
-                    lib_resp = client
-                        .get(lib_url)
-                        .bearer_auth(&active_token)
-                        .send()
-                        .await;
+    for _ in 0..MAX_EPIC_LIBRARY_PAGES {
+        let lib_url = match cursor.as_deref() {
+            Some(c) => format!("{lib_base_url}&cursor={}", encode_query_component(c)),
+            None => lib_base_url.to_string(),
+        };
+        let mut lib_resp = client
+            .get(&lib_url)
+            .bearer_auth(&active_token)
+            .send()
+            .await;
+
+        if let Ok(ref r) = lib_resp {
+            if r.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
+                if let Some(rt) = refresh_token {
+                    refreshed_once = true;
+                    if let Ok(new_tok) = refresh_epic_token(rt).await {
+                        active_token = new_tok;
+                        lib_resp = client
+                            .get(&lib_url)
+                            .bearer_auth(&active_token)
+                            .send()
+                            .await;
+                    }
                 }
             }
+        }
+
+        let Ok(resp) = lib_resp else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(body) = resp.json::<EpicLibraryResponse>().await else {
+            break;
+        };
+
+        for item in body.records.unwrap_or_default() {
+            let Some(app_name) = item.app_name.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let ns = item.namespace.unwrap_or_default();
+            let cat = item.catalog_item_id.unwrap_or_default();
+            let sandbox_type = item
+                .sandbox_type
+                .as_deref()
+                .or_else(|| item.metadata.as_ref().and_then(|m| m.sandbox_type.as_deref()));
+            let categories_slice = item
+                .categories
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .or_else(|| {
+                    item.metadata
+                        .as_ref()
+                        .and_then(|m| m.categories.as_deref())
+                })
+                .unwrap_or(&[]);
+            let category_paths: Vec<&str> = categories_slice
+                .iter()
+                .filter_map(|c| c.path.as_deref())
+                .collect();
+            let has_main_game_item = item.main_game_item.is_some()
+                || item
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.main_game_item.is_some());
+
+            if !is_epic_library_game(
+                &ns,
+                &app_name,
+                sandbox_type,
+                &category_paths,
+                has_main_game_item,
+            ) {
+                continue;
+            }
+
+            let title = item
+                .metadata
+                .and_then(|m| m.title)
+                .map(|s| clean_epic_title(&s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| clean_epic_title(&app_name));
+            let launch_uri = if !ns.is_empty() && !cat.is_empty() {
+                format!(
+                    "com.epicgames.launcher://apps/{ns}%3A{cat}%3A{app_name}?action=launch"
+                )
+            } else {
+                format!("com.epicgames.launcher://apps/{app_name}?action=launch")
+            };
+            let install_uri = format!("com.epicgames.launcher://apps/{app_name}?action=install");
+            lib_out.push(DiscoveredGame {
+                title,
+                launcher_type: "epic".to_string(),
+                external_app_id: Some(app_name),
+                edition_label: None,
+                platform_label: "PC".to_string(),
+                emulator_id: None,
+                emulator_profile_id: None,
+                multi_disc_group_key: None,
+                rom_path: None,
+                install_dir: None,
+                executable_path: None,
+                launch_uri: Some(launch_uri),
+                install_uri: Some(install_uri),
+                launch_args: None,
+                is_installed: false,
+                install_size_bytes: None,
+                release_date: None,
+                controller_support: None,
+            });
+        }
+
+        let next = body
+            .response_metadata
+            .and_then(|m| m.next_cursor)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match next {
+            Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+            _ => break,
         }
     }
 
-    if let Ok(resp) = lib_resp {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<EpicLibraryResponse>().await {
-                let mut out = Vec::new();
-                for item in body.records.unwrap_or_default() {
-                    let Some(app_name) = item.app_name.filter(|s| !s.trim().is_empty()) else {
-                        continue;
-                    };
-                    let ns = item.namespace.unwrap_or_default();
-                    let cat = item.catalog_item_id.unwrap_or_default();
-                    let sandbox_type = item
-                        .sandbox_type
-                        .as_deref()
-                        .or_else(|| item.metadata.as_ref().and_then(|m| m.sandbox_type.as_deref()));
-                    let categories_slice = item
-                        .categories
-                        .as_deref()
-                        .filter(|c| !c.is_empty())
-                        .or_else(|| {
-                            item.metadata
-                                .as_ref()
-                                .and_then(|m| m.categories.as_deref())
-                        })
-                        .unwrap_or(&[]);
-                    let category_paths: Vec<&str> = categories_slice
-                        .iter()
-                        .filter_map(|c| c.path.as_deref())
-                        .collect();
-                    let has_main_game_item = item.main_game_item.is_some()
-                        || item
-                            .metadata
-                            .as_ref()
-                            .is_some_and(|m| m.main_game_item.is_some());
-
-                    if !is_epic_library_game(
-                        &ns,
-                        &app_name,
-                        sandbox_type,
-                        &category_paths,
-                        has_main_game_item,
-                    ) {
-                        continue;
-                    }
-
-                    let title = item
-                        .metadata
-                        .and_then(|m| m.title)
-                        .map(|s| clean_epic_title(&s))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| clean_epic_title(&app_name));
-                    let launch_uri = if !ns.is_empty() && !cat.is_empty() {
-                        format!(
-                            "com.epicgames.launcher://apps/{ns}%3A{cat}%3A{app_name}?action=launch"
-                        )
-                    } else {
-                        format!("com.epicgames.launcher://apps/{app_name}?action=launch")
-                    };
-                    let install_uri =
-                        format!("com.epicgames.launcher://apps/{app_name}?action=install");
-                    out.push(DiscoveredGame {
-                        title,
-                        launcher_type: "epic".to_string(),
-                        external_app_id: Some(app_name),
-                        edition_label: None,
-                        platform_label: "PC".to_string(),
-                        emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-                        rom_path: None,
-                        install_dir: None,
-                        executable_path: None,
-                        launch_uri: Some(launch_uri),
-                        install_uri: Some(install_uri),
-                        launch_args: None,
-                        is_installed: false,
-                        install_size_bytes: None,
-                        release_date: None,
-                        controller_support: None,
-                    });
-                }
-                if !out.is_empty() {
-                    return Ok(out);
-                }
-            }
-        }
+    if !lib_out.is_empty() {
+        return Ok(lib_out);
     }
 
     // 2) Fallback: launcher public assets endpoint
@@ -504,7 +557,7 @@ async fn fetch_owned_games(
         .await
         .map_err(|e| format!("Epic assets request failed: {e}"))?;
 
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
         if let Some(rt) = refresh_token {
             let new_tok = refresh_epic_token(rt).await?;
             resp = client
@@ -527,10 +580,11 @@ async fn fetch_owned_games(
 
     let mut out = Vec::new();
     for asset in assets {
-        let Some(app_name) = asset.app_name.filter(|s| !s.trim().is_empty()) else {
+        let app_name = asset.app_name.unwrap_or_default().trim().to_string();
+        let ns = asset.namespace.unwrap_or_default().trim().to_string();
+        if !is_valid_epic_fallback_asset(&ns, &app_name) {
             continue;
-        };
-        let ns = asset.namespace.unwrap_or_default();
+        }
         let cat = asset.catalog_item_id.unwrap_or_default();
         let launch_uri = if !ns.is_empty() && !cat.is_empty() {
             format!("com.epicgames.launcher://apps/{ns}%3A{cat}%3A{app_name}?action=launch")
@@ -659,5 +713,14 @@ mod tests {
         let game = parse_epic_manifest(complete_json).unwrap();
         assert_eq!(game.external_app_id.as_deref(), Some("AlanWake2"));
         assert!(game.is_installed);
+    }
+
+    #[test]
+    fn filters_ue_namespace_in_fallback_assets_and_encodes_cursor() {
+        assert!(is_valid_epic_fallback_asset("calluna", "Calluna"));
+        assert!(!is_valid_epic_fallback_asset("ue", "UE_5.4"));
+        assert!(!is_valid_epic_fallback_asset("UE", "FabPlugin"));
+        assert!(!is_valid_epic_fallback_asset("calluna", "   "));
+        assert_eq!(encode_query_component("abc+123/def=="), "abc%2B123%2Fdef%3D%3D");
     }
 }

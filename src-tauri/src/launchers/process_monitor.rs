@@ -162,12 +162,12 @@ mod imp {
         !h.is_null() && h != INVALID_HANDLE_VALUE
     }
 
-    fn snapshot_processes() -> Vec<(u32, u32)> {
+    fn snapshot_processes() -> Option<Vec<(u32, u32)>> {
         let mut out = Vec::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if !is_valid_handle(snap) {
-                return out;
+                return None;
             }
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -181,7 +181,7 @@ mod imp {
             }
             CloseHandle(snap);
         }
-        out
+        Some(out)
     }
 
     fn query_process_image_path(pid: u32) -> Option<String> {
@@ -208,19 +208,20 @@ mod imp {
         }
     }
 
-    fn is_any_process_in_dir(normalized_dir_prefix: &str) -> bool {
+    fn is_any_process_in_dir(normalized_dir_prefix: &str) -> Option<bool> {
         let self_pid = std::process::id();
-        for (pid, _) in snapshot_processes() {
+        let snapshot = snapshot_processes()?;
+        for (pid, _) in snapshot {
             if pid == 0 || pid == self_pid {
                 continue;
             }
             if let Some(exe_path) = query_process_image_path(pid) {
                 if is_path_in_directory(&exe_path, normalized_dir_prefix) {
-                    return true;
+                    return Some(true);
                 }
             }
         }
-        false
+        Some(false)
     }
 
     fn monitor_process_tree(initial_pid: u32) -> Duration {
@@ -229,9 +230,10 @@ mod imp {
         tracked.insert(initial_pid);
 
         loop {
-            let snapshot = snapshot_processes();
-            if !step_process_tree(&mut tracked, &snapshot) {
-                break;
+            if let Some(snapshot) = snapshot_processes() {
+                if !step_process_tree(&mut tracked, &snapshot) {
+                    break;
+                }
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -247,7 +249,7 @@ mod imp {
         let start = Instant::now();
         let mut seen = false;
         while start.elapsed() < DIR_START_TIMEOUT {
-            if is_any_process_in_dir(&prefix) {
+            if is_any_process_in_dir(&prefix) == Some(true) {
                 seen = true;
                 break;
             }
@@ -260,13 +262,15 @@ mod imp {
         let mut consecutive_absent = 0u32;
         loop {
             std::thread::sleep(POLL_INTERVAL);
-            if is_any_process_in_dir(&prefix) {
-                consecutive_absent = 0;
-            } else {
-                consecutive_absent += 1;
-                if consecutive_absent >= 2 {
-                    return true;
+            match is_any_process_in_dir(&prefix) {
+                Some(true) => consecutive_absent = 0,
+                Some(false) => {
+                    consecutive_absent += 1;
+                    if consecutive_absent >= 2 {
+                        return true;
+                    }
                 }
+                None => {}
             }
         }
     }
@@ -290,7 +294,7 @@ mod imp {
             }
             if start.elapsed() >= STEAM_DIR_FALLBACK_AFTER {
                 if let Some(ref prefix) = norm_dir {
-                    if is_any_process_in_dir(prefix) {
+                    if is_any_process_in_dir(prefix) == Some(true) {
                         if let Some(dir) = fallback_dir {
                             return monitor_directory(dir);
                         }

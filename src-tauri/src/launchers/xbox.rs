@@ -62,6 +62,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     };
 
     let mut explicitly_owned_pfns: HashSet<String> = HashSet::new();
+    let mut mygames_ok = false;
     let owned_games = if include_owned {
         if let (Some(ref xsts), Some(ref uhs), Some(ref xuid)) = (&xsts_opt, &uhs_opt, &xuid_opt) {
             fetch_owned_games(
@@ -72,6 +73,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                 &gp_pfns,
                 &gp_product_ids,
                 &mut explicitly_owned_pfns,
+                &mut mygames_ok,
             )
             .await
             .unwrap_or_default()
@@ -85,9 +87,10 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     for game in installed {
         if let Some(ref pfn) = game.external_app_id {
             let pfn_lower = pfn.trim().to_ascii_lowercase();
-            // If we know the Game Pass catalog, exclude installed Game Pass titles
-            // unless explicitly confirmed owned.
+            // Only subtract Game Pass titles from locally installed games when
+            // pcgafd/mygames succeeded so owned titles are not falsely dropped offline.
             if include_owned
+                && mygames_ok
                 && !gp_pfns.is_empty()
                 && gp_pfns.contains(&pfn_lower)
                 && !explicitly_owned_pfns.contains(&pfn_lower)
@@ -170,8 +173,16 @@ pub fn is_xbox_system_or_runtime_package(name: &str, pfn: &str) -> bool {
         .any(|m| name_l.contains(m) || pfn_l.contains(m))
 }
 
+fn unescape_xml_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 /// Parses `<ShellVisuals DefaultDisplayName="...">` from a `MicrosoftGame.config`
-/// XML string, ignoring `ms-resource:` placeholders.
+/// XML string, ignoring `ms-resource:` placeholders and unescaping XML entities.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn parse_microsoft_game_config_title(xml: &str) -> Option<String> {
     use regex::Regex;
@@ -183,8 +194,40 @@ pub fn parse_microsoft_game_config_title(xml: &str) -> Option<String> {
 
     re.captures(xml)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string())
+        .map(|m| unescape_xml_entities(m.as_str().trim()))
         .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("ms-resource:"))
+}
+
+/// Parses `<Executable ... Id="...">` from a `MicrosoftGame.config` XML string.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn parse_microsoft_game_config_app_id(xml: &str) -> Option<String> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static EXEC_ID_RE: OnceLock<Regex> = OnceLock::new();
+    let re = EXEC_ID_RE
+        .get_or_init(|| Regex::new(r#"(?is)<Executable[^>]*\bId="([^"]+)""#).unwrap());
+
+    re.captures(xml)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parses `<Application ... Id="...">` from an `AppxManifest.xml` XML string.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn parse_appx_manifest_app_id(xml: &str) -> Option<String> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static APP_ID_RE: OnceLock<Regex> = OnceLock::new();
+    let re = APP_ID_RE
+        .get_or_init(|| Regex::new(r#"(?is)<Application[^>]*\bId="([^"]+)""#).unwrap());
+
+    re.captures(xml)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Cleans trademark/copyright symbols and trailing PC/Windows platform suffixes
@@ -240,7 +283,7 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
     use std::path::Path;
     use std::process::Command;
 
-    let script = r#"Get-AppxPackage | Where-Object { $_.IsFramework -eq $false -and $_.InstallLocation -match 'WindowsApps' -and $_.Status -eq 'Ok' } | Select-Object Name, PackageFamilyName, InstallLocation | ConvertTo-Json -Compress"#;
+    let script = r#"Get-AppxPackage | Where-Object { $_.IsFramework -eq $false -and $_.Status -eq 'Ok' } | Select-Object Name, PackageFamilyName, InstallLocation | ConvertTo-Json -Compress"#;
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     #[cfg(target_os = "windows")]
@@ -291,9 +334,19 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             continue;
         }
 
-        let config_title = std::fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|xml| parse_microsoft_game_config_title(&xml));
+        let cfg_xml = std::fs::read_to_string(&cfg_path).ok();
+        let config_title = cfg_xml
+            .as_deref()
+            .and_then(parse_microsoft_game_config_title);
+        let app_id = cfg_xml
+            .as_deref()
+            .and_then(parse_microsoft_game_config_app_id)
+            .or_else(|| {
+                std::fs::read_to_string(dir_path.join("AppxManifest.xml"))
+                    .ok()
+                    .and_then(|xml| parse_appx_manifest_app_id(&xml))
+            })
+            .unwrap_or_else(|| "App".to_string());
 
         let title = clean_xbox_title(&config_title.unwrap_or_else(|| {
             let fallback = if raw_name.trim().is_empty() {
@@ -316,7 +369,7 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             rom_path: None,
             install_dir: Some(install_dir),
             executable_path: None,
-            launch_uri: Some(format!(r"shell:AppsFolder\{pfn}!App")),
+            launch_uri: Some(format!(r"shell:AppsFolder\{pfn}!{app_id}")),
             install_uri: Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
             launch_args: None,
             is_installed: true,
@@ -533,6 +586,7 @@ async fn fetch_owned_games(
     gp_pfns: &HashSet<String>,
     gp_product_ids: &HashSet<String>,
     explicitly_owned_pfns: &mut HashSet<String>,
+    mygames_ok: &mut bool,
 ) -> Result<Vec<DiscoveredGame>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -558,6 +612,7 @@ async fn fetch_owned_games(
                     .or_else(|| val.get("games"))
                     .and_then(|v| v.as_array())
                 {
+                    *mygames_ok = true;
                     for item in items {
                         let acq = item
                             .get("acquisitionType")
@@ -702,6 +757,22 @@ mod tests {
 
         let res_xml = r#"<Game><ShellVisuals DefaultDisplayName="ms-resource:AppDisplayName" /></Game>"#;
         assert_eq!(parse_microsoft_game_config_title(res_xml), None);
+
+        let ent_xml = r#"<Game><ShellVisuals DefaultDisplayName="Tom &amp; Jerry: &quot;Chase&apos; &lt;Edition&gt;&quot;" /><ExecutableList><Executable Name="Game.exe" Id="GameApp" /></ExecutableList></Game>"#;
+        assert_eq!(
+            parse_microsoft_game_config_title(ent_xml).as_deref(),
+            Some("Tom & Jerry: \"Chase' <Edition>\"")
+        );
+        assert_eq!(
+            parse_microsoft_game_config_app_id(ent_xml).as_deref(),
+            Some("GameApp")
+        );
+
+        let appx_xml = r#"<Package><Applications><Application Id="ShippingApp" Executable="Game.exe" /></Applications></Package>"#;
+        assert_eq!(
+            parse_appx_manifest_app_id(appx_xml).as_deref(),
+            Some("ShippingApp")
+        );
     }
 
     #[test]

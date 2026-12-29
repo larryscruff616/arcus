@@ -238,14 +238,35 @@ pub async fn check_emulator_update(
 pub(crate) fn open_uri(uri: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        Command::new("cmd")
-            .args(["/C", "start", "", uri])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to launch URI '{uri}': {e}"))?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = OsStr::new(uri)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err(format!(
+                "Failed to launch URI '{uri}' (ShellExecuteW returned {})",
+                res as isize
+            ));
+        }
         Ok(())
     }
 
@@ -260,7 +281,10 @@ pub(crate) fn open_uri(uri: &str) -> Result<(), String> {
     }
 }
 
-/// Splits a launch arguments string respecting double and single quotes.
+/// Splits a launch arguments string respecting double and single quotes,
+/// preserving Windows backslashes literally (never collapsing `\\server\share`
+/// UNC prefixes) and only treating `\"` as an escaped quote when preceded by
+/// an odd number of backslashes per Windows CRT rules.
 pub(crate) fn split_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -276,16 +300,24 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
             '\'' if !in_double => {
                 in_single = !in_single;
             }
-            '\\' if in_double => {
-                if let Some(&next) = chars.peek() {
-                    if next == '"' || next == '\\' {
-                        cur.push(next);
+            '\\' if !in_single => {
+                let mut slashes = 1usize;
+                while matches!(chars.peek(), Some('\\')) {
+                    chars.next();
+                    slashes += 1;
+                }
+                if matches!(chars.peek(), Some('"')) {
+                    for _ in 0..(slashes / 2) {
+                        cur.push('\\');
+                    }
+                    if slashes % 2 == 1 {
                         chars.next();
-                    } else {
-                        cur.push(ch);
+                        cur.push('"');
                     }
                 } else {
-                    cur.push(ch);
+                    for _ in 0..slashes {
+                        cur.push('\\');
+                    }
                 }
             }
             c if c.is_whitespace() && !in_double && !in_single => {
@@ -410,6 +442,18 @@ mod tests {
                 "--",
                 r"C:\Games\PS2\Final Fantasy X.iso"
             ]
+        );
+        // UNC prefix must be preserved literally inside and outside quotes.
+        assert_eq!(
+            split_args(r#""\\server\share\Game Folder\game.iso" \\nas\roms\x.bin"#),
+            vec![r"\\server\share\Game Folder\game.iso", r"\\nas\roms\x.bin"]
+        );
+        // Windows CRT rule: even backslashes before `"` emit half the slashes and close the quote.
+        assert_eq!(split_args(r#""C:\\" -flag"#), vec![r"C:\", "-flag"]);
+        // Odd backslashes before `"` escape the quote.
+        assert_eq!(
+            split_args(r#"--msg "hello \"world\"" -ok"#),
+            vec!["--msg", r#"hello "world""#, "-ok"]
         );
     }
 

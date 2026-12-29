@@ -54,9 +54,12 @@ export function MergeGamesModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
-        onClose();
+        if (!submitting) {
+          onClose();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);

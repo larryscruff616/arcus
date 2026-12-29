@@ -716,7 +716,9 @@ pub fn is_gog_dlc_or_non_game(title: &str, game_type: Option<&str>) -> bool {
         "bonus pack",
         "goodies",
         "digital goodies",
-        "manual",
+        "game manual",
+        "digital manual",
+        "pdf manual",
         "demo",
         "dlc pack",
         "dlc -",
@@ -724,7 +726,7 @@ pub fn is_gog_dlc_or_non_game(title: &str, game_type: Option<&str>) -> bool {
         " dlc",
     ];
     if phrase_patterns.iter().any(|p| {
-        if *p == "demo" || *p == "manual" {
+        if *p == "demo" {
             lower
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|tok| tok == *p)
@@ -750,17 +752,13 @@ pub fn resolve_installed_gog_entry(
     gid: &str,
     title: &str,
     registry_exe: Option<&str>,
-    registry_args: Option<&str>,
+    _registry_args: Option<&str>,
 ) -> Option<(Option<String>, Option<String>)> {
     if !dir_path.is_dir() {
         return None;
     }
 
     let mut exe_path = registry_exe
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let mut launch_args = registry_args
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -773,18 +771,15 @@ pub fn resolve_installed_gog_entry(
         }
         let primary_task = parse_gog_primary_play_task(&info_json, dir_path);
         if matches!(primary_task, Some(GogPlayTask::Url(_))) {
-            return Some((exe_path, launch_args));
+            return Some((exe_path, None));
         }
         let exe_missing = exe_path
             .as_deref()
             .map(|p| !Path::new(p.trim()).is_file())
             .unwrap_or(true);
         if exe_missing {
-            if let Some(GogPlayTask::File { path, args, .. }) = primary_task {
+            if let Some(GogPlayTask::File { path, .. }) = primary_task {
                 exe_path = Some(path.to_string_lossy().to_string());
-                if launch_args.is_none() && !args.is_empty() {
-                    launch_args = Some(args.join(" "));
-                }
             }
         }
         // Require the resolved executable to actually exist on disk so a
@@ -807,7 +802,9 @@ pub fn resolve_installed_gog_entry(
         }
     }
 
-    Some((exe_path, launch_args))
+    // Leave launch_args as None so it stores user-added overrides only;
+    // gog::launch_game re-reads goggame-{id}.info / registry launchParam directly.
+    Some((exe_path, None))
 }
 
 #[cfg(target_os = "windows")]
@@ -1291,6 +1288,10 @@ mod tests {
         assert!(!is_gog_dlc_or_non_game("The Witcher 3: Wild Hunt", Some("game")));
         assert!(!is_gog_dlc_or_non_game("Ghost of a Tale", None));
         assert!(!is_gog_dlc_or_non_game("Modern Warfare", None));
+        assert!(!is_gog_dlc_or_non_game("Manual Samuel", None));
+        assert!(is_gog_dlc_or_non_game("Game Manual", None));
+        assert!(is_gog_dlc_or_non_game("Digital Manual", None));
+        assert!(is_gog_dlc_or_non_game("PDF Manual", None));
         assert!(is_gog_dlc_or_non_game("The Witcher 3 - Blood and Wine", Some("dlc")));
         assert!(is_gog_dlc_or_non_game("Cyberpunk 2077 Original Soundtrack", None));
         assert!(is_gog_dlc_or_non_game("Hades OST", None));
@@ -1444,15 +1445,12 @@ mod tests {
             None
         );
 
-        // (b) game.exe exists on disk -> Some((exe_path, launch_args))
+        // (b) game.exe exists on disk -> Some((exe_path, None)) since launch_args is user-only
         let exe_file = base.join("game.exe");
         std::fs::write(&exe_file, b"MZ").unwrap();
         assert_eq!(
             resolve_installed_gog_entry(&base, "123", "Test Game", None, None),
-            Some((
-                Some(exe_file.to_string_lossy().to_string()),
-                Some("-dx11".to_string())
-            ))
+            Some((Some(exe_file.to_string_lossy().to_string()), None))
         );
 
         // (c) DLC info (rootGameId != gameId) -> None even when exe exists

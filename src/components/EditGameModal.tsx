@@ -477,8 +477,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (showMetaSearch || mediaSearchKind) return;
+      if (urlPromptKind) {
+        e.preventDefault();
+        e.stopPropagation();
+        setUrlPromptKind(null);
+        return;
+      }
       if (franchiseDropdownOpen) {
         e.stopPropagation();
         setFranchiseDropdownOpen(false);
@@ -505,6 +511,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     subDropdownOpen,
     showMetaSearch,
     mediaSearchKind,
+    urlPromptKind,
   ]);
 
   useEffect(() => {
@@ -1908,6 +1915,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           setFranchiseLock(updated.is_franchise_locked ? 'locked' : 'unlocked');
           setTouchedFranchise(false);
           setTouchedFranchiseLock(false);
+          const nextSeriesObj = updated.series_id
+            ? series.find((s) => s.id === updated.series_id)
+            : null;
+          setMainSeriesId(nextSeriesObj?.parent_series_id ?? nextSeriesObj?.id ?? '');
+          setSubSeriesId(nextSeriesObj?.parent_series_id ? nextSeriesObj.id : '');
+          setCollectionLock(updated.is_series_manual_override ? 'locked' : 'unlocked');
+          setTouchedSeries(false);
+          setTouchedSeriesLock(false);
+          if (!updated.is_generation_manual_override) {
+            setGenerationId('');
+            setTouchedGen(false);
+          }
           setEditionTag(updated.edition_tag ?? '');
           setPosterPath(updated.poster_path);
           setHeroPath(updated.hero_path);

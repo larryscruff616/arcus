@@ -6,8 +6,12 @@ use serde::Deserialize;
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/larryscruff616/arcus/releases/latest";
 const ALLOWED_DOWNLOAD_PREFIXES: &[&str] = &[
-    "https://github.com/larryscruff616/arcus/",
-    "https://objects.githubusercontent.com/",
+    "https://github.com/larryscruff616/arcus/releases/download/",
+];
+const ALLOWED_REDIRECT_HOSTS: &[&str] = &[
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -61,14 +65,21 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 fn select_installer_asset(assets: &[GitHubAsset]) -> Option<String> {
-    // Prefer NSIS *_x64-setup.exe installer first
-    if let Some(exe) = assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        lower.ends_with("_x64-setup.exe") || lower.ends_with(".exe")
-    }) {
+    // 1) Prefer NSIS *_x64-setup.exe installer first
+    if let Some(nsis) = assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with("_x64-setup.exe"))
+    {
+        return Some(nsis.browser_download_url.clone());
+    }
+    // 2) Then any .exe installer
+    if let Some(exe) = assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+    {
         return Some(exe.browser_download_url.clone());
     }
-    // Fallback to .msi installer
+    // 3) Fallback to .msi installer
     assets
         .iter()
         .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
@@ -125,6 +136,19 @@ fn validate_download_url(download_url: &str) -> Result<(), String> {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_allowed_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    ALLOWED_REDIRECT_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
 fn extract_installer_filename(download_url: &str) -> String {
     let without_query = download_url.split('?').next().unwrap_or(download_url);
     let candidate = without_query
@@ -142,21 +166,52 @@ fn extract_installer_filename(download_url: &str) -> String {
     }
 }
 
+fn validate_installer_filename(filename: &str) -> Result<(), String> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return Err(format!("Invalid installer filename: {}", filename));
+    }
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".exe") && !lower.ends_with(".msi") {
+        return Err(format!("Unsupported installer file type: {}", filename));
+    }
+    Ok(())
+}
+
 /// Downloads the Arcus installer to the temp directory and launches it.
 pub async fn download_and_launch_update(download_url: &str) -> Result<(), String> {
     validate_download_url(download_url)?;
+    let filename = extract_installer_filename(download_url);
+    validate_installer_filename(&filename)?;
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = extract_installer_filename(download_url);
         return Err("In-place installer execution is only supported on Windows.".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects while downloading update");
+            }
+            if !is_allowed_redirect_url(attempt.url()) {
+                return attempt.error(format!(
+                    "Refusing redirect to untrusted update URL: {}",
+                    attempt.url()
+                ));
+            }
+            attempt.follow()
+        });
+
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .user_agent("Arcus-Launcher")
+            .redirect(redirect_policy)
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
@@ -182,7 +237,6 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
             return Err("Downloaded update installer is empty.".to_string());
         }
 
-        let filename = extract_installer_filename(download_url);
         let dest_path = std::env::temp_dir().join(&filename);
         std::fs::write(&dest_path, &bytes)
             .map_err(|e| format!("Failed to save update installer to temp dir: {}", e))?;
@@ -231,25 +285,79 @@ mod tests {
         assert!(validate_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset-123/setup.exe"
         )
-        .is_ok());
+        .is_err());
+        assert!(validate_download_url(
+            "https://github.com/larryscruff616/arcus/archive/refs/heads/main.zip"
+        )
+        .is_err());
         assert!(validate_download_url("https://evil.example.com/setup.exe").is_err());
     }
 
     #[test]
-    fn prefers_nsis_setup_exe_then_msi() {
+    fn validates_redirect_hosts_and_https_only() {
+        assert!(is_allowed_redirect_url(
+            &reqwest::Url::parse("https://github.com/larryscruff616/arcus/releases/download/v1.0.0/setup.exe").unwrap()
+        ));
+        assert!(is_allowed_redirect_url(
+            &reqwest::Url::parse("https://release-assets.githubusercontent.com/foo/bar.exe").unwrap()
+        ));
+        assert!(is_allowed_redirect_url(
+            &reqwest::Url::parse("https://objects.githubusercontent.com/foo/bar.exe").unwrap()
+        ));
+        assert!(!is_allowed_redirect_url(
+            &reqwest::Url::parse("http://objects.githubusercontent.com/foo/bar.exe").unwrap()
+        ));
+        assert!(!is_allowed_redirect_url(
+            &reqwest::Url::parse("https://evil.example.com/foo/bar.exe").unwrap()
+        ));
+    }
+
+    #[test]
+    fn validates_installer_filenames() {
+        assert!(validate_installer_filename("Arcus_0.14.1_x64-setup.exe").is_ok());
+        assert!(validate_installer_filename("Arcus_0.14.1_x64_en-US.MSI").is_ok());
+        assert!(validate_installer_filename("payload.bat").is_err());
+        assert!(validate_installer_filename("../setup.exe").is_err());
+        assert!(validate_installer_filename("dir\\setup.exe").is_err());
+        assert!(validate_installer_filename(".").is_err());
+        assert!(validate_installer_filename("..").is_err());
+        assert!(validate_installer_filename("").is_err());
+    }
+
+    #[test]
+    fn prefers_nsis_setup_exe_then_any_exe_then_msi() {
         let assets = vec![
             GitHubAsset {
                 name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
             },
             GitHubAsset {
+                name: "Arcus_0.4.0_portable.exe".to_string(),
+                browser_download_url: "https://github.com/larryscruff616/arcus/other-exe".to_string(),
+            },
+            GitHubAsset {
                 name: "Arcus_0.4.0_x64-setup.exe".to_string(),
-                browser_download_url: "https://github.com/larryscruff616/arcus/exe".to_string(),
+                browser_download_url: "https://github.com/larryscruff616/arcus/nsis-exe".to_string(),
             },
         ];
         assert_eq!(
             select_installer_asset(&assets).as_deref(),
-            Some("https://github.com/larryscruff616/arcus/exe")
+            Some("https://github.com/larryscruff616/arcus/nsis-exe")
+        );
+
+        let exe_and_msi = vec![
+            GitHubAsset {
+                name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
+                browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
+            },
+            GitHubAsset {
+                name: "Arcus_0.4.0_portable.exe".to_string(),
+                browser_download_url: "https://github.com/larryscruff616/arcus/other-exe".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_installer_asset(&exe_and_msi).as_deref(),
+            Some("https://github.com/larryscruff616/arcus/other-exe")
         );
 
         let msi_only = vec![GitHubAsset {

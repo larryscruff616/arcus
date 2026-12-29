@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Image as ImageIcon,
@@ -87,29 +87,40 @@ function DraftMetadataPickerModal({
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const reqIdRef = useRef(0);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+
   const runSearch = useCallback(async (q: string, src: MetadataSourceId) => {
     const trimmed = q.trim();
     if (!trimmed) {
+      reqIdRef.current += 1;
       setResults([]);
       setError(null);
+      setLoading(false);
       return;
     }
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const items = await arcusApi.searchMetadataBySource(trimmed, src);
+      if (reqId !== reqIdRef.current) return;
       setResults(items);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       setResults([]);
       setError(errText(err));
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void runSearch(initialQuery, source);
-  }, [initialQuery, source, runSearch]);
+    void runSearch(queryRef.current, source);
+  }, [source, runSearch]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -151,7 +162,7 @@ function DraftMetadataPickerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
       onContextMenu={(e) => e.preventDefault()}
       onWheel={(e) => e.stopPropagation()}
     >
@@ -369,12 +380,14 @@ export function ShortcutImportModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (metaSearchOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
       if (!saving) {
         onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [metaSearchOpen, onClose, saving]);
 
   const handleApplyMetadata = (res: MetadataSearchResult) => {
@@ -502,7 +515,7 @@ export function ShortcutImportModal({
   return (
     <>
       <div
-        className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
         onContextMenu={(e) => e.preventDefault()}
         onWheel={(e) => e.stopPropagation()}
       >

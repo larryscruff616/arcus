@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Eye,
   EyeOff,
   GitMerge,
   Layers,
@@ -9,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useArcus } from '../store/ArcusStore';
+import { useArcus, useArcusCore } from '../store/ArcusStore';
 import type { CompletionStatus } from '../types/arcus';
 import { sortSeriesFlatAZ, STATUS_LABELS } from '../lib/format';
 import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
@@ -21,6 +22,7 @@ const COMPLETION_STATUS_OPTIONS: CompletionStatus[] = [
 ];
 
 export function BulkActionBar() {
+  const { games } = useArcusCore();
   const {
     selectedKeys,
     selectedGameIds,
@@ -50,15 +52,25 @@ export function BulkActionBar() {
       setOpenMenu('none');
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu('none');
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenMenu('none');
+      }
     };
     document.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [openMenu]);
+
+  const allHidden = useMemo(() => {
+    if (selectedGameIds.length === 0) return false;
+    const byId = new Map(games.map((g) => [g.id, g]));
+    return selectedGameIds.every((id) => Boolean(byId.get(id)?.is_hidden));
+  }, [games, selectedGameIds]);
 
   const seriesItems = useMemo<CollectionPickerItem[]>(() => {
     const sorted = sortSeriesFlatAZ(series);
@@ -197,11 +209,15 @@ export function BulkActionBar() {
 
       <button
         type="button"
-        onClick={() => void toggleHideGame(selectedGameIds, true)}
+        onClick={() => void toggleHideGame(selectedGameIds, !allHidden)}
         className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-xs text-slate-200 hover:border-white/25"
       >
-        <EyeOff className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-        Hide
+        {allHidden ? (
+          <Eye className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        ) : (
+          <EyeOff className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        )}
+        {allHidden ? 'Unhide' : 'Hide'}
       </button>
 
       <button

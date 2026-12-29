@@ -204,16 +204,20 @@ function ContextMenuPanel({
       closeContextMenu();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeContextMenu();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeContextMenu();
+      }
     };
     const onBlur = () => closeContextMenu();
 
     document.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', onBlur);
     return () => {
       document.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', onBlur);
     };
   }, [closeContextMenu]);
