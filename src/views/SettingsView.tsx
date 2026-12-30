@@ -2254,7 +2254,7 @@ export function SettingsView() {
               Settings
             </h1>
             <span className="rounded-none border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
-              v{appUpdate?.current_version ?? '0.14.4'}
+              v{appUpdate?.current_version ?? '0.14.5'}
             </span>
           </div>
           <button
@@ -2301,7 +2301,7 @@ export function SettingsView() {
             </nav>
 
             <div className="mt-auto border-t border-white/[0.06] px-2.5 pt-2.5 text-[10px] text-slate-500">
-              Arcus v{appUpdate?.current_version ?? '0.14.4'} • Local SQLite
+              Arcus v{appUpdate?.current_version ?? '0.14.5'} • Local SQLite
             </div>
           </aside>
 
@@ -2324,7 +2324,7 @@ export function SettingsView() {
                     <div className="flex items-center gap-2">
                       <h2 className="text-[13px] font-semibold text-slate-100">Arcus Updates</h2>
                       <span className="rounded-none border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
-                        v{appUpdate?.current_version ?? '0.14.4'}
+                        v{appUpdate?.current_version ?? '0.14.5'}
                       </span>
                       {appUpdate?.update_available ? (
                         <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
