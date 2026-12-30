@@ -2,21 +2,18 @@
 
 use super::{
     emit_library_updated, emit_sync_progress, get_active_sync_store, is_job_cancelled,
-    is_job_in_flight, is_sync_cancelled, open_default_db, persist_and_emit_sync_status,
-    read_emulator_definitions_json, set_active_sync_store, update_app_settings_json, JobGuard,
-    ACTIVE_JOB_ID, CANCELLED_JOB_ID, SYNC_CANCEL,
+    is_job_in_flight, open_default_db, persist_and_emit_sync_status, set_active_sync_store,
+    update_app_settings_json, JobGuard, ACTIVE_JOB_ID, CANCELLED_JOB_ID, SYNC_CANCEL,
 };
 use crate::credentials;
 use crate::db;
 use crate::launchers;
 use crate::models::{
-    default_source_metadata_routes, DiscoveredGame, EmulatorPresetDatabase,
-    StoreConnectionSettings, StoreSyncStatus, SyncStatus,
+    default_source_metadata_routes, StoreConnectionSettings, StoreSyncStatus, SyncStatus,
 };
 use chrono::Utc;
-use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 // ---------------------------------------------------------------------------
 // Store Auth WebView2 Popup & Connection State

@@ -12,9 +12,9 @@ use crate::metadata;
 use crate::models::{DiscoveredGame, GameSource, MissingFileEntry};
 use crate::smart_match;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 pub fn launch_game_from_ipc(app: &AppHandle, game_id: &str) {
     let _ = launch_game(app.clone(), game_id.to_string(), None);

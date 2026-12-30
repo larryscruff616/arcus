@@ -2,8 +2,7 @@
 
 use super::{
     auto_backups_dir, db_path, emit_flush_and_wait, emit_library_updated, open_default_db,
-    populate_credential_flags, request_shutdown_cleanup, schedule_shell_refresh,
-    update_app_settings_json, JobGuard, DB_EPOCH, SYNC_CANCEL,
+    populate_credential_flags, request_shutdown_cleanup, JobGuard, DB_EPOCH, SYNC_CANCEL,
 };
 use crate::artwork;
 use crate::db;

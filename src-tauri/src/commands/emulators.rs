@@ -1,9 +1,9 @@
 //! Emulator CRUD, Playnite presets, auto-detection, ROM scanning, and RetroArch core commands.
 
 use super::{
-    cached_emulators_path, emit_library_updated, is_job_cancelled, open_default_db,
-    persist_and_emit_sync_status, read_emulator_definitions_json, resolve_resource_path,
-    JobGuard, PLAYNITE_EMULATORS_RAW_BASE, SYNC_CANCEL,
+    cached_emulators_path, emit_library_updated, enrich_new_games_with_metadata, is_job_cancelled,
+    open_default_db, persist_and_emit_sync_status, read_emulator_definitions_json,
+    resolve_resource_path, JobGuard, PLAYNITE_EMULATORS_RAW_BASE, SYNC_CANCEL,
 };
 use crate::artwork;
 use crate::db;
@@ -13,7 +13,7 @@ use crate::models::{
     EmulatorUpdateInfo, RetroArchCoreInfo, StoreSyncStatus,
 };
 use chrono::Utc;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::AppHandle;

@@ -1,8 +1,8 @@
 //! Library, games CRUD, series, categories, and blacklist commands.
 
 use super::{
-    emit_library_updated, has_active_source_watcher, open_default_db, populate_credential_flags,
-    resolve_resource_path, schedule_shell_refresh,
+    emit_library_updated, open_default_db, populate_credential_flags, resolve_resource_path,
+    schedule_shell_refresh,
 };
 use crate::artwork;
 use crate::db;
@@ -10,7 +10,7 @@ use crate::models::{
     compute_game_generation, BlacklistGameEntry, BlacklistedItem, BulkUpdateGamesRequest, Category,
     CreateManualGameRequest, Game, GameSource, GameSourcePatch, LibraryPayload, Series,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tauri::AppHandle;
 
 #[tauri::command]
