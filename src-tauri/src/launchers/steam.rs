@@ -183,6 +183,7 @@ fn parse_vdf_map(tokens: &[Token], idx: &mut usize, depth: usize) -> HashMap<Str
                         *idx += 1;
                     }
                     Token::RBrace => {
+                        *idx += 1;
                         break;
                     }
                 }
@@ -209,8 +210,8 @@ pub fn parse_library_folders(vdf_content: &str) -> Vec<PathBuf> {
 
     if let Some(map) = section.as_map() {
         for (key, value) in map {
-            // Only inspect numeric entries ("0", "1", "2", ...).
-            if !key.chars().all(|c| c.is_ascii_digit()) {
+            // Only inspect non-empty numeric entries ("0", "1", "2", ...).
+            if key.is_empty() || !key.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
             let path_str = match value {
@@ -863,6 +864,32 @@ async fn fetch_owned_games_with_token(
     fetch_owned_games_with_query(&params).await
 }
 
+const MAX_STEAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_response_text_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("{context} exceeded {max_bytes} byte limit"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{context}: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{context} exceeded {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("{context}: invalid UTF-8: {e}"))
+}
+
 async fn fetch_owned_games_with_cookie(
     steam_login_secure: &str,
     steam_id: &str,
@@ -879,7 +906,7 @@ async fn fetch_owned_games_with_cookie(
         .header("Cookie", format!("steamLoginSecure={steam_login_secure}"))
         .send()
         .await
-        .map_err(|e| format!("Steam Community games request failed: {e}"))?;
+        .map_err(|e| format!("Steam Community games request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -888,10 +915,12 @@ async fn fetch_owned_games_with_cookie(
         ));
     }
 
-    let html = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read Steam Community HTML: {e}"))?;
+    let html = read_response_text_limited(
+        resp,
+        MAX_STEAM_RESPONSE_BYTES,
+        "Failed to read Steam Community HTML",
+    )
+    .await?;
     Ok(parse_steamcommunity_games_html(&html))
 }
 
@@ -919,7 +948,7 @@ async fn fetch_owned_games_with_query(
         .query(params)
         .send()
         .await
-        .map_err(|e| format!("Steam GetOwnedGames request failed: {e}"))?;
+        .map_err(|e| format!("Steam GetOwnedGames request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -928,9 +957,13 @@ async fn fetch_owned_games_with_query(
         ));
     }
 
-    let body: SteamOwnedGamesResponse = resp
-        .json()
-        .await
+    let raw_body = read_response_text_limited(
+        resp,
+        MAX_STEAM_RESPONSE_BYTES,
+        "Failed to read Steam GetOwnedGames response",
+    )
+    .await?;
+    let body: SteamOwnedGamesResponse = serde_json::from_str(&raw_body)
         .map_err(|e| format!("Failed to parse Steam GetOwnedGames response: {e}"))?;
 
     let mut out = Vec::new();
@@ -1239,5 +1272,57 @@ mod tests {
         assert_eq!(unescape_html_attr("A &#x26; B &#39;C&#39;"), "A & B 'C'");
         assert!(is_steam_non_game("999", "Foo-Beta"));
         assert!(!is_steam_non_game("999", "Bethesda Pinball"));
+    }
+
+    #[test]
+    fn vdf_orphan_key_and_empty_library_key_store_23() {
+        // An orphan key immediately before `}` must consume only the inner brace.
+        let vdf = parse_vdf(
+            r#"
+            "libraryfolders"
+            {
+                "0"
+                {
+                    "path" "C:\\Steam"
+                    "orphan_key"
+                }
+                "1"
+                {
+                    "path" "D:\\SteamLibrary"
+                }
+            }
+            "#,
+        );
+        let lf = vdf.get_ci("libraryfolders").expect("libraryfolders map");
+        assert_eq!(
+            lf.get_ci("0").and_then(|m| m.get_str_ci("path")),
+            Some(r"C:\Steam")
+        );
+        assert_eq!(
+            lf.get_ci("1").and_then(|m| m.get_str_ci("path")),
+            Some(r"D:\SteamLibrary")
+        );
+
+        // Empty key "" must NOT be treated as a numeric library folder index.
+        let folders = parse_library_folders(
+            r#"
+            "libraryfolders"
+            {
+                "" "C:\\ShouldIgnore"
+                "0"
+                {
+                    "path" "C:\\Steam"
+                }
+                "1"
+                {
+                    "path" "D:\\SteamLibrary"
+                }
+            }
+            "#,
+        );
+        assert_eq!(folders.len(), 2);
+        assert!(!folders.iter().any(|p| p == &PathBuf::from(r"C:\ShouldIgnore")));
+        assert!(folders.iter().any(|p| p == &PathBuf::from(r"C:\Steam")));
+        assert!(folders.iter().any(|p| p == &PathBuf::from(r"D:\SteamLibrary")));
     }
 }

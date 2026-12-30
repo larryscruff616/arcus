@@ -22,6 +22,7 @@ import { toAssetUrl } from '../lib/artwork';
 import {
   compareNamesAZ,
   CONTROLLER_LABELS,
+  extractYear,
   formatIsoToDDMMYYYY,
   normalizeControllerSupport,
   stripTrademarkSymbols,
@@ -664,6 +665,10 @@ export function MetadataSearchModal({
     if (!enrichedCandidate) return;
     const next = {} as Record<CompareFieldKey, 'old' | 'new'>;
     for (const f of ALL_COMPARE_FIELDS) {
+      if (f === 'franchise' && game?.is_franchise_locked) {
+        next[f] = 'old';
+        continue;
+      }
       const newRaw = getEffectiveNewRaw(f, enrichedCandidate);
       next[f] = newRaw ? 'new' : 'old';
     }
@@ -1250,10 +1255,11 @@ export function MetadataSearchModal({
                               <div className="flex items-center gap-2">
                                 <select
                                   aria-label="New Franchise"
-                                  disabled={applying}
+                                  disabled={applying || isLockedFranchise}
                                   value={selectValueForFranchise}
                                   onKeyDown={(e) => e.stopPropagation()}
                                   onChange={(e) => {
+                                    if (isLockedFranchise) return;
                                     const nextVal = e.target.value;
                                     if (nextVal === '__custom__') {
                                       setCustomFranchiseMode(true);
@@ -1298,12 +1304,15 @@ export function MetadataSearchModal({
                                 </select>
                                 <button
                                   type="button"
-                                  disabled={!newFranchiseValue.trim() || applying}
-                                  onClick={() =>
-                                    setChoices((prev) => ({ ...prev, franchise: 'new' }))
-                                  }
+                                  disabled={!newFranchiseValue.trim() || applying || isLockedFranchise}
+                                  onClick={() => {
+                                    if (isLockedFranchise) return;
+                                    setChoices((prev) => ({ ...prev, franchise: 'new' }));
+                                  }}
                                   title={
-                                    choice === 'new' && newFranchiseValue.trim()
+                                    isLockedFranchise
+                                      ? 'Franchise is locked'
+                                      : choice === 'new' && newFranchiseValue.trim()
                                       ? 'Selected new franchise'
                                       : 'Use new franchise'
                                   }
@@ -1320,11 +1329,12 @@ export function MetadataSearchModal({
                               {customFranchiseMode && (
                                 <input
                                   type="text"
-                                  disabled={applying}
+                                  disabled={applying || isLockedFranchise}
                                   value={newFranchiseValue}
                                   placeholder="Enter franchise name..."
                                   onKeyDown={(e) => e.stopPropagation()}
                                   onChange={(e) => {
+                                    if (isLockedFranchise) return;
                                     const nextVal = e.target.value;
                                     setNewFranchiseValue(nextVal);
                                     setChoices((prev) => ({
@@ -1512,6 +1522,8 @@ export interface MediaSearchModalProps {
   kind: SupportedArtworkKind;
   entityKind?: 'game' | 'series';
   initialSource?: MetadataSourceId;
+  releaseYear?: number | null;
+  isRom?: boolean;
   onSelected: (paths: ArtworkPaths) => void;
   onClose: () => void;
 }
@@ -1523,10 +1535,33 @@ export function MediaSearchModal({
   kind,
   entityKind = 'game',
   initialSource = 'steamgriddb',
+  releaseYear,
+  isRom,
   onSelected,
   onClose,
 }: MediaSearchModalProps) {
+  const { games } = useArcusCore();
   const { pushToast } = useArcusToasts();
+
+  const targetGame = useMemo(
+    () => (entityKind === 'game' ? games.find((g) => g.id === gameId) : undefined),
+    [entityKind, gameId, games]
+  );
+
+  const effectiveReleaseYear = useMemo<number | null>(() => {
+    if (releaseYear !== undefined) return releaseYear;
+    const yearStr = extractYear(targetGame?.release_date);
+    if (!yearStr) return null;
+    const parsed = Number.parseInt(yearStr, 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }, [releaseYear, targetGame?.release_date]);
+
+  const effectiveIsRom = useMemo<boolean>(() => {
+    if (isRom !== undefined) return isRom;
+    const sources = targetGame?.sources ?? [];
+    const primary = sources.find((s) => s.is_default) ?? sources[0];
+    return primary?.launcher_type === 'emulator';
+  }, [isRom, targetGame?.sources]);
 
   const [query, setQuery] = useState(() => stripTrademarkSymbols(gameTitle));
   const [source, setSource] = useState<MetadataSourceId>(initialSource);
@@ -1602,7 +1637,9 @@ export function MediaSearchModal({
         const res = await arcusApi.fetchArtworkBySource(
           trimmed,
           searchSource,
-          queryMatchesOriginal ? steamAppId : null
+          queryMatchesOriginal ? steamAppId : null,
+          queryMatchesOriginal ? effectiveReleaseYear : null,
+          effectiveIsRom
         );
         if (!mountedRef.current || reqId !== reqIdRef.current) return;
 
@@ -1617,7 +1654,7 @@ export function MediaSearchModal({
         }
       }
     },
-    [gameTitle, kind, steamAppId]
+    [effectiveIsRom, effectiveReleaseYear, gameTitle, kind, steamAppId]
   );
 
   const handleSelectSgdbGame = useCallback(

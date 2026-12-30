@@ -290,10 +290,11 @@ fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
         return Some(("epic".to_string(), app_id));
     }
 
-    if let Some(rest) = lower
-        .strip_prefix("uplay://launch/")
-        .or_else(|| lower.strip_prefix("upc://launch/"))
+    if let Some(prefix) = ["uplay://launch/", "upc://launch/"]
+        .into_iter()
+        .find(|p| lower.starts_with(p))
     {
+        let rest = &trimmed[prefix.len()..];
         let id: String = rest
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -615,9 +616,12 @@ fn parse_ms_shllink(bytes: &[u8]) -> Option<LnkData> {
             return None;
         }
 
+        let has_unicode_offsets =
+            info_header_size >= 0x24 && info_size >= 0x24 && info_header_size <= info_size;
+
         // VolumeIDAndLocalBasePath flag = 0x01
         if (info_flags & 0x01) != 0 {
-            if info_header_size >= 0x24 {
+            if has_unicode_offsets {
                 if let Some(uni_off) = read_u32_le(bytes, info_start.checked_add(0x1C)?) {
                     if uni_off > 0 {
                         if let Some(abs_off) = info_start.checked_add(uni_off as usize) {
@@ -638,7 +642,7 @@ fn parse_ms_shllink(bytes: &[u8]) -> Option<LnkData> {
 
             if let Some(ref mut base_path) = data.target_path {
                 let mut suffix: Option<String> = None;
-                if info_header_size >= 0x24 {
+                if has_unicode_offsets {
                     if let Some(suf_uni_off) = read_u32_le(bytes, info_start.checked_add(0x20)?) {
                         if suf_uni_off > 0 {
                             if let Some(abs_off) = info_start.checked_add(suf_uni_off as usize) {
@@ -1643,5 +1647,50 @@ mod tests {
         lnk.extend_from_slice(suf);
         let parsed = parse_ms_shllink(&lnk).unwrap();
         assert_eq!(parsed.target_path.as_deref(), Some(r"C:\Games\Sub\game.exe"));
+    }
+
+    #[test]
+    fn store21_ubisoft_launch_preserves_id_case() {
+        assert_eq!(
+            parse_url_store_metadata("uplay://launch/AbC-123_xY/0"),
+            Some(("ubisoft".to_string(), Some("AbC-123_xY".to_string())))
+        );
+        assert_eq!(
+            parse_url_store_metadata("UPC://LAUNCH/FooBar_99/0"),
+            Some(("ubisoft".to_string(), Some("FooBar_99".to_string())))
+        );
+    }
+
+    #[test]
+    fn emu07_parse_ms_shllink_rejects_out_of_bounds_unicode_offsets() {
+        let mut lnk = vec![0u8; 0x4C];
+        lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        lnk[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        lnk[0x14..0x18].copy_from_slice(&0x02u32.to_le_bytes()); // HAS_LINK_INFO
+        // Malformed header claims info_header_size=0x24 while info_size is smaller than 0x24.
+        // Trailing bytes after info_end hold fake UTF-16 offset values that must NOT be read.
+        let base = b"C:\\a\0";
+        let info_header_size = 0x24u32;
+        let base_off = 0x1Cu32;
+        let info_size = base_off + base.len() as u32; // 0x21 < 0x24
+        lnk.extend_from_slice(&info_size.to_le_bytes()); // 0x00
+        lnk.extend_from_slice(&info_header_size.to_le_bytes()); // 0x04
+        lnk.extend_from_slice(&1u32.to_le_bytes()); // 0x08 flags
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // 0x0C volume_id_offset
+        lnk.extend_from_slice(&base_off.to_le_bytes()); // 0x10 local_base_path_offset
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // 0x14 common_net_rel_offset
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // 0x18 common_path_suffix_offset
+        lnk.extend_from_slice(base); // 0x1C..0x21
+        // Append extra bytes past info_end that would look like uni_off/suf_uni_off if read.
+        lnk.extend_from_slice(&0x24u32.to_le_bytes());
+        lnk.extend_from_slice(&0x24u32.to_le_bytes());
+        for ch in "BAD".encode_utf16().chain(std::iter::once(0)) {
+            lnk.extend_from_slice(&ch.to_le_bytes());
+        }
+        let parsed = parse_ms_shllink(&lnk).unwrap();
+        assert_eq!(parsed.target_path.as_deref(), Some(r"C:\a"));
     }
 }

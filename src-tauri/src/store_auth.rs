@@ -32,15 +32,23 @@ impl Drop for FlagGuard {
     }
 }
 
+enum PollOutcome {
+    Pending,
+    Captured,
+    Failed(String),
+}
+
 #[derive(Clone)]
 struct StoreSessionState {
     auth_gen: u64,
     completed: Arc<AtomicBool>,
     in_flight: Arc<AtomicBool>,
+    callback_in_flight: Arc<AtomicBool>,
     poller_alive: Arc<AtomicBool>,
     initial_steam_cookie: Arc<Mutex<Option<Option<String>>>>,
     epic_cleared_once: Arc<AtomicBool>,
     ea_navigated_deals: Arc<AtomicBool>,
+    ea_saw_signin: Arc<AtomicBool>,
 }
 
 impl StoreSessionState {
@@ -49,10 +57,12 @@ impl StoreSessionState {
             auth_gen,
             completed: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicBool::new(false)),
+            callback_in_flight: Arc::new(AtomicBool::new(false)),
             poller_alive: Arc::new(AtomicBool::new(false)),
             initial_steam_cookie: Arc::new(Mutex::new(None)),
             epic_cleared_once: Arc::new(AtomicBool::new(false)),
             ea_navigated_deals: Arc::new(AtomicBool::new(false)),
+            ea_saw_signin: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -206,18 +216,77 @@ fn finalize_store_auth_checked(
                 return Ok(false);
             }
             let conn = db::open_db(&db::default_db_path())?;
-            let mut settings = db::get_app_settings(&conn)?;
-            if credentials::auth_generation(&store_db) != expected_gen {
-                return Ok(false);
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|e| format!("Failed to begin store auth transaction: {e}"))?;
+            let tx_res = (|| -> Result<bool, String> {
+                if credentials::auth_generation(&store_db) != expected_gen {
+                    return Ok(false);
+                }
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let mut root_val: serde_json::Value = match raw {
+                    Some(ref json) => serde_json::from_str(json).unwrap_or_else(|_| {
+                        serde_json::to_value(crate::models::AppSettings::default())
+                            .unwrap_or_default()
+                    }),
+                    None => serde_json::to_value(crate::models::AppSettings::default())
+                        .unwrap_or_default(),
+                };
+                let root_obj = root_val
+                    .as_object_mut()
+                    .ok_or_else(|| "Stored app_settings is not a JSON object".to_string())?;
+                let stores_val = root_obj
+                    .entry("stores".to_string())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                let stores_obj = stores_val
+                    .as_object_mut()
+                    .ok_or_else(|| "Stored app_settings.stores is not a JSON object".to_string())?;
+                let entry_val = stores_obj
+                    .entry(store_db.clone())
+                    .or_insert_with(|| {
+                        serde_json::to_value(StoreConnectionSettings::default())
+                            .unwrap_or_else(|_| {
+                                serde_json::json!({
+                                    "enabled": false,
+                                    "connected": false,
+                                    "last_synced_at": null,
+                                    "last_game_count": 0
+                                })
+                            })
+                    });
+                if let Some(entry_obj) = entry_val.as_object_mut() {
+                    entry_obj.insert("enabled".to_string(), serde_json::Value::Bool(true));
+                    entry_obj.insert("connected".to_string(), serde_json::Value::Bool(true));
+                }
+                let serialized = serde_json::to_string(&root_val)
+                    .map_err(|e| format!("Failed to serialize app_settings: {e}"))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                    [serialized],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(true)
+            })();
+            match tx_res {
+                Ok(true) => {
+                    conn.execute_batch("COMMIT")
+                        .map_err(|e| format!("Failed to commit store auth transaction: {e}"))?;
+                    Ok(true)
+                }
+                Ok(false) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Ok(false)
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(e)
+                }
             }
-            let entry = settings
-                .stores
-                .entry(store_db)
-                .or_insert_with(StoreConnectionSettings::default);
-            entry.enabled = true;
-            entry.connected = true;
-            db::save_app_settings(&conn, &settings)?;
-            Ok(true)
         })
         .await;
 
@@ -417,6 +486,9 @@ fn spawn_store_poller(
                 }
                 break;
             }
+            if session.callback_in_flight.load(Ordering::SeqCst) {
+                continue;
+            }
             if session
                 .in_flight
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -431,7 +503,7 @@ fn spawn_store_poller(
                 break;
             };
 
-            let captured = match store_key.as_str() {
+            let outcome = match store_key.as_str() {
                 "steam" => {
                     let initial = session
                         .initial_steam_cookie
@@ -439,22 +511,47 @@ fn spawn_store_poller(
                         .unwrap_or_else(|e| e.into_inner())
                         .clone()
                         .flatten();
-                    poll_steam(&win, auth_gen, initial.as_deref()).await
+                    if poll_steam(&win, auth_gen, initial.as_deref()).await {
+                        PollOutcome::Captured
+                    } else {
+                        PollOutcome::Pending
+                    }
                 }
                 "gog" => poll_gog(&win, auth_gen).await,
                 "epic" => poll_epic(&win, auth_gen).await,
-                "ea" => poll_ea(&win, &session.ea_navigated_deals).await,
+                "ea" => {
+                    let _ = poll_ea(&win, &session.ea_navigated_deals, &session.ea_saw_signin).await;
+                    PollOutcome::Pending
+                }
                 "xbox" => poll_xbox(&win, auth_gen).await,
-                "ubisoft" => poll_ubisoft(&win, auth_gen).await,
-                _ => false,
+                "ubisoft" => {
+                    if poll_ubisoft(&win, auth_gen).await {
+                        PollOutcome::Captured
+                    } else {
+                        PollOutcome::Pending
+                    }
+                }
+                _ => PollOutcome::Pending,
             };
 
-            if captured
-                && credentials::auth_generation(&store_key) == auth_gen
-                && !session.completed.swap(true, Ordering::SeqCst)
-            {
-                finalize_store_auth_checked(&app, &store_key, &label, auth_gen);
-                break;
+            match outcome {
+                PollOutcome::Captured => {
+                    if credentials::auth_generation(&store_key) == auth_gen
+                        && !session.completed.swap(true, Ordering::SeqCst)
+                    {
+                        finalize_store_auth_checked(&app, &store_key, &label, auth_gen);
+                        break;
+                    }
+                }
+                PollOutcome::Failed(err) => {
+                    if credentials::auth_generation(&store_key) == auth_gen
+                        && !session.completed.swap(true, Ordering::SeqCst)
+                    {
+                        report_auth_error(&app, &store_key, &label, &err);
+                        break;
+                    }
+                }
+                PollOutcome::Pending => {}
             }
         }
     });
@@ -467,33 +564,41 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
         .parse()
         .map_err(|e| format!("Invalid store login URL: {}", e))?;
     let label = login_window_label(&store_key);
-    let auth_gen = credentials::auth_generation(&store_key);
+    let current_gen = credentials::auth_generation(&store_key);
 
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
         let existing_session = active_sessions()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&store_key)
             .cloned();
         if let Some(session) = existing_session {
-            if session.auth_gen == auth_gen
-                && !session.completed.load(Ordering::SeqCst)
-                && !session.poller_alive.load(Ordering::SeqCst)
-            {
-                spawn_store_poller(app, store_key, label, session);
+            if session.auth_gen == current_gen && !session.completed.load(Ordering::SeqCst) {
+                let _ = existing.show();
+                let _ = existing.set_focus();
+                if !session.poller_alive.load(Ordering::SeqCst) {
+                    spawn_store_poller(app, store_key, label, session);
+                }
+                return Ok(());
             }
-        } else {
-            let session = StoreSessionState::new(auth_gen);
-            active_sessions()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(store_key.clone(), session.clone());
-            spawn_store_poller(app, store_key, label, session);
         }
-        return Ok(());
+        // STORE-06: close stale/completed/orphaned window and recreate session.
+        let _ = existing.close();
+        active_sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&store_key);
+        for _ in 0..10 {
+            if app.get_webview_window(&label).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
+
+    // CORE-06: bump auth generation before creating/opening profile_dir so any
+    // detached disconnect cleanup loop cannot delete the new session's profile.
+    let auth_gen = credentials::bump_auth_generation(&store_key);
 
     let profile_dir = db::app_data_dir().join("auth_profiles").join(&store_key);
     let _ = std::fs::create_dir_all(&profile_dir);
@@ -501,8 +606,9 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
     let title = format!("Connect {} — Arcus", store_display_name(&store_key));
     let session = StoreSessionState::new(auth_gen);
     let completed = Arc::clone(&session.completed);
-    let in_flight = Arc::clone(&session.in_flight);
+    let callback_in_flight = Arc::clone(&session.callback_in_flight);
     let epic_cleared_once = Arc::clone(&session.epic_cleared_once);
+    let ea_saw_signin = Arc::clone(&session.ea_saw_signin);
 
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed_url))
         .title(title)
@@ -536,8 +642,9 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
     let nav_store = store_key.clone();
     let nav_label = label.clone();
     let nav_done = Arc::clone(&completed);
-    let nav_in_flight = Arc::clone(&in_flight);
+    let nav_in_flight = Arc::clone(&callback_in_flight);
     let nav_epic_cleared = Arc::clone(&epic_cleared_once);
+    let nav_ea_saw_signin = Arc::clone(&ea_saw_signin);
 
     builder = builder.on_navigation(move |url| {
         if nav_done.load(Ordering::SeqCst) {
@@ -623,11 +730,17 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                             tauri::async_runtime::spawn(async move {
                                 if let Some(win) = app_c.get_webview_window(&label_c) {
                                     let _ = win.clear_all_browsing_data();
-                                    let js = format!(
-                                        "window.location.replace('{}');",
-                                        EPIC_LOGIN_URL
-                                    );
-                                    let _ = win.eval(&js);
+                                    // Wait briefly for WebView2 async browsing-data clear to finish.
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    if !done_c.load(Ordering::SeqCst)
+                                        && credentials::auth_generation("epic") == auth_gen
+                                    {
+                                        let js = format!(
+                                            "window.location.replace('{}');",
+                                            EPIC_LOGIN_URL
+                                        );
+                                        let _ = win.eval(&js);
+                                    }
                                 }
                             });
                         } else if !done_c.load(Ordering::SeqCst) {
@@ -679,6 +792,9 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                 }
             }
             "ea" => {
+                if matches!(url.host_str(), Some("signin.ea.com") | Some("accounts.ea.com")) {
+                    nav_ea_saw_signin.store(true, Ordering::SeqCst);
+                }
                 if url.host_str() == Some("arcus.local") && url.path() == "/ea-callback" {
                     if let Some(token) = extract_query_param(url, "token") {
                         if nav_in_flight
@@ -784,7 +900,9 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
             }
             "ubisoft" => {
                 let path = url.path();
-                if path.contains("/logged-in.html") || path.contains("/ready") {
+                if url.host_str() == Some("connect.ubisoft.com")
+                    && (path.contains("/logged-in.html") || path.contains("/ready"))
+                {
                     if nav_in_flight
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
@@ -805,7 +923,8 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                             }
                         });
                     }
-                    return false;
+                    // Allow navigation so poll_ubisoft can capture cookies once set.
+                    return true;
                 }
             }
             _ => {}
@@ -909,16 +1028,19 @@ struct GogTokenResponse {
     refresh_token: Option<String>,
 }
 
-async fn poll_gog(win: &WebviewWindow, expected_gen: u64) -> bool {
+async fn poll_gog(win: &WebviewWindow, expected_gen: u64) -> PollOutcome {
     let Ok(url) = win.url() else {
-        return false;
+        return PollOutcome::Pending;
     };
     if url.host_str() == Some("embed.gog.com") && url.path().contains("on_login_success") {
         if let Some(code) = extract_query_param(&url, "code") {
-            return exchange_gog_code(&code, expected_gen).await.is_ok();
+            return match exchange_gog_code(&code, expected_gen).await {
+                Ok(()) => PollOutcome::Captured,
+                Err(e) => PollOutcome::Failed(e),
+            };
         }
     }
-    false
+    PollOutcome::Pending
 }
 
 async fn exchange_gog_code(code: &str, expected_gen: u64) -> Result<(), String> {
@@ -937,11 +1059,14 @@ async fn exchange_gog_code(code: &str, expected_gen: u64) -> Result<(), String> 
         ])
         .send()
         .await
-        .map_err(|e| format!("GOG token exchange failed: {e}"))?;
+        .map_err(|e| format!("GOG token exchange failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("GOG token exchange returned HTTP {}", resp.status()));
     }
-    let body: GogTokenResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let body: GogTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     let access = body
         .access_token
         .filter(|s| !s.trim().is_empty())
@@ -1028,7 +1153,7 @@ async fn exchange_epic_code(code: &str, expected_gen: u64) -> Result<(), String>
         ])
         .send()
         .await
-        .map_err(|e| format!("Epic token exchange failed: {e}"))?;
+        .map_err(|e| format!("Epic token exchange failed: {}", e.without_url()))?;
     if !token_resp.status().is_success() {
         return Err(format!(
             "Epic token exchange returned HTTP {}",
@@ -1038,7 +1163,7 @@ async fn exchange_epic_code(code: &str, expected_gen: u64) -> Result<(), String>
     let token_body = token_resp
         .json::<EpicTokenResponse>()
         .await
-        .map_err(|e| format!("Failed to parse Epic token response: {e}"))?;
+        .map_err(|e| format!("Failed to parse Epic token response: {}", e.without_url()))?;
     let access = token_body
         .access_token
         .filter(|s| !s.trim().is_empty())
@@ -1055,16 +1180,19 @@ async fn exchange_epic_code(code: &str, expected_gen: u64) -> Result<(), String>
     save_secrets_atomic("epic", expected_gen, &pairs)
 }
 
-async fn poll_epic(win: &WebviewWindow, expected_gen: u64) -> bool {
+async fn poll_epic(win: &WebviewWindow, expected_gen: u64) -> PollOutcome {
     let Ok(url) = win.url() else {
-        return false;
+        return PollOutcome::Pending;
     };
     if url.host_str() != Some("www.epicgames.com") || !url.path().contains("/id/api/redirect") {
-        return false;
+        return PollOutcome::Pending;
     }
 
     if let Some(code) = extract_query_param(&url, "code") {
-        return exchange_epic_code(&code, expected_gen).await.is_ok();
+        return match exchange_epic_code(&code, expected_gen).await {
+            Ok(()) => PollOutcome::Captured,
+            Err(e) => PollOutcome::Failed(e),
+        };
     }
 
     let js = r#"(function() {
@@ -1098,15 +1226,42 @@ async fn poll_epic(win: &WebviewWindow, expected_gen: u64) -> bool {
   }
 })();"#;
     let _ = win.eval(js);
+    PollOutcome::Pending
+}
+
+fn has_ea_auth_cookie(win: &WebviewWindow) -> bool {
+    for base in ["https://www.ea.com", "https://myaccount.ea.com"] {
+        let Ok(parsed) = base.parse::<Url>() else {
+            continue;
+        };
+        let Ok(cookies) = win.cookies_for_url(parsed) else {
+            continue;
+        };
+        if cookies.iter().any(|c| {
+            matches!(c.name(), "remid" | "sid" | "EARememberMe" | "ea_session")
+                && !c.value().trim().is_empty()
+        }) {
+            return true;
+        }
+    }
     false
 }
 
-async fn poll_ea(win: &WebviewWindow, navigated_deals: &Arc<AtomicBool>) -> bool {
+async fn poll_ea(
+    win: &WebviewWindow,
+    navigated_deals: &Arc<AtomicBool>,
+    saw_signin: &Arc<AtomicBool>,
+) -> bool {
     let Ok(url) = win.url() else {
         return false;
     };
+    if matches!(url.host_str(), Some("signin.ea.com") | Some("accounts.ea.com")) {
+        saw_signin.store(true, Ordering::SeqCst);
+        return false;
+    }
     if url.host_str() == Some("myaccount.ea.com")
         && url.path().contains("account-information")
+        && (saw_signin.load(Ordering::SeqCst) || has_ea_auth_cookie(win))
         && !navigated_deals.swap(true, Ordering::SeqCst)
     {
         let _ = win.eval("window.location.href = 'https://www.ea.com/sales/deals';");
@@ -1114,22 +1269,28 @@ async fn poll_ea(win: &WebviewWindow, navigated_deals: &Arc<AtomicBool>) -> bool
     false
 }
 
-async fn poll_xbox(win: &WebviewWindow, expected_gen: u64) -> bool {
+async fn poll_xbox(win: &WebviewWindow, expected_gen: u64) -> PollOutcome {
     let Ok(url) = win.url() else {
-        return false;
+        return PollOutcome::Pending;
     };
     if url.host_str() == Some("login.live.com") && url.path().contains("oauth20_desktop.srf") {
         if let Some(code) = extract_query_param(&url, "code") {
-            return exchange_xbox_code(&code, expected_gen).await.is_ok();
+            return match exchange_xbox_code(&code, expected_gen).await {
+                Ok(()) => PollOutcome::Captured,
+                Err(e) => PollOutcome::Failed(e),
+            };
         }
         if let Some(msa_token) = extract_fragment_param(&url, "access_token") {
             let refresh_token = extract_fragment_param(&url, "refresh_token");
-            return handle_xbox_msa_token(&msa_token, refresh_token.as_deref(), expected_gen)
+            return match handle_xbox_msa_token(&msa_token, refresh_token.as_deref(), expected_gen)
                 .await
-                .is_ok();
+            {
+                Ok(()) => PollOutcome::Captured,
+                Err(e) => PollOutcome::Failed(e),
+            };
         }
     }
-    false
+    PollOutcome::Pending
 }
 
 #[derive(Deserialize)]
@@ -1157,7 +1318,7 @@ async fn exchange_xbox_code(code: &str, expected_gen: u64) -> Result<(), String>
         ])
         .send()
         .await
-        .map_err(|e| format!("Xbox OAuth token exchange failed: {e}"))?;
+        .map_err(|e| format!("Xbox OAuth token exchange failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!(
             "Xbox OAuth token exchange returned HTTP {}",
@@ -1167,7 +1328,7 @@ async fn exchange_xbox_code(code: &str, expected_gen: u64) -> Result<(), String>
     let body: XboxTokenExchangeResponse = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse Xbox OAuth token response: {e}"))?;
+        .map_err(|e| format!("Failed to parse Xbox OAuth token response: {}", e.without_url()))?;
     let msa_token = body
         .access_token
         .map(|s| s.trim().to_string())
@@ -1226,14 +1387,16 @@ async fn handle_xbox_msa_token(
             .json(&user_body)
             .send()
             .await
-            .map_err(|e| format!("Xbox user authenticate failed: {e}"))?;
+            .map_err(|e| format!("Xbox user authenticate failed: {}", e.without_url()))?;
         let status = user_resp.status();
         if status.is_success() {
             user_auth = Some(
                 user_resp
                     .json::<XboxAuthResponse>()
                     .await
-                    .map_err(|e| format!("Failed to parse Xbox user auth response: {e}"))?,
+                    .map_err(|e| {
+                        format!("Failed to parse Xbox user auth response: {}", e.without_url())
+                    })?,
             );
             break;
         }
@@ -1264,7 +1427,7 @@ async fn handle_xbox_msa_token(
         .json(&xsts_body)
         .send()
         .await
-        .map_err(|e| format!("Xbox XSTS authorize failed: {e}"))?;
+        .map_err(|e| format!("Xbox XSTS authorize failed: {}", e.without_url()))?;
     if !xsts_resp.status().is_success() {
         return Err(format!(
             "Xbox XSTS authorize returned HTTP {}",
@@ -1274,7 +1437,7 @@ async fn handle_xbox_msa_token(
     let xsts_auth = xsts_resp
         .json::<XboxAuthResponse>()
         .await
-        .map_err(|e| format!("Failed to parse Xbox XSTS response: {e}"))?;
+        .map_err(|e| format!("Failed to parse Xbox XSTS response: {}", e.without_url()))?;
     let xsts_token = xsts_auth
         .token
         .filter(|s| !s.trim().is_empty())
@@ -1347,7 +1510,10 @@ fn capture_ubisoft_cookies(win: &WebviewWindow, expected_gen: u64) -> bool {
 async fn poll_ubisoft(win: &WebviewWindow, expected_gen: u64) -> bool {
     let on_done_page = win
         .url()
-        .map(|u| u.path().contains("/logged-in.html") || u.path().contains("/ready"))
+        .map(|u| {
+            u.host_str() == Some("connect.ubisoft.com")
+                && (u.path().contains("/logged-in.html") || u.path().contains("/ready"))
+        })
         .unwrap_or(false);
     if !on_done_page {
         return false;

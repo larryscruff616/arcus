@@ -313,20 +313,20 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
-        let token_to_use = match (access_opt, refresh_opt.as_deref()) {
-            (Some(tok), _) => Some(tok),
-            (None, Some(rt)) => match refresh_epic_token(rt).await {
-                Ok(t) => Some(t),
+        let (token_to_use, effective_refresh) = match (access_opt, refresh_opt) {
+            (Some(tok), rt) => (Some(tok), rt),
+            (None, Some(rt)) => match refresh_epic_token(&rt).await {
+                Ok((new_access, new_refresh)) => (Some(new_access), Some(new_refresh)),
                 Err(e) => {
                     eprintln!("[arcus][epic] token refresh failed during scan: {e}");
-                    None
+                    (None, Some(rt))
                 }
             },
-            (None, None) => None,
+            (None, None) => (None, None),
         };
 
         if let Some(tok) = token_to_use {
-            match fetch_owned_games(&tok, refresh_opt.as_deref(), &account_id).await {
+            match fetch_owned_games(&tok, effective_refresh.as_deref(), &account_id).await {
                 Ok(owned) => {
                     for g in owned {
                         if let Some(ref id) = g.external_app_id {
@@ -374,7 +374,7 @@ struct EpicTokenResponse {
     account_id: Option<String>,
 }
 
-async fn refresh_epic_token(refresh_token: &str) -> Result<String, String> {
+async fn refresh_epic_token(refresh_token: &str) -> Result<(String, String), String> {
     let auth_gen = credentials::auth_generation("epic");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -409,14 +409,22 @@ async fn refresh_epic_token(refresh_token: &str) -> Result<String, String> {
     if credentials::auth_generation("epic") != auth_gen {
         return Err("Epic account was disconnected while refreshing token".to_string());
     }
-    let _ = credentials::save_secret("epic_access_token", &new_access);
-    if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
-        let _ = credentials::save_secret("epic_refresh_token", &new_refresh);
-    }
+    credentials::save_secret("epic_access_token", &new_access)
+        .map_err(|e| format!("Failed to persist refreshed Epic access token: {e}"))?;
+    let effective_refresh = if let Some(new_refresh) =
+        body.refresh_token.filter(|s| !s.trim().is_empty())
+    {
+        credentials::save_secret("epic_refresh_token", &new_refresh)
+            .map_err(|e| format!("Failed to persist rotated Epic refresh token: {e}"))?;
+        new_refresh
+    } else {
+        refresh_token.to_string()
+    };
     if let Some(acct) = body.account_id.filter(|s| !s.trim().is_empty()) {
-        let _ = credentials::save_secret("epic_account_id", &acct);
+        credentials::save_secret("epic_account_id", &acct)
+            .map_err(|e| format!("Failed to persist Epic account id: {e}"))?;
     }
-    Ok(new_access)
+    Ok((new_access, effective_refresh))
 }
 
 #[derive(Deserialize)]
@@ -583,7 +591,7 @@ async fn fetch_owned_games(
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
             if let Some(rt) = refresh_token {
                 match refresh_epic_token(rt).await {
-                    Ok(new_tok) => {
+                    Ok((new_tok, _)) => {
                         refreshed_once = true;
                         active_token = new_tok;
                         resp = send_epic_get_with_retry(&client, &lib_url, &active_token).await?;
@@ -698,7 +706,7 @@ async fn fetch_owned_games(
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
         if let Some(rt) = refresh_token {
-            let new_tok = refresh_epic_token(rt).await?;
+            let (new_tok, _) = refresh_epic_token(rt).await?;
             active_token = new_tok;
             resp = send_epic_get_with_retry(&client, assets_url, &active_token).await?;
         }

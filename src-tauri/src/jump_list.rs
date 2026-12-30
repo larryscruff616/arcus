@@ -259,6 +259,9 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
     }
 
     if added == 0 {
+        let _ = cdl.AbortList();
+        list_guard.committed = true;
+        let _ = cdl.DeleteList(PCWSTR::null());
         return Ok(());
     }
 

@@ -8,9 +8,11 @@ import { useArcusCore, useArcusContextMenu } from '../store/ArcusStore';
 import type { Game, Series, VisibilityFilterMode } from '../types/arcus';
 import {
   DEFAULT_GENERATIONS,
+  compareNamesAZ,
   doesGameMatchLibraryFilters,
   getCoverHeightMultiplier,
   hasActiveLibraryFilters,
+  parseDDMMYYYYToIso,
   shouldShowCollectionsInView,
 } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
@@ -50,9 +52,11 @@ function ts(iso: string | null | undefined): number {
   return Number.isNaN(n) ? 0 : n;
 }
 
-function parseReleaseTs(iso: string | null | undefined): number | null {
+function parseReleaseTs(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const iso = parseDDMMYYYYToIso(raw);
   if (!iso) return null;
-  const n = new Date(iso).getTime();
+  const n = new Date(`${iso}T00:00:00Z`).getTime();
   return Number.isFinite(n) ? n : null;
 }
 
@@ -356,22 +360,22 @@ export function LibraryView() {
     items.sort((a, b) => {
       switch (effectiveFilters.sort_by) {
         case 'recently_played':
-          return b.lastPlayedTs - a.lastPlayedTs || a.sortTitle.localeCompare(b.sortTitle);
+          return b.lastPlayedTs - a.lastPlayedTs || compareNamesAZ(a.sortTitle, b.sortTitle);
         case 'release_date_desc': {
           const ra = a.releaseTs ?? Number.NEGATIVE_INFINITY;
           const rb = b.releaseTs ?? Number.NEGATIVE_INFINITY;
-          return (ra === rb ? 0 : rb - ra) || a.sortTitle.localeCompare(b.sortTitle);
+          return (ra === rb ? 0 : rb - ra) || compareNamesAZ(a.sortTitle, b.sortTitle);
         }
         case 'release_date_asc': {
           const ra = a.releaseTs ?? Number.POSITIVE_INFINITY;
           const rb = b.releaseTs ?? Number.POSITIVE_INFINITY;
-          return (ra === rb ? 0 : ra - rb) || a.sortTitle.localeCompare(b.sortTitle);
+          return (ra === rb ? 0 : ra - rb) || compareNamesAZ(a.sortTitle, b.sortTitle);
         }
         case 'recently_added':
-          return b.addedTs - a.addedTs || a.sortTitle.localeCompare(b.sortTitle);
+          return b.addedTs - a.addedTs || compareNamesAZ(a.sortTitle, b.sortTitle);
         case 'title':
         default:
-          return a.sortTitle.localeCompare(b.sortTitle);
+          return compareNamesAZ(a.sortTitle, b.sortTitle);
       }
     });
 
@@ -792,7 +796,7 @@ export function LibraryView() {
                 </p>
                 <button
                   type="button"
-                  onClick={resetFilters}
+                  onClick={() => resetFilters({ includeSearch: true })}
                   className="mt-4 rounded-none bg-[#06C8C8] px-4 py-1.5 text-xs font-semibold text-[#081214]"
                 >
                   Reset Filters

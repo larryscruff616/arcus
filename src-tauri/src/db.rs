@@ -1612,186 +1612,200 @@ fn migrate_v0_14_1_updates(conn: &Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    if has_table(conn, "categories") {
-        let mut deleted_cat_ids: Vec<String> = Vec::new();
-        let cats: Vec<(String, String, i32, Option<String>)> = {
-            let mut stmt = conn
-                .prepare("SELECT id, name, is_smart_filter, filter_rules_json FROM categories")
-                .map_err(|e| format!("Failed to read categories: {e}"))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .map_err(|e| format!("Failed to query categories: {e}"))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| e.to_string())?
-        };
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin v0.14.1 migration transaction: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        if has_table(conn, "categories") {
+            let mut deleted_cat_ids: Vec<String> = Vec::new();
+            let cats: Vec<(String, String, i32, Option<String>)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, name, is_smart_filter, filter_rules_json FROM categories")
+                    .map_err(|e| format!("Failed to read categories: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(|e| format!("Failed to query categories: {e}"))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
+            };
 
-        for (cat_id, name, is_smart, rules_json) in cats {
-            if is_smart == 0 {
-                continue;
-            }
-            let name_is_dropped = name.trim().eq_ignore_ascii_case("dropped");
+            for (cat_id, name, is_smart, rules_json) in cats {
+                if is_smart == 0 {
+                    continue;
+                }
+                let name_is_dropped = name.trim().eq_ignore_ascii_case("dropped");
 
-            if let Some(raw_rules) = rules_json {
-                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_rules) {
-                    let mut changed = false;
-                    let mut is_empty = false;
+                if let Some(raw_rules) = rules_json {
+                    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_rules) {
+                        let mut changed = false;
+                        let mut is_empty = false;
 
-                    // Support array of rules: ["unplayed", "dropped"]
-                    if let Some(arr) = val.as_array_mut() {
-                        let before = arr.len();
-                        arr.retain(|item| {
-                            item.as_str()
-                                .map(|s| !s.trim().eq_ignore_ascii_case("dropped"))
-                                .unwrap_or(true)
-                        });
-                        if arr.len() != before {
-                            changed = true;
-                        }
-                        is_empty = arr.is_empty();
-                    } else if let Some(obj) = val.as_object_mut() {
-                        // Support object shape with status / completion_status / statuses arrays or string
-                        for key in ["completion_status", "status", "statuses"] {
-                            match obj.get_mut(key) {
-                                Some(serde_json::Value::String(s))
-                                    if s.trim().eq_ignore_ascii_case("dropped") =>
-                                {
-                                    obj.remove(key);
-                                    changed = true;
+                        // Support array of rules: ["unplayed", "dropped"]
+                        if let Some(arr) = val.as_array_mut() {
+                            let before = arr.len();
+                            arr.retain(|item| {
+                                item.as_str()
+                                    .map(|s| !s.trim().eq_ignore_ascii_case("dropped"))
+                                    .unwrap_or(true)
+                            });
+                            if arr.len() != before {
+                                changed = true;
+                            }
+                            is_empty = arr.is_empty();
+                        } else if let Some(obj) = val.as_object_mut() {
+                            // Support object shape with status / completion_status / completion_statuses / statuses arrays or string
+                            for key in ["completion_status", "completion_statuses", "status", "statuses"] {
+                                match obj.get_mut(key) {
+                                    Some(serde_json::Value::String(s))
+                                        if s.trim().eq_ignore_ascii_case("dropped") =>
+                                    {
+                                        obj.remove(key);
+                                        changed = true;
+                                    }
+                                    Some(serde_json::Value::Array(arr)) => {
+                                        let before = arr.len();
+                                        arr.retain(|item| {
+                                            item.as_str()
+                                                .map(|s| !s.trim().eq_ignore_ascii_case("dropped"))
+                                                .unwrap_or(true)
+                                        });
+                                        if arr.len() != before {
+                                            changed = true;
+                                        }
+                                        if arr.is_empty() {
+                                            obj.remove(key);
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                Some(serde_json::Value::Array(arr)) => {
+                            }
+                            is_empty = obj.is_empty();
+                        }
+
+                        if changed {
+                            if is_empty {
+                                conn.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])
+                                    .map_err(|e| {
+                                        format!("Failed to remove legacy Dropped smart category: {e}")
+                                    })?;
+                                deleted_cat_ids.push(cat_id);
+                            } else {
+                                let updated = serde_json::to_string(&val)
+                                    .map_err(|e| format!("Failed to serialize smart category rules: {e}"))?;
+                                conn.execute(
+                                    "UPDATE categories SET filter_rules_json = ?2 WHERE id = ?1",
+                                    params![cat_id, updated],
+                                )
+                                .map_err(|e| {
+                                    format!("Failed to update smart category rules for {cat_id}: {e}")
+                                })?;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                if name_is_dropped {
+                    conn.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])
+                        .map_err(|e| format!("Failed to remove legacy Dropped smart category: {e}"))?;
+                    deleted_cat_ids.push(cat_id);
+                }
+            }
+
+            if !deleted_cat_ids.is_empty() {
+                let raw_settings: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some(json_str) = raw_settings {
+                    if let Ok(mut settings_val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                        let mut pruned = false;
+                        if let Some(layout) = settings_val
+                            .get_mut("sidebar_layout")
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            for (_k, v) in layout.iter_mut() {
+                                if let Some(arr) = v.as_array_mut() {
                                     let before = arr.len();
                                     arr.retain(|item| {
                                         item.as_str()
-                                            .map(|s| !s.trim().eq_ignore_ascii_case("dropped"))
+                                            .map(|s| !deleted_cat_ids.iter().any(|id| id == s))
                                             .unwrap_or(true)
                                     });
                                     if arr.len() != before {
-                                        changed = true;
-                                    }
-                                    if arr.is_empty() {
-                                        obj.remove(key);
+                                        pruned = true;
                                     }
                                 }
-                                _ => {}
                             }
                         }
-                        is_empty = obj.is_empty();
-                    }
-
-                    if changed {
-                        if is_empty {
-                            conn.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])
-                                .map_err(|e| {
-                                    format!("Failed to remove legacy Dropped smart category: {e}")
-                                })?;
-                            deleted_cat_ids.push(cat_id);
-                        } else {
-                            let updated = serde_json::to_string(&val)
-                                .map_err(|e| format!("Failed to serialize smart category rules: {e}"))?;
+                        if pruned {
+                            let updated = serde_json::to_string(&settings_val)
+                                .map_err(|e| format!("Failed to serialize pruned app_settings: {e}"))?;
                             conn.execute(
-                                "UPDATE categories SET filter_rules_json = ?2 WHERE id = ?1",
-                                params![cat_id, updated],
+                                "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+                                params![updated],
                             )
-                            .map_err(|e| {
-                                format!("Failed to update smart category rules for {cat_id}: {e}")
-                            })?;
+                            .map_err(|e| e.to_string())?;
                         }
-                        continue;
-                    }
-                }
-            }
-
-            if name_is_dropped {
-                conn.execute("DELETE FROM categories WHERE id = ?1", params![cat_id])
-                    .map_err(|e| format!("Failed to remove legacy Dropped smart category: {e}"))?;
-                deleted_cat_ids.push(cat_id);
-            }
-        }
-
-        if !deleted_cat_ids.is_empty() {
-            let raw_settings: Option<String> = conn
-                .query_row(
-                    "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(json_str) = raw_settings {
-                if let Ok(mut settings_val) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                    let mut pruned = false;
-                    if let Some(layout) = settings_val
-                        .get_mut("sidebar_layout")
-                        .and_then(|v| v.as_object_mut())
-                    {
-                        for (_k, v) in layout.iter_mut() {
-                            if let Some(arr) = v.as_array_mut() {
-                                let before = arr.len();
-                                arr.retain(|item| {
-                                    item.as_str()
-                                        .map(|s| !deleted_cat_ids.iter().any(|id| id == s))
-                                        .unwrap_or(true)
-                                });
-                                if arr.len() != before {
-                                    pruned = true;
-                                }
-                            }
-                        }
-                    }
-                    if pruned {
-                        let updated = serde_json::to_string(&settings_val)
-                            .map_err(|e| format!("Failed to serialize pruned app_settings: {e}"))?;
-                        conn.execute(
-                            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-                            params![updated],
-                        )
-                        .map_err(|e| e.to_string())?;
                     }
                 }
             }
         }
-    }
 
-    if has_table(conn, "emulators") && has_column(conn, "emulators", "launch_args_template") {
-        conn.execute(
-            "UPDATE emulators
-             SET launch_args_template = '-r \"{title_id}\"'
-             WHERE (LOWER(id) = 'vita3k'
-                    OR LOWER(COALESCE(preset_id, '')) = 'vita3k'
-                    OR LOWER(name) LIKE '%vita3k%')
-               AND TRIM(launch_args_template) = '--fullscreen \"{rom_path}\"'",
-            [],
-        )
-        .map_err(|e| format!("Failed to migrate Vita3K emulator args: {e}"))?;
-
-        if has_table(conn, "emulator_platforms")
-            && has_column(conn, "emulator_platforms", "launch_args_template")
-        {
+        if has_table(conn, "emulators") && has_column(conn, "emulators", "launch_args_template") {
             conn.execute(
-                "UPDATE emulator_platforms
+                "UPDATE emulators
                  SET launch_args_template = '-r \"{title_id}\"'
-                 WHERE emulator_id IN (
-                     SELECT id FROM emulators
-                     WHERE LOWER(id) = 'vita3k'
+                 WHERE (LOWER(id) = 'vita3k'
                         OR LOWER(COALESCE(preset_id, '')) = 'vita3k'
-                        OR LOWER(name) LIKE '%vita3k%'
-                 )
-                 AND TRIM(COALESCE(launch_args_template, '')) = '--fullscreen \"{rom_path}\"'",
+                        OR LOWER(name) LIKE '%vita3k%')
+                   AND TRIM(launch_args_template) = '--fullscreen \"{rom_path}\"'",
                 [],
             )
-            .map_err(|e| format!("Failed to migrate Vita3K platform args: {e}"))?;
+            .map_err(|e| format!("Failed to migrate Vita3K emulator args: {e}"))?;
+
+            if has_table(conn, "emulator_platforms")
+                && has_column(conn, "emulator_platforms", "launch_args_template")
+            {
+                conn.execute(
+                    "UPDATE emulator_platforms
+                     SET launch_args_template = '-r \"{title_id}\"'
+                     WHERE emulator_id IN (
+                         SELECT id FROM emulators
+                         WHERE LOWER(id) = 'vita3k'
+                            OR LOWER(COALESCE(preset_id, '')) = 'vita3k'
+                            OR LOWER(name) LIKE '%vita3k%'
+                     )
+                     AND TRIM(COALESCE(launch_args_template, '')) = '--fullscreen \"{rom_path}\"'",
+                    [],
+                )
+                .map_err(|e| format!("Failed to migrate Vita3K platform args: {e}"))?;
+            }
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_14_1_updates', 'true')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("Failed to commit v0.14.1 migration transaction: {e}")),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
         }
     }
-
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_14_1_updates', 'true')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
-/// Removes category IDs for which `keep(id)` returns `false` from every array
+/// Removes category IDs for which `keep(id)` returns `false` from category-ID arrays
 /// inside `app_settings.sidebar_layout`, writing back only if modified.
 fn prune_sidebar_layout_categories<F>(conn: &Connection, keep: F) -> Result<(), String>
 where
@@ -1816,8 +1830,13 @@ where
         .get_mut("sidebar_layout")
         .and_then(|v| v.as_object_mut())
     {
-        for (_k, v) in layout.iter_mut() {
-            if let Some(arr) = v.as_array_mut() {
+        for key in [
+            "categories_order",
+            "hidden_categories",
+            "pinned_categories",
+            "category_order",
+        ] {
+            if let Some(arr) = layout.get_mut(key).and_then(|v| v.as_array_mut()) {
                 let before = arr.len();
                 arr.retain(|item| item.as_str().map(&keep).unwrap_or(true));
                 if arr.len() != before {
@@ -1839,8 +1858,9 @@ where
 }
 
 /// Idempotent v0.14.4 migration:
-/// 1. Prunes orphan category UUIDs from `app_settings.sidebar_layout` arrays (DB2-21).
-/// 2. Normalizes non-ISO `games.release_date` strings (e.g. `"3 Aug, 2020"`, `"2008.04.08"`) to `"YYYY-MM-DD"`.
+/// 1. Prunes orphan category UUIDs from `app_settings.sidebar_layout` category-ID arrays (DB2-21).
+/// 2. Normalizes non-ISO `games.release_date` strings (e.g. `"3 Aug, 2020"`, `"2008.04.08"`) to `"YYYY-MM-DD"`
+///    and backfills `generation_id` for affected non-emulator rows where it is `NULL` and not manually overridden.
 fn migrate_v0_14_4_updates(conn: &Connection) -> Result<(), String> {
     if !has_table(conn, "app_settings") {
         return Ok(());
@@ -1874,6 +1894,14 @@ fn migrate_v0_14_4_updates(conn: &Connection) -> Result<(), String> {
         }
 
         if has_table(conn, "games") && has_column(conn, "games", "release_date") {
+            let can_backfill_gen = has_column(conn, "games", "generation_id")
+                && has_column(conn, "games", "is_generation_manual_override")
+                && has_table(conn, "game_sources");
+            let generation_rules = if can_backfill_gen {
+                load_generation_rules(conn)
+            } else {
+                Vec::new()
+            };
             let mut stmt = conn
                 .prepare(
                     "SELECT id, release_date FROM games
@@ -1894,6 +1922,50 @@ fn migrate_v0_14_4_updates(conn: &Connection) -> Result<(), String> {
                             params![norm, id],
                         )
                         .map_err(|e| format!("Failed to normalize release_date for {id}: {e}"))?;
+
+                        if can_backfill_gen {
+                            let needs_gen: Option<(Option<String>, i32)> = conn
+                                .query_row(
+                                    "SELECT generation_id, is_generation_manual_override FROM games WHERE id = ?1",
+                                    params![id],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()
+                                .map_err(|e| e.to_string())?;
+                            if let Some((None, 0)) = needs_gen {
+                                let primary_src: Option<(String, String)> = conn
+                                    .query_row(
+                                        "SELECT launcher_type, platform_label
+                                         FROM game_sources
+                                         WHERE game_id = ?1
+                                         ORDER BY is_default DESC, id ASC
+                                         LIMIT 1",
+                                        params![id],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )
+                                    .optional()
+                                    .map_err(|e| e.to_string())?;
+                                if let Some((launcher, platform_label)) = primary_src {
+                                    if launcher != "emulator" {
+                                        if let Some(gen_id) = compute_game_generation(
+                                            false,
+                                            &platform_label,
+                                            Some(&norm),
+                                            &generation_rules,
+                                        ) {
+                                            conn.execute(
+                                                "UPDATE games SET generation_id = ?1
+                                                 WHERE id = ?2 AND generation_id IS NULL AND is_generation_manual_override = 0",
+                                                params![gen_id, id],
+                                            )
+                                            .map_err(|e| {
+                                                format!("Failed to backfill generation_id for {id}: {e}")
+                                            })?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2817,7 +2889,10 @@ pub fn load_library_payload(conn: &Connection) -> Result<LibraryPayload, String>
     })();
     match result {
         Ok(payload) => {
-            let _ = conn.execute_batch("COMMIT");
+            if let Err(e) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("Failed to commit library snapshot transaction: {e}"));
+            }
             Ok(payload)
         }
         Err(err) => {
@@ -3125,9 +3200,18 @@ pub fn delete_series(conn: &Connection, series_id: &str) -> Result<(), String> {
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| format!("Failed to begin delete_series transaction: {e}"))?;
     let result = (|| -> Result<(), String> {
+        let parent_id: Option<String> = conn
+            .query_row(
+                "SELECT parent_series_id FROM series WHERE id = ?1",
+                params![series_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read series parent: {e}"))?
+            .ok_or_else(|| format!("Series not found: {}", series_id))?;
         conn.execute(
-            "UPDATE series SET parent_series_id = NULL WHERE parent_series_id = ?1",
-            params![series_id],
+            "UPDATE series SET parent_series_id = ?2 WHERE parent_series_id = ?1",
+            params![series_id, parent_id],
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
@@ -3538,49 +3622,64 @@ pub fn create_manual_game(conn: &Connection, req: &CreateManualGameRequest) -> R
         0
     };
 
-    conn.execute(
-        "INSERT INTO games (
-            id, series_id, series_position, title, sort_title, controller_support,
-            completion_status, is_favorite, is_hidden, added_at,
-            is_series_manual_override, last_played_at, generation_id, is_generation_manual_override
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'unplayed', 0, 0, ?7, ?8, NULL, ?9, 0)",
-        params![
-            game_id,
-            clean_series_id,
-            series_position,
-            clean_title,
-            sort_title,
-            controller_support,
-            added_at,
-            if clean_series_id.is_some() { 1 } else { 0 },
-            generation_id,
-        ],
-    )
-    .map_err(|e| format!("Failed to create manual game: {}", e))?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin create_manual_game transaction: {e}"))?;
+    let insert_res = (|| -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO games (
+                id, series_id, series_position, title, sort_title, controller_support,
+                completion_status, is_favorite, is_hidden, added_at,
+                is_series_manual_override, last_played_at, generation_id, is_generation_manual_override
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'unplayed', 0, 0, ?7, ?8, NULL, ?9, 0)",
+            params![
+                game_id,
+                clean_series_id,
+                series_position,
+                clean_title,
+                sort_title,
+                controller_support,
+                added_at,
+                if clean_series_id.is_some() { 1 } else { 0 },
+                generation_id,
+            ],
+        )
+        .map_err(|e| format!("Failed to create manual game: {}", e))?;
 
-    let external_app_id = req
-        .external_app_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        let external_app_id = req
+            .external_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-    conn.execute(
-        "INSERT INTO game_sources (
-            id, game_id, launcher_type, external_app_id, platform_label, install_dir, executable_path,
-            launch_args, is_installed, is_default
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1)",
-        params![
-            source_id,
-            game_id,
-            launcher,
-            external_app_id,
-            platform,
-            install_dir,
-            req.executable_path,
-            req.launch_args
-        ],
-    )
-    .map_err(|e| format!("Failed to create manual game source: {}", e))?;
+        conn.execute(
+            "INSERT INTO game_sources (
+                id, game_id, launcher_type, external_app_id, platform_label, install_dir, executable_path,
+                launch_args, is_installed, is_default
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1)",
+            params![
+                source_id,
+                game_id,
+                launcher,
+                external_app_id,
+                platform,
+                install_dir,
+                req.executable_path,
+                req.launch_args
+            ],
+        )
+        .map_err(|e| format!("Failed to create manual game source: {}", e))?;
+        Ok(())
+    })();
+    match insert_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit create_manual_game transaction: {e}"))?;
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err);
+        }
+    }
 
     get_game(conn, &game_id)?.ok_or_else(|| "Created game not found".to_string())
 }
@@ -3866,6 +3965,8 @@ fn normalize_blacklist_key(source_type: &str, identifier: &str) -> (String, Stri
     let trimmed_ident = identifier.trim();
     let norm_ident = if norm_source == "rom" {
         trimmed_ident.replace('/', "\\").to_ascii_lowercase()
+    } else if norm_source == "xbox" {
+        trimmed_ident.to_ascii_lowercase()
     } else {
         trimmed_ident.to_string()
     };
@@ -4156,10 +4257,24 @@ fn normalize_external_app_id_for_lookup(launcher_type: &str, raw: &str) -> Optio
         return None;
     }
     if matches!(launcher_type, "emulator" | "xbox") {
-        Some(trimmed.replace('/', "\\").to_lowercase())
+        Some(trimmed.replace('/', "\\").to_ascii_lowercase())
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn is_primary_or_sole_source(
+    conn: &Connection,
+    game_id: &str,
+    source_id: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_sources WHERE id = ?1 AND is_default = 1)
+                OR (SELECT COUNT(*) FROM game_sources WHERE game_id = ?2) <= 1",
+        params![source_id, game_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Looks up an existing emulator game in the same folder whose ROM stem cleans
@@ -4354,25 +4469,27 @@ pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) ->
         )
         .map_err(|e| e.to_string())?;
 
-        let generation_rules = load_generation_rules(conn);
-        let computed_gen = compute_game_generation(
-            is_emulator,
-            &discovered.platform_label,
-            discovered.release_date.as_deref(),
-            &generation_rules,
-        );
-        if platform_changed {
-            conn.execute(
-                "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
-                params![game_id, computed_gen],
-            )
-            .map_err(|e| e.to_string())?;
-        } else if let Some(gen_id) = computed_gen {
-            conn.execute(
-                "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
-                params![game_id, gen_id],
-            )
-            .map_err(|e| e.to_string())?;
+        if is_primary_or_sole_source(conn, &game_id, &source_id)? {
+            let generation_rules = load_generation_rules(conn);
+            let computed_gen = compute_game_generation(
+                is_emulator,
+                &discovered.platform_label,
+                discovered.release_date.as_deref(),
+                &generation_rules,
+            );
+            if platform_changed {
+                conn.execute(
+                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                    params![game_id, computed_gen],
+                )
+                .map_err(|e| e.to_string())?;
+            } else if let Some(gen_id) = computed_gen {
+                conn.execute(
+                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
+                    params![game_id, gen_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         return Ok(Some(game_id));
     }
@@ -4609,26 +4726,28 @@ pub fn upsert_discovered_games_batch(
             )
             .map_err(|e| e.to_string())?;
 
-            // Recompute generation_id when an emulator ROM's platform changed (including NULL when unrecognized),
-            // or backfill when missing.
-            let computed_gen = compute_game_generation(
-                is_rom,
-                &d.platform_label,
-                d.release_date.as_deref(),
-                generation_rules,
-            );
-            if platform_changed {
-                tx.execute(
-                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
-                    params![game_id, computed_gen],
-                )
-                .map_err(|e| e.to_string())?;
-            } else if let Some(gen_id) = computed_gen {
-                tx.execute(
-                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
-                    params![game_id, gen_id],
-                )
-                .map_err(|e| e.to_string())?;
+            if is_primary_or_sole_source(&tx, &game_id, &source_id)? {
+                // Recompute generation_id when an emulator ROM's platform changed (including NULL when unrecognized),
+                // or backfill when missing.
+                let computed_gen = compute_game_generation(
+                    is_rom,
+                    &d.platform_label,
+                    d.release_date.as_deref(),
+                    generation_rules,
+                );
+                if platform_changed {
+                    tx.execute(
+                        "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                        params![game_id, computed_gen],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else if let Some(gen_id) = computed_gen {
+                    tx.execute(
+                        "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
+                        params![game_id, gen_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
 
             upserted_count += 1;
@@ -4868,13 +4987,14 @@ pub fn reconcile_store_installed_state(
     seen_installed_ids: &[String],
 ) -> Result<usize, String> {
     let is_emu = launcher_type == "emulator";
-    let norm_rom = |p: &str| p.trim().replace('/', "\\").to_ascii_lowercase();
+    let is_xbox = launcher_type == "xbox";
+    let norm_key = |p: &str| p.trim().replace('/', "\\").to_ascii_lowercase();
 
     let seen_set: HashSet<String> = seen_installed_ids
         .iter()
         .map(|s| {
-            if is_emu {
-                norm_rom(s)
+            if is_emu || is_xbox {
+                norm_key(s)
             } else {
                 s.clone()
             }
@@ -4908,7 +5028,9 @@ pub fn reconcile_store_installed_state(
             for row in rows {
                 let (source_id, ext_id, rom_path) = row.map_err(|e| e.to_string())?;
                 let key = if is_emu {
-                    rom_path.as_deref().map(norm_rom)
+                    rom_path.as_deref().map(norm_key)
+                } else if is_xbox {
+                    ext_id.as_deref().map(norm_key)
                 } else {
                     ext_id
                 };
@@ -5371,7 +5493,41 @@ pub fn patch_game_source(
         )
         .map_err(|e| e.to_string())?;
 
-        if src.platform_label != prev_platform {
+        if !src.is_default {
+            let has_default: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM game_sources WHERE game_id = ?1 AND is_default = 1)",
+                    params![src.game_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !has_default {
+                let promoted = conn
+                    .execute(
+                        "UPDATE game_sources SET is_default = 1
+                         WHERE id = (
+                             SELECT id FROM game_sources
+                             WHERE game_id = ?1 AND id != ?2
+                             ORDER BY is_installed DESC, id ASC
+                             LIMIT 1
+                         )",
+                        params![src.game_id, src.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if promoted == 0 {
+                    conn.execute(
+                        "UPDATE game_sources SET is_default = 1 WHERE id = ?1",
+                        params![src.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    src.is_default = true;
+                }
+            }
+        }
+
+        if src.platform_label != prev_platform
+            && is_primary_or_sole_source(conn, &src.game_id, &src.id)?
+        {
             let game_meta: Option<(i32, Option<String>)> = conn
                 .query_row(
                     "SELECT is_generation_manual_override, release_date FROM games WHERE id = ?1",
@@ -5883,23 +6039,43 @@ pub fn update_category(conn: &Connection, category: &Category) -> Result<(), Str
     if trimmed.is_empty() {
         return Err("Category name cannot be empty".to_string());
     }
-    let affected = conn
-        .execute(
-            "UPDATE categories SET name = ?2, is_smart_filter = ?3, filter_rules_json = ?4, pin_to_home = ?5, poster_path = ?6 WHERE id = ?1",
-            params![
-                category.id,
-                trimmed,
-                if category.is_smart_filter { 1 } else { 0 },
-                category.filter_rules_json,
-                if category.pin_to_home { 1 } else { 0 },
-                category.poster_path,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    if affected == 0 {
-        return Err(format!("Category not found: {}", category.id));
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin update_category transaction: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        let affected = conn
+            .execute(
+                "UPDATE categories SET name = ?2, is_smart_filter = ?3, filter_rules_json = ?4, pin_to_home = ?5, poster_path = ?6 WHERE id = ?1",
+                params![
+                    category.id,
+                    trimmed,
+                    if category.is_smart_filter { 1 } else { 0 },
+                    category.filter_rules_json,
+                    if category.pin_to_home { 1 } else { 0 },
+                    category.poster_path,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if affected == 0 {
+            return Err(format!("Category not found: {}", category.id));
+        }
+        if category.is_smart_filter {
+            conn.execute(
+                "DELETE FROM category_items WHERE category_id = ?1",
+                params![category.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("Failed to commit update_category transaction: {e}")),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 /// Updates only `poster_path` for a category (CONF-13).
@@ -6205,7 +6381,7 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
                         |r| r.get(0),
                     )
                     .map_err(|e| e.to_string())?;
-                if owned_by_other {
+                if owned_by_other || kept_profile_ids.contains(&pid) {
                     pid = Uuid::new_v4().to_string();
                 }
                 kept_profile_ids.insert(pid.clone());
@@ -6371,6 +6547,17 @@ pub fn is_blacklisted(conn: &Connection, source_type: &str, identifier: &str) ->
         )
         .optional()
         .map_err(|e| e.to_string())?
+    } else if norm_source == "xbox" {
+        conn.query_row(
+            "SELECT 1 FROM blacklisted_items
+             WHERE LOWER(source_type) = 'xbox'
+               AND LOWER(identifier) = ?1
+             LIMIT 1",
+            params![norm_ident],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
     } else {
         conn.query_row(
             "SELECT 1 FROM blacklisted_items WHERE source_type = ?1 AND identifier = ?2 LIMIT 1",
@@ -6453,7 +6640,7 @@ pub fn get_app_settings(conn: &Connection) -> Result<AppSettings, String> {
     }
 
     let counts = count_games_per_launcher(conn).unwrap_or_default();
-    for store in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
+    for store in ["steam", "epic", "gog", "ea", "xbox", "ubisoft", "emulator"] {
         let cfg = settings.stores.entry(store.to_string()).or_default();
         cfg.connected = crate::credentials::is_store_connected(store);
         cfg.last_game_count = *counts.get(store).unwrap_or(&0);
@@ -6542,6 +6729,9 @@ pub fn patch_app_settings(
                 base_obj.insert(k.clone(), v.clone());
             }
         }
+
+        serde_json::from_value::<AppSettings>(base_val.clone())
+            .map_err(|e| format!("Invalid app_settings patch: {e}"))?;
 
         let serialized = serde_json::to_string(&base_val)
             .map_err(|e| format!("Failed to serialize patched app_settings: {e}"))?;
@@ -6964,10 +7154,16 @@ pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String
         return Err(format!("Failed to copy backup file for validation: {e}"));
     }
     if src_wal.exists() {
-        let _ = std::fs::copy(&src_wal, &copy_wal);
+        if let Err(e) = std::fs::copy(&src_wal, &copy_wal) {
+            cleanup_src_copy();
+            return Err(format!("Failed to copy backup WAL sidecar for validation: {e}"));
+        }
     }
     if src_shm.exists() {
-        let _ = std::fs::copy(&src_shm, &copy_shm);
+        if let Err(e) = std::fs::copy(&src_shm, &copy_shm) {
+            cleanup_src_copy();
+            return Err(format!("Failed to copy backup SHM sidecar for validation: {e}"));
+        }
     }
 
     let file_name = dest_path
@@ -7015,6 +7211,19 @@ pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String
         return Err(e);
     }
 
+    // CORE-05(b): Hold the same per-DB init mutex used by `open_db()` across the swap and clear
+    // `initialized_db_paths()` both before and after replacing the file so a concurrent `open_db()`
+    // can never skip `init_schema()` on an older restored backup.
+    let init_lock = canonical_db_key(dest_path).map(|k| db_init_mutex(&k));
+    let _init_guard = match init_lock.as_ref() {
+        Some(lock) => Some(
+            lock.lock()
+                .map_err(|_| "Database initialization lock poisoned".to_string())?,
+        ),
+        None => None,
+    };
+    clear_initialized_db_path(dest_path);
+
     // DB-03: Atomically move aside stale -wal/-shm sidecars alongside the DB swap so stale WAL
     // frames can never be replayed onto the restored database, and rollback sidecars on failure.
     let wal_path = append_path_suffix(dest_path, "-wal");
@@ -7034,6 +7243,7 @@ pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String
         if moved_shm {
             let _ = std::fs::rename(&shm_bak, &shm_path);
         }
+        clear_initialized_db_path(dest_path);
         return Err(e);
     }
 
@@ -7042,6 +7252,7 @@ pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String
     let _ = std::fs::remove_file(&wal_path);
     let _ = std::fs::remove_file(&shm_path);
     clear_initialized_db_path(dest_path);
+    drop(_init_guard);
 
     let meta = std::fs::metadata(dest_path)
         .map_err(|e| format!("Failed to stat restored database: {e}"))?;
@@ -10935,7 +11146,14 @@ mod tests {
         .unwrap();
         let settings_json = serde_json::json!({
             "sidebar_layout": {
-                "hidden_categories": ["cat-valid", "cat-orphan-uuid"]
+                "hidden_categories": ["cat-valid", "cat-orphan-uuid"],
+                "categories_order": ["cat-valid", "cat-orphan-uuid"],
+                "pinned_categories": ["cat-valid", "cat-orphan-uuid"],
+                "category_order": ["cat-valid", "cat-orphan-uuid"],
+                "nav_order": ["home", "library", "collections"],
+                "hidden_nav": ["favorites"],
+                "sources_order": ["steam", "gog"],
+                "hidden_sources": ["epic"]
             }
         })
         .to_string();
@@ -10978,6 +11196,35 @@ mod tests {
             val["sidebar_layout"]["hidden_categories"],
             serde_json::json!(["cat-valid"])
         );
+        assert_eq!(
+            val["sidebar_layout"]["categories_order"],
+            serde_json::json!(["cat-valid"])
+        );
+        assert_eq!(
+            val["sidebar_layout"]["pinned_categories"],
+            serde_json::json!(["cat-valid"])
+        );
+        assert_eq!(
+            val["sidebar_layout"]["category_order"],
+            serde_json::json!(["cat-valid"])
+        );
+        // DB-01: Non-category arrays must survive intact.
+        assert_eq!(
+            val["sidebar_layout"]["nav_order"],
+            serde_json::json!(["home", "library", "collections"])
+        );
+        assert_eq!(
+            val["sidebar_layout"]["hidden_nav"],
+            serde_json::json!(["favorites"])
+        );
+        assert_eq!(
+            val["sidebar_layout"]["sources_order"],
+            serde_json::json!(["steam", "gog"])
+        );
+        assert_eq!(
+            val["sidebar_layout"]["hidden_sources"],
+            serde_json::json!(["epic"])
+        );
 
         let get_rd = |id: &str| -> String {
             conn.query_row(
@@ -11008,5 +11255,289 @@ mod tests {
         .unwrap();
         migrate_v0_14_4_updates(&conn).unwrap();
         assert_eq!(get_rd("g-iso"), "1 Jan, 1999");
+    }
+
+    #[test]
+    fn db02_patch_app_settings_rejects_invalid_value_without_resetting() {
+        let conn = open_in_memory().unwrap();
+        let mut initial = AppSettings::default();
+        initial.close_to_tray = false;
+        save_app_settings(&conn, &initial).unwrap();
+
+        let bad_null = serde_json::json!({ "close_to_tray": null });
+        assert!(patch_app_settings(&conn, &bad_null).is_err());
+        assert!(!get_app_settings(&conn).unwrap().close_to_tray);
+
+        let bad_type = serde_json::json!({ "close_to_tray": "not-a-bool" });
+        assert!(patch_app_settings(&conn, &bad_type).is_err());
+        assert!(!get_app_settings(&conn).unwrap().close_to_tray);
+    }
+
+    #[test]
+    fn db03_normalize_external_app_id_for_lookup_uses_ascii_lowercase() {
+        assert_eq!(
+            normalize_external_app_id_for_lookup("emulator", "C:/Roms/Pokémon/É.iso").as_deref(),
+            Some("c:\\roms\\pokémon\\É.iso")
+        );
+        assert_eq!(
+            normalize_external_app_id_for_lookup("xbox", "Microsoft.Halo_8WEKYB3D8BBWE!App")
+                .as_deref(),
+            Some("microsoft.halo_8wekyb3d8bbwe!app")
+        );
+    }
+
+    #[test]
+    fn db04_reconcile_store_installed_state_normalizes_xbox_case() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('gx', 'Halo', 'Halo', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, external_app_id, platform_label, install_dir, is_installed, is_default)
+             VALUES ('sx', 'gx', 'xbox', 'Microsoft.Halo_8WEKYB3D8BBWE!App', 'PC', 'C:\\XboxGames\\Halo', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        let unmarked = reconcile_store_installed_state(
+            &conn,
+            "xbox",
+            &["microsoft.halo_8wekyb3d8bbwe!app".to_string()],
+        )
+        .unwrap();
+        assert_eq!(unmarked, 0);
+
+        let (is_installed, install_dir): (i32, Option<String>) = conn
+            .query_row(
+                "SELECT is_installed, install_dir FROM game_sources WHERE id = 'sx'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(is_installed, 1);
+        assert_eq!(install_dir.as_deref(), Some("C:\\XboxGames\\Halo"));
+    }
+
+    #[test]
+    fn db05_patch_game_source_promotes_sibling_or_keeps_self_default() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g1', 'Solo', 'Solo', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, is_installed, is_default)
+             VALUES ('s1', 'g1', 'steam', 'PC', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        let clear_default = crate::models::GameSourcePatch {
+            is_default: Some(false),
+            ..Default::default()
+        };
+        let patched = patch_game_source(&conn, "s1", &clear_default).unwrap();
+        assert!(patched.is_default, "sole source must stay default");
+
+        // Add a sibling source and clear default on s1 -> s2 must be promoted.
+        conn.execute(
+            "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, is_installed, is_default)
+             VALUES ('s2', 'g1', 'gog', 'PC', 1, 0)",
+            [],
+        )
+        .unwrap();
+        patch_game_source(&conn, "s1", &clear_default).unwrap();
+        let s1_def: i32 = conn
+            .query_row("SELECT is_default FROM game_sources WHERE id = 's1'", [], |r| r.get(0))
+            .unwrap();
+        let s2_def: i32 = conn
+            .query_row("SELECT is_default FROM game_sources WHERE id = 's2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s1_def, 0);
+        assert_eq!(s2_def, 1);
+    }
+
+    #[test]
+    fn db12_migrate_v0_14_1_strips_dropped_from_completion_statuses_non_dropped_name() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_14_1_updates'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO categories (id, name, is_smart_filter, filter_rules_json)
+             VALUES ('cat-mix', 'Backlog Mix', 1, '{\"completion_statuses\":[\"unplayed\",\"dropped\"]}')",
+            [],
+        )
+        .unwrap();
+
+        migrate_v0_14_1_updates(&conn).unwrap();
+
+        let updated: String = conn
+            .query_row(
+                "SELECT filter_rules_json FROM categories WHERE id = 'cat-mix'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(val["completion_statuses"], serde_json::json!(["unplayed"]));
+    }
+
+    #[test]
+    fn db15_xbox_blacklist_is_ascii_case_insensitive() {
+        let conn = open_in_memory().unwrap();
+        add_blacklisted_item(
+            &conn,
+            "xbox",
+            "Microsoft.Halo_8WEKYB3D8BBWE!App",
+            "Halo",
+        )
+        .unwrap();
+        assert!(is_blacklisted(&conn, "xbox", "microsoft.halo_8wekyb3d8bbwe!app").unwrap());
+        assert!(is_blacklisted(&conn, "XBOX", "MICROSOFT.HALO_8WEKYB3D8BBWE!APP").unwrap());
+    }
+
+    #[test]
+    fn db16_delete_series_reparents_direct_children_to_grandparent() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO series (id, name, sort_title, parent_series_id) VALUES ('sA', 'A', 'A', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO series (id, name, sort_title, parent_series_id) VALUES ('sB', 'B', 'B', 'sA')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO series (id, name, sort_title, parent_series_id) VALUES ('sC', 'C', 'C', 'sB')",
+            [],
+        )
+        .unwrap();
+
+        delete_series(&conn, "sB").unwrap();
+
+        let c_parent: Option<String> = conn
+            .query_row(
+                "SELECT parent_series_id FROM series WHERE id = 'sC'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(c_parent.as_deref(), Some("sA"));
+    }
+
+    #[test]
+    fn core02_get_app_settings_includes_emulator_last_game_count() {
+        let conn = open_in_memory().unwrap();
+        for (gid, sid) in [("ge1", "se1"), ("ge2", "se2")] {
+            conn.execute(
+                "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+                 VALUES (?1, ?1, ?1, 'controller', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+                params![gid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, is_installed, is_default)
+                 VALUES (?1, ?2, 'emulator', 'PS2', 1, 1)",
+                params![sid, gid],
+            )
+            .unwrap();
+        }
+        let settings = get_app_settings(&conn).unwrap();
+        assert_eq!(
+            settings.stores.get("emulator").map(|c| c.last_game_count),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn db10_update_category_clears_items_when_converted_to_smart_filter() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('gc1', 'CatGame', 'CatGame', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let cat = create_category(&conn, "ManualCat", false, None, false).unwrap();
+        conn.execute(
+            "INSERT INTO category_items (category_id, game_id) VALUES (?1, 'gc1')",
+            params![cat.id],
+        )
+        .unwrap();
+        let updated = Category {
+            is_smart_filter: true,
+            filter_rules_json: Some("{}".to_string()),
+            ..cat.clone()
+        };
+        update_category(&conn, &updated).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM category_items WHERE category_id = ?1",
+                params![cat.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn db11_save_emulator_regenerates_duplicate_platform_ids() {
+        let conn = open_in_memory().unwrap();
+        let emu = Emulator {
+            id: "emu-dup".to_string(),
+            name: "DupEmu".to_string(),
+            executable_path: "C:\\emu.exe".to_string(),
+            working_dir: None,
+            launch_args_template: "\"{rom_path}\"".to_string(),
+            file_extensions_json: "[\".iso\"]".to_string(),
+            preset_id: None,
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: Some(vec![
+                EmulatorPlatform {
+                    id: "same-pid".to_string(),
+                    emulator_id: "emu-dup".to_string(),
+                    platform_name: "PS1".to_string(),
+                    rom_folders_json: "[]".to_string(),
+                    scan_subfolders: true,
+                    group_multi_disc: true,
+                    exclude_patterns_json: "[]".to_string(),
+                    profile_name: Some("P1".to_string()),
+                    launch_args_template: None,
+                    file_extensions_json: None,
+                },
+                EmulatorPlatform {
+                    id: "same-pid".to_string(),
+                    emulator_id: "emu-dup".to_string(),
+                    platform_name: "PS2".to_string(),
+                    rom_folders_json: "[]".to_string(),
+                    scan_subfolders: true,
+                    group_multi_disc: true,
+                    exclude_patterns_json: "[]".to_string(),
+                    profile_name: Some("P2".to_string()),
+                    launch_args_template: None,
+                    file_extensions_json: None,
+                },
+            ]),
+        };
+        save_emulator(&conn, &emu).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM emulator_platforms WHERE emulator_id = 'emu-dup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

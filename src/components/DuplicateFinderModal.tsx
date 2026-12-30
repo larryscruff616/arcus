@@ -162,6 +162,7 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
     const onKeyDown = (e: KeyboardEvent) => {
       if (removeConfirm !== null) return;
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         onClose();
       }

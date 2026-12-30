@@ -245,12 +245,15 @@ fn decode_image_with_limits(bytes: &[u8]) -> Result<DynamicImage, String> {
 }
 
 fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || is_cgnat
 }
 
 fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -258,7 +261,14 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_disallowed_ipv4(v4),
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_ipv4(mapped);
+                if is_disallowed_ipv4(mapped) {
+                    return true;
+                }
+            }
+            if let Some(compat) = v6.to_ipv4() {
+                if is_disallowed_ipv4(compat) {
+                    return true;
+                }
             }
             let seg0 = v6.segments()[0];
             let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
@@ -269,6 +279,42 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
                 || is_unique_local
                 || is_link_local
         }
+    }
+}
+
+struct SafeArtworkDnsResolver;
+
+impl reqwest::dns::Resolve for SafeArtworkDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Failed to resolve artwork host '{host}': {e}"),
+                    ))
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Artwork host '{host}' resolved to no addresses"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Some(blocked) = addrs.iter().find(|addr| is_disallowed_ip(addr.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to connect to disallowed IP {} for artwork host '{host}'",
+                        blocked.ip()
+                    ),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -322,8 +368,59 @@ fn build_artwork_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .redirect(redirect_policy)
+        .dns_resolver(std::sync::Arc::new(SafeArtworkDnsResolver))
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// Reads an HTTP response body into memory with a strict maximum byte cap (SEC-06).
+async fn read_response_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "Response body exceeds maximum allowed size of {} bytes",
+                max_bytes
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read response body: {}", e.without_url()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Response body exceeds maximum allowed size of {} bytes",
+                max_bytes
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Reads an HTTP response body as UTF-8 text with a strict maximum byte cap (SEC-06).
+#[allow(dead_code)]
+pub(crate) async fn read_response_text_limited(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_limited(resp, max_bytes).await?;
+    String::from_utf8(bytes).map_err(|e| format!("Response body is not valid UTF-8: {}", e))
+}
+
+/// Reads and deserializes a JSON HTTP response body with a strict maximum byte cap (SEC-06).
+#[allow(dead_code)]
+pub(crate) async fn read_response_json_limited<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let bytes = read_response_bytes_limited(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse JSON response: {}", e))
 }
 
 /// Downloads artwork from an HTTP/HTTPS URL (max 15 MB), verifies image decoding,
@@ -552,6 +649,20 @@ pub fn normalize_asset_path(raw: &str) -> String {
         rest.to_string()
     } else {
         forward
+    }
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\`, `//?/`, `\\?\UNC\`, `//?/UNC/`)
+/// while keeping `\` separators so Windows shell tools (e.g. `explorer.exe /select,`) work cleanly.
+#[allow(dead_code)]
+pub(crate) fn normalize_windows_shell_path(raw: &str) -> String {
+    let backslashes = raw.replace('/', "\\");
+    if let Some(rest) = backslashes.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = backslashes.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        backslashes
     }
 }
 
@@ -1102,5 +1213,59 @@ mod tests {
         let decoded = decode_image_with_limits(&bytes).expect("valid PNG should decode");
         assert_eq!((decoded.width(), decoded.height()), (40, 20));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blocks_cgnat_and_ipv4_compatible_ipv6_addresses() {
+        // CGNAT 100.64.0.0/10
+        assert!(validate_artwork_url("http://100.64.0.1/cover.png").is_err());
+        assert!(validate_artwork_url("http://100.127.255.254/cover.png").is_err());
+        assert!(validate_artwork_url("http://100.63.255.255/cover.png").is_ok());
+        assert!(validate_artwork_url("http://100.128.0.0/cover.png").is_ok());
+
+        // IPv4-compatible IPv6 (deprecated RFC 4291 form)
+        assert!(validate_artwork_url("http://[::127.0.0.1]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[::10.0.0.1]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[::100.64.0.1]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[::192.168.1.1]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[::169.254.169.254]/cover.png").is_err());
+        assert!(validate_artwork_url("http://[::8.8.8.8]/cover.png").is_ok());
+
+        // DNS resolver blocks loopback / localhost resolution
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = rt.block_on(async {
+            let name: reqwest::dns::Name = "127.0.0.1".parse().unwrap();
+            let resolver = SafeArtworkDnsResolver;
+            reqwest::dns::Resolve::resolve(&resolver, name).await
+        });
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn normalizes_windows_shell_paths_preserving_backslashes() {
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\C:\Games\Halo\halo.exe"),
+            r"C:\Games\Halo\halo.exe"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\UNC\server\share\Games\halo.exe"),
+            r"\\server\share\Games\halo.exe"
+        );
+        assert_eq!(
+            normalize_windows_shell_path("//?/C:/Games/Halo/halo.exe"),
+            r"C:\Games\Halo\halo.exe"
+        );
+        assert_eq!(
+            normalize_windows_shell_path("//?/UNC/server/share/halo.exe"),
+            r"\\server\share\halo.exe"
+        );
+        assert_eq!(
+            normalize_windows_shell_path("C:/Games/Halo/halo.exe"),
+            r"C:\Games\Halo\halo.exe"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"C:\Games\Halo\halo.exe"),
+            r"C:\Games\Halo\halo.exe"
+        );
     }
 }

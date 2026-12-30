@@ -254,11 +254,20 @@ export function ensureCollectionSuffix(name: string): string {
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (!bytes || bytes <= 0) return 'Unknown size';
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return 'Unknown size';
   const gb = bytes / (1024 * 1024 * 1024);
   if (gb >= 1) return `${gb.toFixed(1)} GB`;
   const mb = bytes / (1024 * 1024);
-  return `${Math.round(mb)} MB`;
+  if (mb >= 1) {
+    if (Math.round(mb) >= 1024) return '1.0 GB';
+    return `${Math.round(mb)} MB`;
+  }
+  const kb = bytes / 1024;
+  if (kb >= 1) {
+    if (Math.round(kb) >= 1024) return '1 MB';
+    return `${Math.round(kb)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
 }
 
 const MONTH_NAME_TO_NUMBER: Record<string, number> = {
@@ -294,7 +303,8 @@ function validateYmd(
   day: number
 ): { year: number; month: number; day: number } | null {
   if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const probe = new Date(Date.UTC(year, month - 1, day));
+  const probe = new Date(0);
+  probe.setUTCFullYear(year, month - 1, day);
   if (
     probe.getUTCFullYear() !== year ||
     probe.getUTCMonth() !== month - 1 ||
@@ -311,14 +321,16 @@ function parseLooseDateToYmd(
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  const isoMatch = trimmed.match(/^(\d{4})([./-])(\d{1,2})\2(\d{1,2})(?:[T\s].*)?$/);
+  const isoMatch = trimmed.match(
+    /^(\d{4})([./-])(\d{1,2})\2(\d{1,2})(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?$/i
+  );
   if (isoMatch) {
     return validateYmd(Number(isoMatch[1]), Number(isoMatch[3]), Number(isoMatch[4]));
   }
 
-  const dmyMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  const dmyMatch = trimmed.match(/^(\d{1,2})([./-])(\d{1,2})\2(\d{4})$/);
   if (dmyMatch) {
-    return validateYmd(Number(dmyMatch[3]), Number(dmyMatch[2]), Number(dmyMatch[1]));
+    return validateYmd(Number(dmyMatch[4]), Number(dmyMatch[3]), Number(dmyMatch[1]));
   }
 
   const dayMonYearMatch = trimmed.match(/^(\d{1,2})\s+([A-Za-z]+)\.?,?\s+(\d{4})$/);
@@ -341,7 +353,7 @@ function parseLooseDateToYmd(
 export function extractYear(releaseDate: string | null | undefined): string {
   if (!releaseDate) return '';
   const trimmed = releaseDate.trim();
-  const match = trimmed.match(/^(\d{4})/);
+  const match = trimmed.match(/^(\d{4})(?:$|[-./T\s])/);
   if (match) return match[1];
   const parsed = parseLooseDateToYmd(trimmed);
   return parsed ? String(parsed.year) : '';
@@ -368,7 +380,7 @@ export function formatIsoToDDMMYYYY(iso: string | null | undefined): string {
   const trimmed = iso.trim();
   const parsed = parseLooseDateToYmd(trimmed);
   if (parsed) {
-    return `${String(parsed.day).padStart(2, '0')}/${String(parsed.month).padStart(2, '0')}/${parsed.year}`;
+    return `${String(parsed.day).padStart(2, '0')}/${String(parsed.month).padStart(2, '0')}/${String(parsed.year).padStart(4, '0')}`;
   }
   if (/^\d{4}$/.test(trimmed)) {
     return `01/01/${trimmed}`;
@@ -804,44 +816,66 @@ export function evaluateSmartCategory(
   generations: GenerationRule[]
 ): boolean {
   if (!rulesJson) return false;
-  let rules: SmartCategoryRules;
+  let parsed: unknown;
   try {
-    rules = JSON.parse(rulesJson) as SmartCategoryRules;
+    parsed = JSON.parse(rulesJson);
   } catch {
     return false;
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const rules = parsed as SmartCategoryRules;
 
-  if (rules.controller_mode && rules.controller_mode !== 'both') {
+  if (typeof rules.controller_mode === 'string' && rules.controller_mode !== 'both') {
     if (game.controller_support !== rules.controller_mode) {
       return false;
     }
   }
 
-  if (rules.completion_statuses && rules.completion_statuses.length > 0) {
-    if (!rules.completion_statuses.includes(game.completion_status)) {
+  if (Array.isArray(rules.completion_statuses) && rules.completion_statuses.length > 0) {
+    const validStatuses = rules.completion_statuses.filter(
+      (status): status is CompletionStatus => typeof status === 'string'
+    );
+    if (validStatuses.length === 0 || !validStatuses.includes(game.completion_status)) {
       return false;
     }
   }
 
-  if (rules.platforms && rules.platforms.length > 0) {
-    const allowed = new Set(rules.platforms.map((p) => p.trim().toLowerCase()));
+  if (Array.isArray(rules.platforms) && rules.platforms.length > 0) {
+    const validPlatforms = rules.platforms.filter(
+      (p): p is string => typeof p === 'string'
+    );
+    if (validPlatforms.length === 0) {
+      return false;
+    }
+    const allowed = new Set(validPlatforms.map((p) => p.trim().toLowerCase()));
     const hasMatch = (game.sources ?? []).some((s) =>
-      allowed.has(s.platform_label.trim().toLowerCase())
+      allowed.has((s.platform_label ?? '').trim().toLowerCase())
     );
     if (!hasMatch) {
       return false;
     }
   }
 
-  if (rules.generation_ids && rules.generation_ids.length > 0) {
+  if (Array.isArray(rules.generation_ids) && rules.generation_ids.length > 0) {
+    const validGenIds = rules.generation_ids.filter(
+      (id): id is string => typeof id === 'string'
+    );
+    if (validGenIds.length === 0) {
+      return false;
+    }
     const gameGens = getGameGenerations(game, generations);
-    if (!gameGens.some((id) => rules.generation_ids!.includes(id))) {
+    if (!gameGens.some((id) => validGenIds.includes(id))) {
       return false;
     }
   }
 
-  if (rules.edition_tags && rules.edition_tags.length > 0) {
-    if (!game.edition_tag || !rules.edition_tags.includes(game.edition_tag)) {
+  if (Array.isArray(rules.edition_tags) && rules.edition_tags.length > 0) {
+    const validTags = rules.edition_tags.filter(
+      (tag): tag is EditionTag => typeof tag === 'string'
+    );
+    if (validTags.length === 0 || !game.edition_tag || !validTags.includes(game.edition_tag)) {
       return false;
     }
   }
@@ -969,7 +1003,7 @@ export function doesGameMatchLibraryFilters(
   }
   if (filters.platforms.length > 0) {
     const allowedPlatforms = new Set(filters.platforms.map((p) => p.trim().toLowerCase()));
-    if (!(game.sources ?? []).some((s) => allowedPlatforms.has(s.platform_label.trim().toLowerCase()))) {
+    if (!(game.sources ?? []).some((s) => allowedPlatforms.has((s.platform_label ?? '').trim().toLowerCase()))) {
       return false;
     }
   }

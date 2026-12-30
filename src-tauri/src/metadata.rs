@@ -18,6 +18,7 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 
 const DEFAULT_USER_AGENT: &str = "Arcus-Launcher/0.2.0 (+https://github.com/arcus-launcher/arcus)";
+const MAX_METADATA_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 fn http_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -215,32 +216,31 @@ pub fn fold_diacritics(s: &str) -> String {
 /// punctuation into clean single spaces for fallback provider searches.
 pub fn simplify_search_query(raw: &str) -> String {
     static ACRONYM_RE: OnceLock<Regex> = OnceLock::new();
+    static NON_ALNUM_RE: OnceLock<Regex> = OnceLock::new();
     let acronym_re = ACRONYM_RE.get_or_init(|| Regex::new(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?").unwrap());
+    // Preserve Unicode combining marks (\p{M}) so NFD dakuten/non-Latin marks don't turn into spaces.
+    let non_alnum_re = NON_ALNUM_RE.get_or_init(|| Regex::new(r"[^\p{L}\p{N}\p{M}\s]+").unwrap());
 
     let stripped = strip_trademark_symbols(raw);
     let collapsed_acronyms = acronym_re.replace_all(&stripped, |caps: &regex::Captures| {
         caps[0].replace('.', "")
     });
     let folded = fold_diacritics(&collapsed_acronyms);
-    let mut out = String::with_capacity(folded.len());
-    let mut prev_space = true;
-    for c in folded.chars() {
-        if matches!(c, '\'' | '’' | '‘' | '`' | '´') {
-            continue;
-        }
-        if c.is_alphanumeric() {
-            out.push(c);
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    out.trim().to_string()
+    let no_apostrophes: String = folded
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '’' | '‘' | '`' | '´'))
+        .collect();
+    non_alnum_re
+        .replace_all(&no_apostrophes, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn normalize_exact_title(raw: &str) -> String {
     static REGION_DUMP_RE: OnceLock<Regex> = OnceLock::new();
+    static ACRONYM_RE: OnceLock<Regex> = OnceLock::new();
+    static NON_ALNUM_RE: OnceLock<Regex> = OnceLock::new();
     let region_dump_re = REGION_DUMP_RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\s*(?:\[[^\]]*\]|\((?:",
@@ -252,10 +252,16 @@ fn normalize_exact_title(raw: &str) -> String {
         ))
         .unwrap()
     });
+    let acronym_re = ACRONYM_RE.get_or_init(|| Regex::new(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?").unwrap());
+    // Preserve Unicode combining marks (\p{M}) so NFD dakuten/non-Latin marks don't turn into spaces.
+    let non_alnum_re = NON_ALNUM_RE.get_or_init(|| Regex::new(r"[^\p{L}\p{N}\p{M}\s]+").unwrap());
 
     let stripped = strip_trademark_symbols(raw);
     let no_tags = region_dump_re.replace_all(&stripped, " ");
-    let folded = fold_diacritics(&no_tags);
+    let collapsed_acronyms = acronym_re.replace_all(&no_tags, |caps: &regex::Captures| {
+        caps[0].replace('.', "")
+    });
+    let folded = fold_diacritics(&collapsed_acronyms);
     let lowered = folded
         .chars()
         .filter(|c| !matches!(c, '\'' | '’' | '‘' | '`' | '´'))
@@ -263,18 +269,11 @@ fn normalize_exact_title(raw: &str) -> String {
         .to_lowercase()
         .replace('&', " and ");
 
-    let mut out = String::with_capacity(lowered.len());
-    let mut prev_space = true;
-    for c in lowered.chars() {
-        if c.is_alphanumeric() {
-            out.push(c);
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    out.trim().to_string()
+    non_alnum_re
+        .replace_all(&lowered, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn canonicalize_numerals_for_match(normalized: &str) -> String {
@@ -431,12 +430,15 @@ pub fn normalize_release_date_iso(raw: &str) -> Option<String> {
     }
 
     let ymd_re = YMD_RE.get_or_init(|| {
-        Regex::new(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:$|[T\s])").unwrap()
+        Regex::new(r"(?i)^(\d{4})([-./])(\d{1,2})([-./])(\d{1,2})(?:$|(?:T|\s+)\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|UTC|GMT))?$)").unwrap()
     });
     if let Some(cap) = ymd_re.captures(s) {
+        if cap[2] != cap[4] {
+            return None;
+        }
         let y: i32 = cap[1].parse().ok()?;
-        let m: u32 = cap[2].parse().ok()?;
-        let d: u32 = cap[3].parse().ok()?;
+        let m: u32 = cap[3].parse().ok()?;
+        let d: u32 = cap[5].parse().ok()?;
         let date = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
         return Some(date.format("%Y-%m-%d").to_string());
     }
@@ -565,9 +567,35 @@ pub async fn fetch_game_metadata(
         }
     }
 
+    let effective_year = meta.release_year.or(release_year);
+    let discovered_steam_id: Option<String> = if meta.source == "steam" || meta.source == "steam_store"
+    {
+        meta.external_id
+            .as_deref()
+            .filter(|s| is_ascii_digits(s.trim()))
+            .map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+    let effective_steam_app_id: Option<String> = steam_app_id
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or(discovered_steam_id);
+    let effective_gog_product_id: Option<String> = if meta.source == "gog" {
+        meta.external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    } else {
+        None
+    };
+
     // Wikidata franchise fallback when no enabled source supplied a franchise.
     if meta.franchise_name.is_none() {
-        if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+        if let Ok(Some((franchise, qid))) =
+            fetch_wikidata_series(&cleaned, effective_year, is_rom).await
+        {
             meta.franchise_name = Some(franchise);
             meta.external_franchise_id = Some(qid);
             if meta.source == "none" {
@@ -578,8 +606,13 @@ pub async fn fetch_game_metadata(
 
     // PCGamingWiki fallback for controller support on non-ROM PC games.
     if !is_rom && meta.controller_support.as_deref() != Some("controller") {
-        if let Ok(Some(support)) =
-            fetch_pcgw_controller_support_with_ids(&cleaned, release_year, steam_app_id, None).await
+        if let Ok(Some(support)) = fetch_pcgw_controller_support_with_ids(
+            &cleaned,
+            effective_year,
+            effective_steam_app_id.as_deref(),
+            effective_gog_product_id.as_deref(),
+        )
+        .await
         {
             meta.controller_support = Some(support);
         }
@@ -716,7 +749,12 @@ fn resolve_artwork_field_providers(
     let base_artwork = route.artwork.trim();
     let cover = resolve_artwork_provider(route.cover_artwork.as_deref(), base_artwork, &primary_key);
     let hero = resolve_artwork_provider(route.hero_artwork.as_deref(), base_artwork, &primary_key);
-    let logo = resolve_artwork_provider(route.logo_artwork.as_deref(), "steamgriddb", &primary_key);
+    let logo_default = if base_artwork.eq_ignore_ascii_case("none") {
+        "none"
+    } else {
+        "steamgriddb"
+    };
+    let logo = resolve_artwork_provider(route.logo_artwork.as_deref(), logo_default, &primary_key);
     (cover, hero, logo)
 }
 
@@ -892,6 +930,21 @@ async fn fetch_game_metadata_with_route_and_art(
         .map(|s| s.trim().to_string())
         .or(discovered_steam_id);
     let effective_steam_app_id_ref = effective_steam_app_id.as_deref();
+    let effective_year = meta.release_year.or(release_year);
+    let discovered_gog_id: Option<String> = if meta.source == "gog" {
+        meta.external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    } else {
+        None
+    };
+    let effective_gog_product_id: Option<String> = gog_product_id
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or(discovered_gog_id);
+    let effective_gog_product_id_ref = effective_gog_product_id.as_deref();
 
     let (cover_provider, hero_provider, logo_provider) = resolve_artwork_field_providers(route);
     let providers_to_fetch = unique_artwork_providers_to_fetch(
@@ -909,9 +962,9 @@ async fn fetch_game_metadata_with_route_and_art(
             &cleaned,
             &provider,
             effective_steam_app_id_ref,
-            gog_product_id,
+            effective_gog_product_id_ref,
             allow_sgdb_steam_fallback,
-            release_year,
+            effective_year,
             is_rom,
         )
         .await
@@ -986,9 +1039,9 @@ async fn fetch_game_metadata_with_route_and_art(
     if !is_rom && meta.controller_support.as_deref() != Some("controller") {
         if let Ok(Some(support)) = fetch_pcgw_controller_support_with_ids(
             &cleaned,
-            release_year,
+            effective_year,
             effective_steam_app_id_ref,
-            gog_product_id,
+            effective_gog_product_id_ref,
         )
         .await
         {
@@ -1000,7 +1053,7 @@ async fn fetch_game_metadata_with_route_and_art(
     // when neither the primary provider nor PCGamingWiki returned a value.
     if !is_rom && meta.controller_support.is_none() {
         if let Ok(Some(found_id)) =
-            search_steam_app_id_with_year(&cleaned, release_year, is_rom).await
+            search_steam_app_id_with_year(&cleaned, effective_year, is_rom).await
         {
             if let Ok(Some(sm)) = fetch_steam_appdetails(&found_id).await {
                 let title_matches = sm
@@ -1029,9 +1082,9 @@ async fn fetch_game_metadata_with_route_and_art(
                 if let Some(fm) = query_single_metadata_source(
                     fb_key,
                     &cleaned,
-                    release_year,
+                    effective_year,
                     effective_steam_app_id_ref,
-                    gog_product_id,
+                    effective_gog_product_id_ref,
                     is_rom,
                 )
                 .await
@@ -1046,9 +1099,9 @@ async fn fetch_game_metadata_with_route_and_art(
         if let Some(igdb_meta) = query_single_metadata_source(
             "igdb",
             &cleaned,
-            release_year,
+            effective_year,
             effective_steam_app_id_ref,
-            gog_product_id,
+            effective_gog_product_id_ref,
             is_rom,
         )
         .await
@@ -1058,7 +1111,9 @@ async fn fetch_game_metadata_with_route_and_art(
     }
 
     if meta.franchise_name.is_none() {
-        if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+        if let Ok(Some((franchise, qid))) =
+            fetch_wikidata_series(&cleaned, effective_year, is_rom).await
+        {
             meta.franchise_name = Some(franchise);
             meta.external_franchise_id = Some(qid);
             if meta.source == "none" {
@@ -1313,7 +1368,7 @@ pub async fn test_steamgriddb_connection() -> Result<bool, String> {
         .bearer_auth(api_key.trim())
         .send()
         .await
-        .map_err(|e| format!("SteamGridDB request failed: {e}"))?;
+        .map_err(|e| format!("SteamGridDB request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("SteamGridDB returned HTTP {}", resp.status()));
@@ -1395,22 +1450,22 @@ async fn fetch_twitch_token_inner(
     let client = http_client()?;
     let resp = client
         .post("https://id.twitch.tv/oauth2/token")
-        .query(&[
+        .form(&[
             ("client_id", client_id),
             ("client_secret", client_secret),
             ("grant_type", "client_credentials"),
         ])
         .send()
         .await
-        .map_err(|e| format!("Twitch OAuth request failed: {e}"))?;
+        .map_err(|e| format!("Twitch OAuth request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("Twitch OAuth returned HTTP {}", resp.status()));
     }
-    let body: TwitchTokenResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse Twitch token response: {e}"))?;
+    let body: TwitchTokenResponse =
+        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
+            .await
+            .map_err(|e| format!("Failed to parse Twitch token response: {e}"))?;
     let ttl_secs = body.expires_in.unwrap_or(3600);
     let expires_at = std::time::Instant::now()
         .checked_add(std::time::Duration::from_secs(ttl_secs))
@@ -1468,7 +1523,7 @@ async fn post_igdb_games_with_retry(
             .body(query.to_string())
             .send()
             .await
-            .map_err(|e| format!("IGDB {context} failed: {e}"))?;
+            .map_err(|e| format!("IGDB {context} failed: {}", e.without_url()))?;
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_on_401 {
@@ -1488,10 +1543,12 @@ async fn post_igdb_games_with_retry(
             return Err(format!("IGDB returned HTTP {status}"));
         }
 
-        return resp
-            .json::<Vec<IgdbGame>>()
-            .await
-            .map_err(|e| format!("Failed to parse IGDB {context} response: {e}"));
+        return crate::artwork::read_response_json_limited::<Vec<IgdbGame>>(
+            resp,
+            MAX_METADATA_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| format!("Failed to parse IGDB {context} response: {e}"));
     }
 }
 
@@ -1857,8 +1914,12 @@ fn strip_html_tags(raw: &str) -> String {
 
 fn html_unescape(s: &str) -> String {
     static ENTITY_RE: OnceLock<Regex> = OnceLock::new();
-    let entity_re =
-        ENTITY_RE.get_or_init(|| Regex::new(r"&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos|nbsp));").unwrap());
+    let entity_re = ENTITY_RE.get_or_init(|| {
+        Regex::new(
+            r"&(?:#[xX]([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos|nbsp|rsquo|lsquo|ldquo|rdquo|ndash|mdash|hellip));",
+        )
+        .unwrap()
+    });
     entity_re
         .replace_all(s, |caps: &regex::Captures| {
             if let Some(hex) = caps.get(1) {
@@ -1881,6 +1942,13 @@ fn html_unescape(s: &str) -> String {
                     "quot" => "\"",
                     "apos" => "'",
                     "nbsp" => " ",
+                    "rsquo" => "\u{2019}",
+                    "lsquo" => "\u{2018}",
+                    "ldquo" => "\u{201C}",
+                    "rdquo" => "\u{201D}",
+                    "ndash" => "\u{2013}",
+                    "mdash" => "\u{2014}",
+                    "hellip" => "\u{2026}",
                     other => other,
                 }
                 .to_string();
@@ -1966,6 +2034,7 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
         });
 
     let mut release_date = None;
+    let mut fallback_release_year = None;
     let mut developer = None;
     let mut publisher = None;
     let mut franchise_name = None;
@@ -1979,6 +2048,9 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
         };
         if label.contains("release date") && release_date.is_none() {
             release_date = normalize_release_date_iso(&value);
+            if release_date.is_none() && fallback_release_year.is_none() {
+                fallback_release_year = extract_year_from_str(&value);
+            }
         } else if label.contains("developer") && developer.is_none() {
             developer = Some(value);
         } else if label.contains("publisher") && publisher.is_none() {
@@ -2039,7 +2111,10 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
         }
     }
 
-    let release_year = release_date.as_deref().and_then(extract_year_from_str);
+    let release_year = release_date
+        .as_deref()
+        .and_then(extract_year_from_str)
+        .or(fallback_release_year);
     let external_id = id_re
         .captures(page_url)
         .and_then(|c| c.get(1))
@@ -2080,6 +2155,28 @@ async fn get_with_429_retry(
             req = req.bearer_auth(key);
         }
         let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < BACKOFF_MS.len() {
+            let delay = parse_retry_after_capped(resp.headers(), BACKOFF_MS[attempt]);
+            attempt += 1;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
+async fn get_gog_with_429_retry(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    const BACKOFF_MS: [u64; 2] = [500, 1200];
+    let mut attempt = 0usize;
+    loop {
+        let resp = client
+            .get(url)
+            .header("Cookie", "gog_lc=US_USD_en-US")
+            .send()
+            .await?;
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < BACKOFF_MS.len() {
             let delay = parse_retry_after_capped(resp.headers(), BACKOFF_MS[attempt]);
             attempt += 1;
@@ -2139,8 +2236,7 @@ async fn fetch_from_launchbox_with_year(
                 return Ok::<_, String>(None);
             }
 
-            let html = resp
-                .text()
+            let html = crate::artwork::read_response_text_limited(resp, MAX_METADATA_BODY_BYTES)
                 .await
                 .map_err(|e| format!("Failed to read LaunchBox search HTML: {e}"))?;
             let candidates: Vec<String> = parse_launchbox_search_results(&html)
@@ -2165,7 +2261,12 @@ async fn fetch_from_launchbox_with_year(
                     if !detail_resp.status().is_success() {
                         return None;
                     }
-                    let detail_html = detail_resp.text().await.ok()?;
+                    let detail_html = crate::artwork::read_response_text_limited(
+                        detail_resp,
+                        MAX_METADATA_BODY_BYTES,
+                    )
+                    .await
+                    .ok()?;
                     let (meta, art) = parse_launchbox_detail_page(&detail_html, &detail_url);
                     if meta
                         .title
@@ -2349,16 +2450,14 @@ async fn fetch_gog_product_details(
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
     let client = http_client()?;
     let detail_url = format!("https://api.gog.com/products/{product_id}?expand=description&locale=en");
-    let resp = client
-        .get(&detail_url)
-        .header("Cookie", "gog_lc=US_USD_en-US")
-        .send()
+    let resp = get_gog_with_429_retry(&client, &detail_url)
         .await
         .map_err(|e| format!("GOG product details request failed: {e}"))?;
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let dv: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let dv: serde_json::Value =
+        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
     let title = normalize_non_empty(dv.get("title").and_then(|v| v.as_str()));
     let clean_gog_desc = |ptr: &str| {
         dv.pointer(ptr)
@@ -2396,14 +2495,14 @@ async fn fetch_gog_product_details(
 
     // 4. Query GOG v2 games endpoint for official high-res vertical cover, hero, logo, icon, dev/pub.
     let v2_url = format!("https://api.gog.com/v2/games/{product_id}");
-    if let Ok(vr) = client
-        .get(&v2_url)
-        .header("Cookie", "gog_lc=US_USD_en-US")
-        .send()
-        .await
-    {
+    if let Ok(vr) = get_gog_with_429_retry(&client, &v2_url).await {
         if vr.status().is_success() {
-            if let Ok(vv) = vr.json::<serde_json::Value>().await {
+            if let Ok(vv) = crate::artwork::read_response_json_limited::<serde_json::Value>(
+                vr,
+                MAX_METADATA_BODY_BYTES,
+            )
+            .await
+            {
                 if let Some(box_art) = vv
                     .pointer("/_links/boxArtImage/href")
                     .and_then(|v| v.as_str())
@@ -2496,14 +2595,12 @@ async fn fetch_gog_product_details(
     // 5. Scrape GOG store page productcardData for vertical boxArtImage, cropped hero, and missing fields.
     if let Some(product_card_url) = dv.pointer("/links/product_card").and_then(|v| v.as_str()) {
         if let Some(store_url) = extract_gog_game_store_url(product_card_url) {
-            if let Ok(sr) = client
-                .get(&store_url)
-                .header("Cookie", "gog_lc=US_USD_en-US")
-                .send()
-                .await
-            {
+            if let Ok(sr) = get_gog_with_429_retry(&client, &store_url).await {
                 if sr.status().is_success() {
-                    if let Ok(html) = sr.text().await {
+                    if let Ok(html) =
+                        crate::artwork::read_response_text_limited(sr, MAX_METADATA_BODY_BYTES)
+                            .await
+                    {
                         if let Some(card) = parse_gog_productcard_data(&html) {
                             if let Some(box_art) = card
                                 .get("boxArtImage")
@@ -2593,9 +2690,15 @@ async fn fetch_gog_product_details(
             let cat_url = format!(
                 "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=10&productType=in:game,pack"
             );
-            if let Ok(cr) = client.get(&cat_url).send().await {
+            if let Ok(cr) = get_with_429_retry(&client, &cat_url, None).await {
                 if cr.status().is_success() {
-                    if let Ok(cv) = cr.json::<serde_json::Value>().await {
+                    if let Ok(cv) = crate::artwork::read_response_json_limited::<serde_json::Value>(
+                        cr,
+                        MAX_METADATA_BODY_BYTES,
+                    )
+                    .await
+                    {
+                        let known_year = release_date.as_deref().and_then(extract_year_from_str);
                         if let Some(prod) =
                             cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
                                 // META-21: Prefer exact_id match in a first pass.
@@ -2608,13 +2711,9 @@ async fn fetch_gog_product_details(
                                         });
                                         pid.as_deref() == Some(product_id)
                                     })
+                                    .cloned()
                                     .or_else(|| {
-                                        arr.iter().find(|p| {
-                                            p.get("title")
-                                                .and_then(|v| v.as_str())
-                                                .map(|pt| is_title_match(&cleaned_t, pt))
-                                                .unwrap_or(false)
-                                        })
+                                        pick_best_gog_product(arr, &cleaned_t, known_year, false)
                                     })
                             })
                         {
@@ -2671,7 +2770,7 @@ async fn fetch_gog_product_details(
                                     .and_then(normalize_release_date_iso);
                             }
                             if controller_support.is_none() {
-                                controller_support = parse_gog_features_controller_support(prod);
+                                controller_support = parse_gog_features_controller_support(&prod);
                             }
                         }
                     }
@@ -2762,16 +2861,15 @@ async fn fetch_from_gog_with_year(
         let client = client.clone();
         let target_title = cleaned_title.clone();
         async move {
-            let resp = client
-                .get(&url)
-                .send()
+            let resp = get_with_429_retry(&client, &url, None)
                 .await
                 .map_err(|e| format!("GOG catalog request failed: {e}"))?;
             if !resp.status().is_success() {
                 return Ok::<_, String>(None);
             }
 
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let val: serde_json::Value =
+                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
             Ok(val
                 .get("products")
                 .and_then(|v| v.as_array())
@@ -2920,7 +3018,7 @@ async fn fetch_from_gog_with_year(
     if let Some(screenshots) = product.get("screenshots").and_then(|v| v.as_array()) {
         for s in screenshots.iter().take(4) {
             if let Some(url) = s.as_str().filter(|s| !s.is_empty()) {
-                let normalized = url.replace("{formatter}", "ggvgm");
+                let normalized = normalize_gog_img(url);
                 art.heroes.push(ArtworkCandidate {
                     url: normalized,
                     thumb_url: None,
@@ -2999,17 +3097,19 @@ async fn search_steam_app_id_with_year(
         let term = search_term.to_string();
         let target = title.to_string();
         async move {
-            let resp = client
-                .get("https://store.steampowered.com/api/storesearch/")
-                .query(&[("term", term.as_str()), ("l", "english"), ("cc", "US")])
-                .send()
+            let search_url = format!(
+                "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
+                percent_encode(&term)
+            );
+            let resp = get_with_429_retry(&client, &search_url, None)
                 .await
                 .map_err(|e| format!("Steam storesearch failed: {e}"))?;
 
             if !resp.status().is_success() {
                 return Ok::<_, String>(None);
             }
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let val: serde_json::Value =
+                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
             let matched_ids: Vec<String> = val
                 .get("items")
                 .and_then(|v| v.as_array())
@@ -3079,8 +3179,9 @@ async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>,
             .map_err(|e| format!("Steam appdetails failed: {e}"))?;
 
         if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
+            let delay = parse_retry_after_capped(r.headers(), 2500);
             attempt += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            tokio::time::sleep(delay).await;
             continue;
         }
         break r;
@@ -3089,7 +3190,8 @@ async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>,
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let val: serde_json::Value =
+        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
     let entry = match val.get(app_id) {
         Some(e) if e.get("success").and_then(|s| s.as_bool()) == Some(true) => e,
         _ => return Ok(None),
@@ -3254,12 +3356,14 @@ async fn fetch_sgdb_endpoint_assets(
             }
             break;
         }
-        let page_items = r
-            .json::<SgdbAssetResponse>()
-            .await
-            .map_err(|e| format!("Failed to parse SteamGridDB response: {e}"))?
-            .data
-            .unwrap_or_default();
+        let page_items = crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
+            r,
+            MAX_METADATA_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| format!("Failed to parse SteamGridDB response: {e}"))?
+        .data
+        .unwrap_or_default();
         if page_items.is_empty() {
             break;
         }
@@ -3422,10 +3526,13 @@ async fn fetch_sgdb_with_key_and_year(
         .await
         .ok();
         if let Some(r) = resp.filter(|r| r.status().is_success()) {
-            r.json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|v| v.pointer("/data/id").and_then(|id| id.as_u64()))
+            crate::artwork::read_response_json_limited::<serde_json::Value>(
+                r,
+                MAX_METADATA_BODY_BYTES,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.pointer("/data/id").and_then(|id| id.as_u64()))
         } else {
             None
         }
@@ -3451,10 +3558,10 @@ async fn fetch_sgdb_with_key_and_year(
                     resp.status()
                 ));
             }
-            let body: SgdbSearchResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
+            let body: SgdbSearchResponse =
+                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
+                    .await
+                    .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
             Ok(body
                 .data
                 .as_deref()
@@ -3504,32 +3611,54 @@ fn is_valid_wikidata_qid(qid: &str) -> bool {
     matches!(chars.next(), Some('Q')) && chars.clone().count() > 0 && chars.all(|c| c.is_ascii_digit())
 }
 
-async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, String> {
+fn extract_wikidata_p577_year(ev: &serde_json::Value, qid: &str) -> Option<i32> {
+    let claims = ev
+        .pointer(&format!("/entities/{qid}/claims/P577"))
+        .and_then(|v| v.as_array())?;
+    claims
+        .iter()
+        .filter(|claim| claim.get("rank").and_then(|r| r.as_str()) != Some("deprecated"))
+        .filter_map(|claim| {
+            let time = claim
+                .pointer("/mainsnak/datavalue/value/time")
+                .and_then(|v| v.as_str())?;
+            let trimmed = time.trim_start_matches('+');
+            if trimmed.starts_with('-') {
+                return None;
+            }
+            let year_str = trimmed.get(..4)?;
+            year_str.parse::<i32>().ok().filter(|&y| (1950..=2100).contains(&y))
+        })
+        .min()
+}
+
+async fn fetch_wikidata_series(
+    title: &str,
+    release_year: Option<i32>,
+    is_rom: bool,
+) -> Result<Option<(String, String)>, String> {
     if title.trim().is_empty() {
         return Ok(None);
     }
     let client = http_client()?;
-    let resp = client
-        .get("https://www.wikidata.org/w/api.php")
-        .query(&[
-            ("action", "wbsearchentities"),
-            ("search", title),
-            ("language", "en"),
-            ("format", "json"),
-            ("limit", "10"),
-        ])
-        .send()
+    let search_url = format!(
+        "https://www.wikidata.org/w/api.php?action=wbsearchentities&search={}&language=en&format=json&limit=10",
+        percent_encode(title)
+    );
+    let resp = get_with_429_retry(&client, &search_url, None)
         .await
         .map_err(|e| format!("Wikidata search failed: {e}"))?;
 
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let val: serde_json::Value =
+        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
     let Some(items) = val.get("search").and_then(|v| v.as_array()) else {
         return Ok(None);
     };
 
+    let mut candidates: Vec<(Option<i32>, String, serde_json::Value)> = Vec::new();
     for item in items {
         let label = item.get("label").and_then(|l| l.as_str()).unwrap_or("");
         let match_text = item
@@ -3561,47 +3690,68 @@ async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, 
             continue;
         };
         let entity_url = format!("https://www.wikidata.org/wiki/Special:EntityData/{qid}.json");
-        let Ok(er) = client.get(&entity_url).send().await else {
+        let Ok(er) = get_with_429_retry(&client, &entity_url, None).await else {
             continue;
         };
         if !er.status().is_success() {
             continue;
         }
-        let Ok(ev) = er.json::<serde_json::Value>().await else {
-            continue;
-        };
-        let Some(claims) = ev
-            .pointer(&format!("/entities/{qid}/claims/P179"))
-            .and_then(|v| v.as_array())
+        let Ok(ev) =
+            crate::artwork::read_response_json_limited::<serde_json::Value>(er, MAX_METADATA_BODY_BYTES)
+                .await
         else {
             continue;
         };
-        for claim in claims {
-            if claim.get("rank").and_then(|r| r.as_str()) == Some("deprecated") {
+        let cand_year = extract_wikidata_p577_year(&ev, qid).or_else(|| extract_year_from_str(&desc));
+        candidates.push((cand_year, qid.to_string(), ev));
+    }
+
+    let Some(best_idx) = pick_best_by_year_rule(
+        &candidates,
+        is_rom,
+        release_year,
+        |c| c.0,
+        |c| c.0.unwrap_or(9999),
+    ) else {
+        return Ok(None);
+    };
+    let (_, ref qid, ref ev) = candidates[best_idx];
+    let Some(claims) = ev
+        .pointer(&format!("/entities/{qid}/claims/P179"))
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(None);
+    };
+    for claim in claims {
+        if claim.get("rank").and_then(|r| r.as_str()) == Some("deprecated") {
+            continue;
+        }
+        let Some(series_qid) = claim
+            .pointer("/mainsnak/datavalue/value/id")
+            .and_then(|v| v.as_str())
+            .filter(|q| is_valid_wikidata_qid(q))
+        else {
+            continue;
+        };
+        let series_url =
+            format!("https://www.wikidata.org/wiki/Special:EntityData/{series_qid}.json");
+        if let Ok(sr) = get_with_429_retry(&client, &series_url, None).await {
+            if !sr.status().is_success() {
                 continue;
             }
-            let Some(series_qid) = claim
-                .pointer("/mainsnak/datavalue/value/id")
-                .and_then(|v| v.as_str())
-                .filter(|q| is_valid_wikidata_qid(q))
-            else {
-                continue;
-            };
-            let series_url =
-                format!("https://www.wikidata.org/wiki/Special:EntityData/{series_qid}.json");
-            if let Ok(sr) = client.get(&series_url).send().await {
-                if !sr.status().is_success() {
-                    continue;
-                }
-                if let Ok(sv) = sr.json::<serde_json::Value>().await {
-                    if let Some(series_label) = sv
-                        .pointer(&format!("/entities/{series_qid}/labels/en/value"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Ok(Some((series_label.to_string(), series_qid.to_string())));
-                    }
+            if let Ok(sv) = crate::artwork::read_response_json_limited::<serde_json::Value>(
+                sr,
+                MAX_METADATA_BODY_BYTES,
+            )
+            .await
+            {
+                if let Some(series_label) = sv
+                    .pointer(&format!("/entities/{series_qid}/labels/en/value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(Some((series_label.to_string(), series_qid.to_string())));
                 }
             }
         }
@@ -3679,7 +3829,8 @@ async fn query_pcgw_controller_exact(
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let val: serde_json::Value =
+        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
     let Some(row) = val
         .pointer("/cargoquery/0/title")
         .and_then(|v| v.as_object())
@@ -3746,20 +3897,16 @@ async fn resolve_pcgamingwiki_page_name(
     } else {
         cleaned.as_str()
     };
-    let resp = client
-        .get("https://www.pcgamingwiki.com/w/api.php")
-        .query(&[
-            ("action", "query"),
-            ("list", "search"),
-            ("srsearch", search_query),
-            ("srlimit", "10"),
-            ("format", "json"),
-        ])
-        .send()
+    let search_url = format!(
+        "https://www.pcgamingwiki.com/w/api.php?action=query&list=search&srsearch={}&srlimit=10&format=json",
+        percent_encode(search_query)
+    );
+    let resp = get_with_429_retry(client, &search_url, None)
         .await
         .map_err(|e| format!("PCGamingWiki search failed: {e}"))?;
     if resp.status().is_success() {
-        let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let val: serde_json::Value =
+            crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
         if let Some(results) = val.pointer("/query/search").and_then(|v| v.as_array()) {
             return Ok(select_pcgw_search_match_with_rule(
                 trimmed_title,
@@ -4002,7 +4149,8 @@ async fn query_pcgw_infobox_where(
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let val: serde_json::Value =
+        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
     let Some(rows) = val.get("cargoquery").and_then(|v| v.as_array()) else {
         return Ok(None);
     };
@@ -4259,20 +4407,21 @@ async fn search_metadata_by_source_once(
             let url = format!(
                 "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=48&productType=in:game,pack"
             );
-            let resp = client
-                .get(&url)
-                .send()
+            let resp = get_with_429_retry(&client, &url, None)
                 .await
                 .map_err(|e| format!("GOG catalog search failed: {e}"))?;
             if !resp.status().is_success() {
                 return Err(format!("GOG catalog returned HTTP {}", resp.status()));
             }
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let val: serde_json::Value =
+                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
             let products = val
                 .get("products")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            let mut is_variant_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut results: Vec<MetadataSearchResult> = products
                 .into_iter()
                 .map(|p| {
@@ -4284,6 +4433,11 @@ async fn search_metadata_by_source_once(
                                 .or_else(|| v.as_u64().map(|n| n.to_string()))
                         })
                         .unwrap_or_default();
+                    if !external_id.is_empty()
+                        && p.get("productType").and_then(|v| v.as_str()) != Some("game")
+                    {
+                        is_variant_ids.insert(external_id.clone());
+                    }
                     let title = p
                         .get("title")
                         .and_then(|v| v.as_str())
@@ -4341,7 +4495,7 @@ async fn search_metadata_by_source_once(
                 })
                 .filter(|r| !r.external_id.is_empty())
                 .collect();
-            rank_search_results(rank_query, &mut results, &std::collections::HashSet::new());
+            rank_search_results(rank_query, &mut results, &is_variant_ids);
             Ok(results)
         }
         "steam" | "steam_store" => {
@@ -4350,15 +4504,14 @@ async fn search_metadata_by_source_once(
             let url = format!(
                 "https://store.steampowered.com/api/storesearch/?term={encoded}&l=english&cc=US"
             );
-            let resp = client
-                .get(&url)
-                .send()
+            let resp = get_with_429_retry(&client, &url, None)
                 .await
                 .map_err(|e| format!("Steam store search failed: {e}"))?;
             if !resp.status().is_success() {
                 return Err(format!("Steam storesearch returned HTTP {}", resp.status()));
             }
-            let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let val: serde_json::Value =
+                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
             let items = val
                 .get("items")
                 .and_then(|v| v.as_array())
@@ -4408,16 +4561,13 @@ async fn search_metadata_by_source_once(
             let client = http_client()?;
             let encoded = percent_encode(trimmed);
             let search_url = format!("https://gamesdb.launchbox-app.com/games/results/{encoded}");
-            let resp = client
-                .get(&search_url)
-                .send()
+            let resp = get_with_429_retry(&client, &search_url, None)
                 .await
                 .map_err(|e| format!("LaunchBox search failed: {e}"))?;
             if !resp.status().is_success() {
                 return Err(format!("LaunchBox returned HTTP {}", resp.status()));
             }
-            let html = resp
-                .text()
+            let html = crate::artwork::read_response_text_limited(resp, MAX_METADATA_BODY_BYTES)
                 .await
                 .map_err(|e| format!("Failed to read LaunchBox search HTML: {e}"))?;
             let urls: Vec<String> = parse_launchbox_search_results(&html)
@@ -4441,7 +4591,12 @@ async fn search_metadata_by_source_once(
                     if !detail_resp.status().is_success() {
                         return None;
                     }
-                    let detail_html = detail_resp.text().await.ok()?;
+                    let detail_html = crate::artwork::read_response_text_limited(
+                        detail_resp,
+                        MAX_METADATA_BODY_BYTES,
+                    )
+                    .await
+                    .ok()?;
                     let (meta, art) = parse_launchbox_detail_page(&detail_html, &detail_url);
                     let external_id = meta.external_id.unwrap_or_else(|| detail_url.clone());
                     let title = meta.title?;
@@ -4506,10 +4661,10 @@ async fn search_metadata_by_source_once(
             if !resp.status().is_success() {
                 return Err(format!("SteamGridDB returned HTTP {}", resp.status()));
             }
-            let body: SgdbSearchResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
+            let body: SgdbSearchResponse =
+                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
+                    .await
+                    .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
             let games: Vec<SgdbGame> = body.data.unwrap_or_default().into_iter().take(30).collect();
 
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
@@ -4537,7 +4692,12 @@ async fn search_metadata_by_source_once(
                     for url in preview_urls {
                         if let Ok(gr) = get_with_429_retry(&client_clone, &url, Some(&key)).await {
                             if gr.status().is_success() {
-                                if let Ok(assets) = gr.json::<SgdbAssetResponse>().await {
+                                if let Ok(assets) = crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
+                                    gr,
+                                    MAX_METADATA_BODY_BYTES,
+                                )
+                                .await
+                                {
                                     if let Some(first) =
                                         assets.data.and_then(|d| d.into_iter().next())
                                     {
@@ -4695,12 +4855,15 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                                     if !r.status().is_success() {
                                         return None;
                                     }
-                                    r.json::<SgdbAssetResponse>()
-                                        .await
-                                        .ok()
-                                        .and_then(|b| b.data)
-                                        .and_then(|d| d.into_iter().next())
-                                        .map(|a| a.url)
+                                    crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
+                                        r,
+                                        MAX_METADATA_BODY_BYTES,
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|b| b.data)
+                                    .and_then(|d| d.into_iter().next())
+                                    .map(|a| a.url)
                                 }
                             };
                             let fetch_first_portrait = |endpoint: String| {
@@ -4713,20 +4876,29 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                                     if !r.status().is_success() {
                                         return None;
                                     }
-                                    r.json::<SgdbAssetResponse>()
-                                        .await
-                                        .ok()
-                                        .and_then(|b| b.data)
-                                        .and_then(|d| {
-                                            d.into_iter().find(|a| match (a.width, a.height) {
-                                                (Some(w), Some(h)) if w > 0 && h > 0 => h > w,
-                                                _ => false,
-                                            })
+                                    crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
+                                        r,
+                                        MAX_METADATA_BODY_BYTES,
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|b| b.data)
+                                    .and_then(|d| {
+                                        d.into_iter().find(|a| match (a.width, a.height) {
+                                            (Some(w), Some(h)) if w > 0 && h > 0 => h > w,
+                                            _ => false,
                                         })
-                                        .map(|a| a.url)
+                                    })
+                                    .map(|a| a.url)
                                 }
                             };
+                            let need_cover = enriched.cover_url.is_none();
+                            let need_hero = enriched.hero_url.is_none();
+                            let need_logo = enriched.logo_url.is_none();
                             let fetch_cover = async {
+                                if !need_cover {
+                                    return None;
+                                }
                                 let primary = fetch_first(format!(
                                     "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,342x482,660x930&types=static&humor=false&epilepsy=false&limit=1"
                                 ))
@@ -4735,20 +4907,30 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                                     primary
                                 } else {
                                     fetch_first_portrait(format!(
-                                        "https://www.steamgriddb.com/api/v2/grids/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
+                                        "https://www.steamgriddb.com/api/v2/grids/game/{gid}?types=static&humor=false&epilepsy=false"
                                     ))
                                     .await
                                 }
                             };
-                            let (cover, hero, logo) = tokio::join!(
-                                fetch_cover,
+                            let fetch_hero = async {
+                                if !need_hero {
+                                    return None;
+                                }
                                 fetch_first(format!(
                                     "https://www.steamgriddb.com/api/v2/heroes/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
-                                )),
+                                ))
+                                .await
+                            };
+                            let fetch_logo = async {
+                                if !need_logo {
+                                    return None;
+                                }
                                 fetch_first(format!(
                                     "https://www.steamgriddb.com/api/v2/logos/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
                                 ))
-                            );
+                                .await
+                            };
+                            let (cover, hero, logo) = tokio::join!(fetch_cover, fetch_hero, fetch_logo);
                             if enriched.cover_url.is_none() {
                                 enriched.cover_url = cover;
                             }
@@ -4809,7 +4991,9 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
             }
         }
         if enriched.franchise_name.is_none() {
-            if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+            if let Ok(Some((franchise, qid))) =
+                fetch_wikidata_series(&cleaned, enriched.release_year, false).await
+            {
                 enriched.franchise_name = Some(franchise);
                 if enriched.external_franchise_id.is_none() {
                     enriched.external_franchise_id = Some(qid);
@@ -4885,28 +5069,7 @@ pub async fn fetch_selected_source_metadata(
             {
                 fetch_gog_product_details(pid).await?
             } else {
-                let candidates = search_metadata_by_source(&cleaned, "gog").await?;
-                let matched: Vec<MetadataSearchResult> = candidates
-                    .into_iter()
-                    .filter(|c| is_title_match(&cleaned, &c.title))
-                    .collect();
-                let best_idx = pick_best_by_year_rule(
-                    &matched,
-                    is_rom,
-                    release_year,
-                    |c| c.release_year,
-                    |c| {
-                        c.release_date
-                            .as_deref()
-                            .and_then(normalize_release_date_iso)
-                            .unwrap_or_else(|| "9999-99-99".to_string())
-                    },
-                );
-                if let Some(best) = best_idx.map(|i| &matched[i]) {
-                    fetch_gog_product_details(&best.external_id).await?
-                } else {
-                    None
-                }
+                fetch_from_gog_with_year(&cleaned, release_year, is_rom).await?
             };
             match details {
                 Some((meta, art)) => (
@@ -5123,7 +5286,10 @@ pub async fn fetch_selected_source_metadata(
     }
 
     if need_franchise && meta.franchise_name.is_none() && source_key != "steamgriddb" {
-        if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+        let effective_year = meta.release_year.or(release_year);
+        if let Ok(Some((franchise, qid))) =
+            fetch_wikidata_series(&cleaned, effective_year, is_rom).await
+        {
             meta.franchise_name = Some(franchise);
             if meta.external_franchise_id.is_none() {
                 meta.external_franchise_id = Some(qid);
@@ -6172,5 +6338,116 @@ mod tests {
         assert_eq!(clean_game_title("Game (Enhanced Edition)"), "Game (Enhanced Edition)");
         assert_eq!(clean_game_title("Street Fighter (World Warrior)"), "Street Fighter (World Warrior)");
         assert_eq!(clean_game_title("Story (Pt. 2)"), "Story (Pt. 2)");
+    }
+
+    #[test]
+    fn meta02_normalize_exact_title_collapses_dotted_acronyms() {
+        assert_eq!(
+            normalize_exact_title("S.T.A.L.K.E.R.: Shadow of Chernobyl"),
+            "stalker shadow of chernobyl"
+        );
+        assert_eq!(
+            simplify_search_query("S.T.A.L.K.E.R.: Call of Pripyat"),
+            "STALKER Call of Pripyat"
+        );
+        assert_eq!(
+            normalize_exact_title("S.T.A.L.K.E.R."),
+            normalize_exact_title("STALKER")
+        );
+    }
+
+    #[test]
+    fn meta03_preserves_unicode_combining_marks() {
+        // Japanese NFD katakana "ガ" = U+30AB ('カ') + U+3099 (combining dakuten, \p{M}).
+        let nfd_ga = "カ\u{3099}";
+        assert_eq!(simplify_search_query(nfd_ga), nfd_ga);
+        assert_eq!(normalize_exact_title(nfd_ga), nfd_ga);
+    }
+
+    #[test]
+    fn meta09_launchbox_year_only_and_month_year_fallback() {
+        let html_year = r#"
+            <h1>Old Game</h1>
+            <table><tr><td class="row-header">Release Date</td><td>1998</td></tr></table>
+        "#;
+        let (meta_year, _) =
+            parse_launchbox_detail_page(html_year, "https://gamesdb.launchbox-app.com/games/details/10");
+        assert_eq!(meta_year.release_date, None);
+        assert_eq!(meta_year.release_year, Some(1998));
+
+        let html_month_year = r#"
+            <h1>Old Game</h1>
+            <table><tr><td class="row-header">Release Date</td><td>May 1998</td></tr></table>
+        "#;
+        let (meta_my, _) =
+            parse_launchbox_detail_page(html_month_year, "https://gamesdb.launchbox-app.com/games/details/11");
+        assert_eq!(meta_my.release_date, None);
+        assert_eq!(meta_my.release_year, Some(1998));
+    }
+
+    #[test]
+    fn meta10_gog_screenshot_url_normalization() {
+        assert_eq!(
+            normalize_gog_img("//images.gog-statics.com/shot_{formatter}.{ext}"),
+            "https://images.gog-statics.com/shot.jpg"
+        );
+        assert_eq!(
+            normalize_gog_img("https://images.gog-statics.com/shot/{formatter}.{ext}"),
+            "https://images.gog-statics.com/shot/ggvgm.jpg"
+        );
+    }
+
+    #[test]
+    fn meta13_resolve_artwork_field_providers_honors_none_for_logo() {
+        let route = crate::models::SourceMetadataRoute {
+            primary: "steam".to_string(),
+            fallback: None,
+            artwork: "none".to_string(),
+            cover_artwork: None,
+            hero_artwork: None,
+            logo_artwork: None,
+        };
+        let (cover, hero, logo) = resolve_artwork_field_providers(&route);
+        assert_eq!(cover, "none");
+        assert_eq!(hero, "none");
+        assert_eq!(logo, "none");
+
+        // Explicit logo override still wins over route.artwork == "none".
+        let route_override = crate::models::SourceMetadataRoute {
+            logo_artwork: Some("steamgriddb".to_string()),
+            ..route
+        };
+        let (_, _, logo2) = resolve_artwork_field_providers(&route_override);
+        assert_eq!(logo2, "steamgriddb");
+    }
+
+    #[test]
+    fn meta14_normalize_release_date_iso_strict_separators_and_trailing_text() {
+        assert_eq!(normalize_release_date_iso("2020-05-17"), Some("2020-05-17".to_string()));
+        assert_eq!(normalize_release_date_iso("2020/05/17"), Some("2020-05-17".to_string()));
+        assert_eq!(normalize_release_date_iso("2020.05.17"), Some("2020-05-17".to_string()));
+        assert_eq!(normalize_release_date_iso("2020-05/17"), None);
+        assert_eq!(normalize_release_date_iso("2024-03-15 garbage"), None);
+        assert_eq!(
+            normalize_release_date_iso("2024-03-15T12:30:00Z"),
+            Some("2024-03-15".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("2024-03-15 12:30:00+00:00"),
+            Some("2024-03-15".to_string())
+        );
+        assert_eq!(
+            normalize_release_date_iso("2024-03-15 12:30:00 UTC"),
+            Some("2024-03-15".to_string())
+        );
+    }
+
+    #[test]
+    fn meta15_html_unescape_uppercase_hex_and_typographic_entities() {
+        assert_eq!(html_unescape("&#X41;&#x42;"), "AB");
+        assert_eq!(
+            html_unescape("&lsquo;a&rsquo; &ldquo;b&rdquo; &ndash; &mdash; &hellip;"),
+            "\u{2018}a\u{2019} \u{201C}b\u{201D} \u{2013} \u{2014} \u{2026}"
+        );
     }
 }

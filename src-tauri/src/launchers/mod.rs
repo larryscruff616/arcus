@@ -236,8 +236,94 @@ pub async fn check_emulator_update(
     emulators::check_emulator_update(update_repo, installed_version).await
 }
 
-/// Opens a launcher URI or shell path using the OS default handler.
-pub(crate) fn open_uri(uri: &str) -> Result<(), String> {
+const ALLOWED_LAUNCHER_SCHEMES: &[&str] = &[
+    "steam",
+    "com.epicgames.launcher",
+    "goggalaxy",
+    "uplay",
+    "upc",
+    "origin",
+    "origin2",
+    "ea",
+    "xbox",
+    "ms-windows-store",
+    "ms-settings",
+    "shell",
+    "battlenet",
+    "amazon-games",
+    "itch",
+];
+
+fn extract_uri_scheme(uri: &str) -> Option<(String, &str)> {
+    let (scheme, rest) = uri.split_once(':')?;
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), rest))
+}
+
+fn validate_web_url(url: &str) -> Result<&str, String> {
+    if url.contains('\0') {
+        return Err("Refusing to open URL containing NUL byte".to_string());
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Refusing to open empty URL".to_string());
+    }
+    let Some((scheme, rest)) = extract_uri_scheme(trimmed) else {
+        return Err(format!("Refusing to open invalid web URL '{trimmed}'"));
+    };
+    if matches!(scheme.as_str(), "http" | "https") && rest.starts_with("//") && rest.len() > 2 {
+        Ok(trimmed)
+    } else {
+        Err(format!("Blocked disallowed web URL scheme '{scheme}'"))
+    }
+}
+
+fn validate_launcher_uri(uri: &str) -> Result<&str, String> {
+    if uri.contains('\0') {
+        return Err("Refusing to open URI containing NUL byte".to_string());
+    }
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err("Refusing to open empty URI".to_string());
+    }
+    let Some((scheme, rest)) = extract_uri_scheme(trimmed) else {
+        return Err(format!("Refusing to open invalid launcher URI '{trimmed}'"));
+    };
+    let non_empty_target = if let Some(after_slashes) = rest.strip_prefix("//") {
+        !after_slashes.is_empty()
+    } else {
+        !rest.is_empty()
+    };
+    if ALLOWED_LAUNCHER_SCHEMES.contains(&scheme.as_str()) && non_empty_target {
+        Ok(trimmed)
+    } else {
+        Err(format!("Blocked disallowed launcher URI scheme '{scheme}'"))
+    }
+}
+
+fn validate_open_uri(uri: &str) -> Result<&str, String> {
+    if uri.contains('\0') {
+        return Err("Refusing to open URI containing NUL byte".to_string());
+    }
+    let trimmed = uri.trim();
+    if validate_web_url(trimmed).is_ok() || validate_launcher_uri(trimmed).is_ok() {
+        Ok(trimmed)
+    } else {
+        match extract_uri_scheme(trimmed) {
+            Some((scheme, _)) => Err(format!("Blocked disallowed URI scheme '{scheme}'")),
+            None => Err(format!("Refusing to open invalid URI '{trimmed}'")),
+        }
+    }
+}
+
+fn open_uri_unchecked(uri: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::ffi::OsStr;
@@ -283,6 +369,24 @@ pub(crate) fn open_uri(uri: &str) -> Result<(), String> {
     }
 }
 
+/// Opens an `http://` or `https://` web URL using the OS default handler.
+pub fn open_web_url(url: &str) -> Result<(), String> {
+    let validated = validate_web_url(url)?;
+    open_uri_unchecked(validated)
+}
+
+/// Opens a known storefront/launcher URI using the OS default handler.
+pub fn open_launcher_uri(uri: &str) -> Result<(), String> {
+    let validated = validate_launcher_uri(uri)?;
+    open_uri_unchecked(validated)
+}
+
+/// Opens a validated web URL or allowlisted launcher URI using the OS default handler.
+pub(crate) fn open_uri(uri: &str) -> Result<(), String> {
+    let validated = validate_open_uri(uri)?;
+    open_uri_unchecked(validated)
+}
+
 /// Returns `true` if `raw` starts with a URI scheme (`scheme://...`, e.g.
 /// `battlenet://`, `itch://`, `origin2://`, `file://`).
 pub(crate) fn is_launch_uri(raw: &str) -> bool {
@@ -315,14 +419,17 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_double = false;
+    let mut in_token = false;
     let mut chars = args.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match ch {
             '"' => {
                 in_double = !in_double;
+                in_token = true;
             }
             '\\' => {
+                in_token = true;
                 let mut slashes = 1usize;
                 while matches!(chars.peek(), Some('\\')) {
                     chars.next();
@@ -343,14 +450,18 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
                 }
             }
             c if c.is_whitespace() && !in_double => {
-                if !cur.is_empty() {
+                if in_token {
                     out.push(std::mem::take(&mut cur));
+                    in_token = false;
                 }
             }
-            c => cur.push(c),
+            c => {
+                in_token = true;
+                cur.push(c);
+            }
         }
     }
-    if !cur.is_empty() {
+    if in_token {
         out.push(cur);
     }
     out
@@ -707,5 +818,62 @@ mod tests {
         );
         assert_eq!(resolve_uninstall_uri(&make_source("emulator", Some("rom"), None)), None);
         assert_eq!(resolve_uninstall_uri(&make_source("custom", Some("exe"), None)), None);
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_uris_sec_08() {
+        use super::{validate_launcher_uri, validate_open_uri, validate_web_url};
+        assert!(validate_web_url("https://example.com\0/evil").is_err());
+        assert!(validate_launcher_uri("steam://rungameid/123\0extra").is_err());
+        assert!(validate_open_uri("goggalaxy://openGameView/1\0").is_err());
+    }
+
+    #[test]
+    fn enforces_web_and_launcher_scheme_allowlists_sec_09() {
+        use super::{validate_launcher_uri, validate_open_uri, validate_web_url};
+        // Web URLs: http/https only.
+        assert!(validate_web_url("https://store.steampowered.com/app/1145360").is_ok());
+        assert!(validate_web_url("HTTP://example.com").is_ok());
+        assert!(validate_web_url("steam://rungameid/1145360").is_err());
+        assert!(validate_web_url("javascript:alert(1)").is_err());
+        assert!(validate_web_url("file:///etc/passwd").is_err());
+        assert!(validate_web_url("https://").is_err());
+
+        // Launcher URIs: explicit allowlist only.
+        assert!(validate_launcher_uri("steam://rungameid/1145360").is_ok());
+        assert!(validate_launcher_uri("com.epicgames.launcher://apps/Calluna?action=launch").is_ok());
+        assert!(validate_launcher_uri("goggalaxy://openGameView/1207664663").is_ok());
+        assert!(validate_launcher_uri("uplay://launch/5092/0").is_ok());
+        assert!(validate_launcher_uri("upc://launch/5092").is_ok());
+        assert!(validate_launcher_uri("origin://game/launch").is_ok());
+        assert!(validate_launcher_uri("origin2://game/launch?offerIds=OFR.1").is_ok());
+        assert!(validate_launcher_uri("ea://launch").is_ok());
+        assert!(validate_launcher_uri("xbox://launch").is_ok());
+        assert!(validate_launcher_uri("ms-windows-store://pdp/?productid=9N94NCGM1Q2N").is_ok());
+        assert!(validate_launcher_uri("ms-settings:appsfeatures").is_ok());
+        assert!(validate_launcher_uri(r"shell:AppsFolder\Microsoft.Cardinal_8wekyb3d8bbwe!App").is_ok());
+        assert!(validate_launcher_uri("battlenet://launch/Hero").is_ok());
+        assert!(validate_launcher_uri("amazon-games://play/123").is_ok());
+        assert!(validate_launcher_uri("itch://games/123").is_ok());
+        assert!(validate_launcher_uri("https://example.com").is_err());
+        assert!(validate_launcher_uri("javascript:alert(1)").is_err());
+        assert!(validate_launcher_uri("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_launcher_uri("unknownscheme://foo").is_err());
+        assert!(validate_launcher_uri("steam://").is_err());
+
+        // Combined open_uri helper accepts both allowlists and rejects everything else.
+        assert!(validate_open_uri("https://www.gog.com/account").is_ok());
+        assert!(validate_open_uri("steam://install/1145360").is_ok());
+        assert!(validate_open_uri("ms-settings:appsfeatures").is_ok());
+        assert!(validate_open_uri("javascript:alert(1)").is_err());
+        assert!(validate_open_uri("file:///C:/foo.exe").is_err());
+    }
+
+    #[test]
+    fn split_args_preserves_empty_quoted_arguments_store_22() {
+        assert_eq!(split_args(r#""""#), vec![""]);
+        assert_eq!(split_args(r#""" -flag"#), vec!["", "-flag"]);
+        assert_eq!(split_args(r#"--arg "" -end"#), vec!["--arg", "", "-end"]);
+        assert_eq!(split_args(r#"  ""   ""  "#), vec!["", ""]);
     }
 }

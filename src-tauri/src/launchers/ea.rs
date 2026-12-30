@@ -22,6 +22,11 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
     static IS_TRIAL_RE: OnceLock<Regex> = OnceLock::new();
     static IS_DLC_RE: OnceLock<Regex> = OnceLock::new();
 
+    static XML_COMMENT_RE: OnceLock<Regex> = OnceLock::new();
+    let comment_re = XML_COMMENT_RE.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    let cleaned_xml = comment_re.replace_all(xml, "");
+    let xml = cleaned_xml.as_ref();
+
     let content_id_re = CONTENT_ID_RE.get_or_init(|| tag_re("contentID"));
     let game_title_re = GAME_TITLE_RE.get_or_init(|| tag_re("gameTitle"));
     let locale_title_re = LOCALE_TITLE_RE.get_or_init(|| {
@@ -393,35 +398,38 @@ fn clean_ea_title(raw: &str) -> String {
 /// `(games, next_cursor)`, filtering out trials and launcher wrappers.
 pub fn parse_ea_owned_games_json(
     json_str: &str,
-) -> Result<(Vec<DiscoveredGame>, Option<String>), String> {
+) -> Result<(Vec<DiscoveredGame>, Option<serde_json::Value>), String> {
     let val: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|e| format!("Failed to parse EA GraphQL response: {e}"))?;
 
-    if let Some(errs) = val.get("errors").and_then(|v| v.as_array()) {
-        if let Some(first_msg) = errs
-            .first()
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Err(format!("EA GraphQL error: {first_msg}"));
+    let owned_node = match val.pointer("/data/me/ownedGameProducts") {
+        Some(node) if !node.is_null() => node,
+        _ => {
+            if let Some(errs) = val.get("errors").and_then(|v| v.as_array()) {
+                if let Some(first_msg) = errs
+                    .first()
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Err(format!("EA GraphQL error: {first_msg}"));
+                }
+            }
+            return Err("EA GraphQL response missing data.me.ownedGameProducts".to_string());
         }
-    }
+    };
 
-    let owned_node = val
-        .pointer("/data/me/ownedGameProducts")
-        .ok_or_else(|| "EA GraphQL response missing data.me.ownedGameProducts".to_string())?;
-
-    let next_cursor = owned_node
-        .get("next")
-        .and_then(|v| {
-            v.as_str()
-                .map(|s| s.trim().to_string())
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
-                .or_else(|| v.as_u64().map(|n| n.to_string()))
-        })
-        .filter(|s| !s.is_empty());
+    let next_cursor = owned_node.get("next").and_then(|v| {
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| serde_json::Value::String(trimmed.to_string()))
+        } else if let Some(n) = v.as_i64() {
+            Some(serde_json::Value::from(n))
+        } else {
+            v.as_u64().map(serde_json::Value::from)
+        }
+    });
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -517,7 +525,7 @@ async fn fetch_owned_games(token: &str) -> Result<Vec<DiscoveredGame>, String> {
     let mut out = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
-    let mut offset: Option<String> = None;
+    let mut offset: Option<serde_json::Value> = None;
 
     for page_idx in 0..MAX_EA_PAGES {
         let variables = serde_json::json!({
@@ -576,7 +584,7 @@ async fn fetch_owned_games(token: &str) -> Result<Vec<DiscoveredGame>, String> {
             }
         }
         match next {
-            Some(c) if seen_cursors.insert(c.clone()) => offset = Some(c),
+            Some(c) if seen_cursors.insert(c.to_string()) => offset = Some(c),
             _ => break,
         }
     }
@@ -730,7 +738,7 @@ mod tests {
             }
         }"#;
         let (games, next) = parse_ea_owned_games_json(json).unwrap();
-        assert_eq!(next.as_deref(), Some("cursor_2"));
+        assert_eq!(next, Some(serde_json::Value::String("cursor_2".to_string())));
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].title, "Star Wars Jedi : Fallen Order");
         assert_eq!(
@@ -742,5 +750,54 @@ mod tests {
             Some("origin2://game/launch?offerIds=Origin.OFR.50.0004260")
         );
         assert!(!games[0].is_installed);
+    }
+
+    #[test]
+    fn ea_xml_parser_ignores_comments() {
+        let xml = r#"
+        <DiPManifest>
+            <!-- <packageType>dlc</packageType> <isTrial>1</isTrial> -->
+            <!-- <gameTitle locale="en_US">Commented Title</gameTitle> -->
+            <contentIDs><contentID>Origin.OFR.50.0007777</contentID></contentIDs>
+            <gameTitles><gameTitle locale="en_US">Real Game Title</gameTitle></gameTitles>
+        </DiPManifest>
+        "#;
+        let game = parse_installer_data_xml(xml, None).unwrap();
+        assert_eq!(game.title, "Real Game Title");
+        assert_eq!(
+            game.external_app_id.as_deref(),
+            Some("Origin.OFR.50.0007777")
+        );
+    }
+
+    #[test]
+    fn ea_graphql_allows_partial_errors_and_preserves_int_cursor() {
+        let partial = r#"{
+            "errors": [{ "message": "non-fatal field warning" }],
+            "data": {
+                "me": {
+                    "ownedGameProducts": {
+                        "next": 500,
+                        "items": [
+                            {
+                                "originOfferId": "Origin.OFR.50.0008888",
+                                "product": { "name": "It Takes Two" }
+                            }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let (games, next) = parse_ea_owned_games_json(partial).unwrap();
+        assert_eq!(next, Some(serde_json::Value::from(500)));
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].title, "It Takes Two");
+
+        let fatal = r#"{
+            "errors": [{ "message": "Unauthorized" }],
+            "data": { "me": null }
+        }"#;
+        let err = parse_ea_owned_games_json(fatal).unwrap_err();
+        assert!(err.contains("Unauthorized"));
     }
 }

@@ -125,10 +125,11 @@ fn has_arg_ci(args: &[String], flag: &str) -> bool {
 
 fn is_abs_any_os(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if Path::new(trimmed).is_absolute()
-        || trimmed.starts_with(r"\\")
-        || trimmed.starts_with('/')
-    {
+    if Path::new(trimmed).is_absolute() || trimmed.starts_with(r"\\") {
+        return true;
+    }
+    #[cfg(not(target_os = "windows"))]
+    if trimmed.starts_with('/') {
         return true;
     }
     let bytes = trimmed.as_bytes();
@@ -607,7 +608,10 @@ mod tests {
         assert!(is_abs_any_os(r"C:\Games\Stellaris\stellaris.exe"));
         assert!(is_abs_any_os("D:/Games/Stellaris/stellaris.exe"));
         assert!(is_abs_any_os(r"\\server\share\game.exe"));
+        #[cfg(not(target_os = "windows"))]
         assert!(is_abs_any_os("/opt/games/stellaris"));
+        #[cfg(target_os = "windows")]
+        assert!(!is_abs_any_os("/opt/games/stellaris"));
         assert!(!is_abs_any_os(r"binaries\stellaris.exe"));
         assert!(!is_abs_any_os("../binaries/stellaris.exe"));
     }

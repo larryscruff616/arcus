@@ -398,8 +398,8 @@ export interface BannerVariant {
   resolved_file_path?: string;
   label: string;
   region: string;
-  source_path?: string;
-  artist?: string;
+  source_path?: string | null;
+  artist?: string | null;
 }
 
 export interface PlatformBannerEntry {
@@ -572,8 +572,8 @@ export interface BulkUpdateGamesRequest {
   edition_tag?: EditionTag | null;
   category_ids_add?: string[];
   category_ids_set?: string[];
-  developer?: string;
-  publisher?: string;
+  developer?: string | null;
+  publisher?: string | null;
   controller_support?: ControllerSupport;
   completion_status?: CompletionStatus;
 }

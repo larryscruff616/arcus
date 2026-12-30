@@ -1256,6 +1256,8 @@ export function SettingsView() {
       await updateSettingsNow({ generations: nextRules });
       genDirtyRef.current = false;
       setGenDirty(false);
+    } catch {
+      /* toasted in ArcusStore */
     } finally {
       setSavingGenerations(false);
     }
@@ -1957,7 +1959,7 @@ export function SettingsView() {
   };
 
   const handleScanEmu = async () => {
-    if (!emuDraftRef.current) return;
+    if (!emuDraftRef.current || isAnySyncRunning) return;
     setScanningEmuId(emuDraftRef.current.id);
     try {
       if (autoSaveTimerRef.current !== null) {
@@ -2035,15 +2037,17 @@ export function SettingsView() {
     if (isAnySyncRunning || restoringLibrary || backingUp) return;
     setRestoringLibrary(true);
     try {
-      cancelPendingSaves();
       if (autoSaveTimerRef.current !== null) {
         window.clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
       }
+      await cancelPendingSaves();
+      await arcusApi.restoreLibrary(file);
       queuedAutoSaveRef.current.clear();
       emuDirtyRef.current = false;
       setEmuDirty(false);
-      await arcusApi.restoreLibrary(file);
+      genDirtyRef.current = false;
+      setGenDirty(false);
       setPendingRestorePath(null);
       await refreshLibrary();
       pushToast('Library restored from backup', 'success');
@@ -2111,7 +2115,7 @@ export function SettingsView() {
           setConfirmResetCollections(false);
         }
       } else if (activeSettingsTab === 'data') {
-        if (pendingRestorePath) {
+        if (pendingRestorePath && !restoringLibrary) {
           e.preventDefault();
           e.stopPropagation();
           setPendingRestorePath(null);
@@ -2152,6 +2156,7 @@ export function SettingsView() {
     confirmDeleteUnused,
     confirmResetCollections,
     pendingRestorePath,
+    restoringLibrary,
     confirmClearBlacklist,
     confirmClearBanners,
     confirmSignOutStore,
@@ -2178,6 +2183,7 @@ export function SettingsView() {
   };
 
   const handleScanCustomGamesFolder = async () => {
+    if (scanningCustomFolder || importingShortcuts) return;
     setScanningCustomFolder(true);
     try {
       const folder = await arcusApi.pickFolder('Select Folder to Scan for PC Games');
@@ -2196,6 +2202,7 @@ export function SettingsView() {
   };
 
   const handleImportShortcuts = async () => {
+    if (scanningCustomFolder || importingShortcuts) return;
     setImportingShortcuts(true);
     try {
       const files = await arcusApi.pickFiles('Select Shortcut(s) or Executable(s)', ['lnk', 'url', 'exe']);
@@ -3202,7 +3209,7 @@ export function SettingsView() {
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    disabled={scanningCustomFolder}
+                    disabled={scanningCustomFolder || importingShortcuts}
                     onClick={() => void handleScanCustomGamesFolder()}
                     className="flex items-center gap-2 rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
                   >
@@ -3215,7 +3222,7 @@ export function SettingsView() {
                   </button>
                   <button
                     type="button"
-                    disabled={importingShortcuts}
+                    disabled={scanningCustomFolder || importingShortcuts}
                     onClick={() => void handleImportShortcuts()}
                     className="flex items-center gap-2 rounded-none border border-white/12 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
                   >
@@ -4654,7 +4661,7 @@ export function SettingsView() {
                           </button>
                           <button
                             type="button"
-                            disabled={scanningEmuId === emuDraft.id || savingEmu}
+                            disabled={scanningEmuId === emuDraft.id || savingEmu || isAnySyncRunning}
                             onClick={() => void handleScanEmu()}
                             className="inline-flex items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:opacity-50"
                           >

@@ -47,11 +47,11 @@ pub fn clean_title(raw: &str) -> String {
     });
     let re_brackets = RE_BRACKETS.get_or_init(|| Regex::new(r"\s*\[[^\]]*\]").unwrap());
     let re_editions = RE_EDITIONS.get_or_init(|| {
-        Regex::new(r"(?i)(?:\s*[-:]\s*|\s+)(?:GOTY|Game of the Year Edition|Definitive Edition|Complete Edition|Enhanced Edition|Ultimate Edition|Digital Deluxe Edition|Deluxe Edition|Collector'?s Edition|Standard Edition)\s*$").unwrap()
+        Regex::new(r"(?i)(?:\s*[-:]\s*|\s+)(?:Game of the Year Edition|GOTY Edition|GOTY|Definitive Edition|Complete Edition|Enhanced Edition|Ultimate Edition|Digital Deluxe Edition|Deluxe Edition|Collector'?s Edition|Standard Edition|Special Edition|Gold Edition|Director'?s Cut)\s*$").unwrap()
     });
     let re_spaces = RE_SPACES.get_or_init(|| Regex::new(r"\s+").unwrap());
 
-    let s = raw.replace(['™', '®', '©', '℠'], "");
+    let s = crate::metadata::strip_trademark_symbols(raw);
     let s = re_brackets.replace_all(&s, "");
     let s = re_parens.replace_all(&s, "");
     let s = re_editions.replace_all(&s, "");
@@ -441,5 +441,13 @@ mod tests {
     fn meta17_clean_title_strips_trademarks_before_editions() {
         assert_eq!(clean_title("DOOM® - Definitive Edition™"), "DOOM");
         assert_eq!(clean_title("Control™: Ultimate Edition®"), "Control");
+    }
+
+    #[test]
+    fn meta11_clean_title_strips_ascii_trademarks_and_aligned_editions() {
+        assert_eq!(clean_title("Quake (R) - Special Edition (TM)"), "Quake");
+        assert_eq!(clean_title("Death Stranding: Director's Cut"), "Death Stranding");
+        assert_eq!(clean_title("Age of Empires II: Gold Edition (C)"), "Age of Empires II");
+        assert_eq!(clean_title("Batman: Arkham City - GOTY Edition"), "Batman: Arkham City");
     }
 }
