@@ -18,11 +18,8 @@ impl Drop for SingleInstanceGuard {
 #[cfg(all(target_os = "windows", feature = "gui"))]
 fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
     use std::ptr;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
 
     let mutex_name: Vec<u16> = "Local\\ArcusLauncherSingleInstance"
         .encode_utf16()
@@ -34,19 +31,11 @@ fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
     }
 
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = "Arcus"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let hwnd = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
-        if !hwnd.is_null() {
-            unsafe {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-            }
-        }
+        // Focus the existing instance via authenticated IPC so we never match unrelated
+        // windows titled "Arcus" (e.g. Explorer) or un-maximize a maximized window.
+        let _ = arcus_lib::try_forward_focus_window();
         unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(handle);
+            CloseHandle(handle);
         }
         std::process::exit(0);
     }

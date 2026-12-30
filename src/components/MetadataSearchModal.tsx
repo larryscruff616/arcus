@@ -628,6 +628,7 @@ export function MetadataSearchModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         if (applying) return;
         onClose();
@@ -887,14 +888,15 @@ export function MetadataSearchModal({
               <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
+                  disabled={applying}
                   onClick={onClose}
-                  className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100"
+                  className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
-                  disabled={!selectedItem || applying}
+                  disabled={!selectedItem || enriching || applying}
                   onClick={() => void handleProceedToCompare(selectedItem)}
                   className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:opacity-50"
                 >
@@ -1595,7 +1597,8 @@ export function MediaSearchModal({
 
       try {
         const queryMatchesOriginal =
-          trimmed.toLowerCase() === gameTitle.trim().toLowerCase();
+          trimmed.toLowerCase() ===
+          stripTrademarkSymbols(gameTitle).trim().toLowerCase();
         const res = await arcusApi.fetchArtworkBySource(
           trimmed,
           searchSource,
@@ -1648,6 +1651,7 @@ export function MediaSearchModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         if (downloadingUrl) return;
         onClose();
@@ -1692,7 +1696,10 @@ export function MediaSearchModal({
       : 'aspect-[3/1] p-3 rounded-none';
 
   const showingSgdbGames = source === 'steamgriddb' && sgdbPhase === 'games';
-  const showingSgdbBack = source === 'steamgriddb' && sgdbPhase === 'artwork';
+  const showingSgdbBack =
+    source === 'steamgriddb' &&
+    sgdbGames.length > 0 &&
+    (sgdbPhase === 'artwork' || Boolean(error));
   const entityLabel = entityKind === 'series' ? 'Collection' : 'Game';
 
   return (
@@ -1798,8 +1805,9 @@ export function MediaSearchModal({
                   <button
                     key={`${item.source}-${item.external_id}-${idx}`}
                     type="button"
+                    disabled={sgdbLoadingGame || Boolean(downloadingUrl)}
                     onClick={() => void handleSelectSgdbGame(item)}
-                    className="flex w-full items-center gap-3 rounded-none border border-white/8 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E]"
+                    className="flex w-full items-center gap-3 rounded-none border border-white/8 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E] disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <div className="aspect-[264/374] w-16 shrink-0 overflow-hidden bg-[#0E1015]">
                       <FallbackImg

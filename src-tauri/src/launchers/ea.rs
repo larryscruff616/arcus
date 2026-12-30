@@ -139,6 +139,9 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
                     .get_value::<String, _>("DisplayName")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
+                let publisher = sub
+                    .get_value::<String, _>("Publisher")
+                    .unwrap_or_default();
                 let key_lower = subkey_name.to_ascii_lowercase();
                 let cmd_lower = cmd.to_ascii_lowercase();
 
@@ -156,12 +159,17 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
                 }
 
                 if fallback_cmd.is_none() {
-                    let gid_match = gid_norm
-                        .as_deref()
-                        .filter(|g| g.len() >= 4)
-                        .is_some_and(|g| {
-                            key_lower.contains(g) || display_name.contains(g) || cmd_lower.contains(g)
-                        });
+                    let exact_key_match = gid_norm.as_deref().is_some_and(|g| key_lower == g);
+                    let gid_match = exact_key_match
+                        || (is_ea_publisher(&publisher)
+                            && gid_norm
+                                .as_deref()
+                                .filter(|g| g.len() >= 4)
+                                .is_some_and(|g| {
+                                    key_lower.contains(g)
+                                        || display_name.contains(g)
+                                        || cmd_lower.contains(g)
+                                }));
                     if gid_match {
                         fallback_cmd = Some(cmd.to_string());
                     }
@@ -214,12 +222,24 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
     if include_owned {
         if let Ok(Some(token)) = credentials::get_secret("ea_access_token") {
-            if !token.trim().is_empty() {
-                if let Ok(owned) = fetch_owned_games(token.trim()).await {
-                    for g in owned {
-                        if let Some(ref id) = g.external_app_id {
-                            games_by_id.entry(id.clone()).or_insert(g);
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                match fetch_owned_games(trimmed).await {
+                    Ok(owned) => {
+                        for g in owned {
+                            if let Some(ref id) = g.external_app_id {
+                                games_by_id.entry(id.clone()).or_insert(g);
+                            }
                         }
+                    }
+                    Err(e) => {
+                        let auth_err = e.contains("401") || e.contains("403");
+                        if auth_err || games_by_id.is_empty() {
+                            return Err(format!(
+                                "EA owned-library sync failed: {e}. Try signing in again in Settings → Stores."
+                            ));
+                        }
+                        eprintln!("[arcus][ea] owned-library sync failed (keeping installed games): {e}");
                     }
                 }
             }
@@ -231,20 +251,75 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     Ok(out)
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_ea_publisher(publisher: &str) -> bool {
+    let p = publisher.trim().to_ascii_lowercase();
+    p == "ea" || p.starts_with("ea ") || p.starts_with("ea,") || p.contains("electronic arts")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn decode_xml_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 4 && bytes[0] == b'<' && bytes[1] == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes)
+        .trim_start_matches('\u{feff}')
+        .to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn read_installer_data_xml(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(decode_xml_bytes(&bytes))
+}
+
 #[cfg(target_os = "windows")]
 fn scan_installed_ea() -> Vec<DiscoveredGame> {
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
 
     let mut out = Vec::new();
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+
+    let mut push_dir = |dir: PathBuf| {
+        let key = dir
+            .to_string_lossy()
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if !key.is_empty() && seen_dirs.insert(key) {
+            candidate_dirs.push(dir);
+        }
+    };
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     for sub in [
         r"SOFTWARE\WOW6432Node\EA Games",
         r"SOFTWARE\EA Games",
         r"SOFTWARE\WOW6432Node\Origin Games",
+        r"SOFTWARE\Origin Games",
     ] {
         if let Ok(root) = hklm.open_subkey(sub) {
             for key_name in root.enum_keys().flatten() {
@@ -252,7 +327,7 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
                     if let Ok(dir) = k.get_value::<String, _>("Install Dir") {
                         let cleaned = dir.trim().trim_matches('"').trim();
                         if !cleaned.is_empty() {
-                            candidate_dirs.push(PathBuf::from(cleaned));
+                            push_dir(PathBuf::from(cleaned));
                         }
                     }
                 }
@@ -268,7 +343,7 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
         if let Ok(entries) = std::fs::read_dir(p) {
             for entry in entries.flatten() {
                 if entry.path().is_dir() {
-                    candidate_dirs.push(entry.path());
+                    push_dir(entry.path());
                 }
             }
         }
@@ -279,7 +354,7 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
             continue;
         }
         let xml_path = dir.join("__Installer").join("installerdata.xml");
-        if let Ok(xml) = std::fs::read_to_string(&xml_path) {
+        if let Some(xml) = read_installer_data_xml(&xml_path) {
             if let Some(game) =
                 parse_installer_data_xml(&xml, Some(dir.to_string_lossy().to_string()))
             {
@@ -303,11 +378,210 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
     Vec::new()
 }
 
-async fn fetch_owned_games(_token: &str) -> Result<Vec<DiscoveredGame>, String> {
-    // EA Desktop entitlement endpoints require a session-scoped GraphQL/OAuth
-    // token obtained via the in-app WebView2 login popup. Returning empty keeps
-    // local installed scanning fully functional without errors.
-    Ok(Vec::new())
+const EA_GRAPHQL_URL: &str = "https://service-aggregation-layer.juno.ea.com/graphql";
+const EA_OWNED_GAMES_HASH: &str =
+    "779f1cd1355699752e20c0b3877847f4e3010ef5de131c248e98f8eff84f0718";
+
+fn clean_ea_title(raw: &str) -> String {
+    raw.replace(['™', '®', '©'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses one page of EA's `getPreloadedOwnedGames` GraphQL response into
+/// `(games, next_cursor)`, filtering out trials and launcher wrappers.
+pub fn parse_ea_owned_games_json(
+    json_str: &str,
+) -> Result<(Vec<DiscoveredGame>, Option<String>), String> {
+    let val: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("Failed to parse EA GraphQL response: {e}"))?;
+
+    if let Some(errs) = val.get("errors").and_then(|v| v.as_array()) {
+        if let Some(first_msg) = errs
+            .first()
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(format!("EA GraphQL error: {first_msg}"));
+        }
+    }
+
+    let owned_node = val
+        .pointer("/data/me/ownedGameProducts")
+        .ok_or_else(|| "EA GraphQL response missing data.me.ownedGameProducts".to_string())?;
+
+    let next_cursor = owned_node
+        .get("next")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(items) = owned_node.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            let is_ungated_trial = item
+                .get("isUngatedTrial")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_trial_details = item
+                .get("trialDetails")
+                .is_some_and(|v| !v.is_null());
+            if is_ungated_trial || has_trial_details {
+                continue;
+            }
+
+            let product = item.get("product");
+            let is_launcher = item
+                .pointer("/baseItem/isLauncher")
+                .or_else(|| item.pointer("/product/baseItem/isLauncher"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_launcher {
+                continue;
+            }
+
+            let offer_id = item
+                .get("originOfferId")
+                .or_else(|| product.and_then(|p| p.get("originOfferId")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(offer_id) = offer_id else {
+                continue;
+            };
+
+            let raw_name = product
+                .and_then(|p| p.get("name"))
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = clean_ea_title(raw_name);
+            if title.is_empty() || !seen.insert(offer_id.to_ascii_lowercase()) {
+                continue;
+            }
+
+            let offer = offer_id.to_string();
+            out.push(DiscoveredGame {
+                title,
+                launcher_type: "ea".to_string(),
+                external_app_id: Some(offer.clone()),
+                edition_label: None,
+                platform_label: "PC".to_string(),
+                emulator_id: None,
+                emulator_profile_id: None,
+                multi_disc_group_key: None,
+                rom_path: None,
+                install_dir: None,
+                executable_path: None,
+                launch_uri: Some(format!("origin2://game/launch?offerIds={offer}")),
+                install_uri: Some(format!("origin2://game/launch?offerIds={offer}")),
+                launch_args: None,
+                is_installed: false,
+                install_size_bytes: None,
+                release_date: None,
+                controller_support: None,
+            });
+        }
+    }
+
+    Ok((out, next_cursor))
+}
+
+async fn fetch_owned_games(token: &str) -> Result<Vec<DiscoveredGame>, String> {
+    use std::collections::HashSet;
+
+    const MAX_EA_PAGES: usize = 20;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let extensions = serde_json::json!({
+        "persistedQuery": {
+            "version": 1,
+            "sha256Hash": EA_OWNED_GAMES_HASH
+        }
+    })
+    .to_string();
+
+    let mut out = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut offset: Option<String> = None;
+
+    for page_idx in 0..MAX_EA_PAGES {
+        let variables = serde_json::json!({
+            "isMac": false,
+            "addFieldsToPreloadGames": true,
+            "locale": "en",
+            "limit": 500,
+            "next": offset,
+            "type": ["DIGITAL_FULL_GAME", "PACKAGED_FULL_GAME"],
+            "entitlementEnabled": true,
+            "storefronts": ["EA"],
+            "ownershipMethods": [
+                "UNKNOWN",
+                "ASSOCIATION",
+                "PURCHASE",
+                "REDEMPTION",
+                "GIFT_RECEIPT",
+                "ENTITLEMENT_GRANT",
+                "DIRECT_ENTITLEMENT",
+                "PRE_ORDER_PURCHASE"
+            ],
+            "platforms": ["PC"]
+        })
+        .to_string();
+
+        let resp = client
+            .get(EA_GRAPHQL_URL)
+            .bearer_auth(token)
+            .query(&[
+                ("operationName", "getPreloadedOwnedGames"),
+                ("variables", variables.as_str()),
+                ("extensions", extensions.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("EA GraphQL request failed: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "EA GraphQL returned HTTP {} on page {}",
+                resp.status(),
+                page_idx + 1
+            ));
+        }
+
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read EA GraphQL response: {e}"))?;
+        let (page_games, next) = parse_ea_owned_games_json(&body)?;
+        for g in page_games {
+            if let Some(ref id) = g.external_app_id {
+                if seen_ids.insert(id.to_ascii_lowercase()) {
+                    out.push(g);
+                }
+            }
+        }
+        match next {
+            Some(c) if seen_cursors.insert(c.clone()) => offset = Some(c),
+            _ => break,
+        }
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -375,5 +649,98 @@ mod tests {
         </DiPManifest>
         "#;
         assert!(parse_installer_data_xml(xml_trial, None).is_none());
+    }
+
+    #[test]
+    fn ea_publisher_check_and_utf16_xml_decoding() {
+        assert!(is_ea_publisher("Electronic Arts"));
+        assert!(is_ea_publisher("Electronic Arts, Inc."));
+        assert!(is_ea_publisher("EA"));
+        assert!(is_ea_publisher("EA Sports"));
+        assert!(is_ea_publisher("EA, Inc."));
+        assert!(!is_ea_publisher("Easy Software"));
+        assert!(!is_ea_publisher("Valve"));
+        assert!(!is_ea_publisher(""));
+
+        let xml = r#"<DiPManifest><contentIDs><contentID>OFR.1</contentID></contentIDs><gameTitles><gameTitle locale="en_US">Mass Effect</gameTitle></gameTitles></DiPManifest>"#;
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in xml.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(
+            parse_installer_data_xml(&decode_xml_bytes(&utf16le), None)
+                .unwrap()
+                .title,
+            "Mass Effect"
+        );
+
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in xml.encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(
+            parse_installer_data_xml(&decode_xml_bytes(&utf16be), None)
+                .unwrap()
+                .title,
+            "Mass Effect"
+        );
+
+        let utf8_bom = format!("\u{feff}{xml}");
+        assert_eq!(
+            parse_installer_data_xml(&decode_xml_bytes(utf8_bom.as_bytes()), None)
+                .unwrap()
+                .title,
+            "Mass Effect"
+        );
+    }
+
+    #[test]
+    fn parses_ea_owned_games_graphql_and_filters_trials_and_launchers() {
+        let json = r#"{
+            "data": {
+                "me": {
+                    "ownedGameProducts": {
+                        "next": "cursor_2",
+                        "items": [
+                            {
+                                "originOfferId": "Origin.OFR.50.0004260",
+                                "isUngatedTrial": false,
+                                "trialDetails": null,
+                                "baseItem": { "isLauncher": false },
+                                "product": { "name": "Star Wars Jedi™: Fallen Order" }
+                            },
+                            {
+                                "originOfferId": "Origin.OFR.TRIAL.1",
+                                "isUngatedTrial": true,
+                                "product": { "name": "Some Trial" }
+                            },
+                            {
+                                "originOfferId": "Origin.OFR.TRIAL.2",
+                                "trialDetails": { "duration": 10 },
+                                "product": { "name": "EA Play Trial" }
+                            },
+                            {
+                                "originOfferId": "Origin.OFR.LAUNCHER.1",
+                                "baseItem": { "isLauncher": true },
+                                "product": { "name": "Launcher Wrapper" }
+                            }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let (games, next) = parse_ea_owned_games_json(json).unwrap();
+        assert_eq!(next.as_deref(), Some("cursor_2"));
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].title, "Star Wars Jedi : Fallen Order");
+        assert_eq!(
+            games[0].external_app_id.as_deref(),
+            Some("Origin.OFR.50.0004260")
+        );
+        assert_eq!(
+            games[0].launch_uri.as_deref(),
+            Some("origin2://game/launch?offerIds=Origin.OFR.50.0004260")
+        );
+        assert!(!games[0].is_installed);
     }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   AlertTriangle,
@@ -23,6 +23,7 @@ import { useArcusCore, useArcusSync, useArcusToasts } from '../store/ArcusStore'
 import { arcusApi, isTauriRuntime } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
 import {
+  DEFAULT_GENERATIONS,
   foldDiacritics,
   formatRelativeDate,
   LAUNCHER_LABELS,
@@ -103,6 +104,50 @@ function toggleMultiValue<T>(list: T[], value: T, ctrlKey: boolean): T[] {
     return [];
   }
   return [value];
+}
+
+function FilterFlyoutPanel({ children }: { children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [flipLeft, setFlipLeft] = useState(false);
+  const [topOffset, setTopOffset] = useState(0);
+  const [maxHeight, setMaxHeight] = useState(320);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const parentRect = parent.getBoundingClientRect();
+    const elWidth = el.offsetWidth || 224;
+    const shouldFlip = parentRect.right + 1 + elWidth > vw - margin && parentRect.left - 1 - elWidth >= margin;
+    setFlipLeft(shouldFlip);
+
+    const nextMaxHeight = Math.max(120, Math.min(320, vh - margin * 2));
+    setMaxHeight(nextMaxHeight);
+
+    const naturalHeight = Math.min(el.scrollHeight, nextMaxHeight);
+    const overflowBottom = parentRect.top + naturalHeight - (vh - margin);
+    if (overflowBottom > 0) {
+      const clampedTop = Math.max(-parentRect.top + margin, -overflowBottom);
+      setTopOffset(clampedTop);
+    } else {
+      setTopOffset(0);
+    }
+  }, []);
+
+  return (
+    <div
+      ref={ref}
+      style={{ top: `${topOffset}px`, maxHeight: `${maxHeight}px` }}
+      className={`absolute ${
+        flipLeft ? 'right-full mr-px' : 'left-full ml-px'
+      } z-50 w-56 overflow-y-auto rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl`}
+    >
+      {children}
+    </div>
+  );
 }
 
 export function Header() {
@@ -316,9 +361,11 @@ export function Header() {
   }, [games]);
 
   const availableGenerations = useMemo(() => {
-    return [...(settings.generations ?? [])].sort((a, b) =>
-      a.start_date.localeCompare(b.start_date)
-    );
+    const source =
+      settings.generations && settings.generations.length > 0
+        ? settings.generations
+        : DEFAULT_GENERATIONS;
+    return [...source].sort((a, b) => a.start_date.localeCompare(b.start_date));
   }, [settings.generations]);
 
   const availableSources = useMemo(() => {
@@ -370,8 +417,48 @@ export function Header() {
   const searchResults = useMemo(() => {
     const q = foldDiacritics(filters.search_query.trim());
     if (!q) return { matchedSeries: [], matchedGames: [] };
+
+    const childrenByParent = new Map<string, string[]>();
+    for (const s of series) {
+      if (!s.parent_series_id) continue;
+      const list = childrenByParent.get(s.parent_series_id);
+      if (list) list.push(s.id);
+      else childrenByParent.set(s.parent_series_id, [s.id]);
+    }
+    const gamesBySeries = new Map<string, typeof games>();
+    for (const g of games) {
+      if (!g.series_id) continue;
+      const list = gamesBySeries.get(g.series_id);
+      if (list) list.push(g);
+      else gamesBySeries.set(g.series_id, [g]);
+    }
+    const collectSeriesGames = (rootId: string) => {
+      const visited = new Set<string>();
+      const stack = [rootId];
+      const members: typeof games = [];
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        if (visited.has(id)) continue;
+        visited.add(id);
+        const direct = gamesBySeries.get(id);
+        if (direct) members.push(...direct);
+        const children = childrenByParent.get(id);
+        if (children) stack.push(...children);
+      }
+      return members;
+    };
+
     const matchedSeries = series
-      .filter((s) => foldDiacritics(s.name).includes(q))
+      .filter((s) => {
+        if (!foldDiacritics(s.name).includes(q)) return false;
+        if (visibilityMode === 'both') return true;
+        const members = collectSeriesGames(s.id);
+        if (visibilityMode === 'visible') {
+          const allHidden = members.length > 0 && members.every((g) => g.is_hidden);
+          return !allHidden;
+        }
+        return members.some((g) => g.is_hidden);
+      })
       .slice(0, 4);
     const matchedGames = games
       .filter((g) => {
@@ -561,8 +648,6 @@ export function Header() {
   ];
 
   const renderFilterFlyout = (key: FilterSubmenuKey) => {
-    const baseCls =
-      'absolute top-0 left-full ml-px w-56 max-h-80 overflow-y-auto rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl z-50';
     const itemCls = (selected: boolean) =>
       `flex w-full items-center justify-between gap-2 rounded-none px-3 py-1.5 text-left text-xs transition-colors ${
         selected
@@ -572,7 +657,7 @@ export function Header() {
 
     if (key === 'visibility') {
       return (
-        <div className={baseCls}>
+        <FilterFlyoutPanel key={key}>
           {VISIBILITY_OPTIONS.map((opt) => (
             <button
               key={opt.value}
@@ -586,13 +671,13 @@ export function Header() {
               )}
             </button>
           ))}
-        </div>
+        </FilterFlyoutPanel>
       );
     }
 
     if (key === 'platform') {
       return (
-        <div className={baseCls}>
+        <FilterFlyoutPanel key={key}>
           <button
             type="button"
             onClick={() => updateFilters({ platforms: [] })}
@@ -626,13 +711,13 @@ export function Header() {
           {availablePlatforms.length === 0 && (
             <div className="px-3 py-1.5 text-[11px] text-slate-500">No platforms found</div>
           )}
-        </div>
+        </FilterFlyoutPanel>
       );
     }
 
     if (key === 'generation') {
       return (
-        <div className={baseCls}>
+        <FilterFlyoutPanel key={key}>
           <button
             type="button"
             onClick={() => updateFilters({ generation_ids: [] })}
@@ -667,13 +752,13 @@ export function Header() {
               </button>
             );
           })}
-        </div>
+        </FilterFlyoutPanel>
       );
     }
 
     if (key === 'release_type') {
       return (
-        <div className={baseCls}>
+        <FilterFlyoutPanel key={key}>
           <button
             type="button"
             onClick={() => updateFilters({ edition_tags: [] })}
@@ -708,13 +793,13 @@ export function Header() {
               </button>
             );
           })}
-        </div>
+        </FilterFlyoutPanel>
       );
     }
 
     if (key === 'controller') {
       return (
-        <div className={baseCls}>
+        <FilterFlyoutPanel key={key}>
           {CONTROLLER_OPTIONS.map((opt) => (
             <button
               key={opt.value}
@@ -728,13 +813,13 @@ export function Header() {
               )}
             </button>
           ))}
-        </div>
+        </FilterFlyoutPanel>
       );
     }
 
     if (key === 'completion') {
       return (
-        <div className={baseCls}>
+        <FilterFlyoutPanel key={key}>
           <button
             type="button"
             onClick={() => updateFilters({ completion_statuses: [] })}
@@ -769,13 +854,13 @@ export function Header() {
               </button>
             );
           })}
-        </div>
+        </FilterFlyoutPanel>
       );
     }
 
     if (key === 'source') {
       return (
-        <div className={baseCls}>
+        <FilterFlyoutPanel key={key}>
           <button
             type="button"
             onClick={() => updateFilters({ sources: [] })}
@@ -809,12 +894,12 @@ export function Header() {
               </button>
             );
           })}
-        </div>
+        </FilterFlyoutPanel>
       );
     }
 
     return (
-      <div className={baseCls}>
+      <FilterFlyoutPanel key={key}>
         {METADATA_OPTIONS.map((opt) => (
           <button
             key={opt.value}
@@ -828,7 +913,7 @@ export function Header() {
             )}
           </button>
         ))}
-      </div>
+      </FilterFlyoutPanel>
     );
   };
 
@@ -983,9 +1068,13 @@ export function Header() {
                       >
                         <button
                           type="button"
-                          onClick={() =>
-                            setActiveSubmenu((curr) => (curr === row.key ? null : row.key))
-                          }
+                          onClick={(e) => {
+                            if (e.detail === 0) {
+                              setActiveSubmenu((curr) => (curr === row.key ? null : row.key));
+                            } else {
+                              setActiveSubmenu(row.key);
+                            }
+                          }}
                           className={`flex w-full items-center justify-between gap-2 rounded-none px-3 py-1.5 text-left text-xs transition-colors ${
                             isSubOpen
                               ? 'bg-white/[0.08] text-white'
@@ -1133,7 +1222,10 @@ export function Header() {
                   }
                   value={filters.search_query}
                   onFocus={() => setSearchFocused(true)}
-                  onChange={(e) => updateFilters({ search_query: e.target.value })}
+                  onChange={(e) => {
+                    setSearchFocused(true);
+                    updateFilters({ search_query: e.target.value });
+                  }}
                   onKeyDown={(e) => {
                     if (!showSearchDropdown || flatSearchResults.length === 0) return;
                     if (e.key === 'ArrowDown') {
@@ -1374,11 +1466,12 @@ export function Header() {
                 <div className="absolute top-full right-0 z-40 mt-1 w-72 overflow-hidden rounded-none border border-white/10 bg-[#161B26] p-1 shadow-2xl">
                   <button
                     type="button"
+                    disabled={syncStatus.is_syncing}
                     onClick={() => {
                       void triggerSync('all');
                       setSyncOpen(false);
                     }}
-                    className="flex w-full items-center justify-between rounded-none bg-[#06C8C8]/12 px-3 py-2 text-left text-xs font-semibold text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20"
+                    className="flex w-full items-center justify-between rounded-none bg-[#06C8C8]/12 px-3 py-2 text-left text-xs font-semibold text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className="flex items-center gap-2">
                       <RefreshCw
@@ -1412,11 +1505,12 @@ export function Header() {
                         <button
                           key={store}
                           type="button"
+                          disabled={syncStatus.is_syncing}
                           onClick={() => {
                             void triggerSync(store);
                             setSyncOpen(false);
                           }}
-                          className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06]"
+                          className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
                             <StoreIcon store={store} className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -1443,11 +1537,12 @@ export function Header() {
                     })}
                     <button
                       type="button"
+                      disabled={syncStatus.is_syncing}
                       onClick={() => {
                         void triggerSync('emulator');
                         setSyncOpen(false);
                       }}
-                      className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06]"
+                      className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
                         <StoreIcon store="emulator" className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />

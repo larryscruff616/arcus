@@ -26,12 +26,27 @@ pub struct ParsedShortcutItem {
 /// Spawns a custom executable directly with optional `install_dir` working
 /// directory and `launch_args`. Returns the spawned child PID.
 pub fn launch(source: &GameSource, skip_launchers: bool) -> Result<Option<u32>, String> {
+    if let Some(uri) = source
+        .launch_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::launchers::open_uri(uri)?;
+        return Ok(None);
+    }
+
     let exe = source
         .executable_path
         .as_deref()
         .map(|s| s.trim().trim_matches('"').trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Custom game source has no executable_path".to_string())?;
+
+    if crate::launchers::is_launch_uri(exe) {
+        crate::launchers::open_uri(exe)?;
+        return Ok(None);
+    }
 
     let install_dir = source
         .install_dir
@@ -245,7 +260,11 @@ fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
         return None;
     }
 
-    if let Some(rest) = lower.strip_prefix("steam://rungameid/") {
+    if let Some(rest) = lower
+        .strip_prefix("steam://rungameid/")
+        .or_else(|| lower.strip_prefix("steam://run/"))
+        .or_else(|| lower.strip_prefix("steam://launch/"))
+    {
         let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         let app_id = if id.is_empty() { None } else { Some(id) };
         return Some(("steam".to_string(), app_id));
@@ -340,8 +359,29 @@ fn strip_fragment_keep_query(s: &str) -> &str {
     s.split('#').next().unwrap_or(s).trim()
 }
 
+fn decode_shortcut_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    decode_ansi_cp1252(bytes)
+        .trim_start_matches('\u{feff}')
+        .to_string()
+}
+
 fn parse_url_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let content = decode_shortcut_bytes(&bytes);
     let mut in_section = false;
     let mut url: Option<String> = None;
     let mut working_dir: Option<String> = None;
@@ -617,8 +657,13 @@ fn parse_ms_shllink(bytes: &[u8]) -> Option<LnkData> {
                     }
                 }
                 if let Some(suf) = suffix {
-                    if base_path.ends_with('\\') && suf.starts_with('\\') {
+                    let base_has_sep = base_path.ends_with('\\') || base_path.ends_with('/');
+                    let suf_has_sep = suf.starts_with('\\') || suf.starts_with('/');
+                    if base_has_sep && suf_has_sep {
                         base_path.push_str(&suf[1..]);
+                    } else if !base_has_sep && !suf_has_sep {
+                        base_path.push('\\');
+                        base_path.push_str(&suf);
                     } else {
                         base_path.push_str(&suf);
                     }
@@ -710,21 +755,19 @@ fn read_lnk_com_overrides(path: &Path, data: &mut LnkData) {
             return;
         }
 
-        if data.target_path.is_none() {
-            for cap in [1024usize, 4096, 32768] {
-                let mut path_buf = vec![0u16; cap];
-                if link.GetPath(&mut path_buf, std::ptr::null_mut(), 0).is_ok() {
-                    let used = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
-                    if used + 1 >= cap && cap < 32768 {
-                        continue;
-                    }
-                    if let Some(s) = wide_buf_to_string(&path_buf) {
-                        data.target_path = Some(s);
-                    }
-                    break;
+        for cap in [1024usize, 4096, 32768] {
+            let mut path_buf = vec![0u16; cap];
+            if link.GetPath(&mut path_buf, std::ptr::null_mut(), 0).is_ok() {
+                let used = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                if used + 1 >= cap && cap < 32768 {
+                    continue;
+                }
+                if let Some(s) = wide_buf_to_string(&path_buf) {
+                    data.target_path = Some(s);
                 }
                 break;
             }
+            break;
         }
 
         for cap in [4096usize, 32768] {
@@ -1079,8 +1122,10 @@ pub fn scan_custom_games_folder(
         }
     }
 
-    let treat_as_single_game =
-        game_dirs.is_empty() && (!root_exes.is_empty() || has_root_bin_dir);
+    let treat_as_single_game = has_root_bin_dir
+        || (!root_exes.is_empty()
+            && (game_dirs.is_empty()
+                || game_dirs.iter().all(|d| find_best_exe_in_game_dir(d).is_none())));
 
     let mut results = Vec::new();
     let mut seen_targets = HashSet::new();
@@ -1501,5 +1546,102 @@ mod tests {
         assert!(is_junk_exe_name("Reporter.exe"));
         assert!(is_junk_exe_name("ReportCrash.exe"));
         assert!(!is_binaries_wrapper_dir("Release"));
+    }
+
+    #[test]
+    fn emu03_single_game_with_binaries_and_content_or_root_exe_and_data() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu03_ue_{}", uuid::Uuid::new_v4()));
+        let bin_dir = tmp.join("MyUEGame").join("Binaries").join("Win64");
+        let content_dir = tmp.join("MyUEGame").join("Content").join("Paks");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&content_dir).unwrap();
+        let shipping = bin_dir.join("MyUEGame-Win64-Shipping.exe");
+        std::fs::write(&shipping, vec![0u8; 1024]).unwrap();
+
+        let found = scan_custom_games_folder(&tmp.join("MyUEGame"), &[]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "MyUEGame");
+        assert_eq!(found[0].launch_target, shipping.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let tmp2 = std::env::temp_dir().join(format!("arcus_emu03_data_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp2.join("Data")).unwrap();
+        let game_exe = tmp2.join("IndieGame.exe");
+        std::fs::write(&game_exe, vec![0u8; 1024]).unwrap();
+        let found2 = scan_custom_games_folder(&tmp2, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp2);
+        assert_eq!(found2.len(), 1);
+        assert_eq!(found2[0].launch_target, game_exe.to_string_lossy());
+    }
+
+    #[test]
+    fn emu28_emu29_utf16_url_steam_run_launch_and_lnk_separator() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu28_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let text = "[InternetShortcut]\r\nURL=steam://run/620\r\n";
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        let u16le_path = tmp.join("Portal2.url");
+        std::fs::write(&u16le_path, utf16le).unwrap();
+
+        let text_be = "[InternetShortcut]\r\nURL=steam://launch/440\r\n";
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in text_be.encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        let u16be_path = tmp.join("TF2.url");
+        std::fs::write(&u16be_path, utf16be).unwrap();
+
+        let cp1252_path = tmp.join("Cafe.url");
+        std::fs::write(
+            &cp1252_path,
+            b"[InternetShortcut]\r\nURL=battlenet://launch/Hero\r\nWorkingDirectory=C:\\Caf\xE9\r\n",
+        )
+        .unwrap();
+
+        let items = parse_shortcut_files(&[
+            u16le_path.to_string_lossy().to_string(),
+            u16be_path.to_string_lossy().to_string(),
+            cp1252_path.to_string_lossy().to_string(),
+        ]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].source_type, "steam");
+        assert_eq!(items[0].store_app_id.as_deref(), Some("620"));
+        assert_eq!(items[1].source_type, "steam");
+        assert_eq!(items[1].store_app_id.as_deref(), Some("440"));
+        assert_eq!(items[2].source_type, "custom");
+        assert_eq!(items[2].launch_target, "battlenet://launch/Hero");
+        assert_eq!(items[2].working_dir.as_deref(), Some(r"C:\Café"));
+
+        // EMU-29: missing boundary slash between LocalBasePath and CommonPathSuffix.
+        let mut lnk = vec![0u8; 0x4C];
+        lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        lnk[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        lnk[0x14..0x18].copy_from_slice(&0x02u32.to_le_bytes()); // HAS_LINK_INFO
+        let base = b"C:\\Games\0";
+        let suf = b"Sub\\game.exe\0";
+        let hdr = 0x1Cu32;
+        let base_off = hdr;
+        let suf_off = base_off + base.len() as u32;
+        let total = suf_off + suf.len() as u32;
+        lnk.extend_from_slice(&total.to_le_bytes());
+        lnk.extend_from_slice(&hdr.to_le_bytes());
+        lnk.extend_from_slice(&1u32.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        lnk.extend_from_slice(&base_off.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        lnk.extend_from_slice(&suf_off.to_le_bytes());
+        lnk.extend_from_slice(base);
+        lnk.extend_from_slice(suf);
+        let parsed = parse_ms_shllink(&lnk).unwrap();
+        assert_eq!(parsed.target_path.as_deref(), Some(r"C:\Games\Sub\game.exe"));
     }
 }

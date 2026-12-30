@@ -100,6 +100,51 @@ function matchesWithWordBoundary(haystack: string, candidate: string): boolean {
   return pattern.test(haystack);
 }
 
+function isAbsoluteOrUrl(value: string): boolean {
+  if (isExternalOrAssetUrl(value)) return true;
+  if (value.startsWith('/')) return true;
+  if (/^[a-zA-Z]:[/\\]/.test(value)) return true;
+  if (value.startsWith('\\\\')) return true;
+  return false;
+}
+
+const BANNER_SYNONYMS: Record<string, string[]> = {
+  pc: ['windows', 'pc', 'steam', 'microsoft windows'],
+  ps1: ['playstation 1', 'playstation', 'psx', 'sony playstation', 'ps1'],
+  ps2: ['playstation 2', 'sony playstation 2', 'ps2'],
+  ps3: ['playstation 3', 'sony playstation 3', 'ps3'],
+  ps4: ['playstation 4', 'sony playstation 4', 'ps4'],
+  ps5: ['playstation 5', 'sony playstation 5', 'ps5'],
+  psp: ['playstation portable', 'sony psp', 'psp'],
+  'ps-vita': ['playstation vita', 'ps vita', 'vita'],
+  'mega-drive': ['sega genesis', 'sega mega drive', 'mega drive', 'genesis'],
+  snes: ['super nintendo entertainment system', 'super nintendo', 'super famicom', 'super nes', 'snes'],
+  nes: ['nintendo entertainment system', 'famicom', 'nes'],
+  'pc-engine': ['pc engine cd', 'pc-engine cd', 'pc engine', 'pc-engine', 'turbografx-16', 'turbografx', 'tg-16', 'tg16'],
+  gamecube: ['nintendo gamecube', 'gamecube', 'ngc', 'gc'],
+  n64: ['nintendo 64', 'n64'],
+  gba: ['nintendo game boy advance', 'game boy advance', 'gba'],
+  gbc: ['nintendo game boy color', 'game boy color', 'gbc'],
+  gb: ['nintendo game boy', 'game boy'],
+  nds: ['nintendo ds', 'nds', 'ds'],
+  '3ds': ['nintendo 3ds', '3ds'],
+  'wii-u': ['nintendo wii u', 'wii u', 'wiiu'],
+  wii: ['nintendo wii', 'wii'],
+  'nintendo-switch-2': ['nintendo switch 2', 'switch 2', 'nintendo-switch-2'],
+  switch: ['nintendo switch', 'switch'],
+  'neo-geo-cd': ['snk neo geo cd', 'neo geo cd', 'neogeo cd', 'neo-geo cd'],
+  'xbox-series': ['xbox series x|s', 'xbox series x', 'xbox series s', 'xbox series'],
+  'xbox-one': ['xbox one'],
+  'xbox-360': ['xbox 360', 'x360'],
+  'wonderswan-color': ['wonderswan color', 'wsc'],
+};
+
+const SORTED_BANNER_SYNONYMS: Array<{ key: string; term: string; list: string[] }> = Object.entries(
+  BANNER_SYNONYMS
+)
+  .flatMap(([key, list]) => list.map((term) => ({ key, term, list })))
+  .sort((a, b) => b.term.length - a.term.length);
+
 /**
  * Case-insensitive lookup for a platform's Banner Depot entry by id, name, or alias.
  */
@@ -118,53 +163,16 @@ export function findBannerEntry(
     if (entry.aliases.some((a) => a.toLowerCase() === needle)) return entry;
   }
 
-  // Soft alias/common synonym normalization (pick longest word-boundary match)
-  const synonyms: Record<string, string[]> = {
-    pc: ['windows', 'pc', 'steam', 'microsoft windows'],
-    ps1: ['playstation 1', 'playstation', 'psx', 'sony playstation', 'ps1'],
-    ps2: ['playstation 2', 'sony playstation 2', 'ps2'],
-    ps3: ['playstation 3', 'sony playstation 3', 'ps3'],
-    ps4: ['playstation 4', 'sony playstation 4', 'ps4'],
-    ps5: ['playstation 5', 'sony playstation 5', 'ps5'],
-    psp: ['playstation portable', 'sony psp', 'psp'],
-    'ps-vita': ['playstation vita', 'ps vita', 'vita'],
-    'mega-drive': ['sega genesis', 'sega mega drive', 'mega drive', 'genesis'],
-    snes: ['super nintendo entertainment system', 'super nintendo', 'super famicom', 'super nes', 'snes'],
-    nes: ['nintendo entertainment system', 'famicom', 'nes'],
-    gamecube: ['nintendo gamecube', 'gamecube', 'ngc', 'gc'],
-    n64: ['nintendo 64', 'n64'],
-    gba: ['nintendo game boy advance', 'game boy advance', 'gba'],
-    gbc: ['nintendo game boy color', 'game boy color', 'gbc'],
-    gb: ['nintendo game boy', 'game boy'],
-    nds: ['nintendo ds', 'nds', 'ds'],
-    '3ds': ['nintendo 3ds', '3ds'],
-    'wii-u': ['nintendo wii u', 'wii u', 'wiiu'],
-    wii: ['nintendo wii', 'wii'],
-    'nintendo-switch-2': ['nintendo switch 2', 'switch 2', 'nintendo-switch-2'],
-    switch: ['nintendo switch', 'switch'],
-    'neo-geo-cd': ['snk neo geo cd', 'neo geo cd', 'neogeo cd', 'neo-geo cd'],
-    'xbox-series': ['xbox series x|s', 'xbox series x', 'xbox series s', 'xbox series'],
-    'xbox-one': ['xbox one'],
-    'xbox-360': ['xbox 360', 'x360'],
-    'wonderswan-color': ['wonderswan color', 'wsc'],
-  };
-
-  let bestSynMatch: { entry: PlatformBannerEntry; len: number } | null = null;
-  for (const [key, list] of Object.entries(synonyms)) {
-    for (const term of list) {
-      if (!matchesWithWordBoundary(needle, term)) continue;
-      if (bestSynMatch && term.length <= bestSynMatch.len) continue;
-      const found =
-        manifest.platforms.find((e) => e.id.toLowerCase() === key) ??
-        manifest.platforms.find((e) => e.name.toLowerCase() === key) ??
-        manifest.platforms.find((e) => e.aliases.some((a) => list.includes(a.toLowerCase()))) ??
-        manifest.platforms.find((e) => matchesWithWordBoundary(e.id.toLowerCase(), key));
-      if (found) {
-        bestSynMatch = { entry: found, len: term.length };
-      }
-    }
+  // Soft alias/common synonym normalization sorted longest/most-specific first
+  for (const { key, term, list } of SORTED_BANNER_SYNONYMS) {
+    if (!matchesWithWordBoundary(needle, term)) continue;
+    const found =
+      manifest.platforms.find((e) => e.id.toLowerCase() === key) ??
+      manifest.platforms.find((e) => e.name.toLowerCase() === key) ??
+      manifest.platforms.find((e) => e.aliases.some((a) => list.includes(a.toLowerCase()))) ??
+      manifest.platforms.find((e) => matchesWithWordBoundary(e.id.toLowerCase(), key));
+    if (found) return found;
   }
-  if (bestSynMatch) return bestSynMatch.entry;
 
   // Longest word-boundary fallback on name/id
   let bestFallback: { entry: PlatformBannerEntry; len: number } | null = null;
@@ -231,12 +239,14 @@ export function resolvePlatformBannerUrl(
   if (selectedFile) {
     const variant = entry.variants.find((v) => v.file === selectedFile);
     if (variant?.resolved_file_path) return toAssetUrl(variant.resolved_file_path);
-    return toAssetUrl(selectedFile);
+    if (isAbsoluteOrUrl(selectedFile)) return toAssetUrl(selectedFile);
   }
 
   if (entry.resolved_default_path) return toAssetUrl(entry.resolved_default_path);
   const defVariant = entry.variants.find((v) => v.file === entry.default_banner) ?? entry.variants[0];
-  return toAssetUrl(defVariant?.resolved_file_path ?? defVariant?.file);
+  if (defVariant?.resolved_file_path) return toAssetUrl(defVariant.resolved_file_path);
+  if (defVariant?.file && isAbsoluteOrUrl(defVariant.file)) return toAssetUrl(defVariant.file);
+  return undefined;
 }
 
 /**
@@ -250,11 +260,16 @@ export function resolveGameBannerUrl(
   customMap: Record<string, string> = {}
 ): string | undefined {
   const src = game.sources?.find((s) => s.is_default) ?? game.sources?.[0];
+  const platformLabel = src?.platform_label?.trim();
   if (!src || src.launcher_type === 'custom') {
+    if (platformLabel && platformLabel.toLowerCase() !== 'pc') {
+      const specific = resolvePlatformBannerUrl(manifest, platformLabel, selectedMap, customMap);
+      if (specific) return specific;
+    }
     return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);
   }
   if (src.launcher_type === 'emulator') {
-    return resolvePlatformBannerUrl(manifest, src.platform_label, selectedMap, customMap);
+    return resolvePlatformBannerUrl(manifest, platformLabel, selectedMap, customMap);
   }
 
   const storeBannerId = STORE_BANNER_IDS[src.launcher_type];
@@ -271,16 +286,20 @@ export function resolveGameBannerUrl(
       if (storeVariant?.resolved_file_path) return toAssetUrl(storeVariant.resolved_file_path);
       const pcVariant = pcEntry?.variants.find((v) => v.file === selectedFile);
       if (pcVariant?.resolved_file_path) return toAssetUrl(pcVariant.resolved_file_path);
-      return toAssetUrl(selectedFile);
+      if (isAbsoluteOrUrl(selectedFile)) return toAssetUrl(selectedFile);
     }
 
     if (storeEntry.resolved_default_path) return toAssetUrl(storeEntry.resolved_default_path);
     const defVariant =
       storeEntry.variants.find((v) => v.file === storeEntry.default_banner) ??
       storeEntry.variants[0];
-    if (defVariant?.resolved_file_path ?? defVariant?.file) {
-      return toAssetUrl(defVariant?.resolved_file_path ?? defVariant?.file);
-    }
+    if (defVariant?.resolved_file_path) return toAssetUrl(defVariant.resolved_file_path);
+    if (defVariant?.file && isAbsoluteOrUrl(defVariant.file)) return toAssetUrl(defVariant.file);
+  }
+
+  if (platformLabel && platformLabel.toLowerCase() !== 'pc') {
+    const specific = resolvePlatformBannerUrl(manifest, platformLabel, selectedMap, customMap);
+    if (specific) return specific;
   }
 
   return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);

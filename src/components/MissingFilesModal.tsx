@@ -5,12 +5,13 @@ import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
 import type { MissingFileEntry } from '../types/arcus';
 
 export function MissingFilesModal({ onClose }: { onClose: () => void }) {
-  const { setActiveModal, requestRemoveGames, games } = useArcusCore();
+  const { setActiveModal, requestRemoveGames, refreshLibrary, removeConfirm, games } = useArcusCore();
   const { pushToast } = useArcusToasts();
 
   const [entries, setEntries] = useState<MissingFileEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [removingSourceId, setRemovingSourceId] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const reqIdRef = useRef(0);
 
@@ -59,6 +60,7 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (removeConfirm !== null) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
@@ -66,19 +68,39 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose]);
+  }, [onClose, removeConfirm]);
 
   const handleEditGame = (gameId: string) => {
     setActiveModal({ type: 'edit_game', gameId });
   };
 
   const handleRemoveEntry = async (entry: MissingFileEntry) => {
-    const exists = games.some(
-      (g) => g.id === entry.game_id && (g.sources ?? []).some((s) => s.id === entry.source_id)
-    );
+    if (removingSourceId !== null) return;
+    const game = games.find((g) => g.id === entry.game_id);
+    const sources = game?.sources ?? [];
+    const exists = Boolean(game && sources.some((s) => s.id === entry.source_id));
     if (!exists) {
       pushToast('This game source is no longer in your library.', 'info');
       setEntries((prev) => prev.filter((item) => item.source_id !== entry.source_id));
+      return;
+    }
+    if (sources.length > 1) {
+      setRemovingSourceId(entry.source_id);
+      try {
+        await arcusApi.unlinkGameSource(entry.source_id);
+        if (mountedRef.current) {
+          setEntries((prev) => prev.filter((item) => item.source_id !== entry.source_id));
+        }
+        pushToast(`Removed broken source from "${entry.game_title}".`, 'success');
+        await refreshLibrary();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        pushToast(`Failed to remove source: ${message}`, 'error');
+      } finally {
+        if (mountedRef.current) {
+          setRemovingSourceId(null);
+        }
+      }
       return;
     }
     requestRemoveGames([entry.game_id]);
@@ -194,10 +216,15 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
                           </button>
                           <button
                             type="button"
+                            disabled={removingSourceId !== null}
                             onClick={() => void handleRemoveEntry(entry)}
-                            className="inline-flex items-center gap-1 rounded-none border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
+                            className="inline-flex items-center gap-1 rounded-none border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
                           >
-                            <Trash2 className="h-3 w-3" />
+                            {removingSourceId === entry.source_id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3 w-3" />
+                            )}
                             Remove
                           </button>
                         </div>

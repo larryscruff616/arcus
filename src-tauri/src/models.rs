@@ -217,9 +217,13 @@ pub struct BlacklistGameEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreConnectionSettings {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub connected: bool,
+    #[serde(default)]
     pub last_synced_at: Option<String>,
+    #[serde(default)]
     pub last_game_count: i32,
 }
 
@@ -236,7 +240,9 @@ impl Default for StoreConnectionSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSourceConfig {
+    #[serde(default)]
     pub id: String, // "steam" | "igdb" | "launchbox" | "gog" | "steamgriddb"
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -267,8 +273,11 @@ pub fn default_metadata_sources() -> Vec<MetadataSourceConfig> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GenerationRule {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub start_date: String, // YYYY-MM-DD
     #[serde(default)]
     pub platforms: Vec<String>,
@@ -332,6 +341,7 @@ pub fn default_generations() -> Vec<GenerationRule> {
                 "Sega Mega Drive".to_string(),
                 "Super Nintendo Entertainment System".to_string(),
                 "Super Nintendo".to_string(),
+                "Super NES".to_string(),
                 "SNES".to_string(),
                 "Super Famicom".to_string(),
                 "Sega CD".to_string(),
@@ -531,9 +541,35 @@ pub fn parse_date_to_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     None
 }
 
+fn contains_word_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
+    }
+    false
+}
+
 /// Computes the console generation ID for a game.
 /// - For ROMs (`is_rom == true`): matches `platform_label` case-insensitively against each rule's `platforms`
-///   (exact match first, then substring fallback only when the rule platform name length >= 3).
+///   (exact match first, then word-boundary substring fallback when length >= 3; forward matches rank
+///   longest rule name first, reverse matches rank shortest rule name first).
 /// - For non-ROMs (`is_rom == false`): parses `release_date` to `(y, m, d)` and returns the ID of the rule
 ///   whose `start_date` is the greatest date `<= (y, m, d)`.
 pub fn compute_game_generation(
@@ -555,23 +591,33 @@ pub fn compute_game_generation(
                 }
             }
         }
-        // 2. Substring fallback only when platform name length >= 3; pick longest match so
+        // 2. Word-boundary forward match (target contains rule platform); pick longest match so
         // "PlayStation 2" beats "PlayStation", "Game Boy Advance" beats "Game Boy", etc.
-        let mut best: Option<(usize, &str)> = None;
+        let mut best_fwd: Option<(usize, &str)> = None;
+        // 3. Word-boundary reverse match (rule platform contains target); pick shortest/closest p_lower.
+        let mut best_rev: Option<(usize, &str)> = None;
         for rule in rules {
             for p in &rule.platforms {
                 let p_lower = p.trim().to_ascii_lowercase();
-                if p_lower.len() >= 3
-                    && (target.contains(&p_lower) || (target.len() >= 3 && p_lower.contains(&target)))
-                {
+                if p_lower.len() >= 3 && contains_word_boundary(&target, &p_lower) {
                     let score = p_lower.len();
-                    if best.map_or(true, |(best_len, _)| score > best_len) {
-                        best = Some((score, rule.id.as_str()));
+                    if best_fwd.is_none_or(|(best_len, _)| score > best_len) {
+                        best_fwd = Some((score, rule.id.as_str()));
+                    }
+                } else if target.len() >= 3
+                    && p_lower.len() >= 3
+                    && contains_word_boundary(&p_lower, &target)
+                {
+                    let len = p_lower.len();
+                    if best_rev.is_none_or(|(best_len, _)| len < best_len) {
+                        best_rev = Some((len, rule.id.as_str()));
                     }
                 }
             }
         }
-        best.map(|(_, id)| id.to_string())
+        best_fwd
+            .or(best_rev)
+            .map(|(_, id)| id.to_string())
     } else {
         let date = parse_date_to_ymd(release_date?)?;
         rules
@@ -593,10 +639,21 @@ fn default_logo_artwork() -> Option<String> {
     Some("steamgriddb".to_string())
 }
 
+fn default_metadata_route_primary() -> String {
+    "steam".to_string()
+}
+
+fn default_metadata_route_artwork() -> String {
+    "same".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceMetadataRoute {
+    #[serde(default = "default_metadata_route_primary")]
     pub primary: String,          // "gog" | "steam" | "igdb" | "launchbox"
+    #[serde(default)]
     pub fallback: Option<String>, // None | "gog" | "steam" | "igdb" | "launchbox"
+    #[serde(default = "default_metadata_route_artwork")]
     pub artwork: String,          // "same" | "steamgriddb" | "gog" | "steam" | "igdb" | "launchbox"
     #[serde(default)]
     pub cover_artwork: Option<String>,
@@ -1146,8 +1203,10 @@ pub struct BulkUpdateGamesRequest {
     pub lock_series: Option<bool>,
     pub category_ids_add: Option<Vec<String>>,
     pub category_ids_set: Option<Vec<String>>,
-    pub developer: Option<String>,
-    pub publisher: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub developer: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub publisher: Option<Option<String>>,
     pub controller_support: Option<String>,
     pub completion_status: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -1333,5 +1392,77 @@ mod tests {
         assert_eq!(normalize_controller_support(Some("km_only")), "km_only");
         assert_eq!(normalize_controller_support(Some("none")), "km_only");
         assert_eq!(normalize_controller_support(None), "km_only");
+    }
+
+    #[test]
+    fn db07_partial_settings_json_preserves_other_fields() {
+        let json = r#"{
+            "library_view_mode": "flat",
+            "stores": {
+                "steam": { "enabled": true }
+            },
+            "metadata_sources": [
+                { "id": "igdb" }
+            ],
+            "source_metadata_routes": {
+                "steam": { "primary": "igdb" }
+            },
+            "generations": [
+                { "id": "custom-1", "name": "Custom" }
+            ]
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(json).expect("partial JSON should parse");
+        assert_eq!(parsed.library_view_mode, "flat");
+        assert!(parsed.stores["steam"].enabled);
+        assert!(!parsed.stores["steam"].connected);
+        assert_eq!(parsed.stores["steam"].last_game_count, 0);
+        assert_eq!(parsed.metadata_sources.len(), 1);
+        assert!(parsed.metadata_sources[0].enabled);
+        assert_eq!(parsed.source_metadata_routes["steam"].primary, "igdb");
+        assert_eq!(parsed.source_metadata_routes["steam"].artwork, "same");
+        assert_eq!(parsed.generations[0].id, "custom-1");
+        assert!(parsed.generations[0].platforms.is_empty());
+    }
+
+    #[test]
+    fn db20_compute_game_generation_word_boundaries_and_reverse_scoring() {
+        let rules = default_generations();
+        // Super NES matches gen-4 directly
+        assert_eq!(compute_game_generation(true, "Super NES", None, &rules).as_deref(), Some("gen-4"));
+        // Word boundary prevents false substring matches like "NES" inside "Genesis" or "SNES"
+        let custom_rules = vec![
+            GenerationRule {
+                id: "gen-a".to_string(),
+                name: "Gen A".to_string(),
+                start_date: "1985-01-01".to_string(),
+                platforms: vec!["NES".to_string()],
+                is_custom: false,
+            },
+        ];
+        assert_eq!(compute_game_generation(true, "Genesis", None, &custom_rules), None);
+        assert_eq!(compute_game_generation(true, "SNES", None, &custom_rules), None);
+        assert_eq!(compute_game_generation(true, "Nintendo NES Mini", None, &custom_rules).as_deref(), Some("gen-a"));
+
+        // Reverse match picks shortest/closest p_lower rather than longest
+        let rev_rules = vec![
+            GenerationRule {
+                id: "gen-long".to_string(),
+                name: "Gen Long".to_string(),
+                start_date: "2000-01-01".to_string(),
+                platforms: vec!["Sony PlayStation Portable Deluxe Edition".to_string()],
+                is_custom: false,
+            },
+            GenerationRule {
+                id: "gen-short".to_string(),
+                name: "Gen Short".to_string(),
+                start_date: "2005-01-01".to_string(),
+                platforms: vec!["PlayStation Portable".to_string()],
+                is_custom: false,
+            },
+        ];
+        assert_eq!(
+            compute_game_generation(true, "Portable", None, &rev_rules).as_deref(),
+            Some("gen-short")
+        );
     }
 }

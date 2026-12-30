@@ -13,11 +13,12 @@ use crate::models::{
 };
 use chrono::Utc;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImage, RgbaImage};
+use image::{DynamicImage, GenericImage, ImageDecoder, RgbaImage};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -29,6 +30,10 @@ pub const POSTER_THUMB_W: u32 = 300;
 pub const POSTER_THUMB_H: u32 = 450;
 pub const HERO_MAX_W: u32 = 1920;
 pub const HERO_MAX_H: u32 = 1080;
+const LOGO_BANNER_MAX_DIM: u32 = 4096;
+const WEBP_MAX_DIM: u32 = 16383;
+const MAX_IMAGE_DIM: u32 = 8192;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024; // 64 MB
 
 pub fn artwork_cache_dir() -> PathBuf {
     app_data_dir().join("cache").join("artwork")
@@ -43,6 +48,19 @@ pub fn ensure_cache_dirs() -> Result<(PathBuf, PathBuf), String> {
     Ok((full, thumb))
 }
 
+fn normalize_for_webp(img: &DynamicImage) -> Cow<'_, DynamicImage> {
+    let clamped: Cow<'_, DynamicImage> = if img.width() > WEBP_MAX_DIM || img.height() > WEBP_MAX_DIM {
+        Cow::Owned(img.resize(WEBP_MAX_DIM, WEBP_MAX_DIM, FilterType::Lanczos3))
+    } else {
+        Cow::Borrowed(img)
+    };
+    match clamped.as_ref() {
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => clamped,
+        other if other.color().has_alpha() => Cow::Owned(DynamicImage::ImageRgba8(other.to_rgba8())),
+        other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
+    }
+}
+
 fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
     let parent = path
         .parent()
@@ -53,7 +71,8 @@ fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .unwrap_or("artwork.webp");
     let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
-    if let Err(e) = img.save_with_format(&tmp_path, image::ImageFormat::WebP) {
+    let webp_ready = normalize_for_webp(img);
+    if let Err(e) = webp_ready.save_with_format(&tmp_path, image::ImageFormat::WebP) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Failed to save WebP image to {}: {}", path.display(), e));
     }
@@ -66,6 +85,23 @@ fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Best-effort cleanup helper for superseded full/thumb cached WebP artwork files.
+#[allow(dead_code)]
+pub fn remove_artwork_pair(full_path: Option<&str>, thumb_path: Option<&str>) {
+    for p in [full_path, thumb_path].into_iter().flatten() {
+        if p.trim().is_empty() {
+            continue;
+        }
+        match std::fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("[artwork] Failed to remove superseded artwork file '{p}': {e}");
+            }
+        }
+    }
 }
 
 fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPaths, String> {
@@ -114,9 +150,14 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
             encode_webp(&thumb_img, &thumb_path)?;
         }
         _ => {
-            // logos / banners: preserve aspect ratio and alpha channel
-            let thumb_img = img.resize(480, 240, FilterType::Triangle);
-            encode_webp(&img, &full_path)?;
+            // logos / banners: preserve aspect ratio and alpha channel, clamped to safe WebP bounds
+            let full_img = if img.width() > LOGO_BANNER_MAX_DIM || img.height() > LOGO_BANNER_MAX_DIM {
+                img.resize(LOGO_BANNER_MAX_DIM, LOGO_BANNER_MAX_DIM, FilterType::Lanczos3)
+            } else {
+                img
+            };
+            let thumb_img = full_img.resize(480, 240, FilterType::Triangle);
+            encode_webp(&full_img, &full_path)?;
             encode_webp(&thumb_img, &thumb_path)?;
         }
     }
@@ -131,10 +172,16 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
 /// which indicates a circular icon (e.g., GOG `sidebarIcon2x`) rather than
 /// opaque rectangular box art.
 pub fn is_likely_circular_icon_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() as usize > MAX_ARTWORK_BYTES {
+        return false;
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    let Ok(img) = image::load_from_memory(&bytes) else {
+    let Ok(img) = decode_image_with_limits(&bytes) else {
         return false;
     };
     let rgba = img.to_rgba8();
@@ -152,12 +199,17 @@ pub fn import_artwork_from_local_file(
     kind: &str,
     entity_id: &str,
 ) -> Result<ArtworkPaths, String> {
+    let meta = std::fs::metadata(source_path)
+        .map_err(|e| format!("Failed to stat local image {}: {}", source_path.display(), e))?;
+    if meta.len() as usize > MAX_ARTWORK_BYTES {
+        return Err("Image exceeds maximum allowed size of 15 MB".to_string());
+    }
     let bytes = std::fs::read(source_path)
         .map_err(|e| format!("Failed to read local image {}: {}", source_path.display(), e))?;
     if bytes.len() > MAX_ARTWORK_BYTES {
         return Err("Image exceeds maximum allowed size of 15 MB".to_string());
     }
-    let img = image::load_from_memory(&bytes)
+    let img = decode_image_with_limits(&bytes)
         .map_err(|e| format!("Failed to decode image file: {}", e))?;
     let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
     save_two_tier(img, kind, &stem)
@@ -168,13 +220,28 @@ fn decode_image_with_limits(bytes: &[u8]) -> Result<DynamicImage, String> {
         .with_guessed_format()
         .map_err(|e| format!("Failed to detect image format: {}", e))?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(128 * 1024 * 1024); // 128 MB
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
     reader.limits(limits);
-    reader
-        .decode()
-        .map_err(|e| format!("Failed to decode image: {}", e))
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to initialize image decoder: {}", e))?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!(
+            "Image dimensions {}x{} exceed maximum allowed {}x{}",
+            w, h, MAX_IMAGE_DIM, MAX_IMAGE_DIM
+        ));
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Failed to decode image: {}", e))?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
@@ -295,7 +362,7 @@ pub async fn import_artwork_from_url(
         bytes.extend_from_slice(&chunk);
     }
 
-    let img = image::load_from_memory(&bytes)
+    let img = decode_image_with_limits(&bytes)
         .map_err(|e| format!("Downloaded data is not a valid image: {}", e))?;
     let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
     save_two_tier(img, kind, &stem)
@@ -342,7 +409,7 @@ pub async fn import_auto_poster_from_url(
         bytes.extend_from_slice(&chunk);
     }
 
-    let img = image::load_from_memory(&bytes)
+    let img = decode_image_with_limits(&bytes)
         .map_err(|e| format!("Downloaded data is not a valid image: {}", e))?;
     if !is_valid_vertical_poster_dimensions(img.width(), img.height()) {
         return Err(format!(
@@ -424,7 +491,7 @@ pub fn composite_collage_poster(
     }
 
     let full_img = DynamicImage::ImageRgba8(canvas);
-    let stem = sanitize_id(entity_id);
+    let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
     save_two_tier(full_img, "collage", &stem)
 }
 
@@ -488,9 +555,29 @@ pub fn normalize_asset_path(raw: &str) -> String {
     }
 }
 
-fn resolve_banner_path(manifest_dir: &Path, rel: &str) -> String {
-    let joined = manifest_dir.join(rel);
-    normalize_asset_path(&joined.to_string_lossy())
+fn resolve_banner_path(manifest_dir: &Path, rel: &str) -> Result<String, String> {
+    if rel.trim().is_empty() || rel.contains('\0') {
+        return Err("Banner path cannot be empty or contain NUL bytes".to_string());
+    }
+    let normalized = rel.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(format!("Banner path must be relative: {rel}"));
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("Banner path must be relative: {rel}"));
+    }
+    let rel_path = Path::new(&normalized);
+    for comp in rel_path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Banner path escapes manifest directory: {rel}"));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    let joined = manifest_dir.join(rel_path);
+    Ok(normalize_asset_path(&joined.to_string_lossy()))
 }
 
 pub fn load_banner_manifest(manifest_path: &Path) -> Result<BannerManifest, String> {
@@ -505,23 +592,23 @@ pub fn load_banner_manifest(manifest_path: &Path) -> Result<BannerManifest, Stri
         .platforms
         .into_iter()
         .map(|p| {
-            let resolved_default_path = resolve_banner_path(manifest_dir, &p.default_banner);
+            let resolved_default_path = resolve_banner_path(manifest_dir, &p.default_banner)?;
             let variants = p
                 .variants
                 .into_iter()
                 .map(|v| {
-                    let resolved_file_path = resolve_banner_path(manifest_dir, &v.file);
-                    BannerVariant {
+                    let resolved_file_path = resolve_banner_path(manifest_dir, &v.file)?;
+                    Ok(BannerVariant {
                         file: v.file,
                         label: v.label,
                         region: v.region,
                         source_path: v.source_path,
                         artist: v.artist,
                         resolved_file_path,
-                    }
+                    })
                 })
-                .collect();
-            PlatformBannerEntry {
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(PlatformBannerEntry {
                 id: p.id,
                 name: p.name,
                 category: p.category,
@@ -529,9 +616,9 @@ pub fn load_banner_manifest(manifest_path: &Path) -> Result<BannerManifest, Stri
                 aliases: p.aliases,
                 variants,
                 resolved_default_path,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
 
     Ok(BannerManifest {
         source_url: raw.source_url,
@@ -585,7 +672,7 @@ pub fn load_banner_summary(manifest_path: &Path) -> Option<BannerManifestSummary
     let raw_str = std::fs::read_to_string(manifest_path).ok()?;
     let raw: RawBannerManifestSummary = serde_json::from_str(&raw_str).ok()?;
     let summary = BannerManifestSummary {
-        version: raw.repo_commit[..raw.repo_commit.len().min(7)].to_string(),
+        version: raw.repo_commit.chars().take(7).collect(),
         source: raw.source_url,
         repo_commit: raw.repo_commit,
         platform_count: raw.platform_count,
@@ -874,5 +961,146 @@ mod tests {
         assert!(validate_artwork_url("http://[fc00::1]/cover.png").is_err());
         assert!(validate_artwork_url("http://[fe80::1]/cover.png").is_err());
         assert!(validate_artwork_url("http://[::ffff:127.0.0.1]/cover.png").is_err());
+    }
+
+    #[test]
+    fn resolve_banner_path_rejects_traversal_and_absolute_paths() {
+        let base = Path::new("/tmp/arcus-manifest");
+        assert!(resolve_banner_path(base, "images/nes/nes.webp").is_ok());
+        assert!(resolve_banner_path(base, "images\\nes\\nes.webp").is_ok());
+        assert!(resolve_banner_path(base, "./images/nes/nes.webp").is_ok());
+
+        assert!(resolve_banner_path(base, "../secret.webp").is_err());
+        assert!(resolve_banner_path(base, "images/../../secret.webp").is_err());
+        assert!(resolve_banner_path(base, r"images\..\..\secret.webp").is_err());
+        assert!(resolve_banner_path(base, "/etc/passwd").is_err());
+        assert!(resolve_banner_path(base, r"\windows\system32\file").is_err());
+        assert!(resolve_banner_path(base, r"C:\Windows\win.ini").is_err());
+        assert!(resolve_banner_path(base, "").is_err());
+        assert!(resolve_banner_path(base, "images/a\0b.webp").is_err());
+    }
+
+    #[test]
+    fn encode_webp_converts_non_8bit_and_clamps_banner_dimensions() {
+        let tmp = std::env::temp_dir().join(format!("arcus_webp_16bit_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(
+            32,
+            24,
+            image::Rgba([40000, 20000, 10000, 65535]),
+        );
+        let out_path = tmp.join("from16.webp");
+        encode_webp(&DynamicImage::ImageRgba16(rgba16), &out_path)
+            .expect("16-bit RGBA image should convert and encode to WebP");
+        let decoded = image::open(&out_path).expect("saved WebP should decode");
+        assert_eq!((decoded.width(), decoded.height()), (32, 24));
+
+        // Logo/banner wider than LOGO_BANNER_MAX_DIM should be clamped.
+        let wide = image::RgbImage::from_pixel(LOGO_BANNER_MAX_DIM + 200, 128, image::Rgb([10, 20, 30]));
+        let stem = format!("clamp-{}", &Uuid::new_v4().to_string()[..8]);
+        let paths = save_two_tier(DynamicImage::ImageRgb8(wide), "banner", &stem)
+            .expect("oversized banner should be clamped and saved");
+        let full = image::open(&paths.full_path).expect("clamped banner should decode");
+        assert!(full.width() <= LOGO_BANNER_MAX_DIM && full.height() <= LOGO_BANNER_MAX_DIM);
+
+        remove_artwork_pair(Some(&paths.full_path), Some(&paths.thumb_path));
+        assert!(!Path::new(&paths.full_path).exists());
+        assert!(!Path::new(&paths.thumb_path).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decode_image_with_limits_rejects_oversized_dimensions() {
+        // Craft a minimal valid PNG header with width = 9000, height = 100 (exceeds MAX_IMAGE_DIM=8192).
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        let ihdr_len: u32 = 13;
+        png.extend_from_slice(&ihdr_len.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&9000u32.to_be_bytes()); // width
+        ihdr.extend_from_slice(&100u32.to_be_bytes()); // height
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, color type RGBA, compression, filter, interlace
+        png.extend_from_slice(&ihdr);
+        // Compute IEEE CRC-32 over chunk type ("IHDR") + payload so decoder passes CRC validation.
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in b"IHDR".iter().chain(ihdr.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        png.extend_from_slice(&(!crc).to_be_bytes());
+
+        let err = decode_image_with_limits(&png).unwrap_err();
+        assert!(
+            err.contains("exceed") || err.contains("limit") || err.contains("dimension"),
+            "expected dimension limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn load_banner_summary_handles_multibyte_utf8_commit() {
+        let tmp = std::env::temp_dir().join(format!("arcus_summary_utf8_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let manifest = tmp.join("manifest.json");
+        std::fs::write(
+            &manifest,
+            r#"{"source_url":"https://example.com","repo_commit":"ééééééééé","default_region":"EU","platform_count":0,"banner_count":0}"#,
+        )
+        .unwrap();
+        let summary = load_banner_summary(&manifest).expect("summary should parse");
+        assert_eq!(summary.version.chars().count(), 7);
+        assert_eq!(summary.version, "ééééééé");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_artwork_from_local_file_rejects_oversized_before_read() {
+        let tmp = std::env::temp_dir().join(format!("arcus_oversized_local_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let big = tmp.join("big.png");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len((MAX_ARTWORK_BYTES as u64) + 1).unwrap();
+        let err = import_artwork_from_local_file(&big, "poster", "big-test").unwrap_err();
+        assert!(err.contains("15 MB"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn composite_collage_uses_unique_uuid_filenames() {
+        let tmp = std::env::temp_dir().join(format!("arcus_collage_uuid_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("p0.png");
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 96, image::Rgba([20, 100, 200, 255])))
+            .save_with_format(&p, image::ImageFormat::Png)
+            .unwrap();
+        let paths_in = vec![p.to_string_lossy().to_string()];
+        let entity_id = format!("collage-uuid-{}", &Uuid::new_v4().to_string()[..8]);
+        let a = composite_collage_poster(&paths_in, &entity_id).unwrap();
+        let b = composite_collage_poster(&paths_in, &entity_id).unwrap();
+        assert_ne!(a.full_path, b.full_path);
+        assert_ne!(a.thumb_path, b.thumb_path);
+        remove_artwork_pair(Some(&a.full_path), Some(&a.thumb_path));
+        remove_artwork_pair(Some(&b.full_path), Some(&b.thumb_path));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decode_image_with_limits_decodes_orientation_without_error() {
+        let tmp = std::env::temp_dir().join(format!("arcus_orient_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("img.png");
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(40, 20, image::Rgba([10, 200, 30, 255])));
+        img.save_with_format(&p, image::ImageFormat::Png).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let decoded = decode_image_with_limits(&bytes).expect("valid PNG should decode");
+        assert_eq!((decoded.width(), decoded.height()), (40, 20));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

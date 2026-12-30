@@ -83,6 +83,8 @@ export function LibraryView() {
     removeConfirm,
     devMode,
     isLoading,
+    loadError,
+    reloadLibrary,
     canGoBack,
     goBack,
     libraryScrollTopRef,
@@ -92,7 +94,7 @@ export function LibraryView() {
     resetFilters,
     isGameInstalled,
     getCategoryGames,
-    getSeriesMembers,
+    expandSelectedGameIds,
     requestRemoveGames,
     navigateGameDetail,
     navigateSeriesHub,
@@ -112,7 +114,22 @@ export function LibraryView() {
   const scrollParentRef = useRef<HTMLDivElement>(null);
   const isRestoringScrollRef = useRef(false);
   const [containerWidth, setContainerWidth] = useState(lastMeasuredLibraryWidth);
-  const scopeKey = `${filters.category_id ?? ''}|${filters.sources.join(',')}|${filters.favorites_only ? '1' : '0'}`;
+  const scopeKey = JSON.stringify({
+    category_id: filters.category_id ?? '',
+    search_query: filters.search_query,
+    sources: filters.sources,
+    platforms: filters.platforms,
+    generation_ids: filters.generation_ids,
+    edition_tags: filters.edition_tags,
+    completion_statuses: filters.completion_statuses,
+    controller_mode: filters.controller_mode,
+    favorites_only: filters.favorites_only,
+    show_hidden: filters.show_hidden,
+    visibility_mode: filters.visibility_mode ?? null,
+    metadata_filter: filters.metadata_filter ?? null,
+    sort_by: filters.sort_by,
+    view_mode: filters.view_mode,
+  });
 
   useLayoutEffect(() => {
     const el = scrollParentRef.current;
@@ -127,11 +144,12 @@ export function LibraryView() {
   useEffect(() => {
     const el = scrollParentRef.current;
     if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (!rect || rect.width < 100 || rect.height < 100 || document.hidden) return;
-      lastMeasuredLibraryWidth = rect.width;
-      setContainerWidth(Math.max(320, rect.width));
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w < 100 || h < 100 || document.hidden) return;
+      lastMeasuredLibraryWidth = w;
+      setContainerWidth(Math.max(320, w));
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -199,7 +217,7 @@ export function LibraryView() {
 
   const activeCategoryGameIds = useMemo<Set<string> | null>(() => {
     if (!filters.category_id) return null;
-    const catGames = getCategoryGames(filters.category_id);
+    const catGames = getCategoryGames(filters.category_id, true);
     return new Set(catGames.map((g) => g.id));
   }, [filters.category_id, getCategoryGames, categories, categoryItems, games, settings.generations]);
 
@@ -277,15 +295,8 @@ export function LibraryView() {
           .map((g) => g.poster_path)
           .filter(Boolean) as string[];
         const matchingPosters = matching.map((g) => g.poster_path).filter(Boolean) as string[];
-        const directFallbackPosters = directMembers
-          .map((g) => g.poster_path)
-          .filter(Boolean) as string[];
         const posters =
-          visibleDirectPosters.length > 0
-            ? matchingPosters
-            : directFallbackPosters.length > 0
-            ? directFallbackPosters
-            : matchingPosters;
+          visibleDirectPosters.length > 0 ? visibleDirectPosters : matchingPosters;
 
         const releaseDates = matching
           .map((g) => parseReleaseTs(g.release_date))
@@ -382,18 +393,21 @@ export function LibraryView() {
 
   const visibleKeys = useMemo(() => gridItems.map((i) => i.key), [gridItems]);
   const selectedKeySet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
-  const selectedGameIds = useMemo(() => {
+  const scopedVisibleGameIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const key of selectedKeys) {
-      if (key.startsWith('game:')) {
-        ids.add(key.slice(5));
-      } else if (key.startsWith('series:')) {
-        const sId = key.slice(7);
-        for (const m of getSeriesMembers(sId, true)) ids.add(m.id);
+    for (const item of gridItems) {
+      if (item.kind === 'game') {
+        ids.add(item.game.id);
+      } else {
+        for (const m of item.visibleMembers) ids.add(m.id);
       }
     }
     return Array.from(ids);
-  }, [selectedKeys, getSeriesMembers]);
+  }, [gridItems]);
+  const selectedGameIds = useMemo(
+    () => expandSelectedGameIds(selectedKeys, scopedVisibleGameIds),
+    [selectedKeys, scopedVisibleGameIds, expandSelectedGameIds]
+  );
 
   const cardWidth = settings.poster_zoom;
   const gap = cardWidth < 110 ? 10 : cardWidth < 150 ? 14 : 18;
@@ -488,7 +502,7 @@ export function LibraryView() {
         } else if (e.key === 'ArrowRight') {
           nextIdx = Math.min(gridItems.length - 1, curIdx + 1);
         } else if (e.key === 'ArrowUp') {
-          nextIdx = Math.max(0, curIdx - cols);
+          nextIdx = curIdx < cols ? curIdx : curIdx - cols;
         } else if (e.key === 'ArrowDown') {
           nextIdx = Math.min(gridItems.length - 1, curIdx + cols);
         }
@@ -511,7 +525,8 @@ export function LibraryView() {
           navigateSeriesHub(
             item.series.id,
             filters.category_id,
-            hasActiveLibraryFilters(effectiveFilters) ? { ...effectiveFilters } : null
+            hasActiveLibraryFilters(effectiveFilters) ? { ...effectiveFilters } : null,
+            effectiveFilters.visibility_mode !== 'visible'
           );
         } else if (e.shiftKey) {
           void (item.installed ? launchGame(item.game.id) : installGame(item.game.id));
@@ -542,20 +557,26 @@ export function LibraryView() {
       ) {
         const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
         if (e.key === ' ' && activeTag === 'BUTTON') return;
+        if (
+          document.querySelector(
+            '[data-collection-play-menu], [data-game-play-menu], [data-portal-dropdown], [role="menu"], [role="listbox"]'
+          )
+        ) {
+          return;
+        }
         const searchInput = document.querySelector<HTMLInputElement>('[data-search-input="true"]');
         if (!searchInput) return;
         e.preventDefault();
         const nextQuery = `${filters.search_query}${e.key}`;
-        updateFilters({ search_query: nextQuery });
+        searchInput.value = nextQuery;
         searchInput.focus();
-        requestAnimationFrame(() => {
-          const len = searchInput.value.length;
-          try {
-            searchInput.setSelectionRange(len, len);
-          } catch {
-            // Ignore selection errors on unsupported input types
-          }
-        });
+        const len = nextQuery.length;
+        try {
+          searchInput.setSelectionRange(len, len);
+        } catch {
+          // Ignore selection errors on unsupported input types
+        }
+        updateFilters({ search_query: nextQuery });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -589,11 +610,16 @@ export function LibraryView() {
 
   // Clear selection on plain left-click outside cards, context menu, and bulk action bar
   useEffect(() => {
-    if (selectedKeys.length === 0 || activeModal.type !== 'none' || removeConfirm !== null) {
+    if (
+      selectedKeys.length === 0 ||
+      activeModal.type !== 'none' ||
+      settingsModalOpen ||
+      removeConfirm !== null
+    ) {
       return;
     }
     const onMouseDown = (e: MouseEvent) => {
-      if (activeModal.type !== 'none' || removeConfirm !== null) return;
+      if (activeModal.type !== 'none' || settingsModalOpen || removeConfirm !== null) return;
       if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (
         !(e.target instanceof Element) ||
@@ -606,7 +632,7 @@ export function LibraryView() {
     };
     window.addEventListener('mousedown', onMouseDown);
     return () => window.removeEventListener('mousedown', onMouseDown);
-  }, [selectedKeys.length, activeModal.type, removeConfirm, clearSelection]);
+  }, [selectedKeys.length, activeModal.type, settingsModalOpen, removeConfirm, clearSelection]);
 
   // Reset scroll to top when switching Category / Favorites / Store; otherwise restore exact scrollTop on Back
   useLayoutEffect(() => {
@@ -659,11 +685,16 @@ export function LibraryView() {
   ]);
 
   const handleJumpLetter = (letter: string) => {
-    setActiveLetter(letter);
-    const idx = gridItems.findIndex((item) =>
-      item.sortTitle.trim().toUpperCase().startsWith(letter)
-    );
+    const idx = gridItems.findIndex((item) => {
+      const normalized = item.sortTitle
+        .trim()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+      return normalized.startsWith(letter);
+    });
     if (idx !== -1) {
+      setActiveLetter(letter);
       virtualizer.scrollToIndex(Math.floor(idx / cols), { align: 'start' });
     }
   };
@@ -699,6 +730,23 @@ export function LibraryView() {
           {isLoading ? (
             <div className="flex h-full items-center justify-center text-xs text-slate-500">
               Loading library...
+            </div>
+          ) : loadError && games.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center p-10 text-center">
+              <div className="arcus-card max-w-md rounded-none p-8">
+                <h2 className="text-base font-bold text-slate-100">Failed to Load Library</h2>
+                <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  {loadError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void reloadLibrary()}
+                  className="mt-5 inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-4 py-2 text-xs font-semibold text-[#081214] shadow-[0_0_16px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
+                </button>
+              </div>
             </div>
           ) : games.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center p-10 text-center">
@@ -812,7 +860,8 @@ export function LibraryView() {
                                   filters.category_id,
                                   hasActiveLibraryFilters(effectiveFilters)
                                     ? { ...effectiveFilters }
-                                    : null
+                                    : null,
+                                  effectiveFilters.visibility_mode !== 'visible'
                                 );
                               }
                             }}

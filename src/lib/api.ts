@@ -130,6 +130,8 @@ export const arcusApi = {
     }),
   splitGameSource: (sourceId: string) =>
     callIpc<string>('split_game_source', { sourceId }),
+  unlinkGameSource: (sourceId: string) =>
+    callIpc<void>('unlink_game_source', { sourceId }),
   listBlacklistedItems: () =>
     callIpc<BlacklistedItem[]>('list_blacklisted_items'),
   removeBlacklistedItem: (id: string) =>

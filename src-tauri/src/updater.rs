@@ -5,9 +5,7 @@ use serde::Deserialize;
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/larryscruff616/arcus/releases/latest";
-const ALLOWED_DOWNLOAD_PREFIXES: &[&str] = &[
-    "https://github.com/larryscruff616/arcus/releases/download/",
-];
+const ALLOWED_DOWNLOAD_PATH_PREFIX: &str = "/larryscruff616/arcus/releases/download/";
 const ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "github.com",
     "release-assets.githubusercontent.com",
@@ -30,7 +28,68 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
-fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<Vec<&'a str>>,
+}
+
+fn is_numeric_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn cmp_numeric_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u128>(), b.parse::<u128>()) {
+        (Ok(av), Ok(bv)) => av.cmp(&bv),
+        _ => {
+            let a_trim = a.trim_start_matches('0');
+            let b_trim = b.trim_start_matches('0');
+            a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim))
+        }
+    }
+}
+
+fn cmp_prerelease_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    match (is_numeric_ident(a), is_numeric_ident(b)) {
+        (true, true) => cmp_numeric_ident(a, b),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.cmp(b),
+    }
+}
+
+impl Ord for SemVer<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let core_ord = (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core_ord != std::cmp::Ordering::Equal {
+            return core_ord;
+        }
+        match (&self.prerelease, &other.prerelease) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(a), Some(b)) => {
+                for (ia, ib) in a.iter().zip(b.iter()) {
+                    let ord = cmp_prerelease_ident(ia, ib);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for SemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer<'_>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -39,11 +98,29 @@ fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    // Strip optional pre-release or build metadata suffix
-    let core = without_prefix
-        .split(['-', '+'])
-        .next()
+    // Ignore build metadata suffix per SemVer 2.0.0.
+    let without_build = without_prefix
+        .split_once('+')
+        .map(|(head, _)| head)
         .unwrap_or(without_prefix);
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            let idents: Vec<&str> = pre.split('.').collect();
+            if idents.iter().any(|id| {
+                id.is_empty()
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) {
+                return None;
+            }
+            (c, Some(idents))
+        }
+        None => (without_build, None),
+    };
     let parts: Vec<&str> = core.split('.').collect();
     if parts.len() != 3 {
         return None;
@@ -51,14 +128,19 @@ fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
     let major = parts[0].parse::<u64>().ok()?;
     let minor = parts[1].parse::<u64>().ok()?;
     let patch = parts[2].parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
-/// Returns `true` if `latest` is strictly newer than `current` (comparing major/minor/patch numerically).
+/// Returns `true` if `latest` is strictly newer than `current` per SemVer 2.0.0
+/// (comparing major/minor/patch numerically, then pre-release identifiers; ignoring `+build`).
 /// Leading `v`/`V` prefixes are stripped. Returns `false` for invalid version strings.
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let (Some(curr), Some(lat)) = (parse_semver_triplet(current), parse_semver_triplet(latest))
-    else {
+    let (Some(curr), Some(lat)) = (parse_semver(current), parse_semver(latest)) else {
         return false;
     };
     lat > curr
@@ -125,18 +207,89 @@ pub async fn check_app_update(current_version: &str) -> Result<AppUpdateInfo, St
     })
 }
 
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_dot_segments(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|seg| matches!(seg, "." | ".."))
+}
+
+fn raw_url_path(url: &str) -> &str {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let before_suffix = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    match before_suffix.find('/') {
+        Some(idx) => &before_suffix[idx..],
+        None => "",
+    }
+}
+
 fn validate_download_url(download_url: &str) -> Result<(), String> {
-    if ALLOWED_DOWNLOAD_PREFIXES
-        .iter()
-        .any(|prefix| download_url.starts_with(prefix))
+    let raw_path = raw_url_path(download_url);
+    let decoded_raw_path = percent_decode_path(raw_path);
+    if has_dot_segments(raw_path) || has_dot_segments(&decoded_raw_path) {
+        return Err(format!(
+            "Refusing to download update with dot segments in path: {}",
+            download_url
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(download_url)
+        .map_err(|e| format!("Invalid update download URL '{}': {}", download_url, e))?;
+
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Refusing to download update over non-HTTPS URL: {}",
+            download_url
+        ));
+    }
+    if parsed.host_str() != Some("github.com") {
+        return Err(format!(
+            "Refusing to download update from untrusted host: {}",
+            download_url
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Refusing to download update from URL with embedded credentials: {}",
+            download_url
+        ));
+    }
+    let path = parsed.path();
+    let decoded_path = percent_decode_path(path);
+    if !path.starts_with(ALLOWED_DOWNLOAD_PATH_PREFIX)
+        || has_dot_segments(path)
+        || has_dot_segments(&decoded_path)
     {
-        Ok(())
-    } else {
-        Err(format!(
+        return Err(format!(
             "Refusing to download update from untrusted URL: {}",
             download_url
-        ))
+        ));
     }
+    Ok(())
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -328,6 +481,23 @@ mod tests {
         assert!(!is_newer_version("0.4.0", "invalid"));
         assert!(!is_newer_version("bad", "v0.5.0"));
         assert!(!is_newer_version("0.4.0", "v0.4"));
+
+        // SEC-06: SemVer 2.0.0 pre-release ordering and +build metadata ignored
+        assert!(is_newer_version("1.0.0-alpha", "1.0.0-alpha.1"));
+        assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-alpha.beta"));
+        assert!(is_newer_version("1.0.0-alpha.2", "1.0.0-alpha.10"));
+        assert!(!is_newer_version("1.0.0-alpha.10", "1.0.0-alpha.2"));
+        assert!(is_newer_version("1.0.0-beta.2", "1.0.0-beta.11"));
+        assert!(is_newer_version("1.0.0-beta.11", "1.0.0-rc.1"));
+        assert!(is_newer_version("1.0.0-rc.1", "1.0.0"));
+        assert!(!is_newer_version("1.0.0", "1.0.0-rc.1"));
+        assert!(!is_newer_version("1.0.0+build.1", "1.0.0+build.2"));
+        assert!(is_newer_version("1.0.0-alpha+001", "1.0.0-alpha.1+002"));
+        assert!(!is_newer_version("1.0.0-", "1.0.0"));
+        assert!(!is_newer_version("1.0.0-alpha..1", "1.0.0"));
+        // Numeric < alphanumeric identifier per SemVer 2.0.0
+        assert!(is_newer_version("1.0.0-1", "1.0.0-alpha"));
+        assert!(!is_newer_version("1.0.0-alpha", "1.0.0-1"));
     }
 
     #[test]
@@ -345,6 +515,41 @@ mod tests {
         )
         .is_err());
         assert!(validate_download_url("https://evil.example.com/setup.exe").is_err());
+
+        // SEC-02: reject non-HTTPS, credentials, and raw/encoded dot segments
+        assert!(validate_download_url(
+            "http://github.com/larryscruff616/arcus/releases/download/v0.4.0/setup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://user:pass@github.com/larryscruff616/arcus/releases/download/v0.4.0/setup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://user@github.com/larryscruff616/arcus/releases/download/v0.4.0/setup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://github.com/larryscruff616/arcus/releases/download/../archive/setup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://github.com/larryscruff616/arcus/releases/download/./v0.4.0/setup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://github.com/larryscruff616/arcus/releases/download/%2e%2e/other/setup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://github.com/larryscruff616/arcus/releases/download/%2E/v0.4.0/setup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://github.com/larryscruff616/arcus/releases/download/v0.4.0%2f..%2fsetup.exe"
+        )
+        .is_err());
+        assert!(validate_download_url("not-a-valid-url").is_err());
     }
 
     #[test]

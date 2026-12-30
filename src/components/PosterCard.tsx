@@ -45,11 +45,13 @@ function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: Thum
   const thumbUrl = toThumbAssetUrl(path);
   const fullUrl = toAssetUrl(path);
   const [failedThumbPath, setFailedThumbPath] = useState<string | null>(null);
+  const [failedFullPath, setFailedFullPath] = useState<string | null>(null);
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   const failedThumb = Boolean(path && failedThumbPath === path);
-  const src = failedThumb ? fullUrl : thumbUrl ?? fullUrl;
+  const failedFull = Boolean(path && failedFullPath === path);
+  const src = failedFull ? undefined : failedThumb ? fullUrl : thumbUrl ?? fullUrl;
 
   useEffect(() => {
     const img = imgRef.current;
@@ -60,7 +62,18 @@ function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: Thum
     }
   }, [src]);
 
-  if (!src) return null;
+  if (!src) {
+    if (!alt) {
+      return <div className={`h-full w-full bg-[#1A202E] ${className ?? ''}`} />;
+    }
+    return (
+      <div
+        className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${className ?? ''}`}
+      >
+        {alt}
+      </div>
+    );
+  }
 
   const fitClass =
     coverFitMode && coverAspectRatio
@@ -85,6 +98,8 @@ function ThumbImg({ path, alt, className, coverFitMode, coverAspectRatio }: Thum
       onError={() => {
         if (path && failedThumbPath !== path && thumbUrl && fullUrl && thumbUrl !== fullUrl) {
           setFailedThumbPath(path);
+        } else if (path) {
+          setFailedFullPath(path);
         }
       }}
     />

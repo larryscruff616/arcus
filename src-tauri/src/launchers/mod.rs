@@ -133,11 +133,13 @@ pub fn resolve_install_uri(source: &GameSource) -> Option<String> {
         "epic" => ext_id.map(|id| format!("com.epicgames.launcher://apps/{id}?action=install")),
         "ubisoft" => ext_id.map(|id| format!("uplay://install/{id}")),
         "xbox" => ext_id
-            .map(|id| {
+            .and_then(|id| {
                 if id.contains('_') {
-                    format!("ms-windows-store://pdp/?PFN={id}")
+                    Some(format!("ms-windows-store://pdp/?PFN={id}"))
+                } else if is_xbox_store_big_id(id) {
+                    Some(format!("ms-windows-store://pdp/?productid={id}"))
                 } else {
-                    format!("ms-windows-store://pdp/?productid={id}")
+                    None
                 }
             })
             .or_else(|| Some("ms-windows-store://home".to_string())),
@@ -281,26 +283,46 @@ pub(crate) fn open_uri(uri: &str) -> Result<(), String> {
     }
 }
 
-/// Splits a launch arguments string respecting double and single quotes,
-/// preserving Windows backslashes literally (never collapsing `\\server\share`
-/// UNC prefixes) and only treating `\"` as an escaped quote when preceded by
-/// an odd number of backslashes per Windows CRT rules.
+/// Returns `true` if `raw` starts with a URI scheme (`scheme://...`, e.g.
+/// `battlenet://`, `itch://`, `origin2://`, `file://`).
+pub(crate) fn is_launch_uri(raw: &str) -> bool {
+    let s = raw.trim();
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Returns `true` if `id` is a 12-character alphanumeric Microsoft Store BigId
+/// containing at least one ASCII letter (never all-digit legacy IDs).
+fn is_xbox_store_big_id(id: &str) -> bool {
+    id.len() == 12
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        && id.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Splits a launch arguments string honoring double quotes only (matching
+/// Windows `CommandLineToArgvW`), preserving single quotes and Windows
+/// backslashes literally (never collapsing `\\server\share` UNC prefixes)
+/// and only treating `\"` as an escaped quote when preceded by an odd number
+/// of backslashes per Windows CRT rules.
 pub(crate) fn split_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_double = false;
-    let mut in_single = false;
     let mut chars = args.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match ch {
-            '"' if !in_single => {
+            '"' => {
                 in_double = !in_double;
             }
-            '\'' if !in_double => {
-                in_single = !in_single;
-            }
-            '\\' if !in_single => {
+            '\\' => {
                 let mut slashes = 1usize;
                 while matches!(chars.peek(), Some('\\')) {
                     chars.next();
@@ -320,7 +342,7 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
                     }
                 }
             }
-            c if c.is_whitespace() && !in_double && !in_single => {
+            c if c.is_whitespace() && !in_double => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                 }
@@ -585,6 +607,15 @@ mod tests {
             resolve_install_uri(&make_source("xbox", Some("9N94NCGM1Q2N"), None)).as_deref(),
             Some("ms-windows-store://pdp/?productid=9N94NCGM1Q2N")
         );
+        // All-digit or wrong-length non-PFN Xbox IDs fall back to Store home (EMU-32).
+        assert_eq!(
+            resolve_install_uri(&make_source("xbox", Some("123456789012"), None)).as_deref(),
+            Some("ms-windows-store://home")
+        );
+        assert_eq!(
+            resolve_install_uri(&make_source("xbox", Some("9N94NC"), None)).as_deref(),
+            Some("ms-windows-store://home")
+        );
         assert_eq!(
             resolve_install_uri(&make_source("xbox", None, None)).as_deref(),
             Some("ms-windows-store://home")
@@ -609,6 +640,43 @@ mod tests {
             resolve_install_uri(&make_source("custom", Some("exe"), Some("ignored://uri"))),
             None
         );
+    }
+
+    #[test]
+    fn split_args_treats_single_quotes_literally_and_handles_crt_escapes() {
+        // EMU-11: single quotes must NOT toggle quoting (CommandLineToArgvW parity).
+        assert_eq!(
+            split_args(r#"C:\Games\Baldur's Gate 3\bg3.exe --name O'Brien"#),
+            vec![r"C:\Games\Baldur's", "Gate", r"3\bg3.exe", "--name", "O'Brien"]
+        );
+        // Double quotes still preserve spaces and inner single quotes.
+        assert_eq!(
+            split_args(r#""C:\Games\Baldur's Gate 3\bg3.exe" -dx11"#),
+            vec![r"C:\Games\Baldur's Gate 3\bg3.exe", "-dx11"]
+        );
+        // EMU-12: odd backslashes escape `"`; even backslashes emit half and toggle quote.
+        assert_eq!(
+            split_args(r#""C:\Dir\\\" -next"#),
+            vec![r#"C:\Dir\" -next"#]
+        );
+        assert_eq!(
+            split_args(r#""C:\Dir\\" -next"#),
+            vec![r"C:\Dir\", "-next"]
+        );
+    }
+
+    #[test]
+    fn detects_custom_protocol_launch_uris() {
+        use super::is_launch_uri;
+        assert!(is_launch_uri("battlenet://launch/Hero"));
+        assert!(is_launch_uri("itch://games/123"));
+        assert!(is_launch_uri("origin2://game/launch?offerIds=OFR.1"));
+        assert!(is_launch_uri("file:///C:/Games/Foo.exe"));
+        assert!(is_launch_uri("com.epicgames.launcher://apps/App?action=launch"));
+        assert!(!is_launch_uri(r"C:\Games\Hades\Hades.exe"));
+        assert!(!is_launch_uri(r"\\server\share\game.exe"));
+        assert!(!is_launch_uri("/usr/games/foo"));
+        assert!(!is_launch_uri("foo://"));
     }
 
     #[test]

@@ -21,13 +21,31 @@ pub mod playnite_yaml {
 
     fn unquote_yaml(s: &str) -> String {
         let trimmed = s.trim();
-        if trimmed.len() >= 2
-            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-        {
-            trimmed[1..trimmed.len() - 1]
-                .replace("\\\"", "\"")
-                .replace("''", "'")
+        if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('\\') => out.push('\\'),
+                        Some('"') => out.push('"'),
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+            trimmed[1..trimmed.len() - 1].replace("''", "'")
         } else {
             trimmed.to_string()
         }
@@ -175,30 +193,34 @@ pub mod playnite_yaml {
             let indent = line.chars().take_while(|c| c.is_whitespace()).count();
 
             if indent == 0 {
-                active_list = None;
-                if in_profiles {
-                    if let Some(p) = current_profile.take() {
-                        profiles.push(p);
-                    }
-                }
-                if trimmed == "Profiles:" {
-                    in_profiles = true;
-                    profile_indent = None;
-                    continue;
-                } else if trimmed.starts_with("Name:") && name.is_empty() {
-                    in_profiles = false;
-                    name = unquote_yaml(&trimmed["Name:".len()..]);
-                    continue;
-                } else if trimmed.starts_with("Website:") && website.is_none() {
-                    in_profiles = false;
-                    let w = unquote_yaml(&trimmed["Website:".len()..]);
-                    if !w.is_empty() {
-                        website = Some(w);
-                    }
-                    continue;
+                if in_profiles && trimmed.starts_with("- ") {
+                    // Keep `in_profiles` (and any active_list) active for 0-indented YAML sequence items.
                 } else {
-                    in_profiles = false;
-                    continue;
+                    active_list = None;
+                    if in_profiles {
+                        if let Some(p) = current_profile.take() {
+                            profiles.push(p);
+                        }
+                    }
+                    if trimmed == "Profiles:" {
+                        in_profiles = true;
+                        profile_indent = None;
+                        continue;
+                    } else if trimmed.starts_with("Name:") && name.is_empty() {
+                        in_profiles = false;
+                        name = unquote_yaml(&trimmed["Name:".len()..]);
+                        continue;
+                    } else if trimmed.starts_with("Website:") && website.is_none() {
+                        in_profiles = false;
+                        let w = unquote_yaml(&trimmed["Website:".len()..]);
+                        if !w.is_empty() {
+                            website = Some(w);
+                        }
+                        continue;
+                    } else {
+                        in_profiles = false;
+                        continue;
+                    }
                 }
             }
 
@@ -511,6 +533,41 @@ Profiles:
             assert_eq!(parsed["file_extensions"][1], ".chd");
             assert_eq!(parsed["exe_patterns"][0], r"^same\.exe$");
         }
+
+        #[test]
+        fn handles_zero_indented_profiles_sequence_items() {
+            let mut plat_map = HashMap::new();
+            plat_map.insert("nintendo_snes".to_string(), "Super Nintendo".to_string());
+            let repos = HashMap::new();
+            let emulator_yaml = r#"
+Id: zeroindent
+Name: ZeroIndent
+Profiles:
+- Name: Default
+  StartupArguments: '"{ImagePath}" --snes'
+  Platforms:
+  - nintendo_snes
+  ImageExtensions:
+  - sfc
+  - smc
+  StartupExecutable: '^zero\.exe$'
+"#;
+            let parsed = parse_emulator_yaml("zeroindent", emulator_yaml, &plat_map, &repos)
+                .expect("should parse zero-indented profile yaml");
+            assert_eq!(parsed["default_args"], "\"{rom_path}\" --snes");
+            assert_eq!(parsed["platforms"][0], "Super Nintendo");
+            assert_eq!(parsed["file_extensions"][0], ".sfc");
+            assert_eq!(parsed["file_extensions"][1], ".smc");
+            assert_eq!(parsed["exe_patterns"][0], r"^zero\.exe$");
+        }
+
+        #[test]
+        fn unquotes_double_and_single_yaml_strings_separately() {
+            assert_eq!(unquote_yaml(r#""a\\b\"c\n""#), "a\\b\"c\n");
+            assert_eq!(unquote_yaml(r#""don''t touch""#), "don''t touch");
+            assert_eq!(unquote_yaml("'it''s \\\\ literal \\\"'"), r#"it's \\ literal \""#);
+            assert_eq!(unquote_yaml("plain"), "plain");
+        }
     }
 }
 
@@ -518,9 +575,7 @@ fn single_instance_ipc_path() -> std::path::PathBuf {
     db::app_data_dir().join("single-instance.ipc")
 }
 
-/// Forwards a `--launch-game <id>` request to a running Arcus instance over localhost IPC.
-/// Returns `true` if the running instance accepted the message.
-pub fn try_forward_launch_game(game_id: &str) -> bool {
+fn send_single_instance_ipc(cmd: &str) -> bool {
     use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -543,8 +598,19 @@ pub fn try_forward_launch_game(game_id: &str) -> bool {
         return false;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let payload = format!("{token}\tlaunch:{game_id}\n");
+    let payload = format!("{token}\t{cmd}\n");
     stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+/// Forwards a `--launch-game <id>` request to a running Arcus instance over localhost IPC.
+/// Returns `true` if the running instance accepted the message.
+pub fn try_forward_launch_game(game_id: &str) -> bool {
+    send_single_instance_ipc(&format!("launch:{game_id}"))
+}
+
+/// Requests the running Arcus instance to restore and focus its main window over localhost IPC.
+pub fn try_forward_focus_window() -> bool {
+    send_single_instance_ipc("focus")
 }
 
 #[cfg(feature = "gui")]
@@ -554,6 +620,20 @@ static CACHED_CLOSE_TO_TRAY: std::sync::atomic::AtomicBool =
 #[cfg(feature = "gui")]
 pub fn set_cached_close_to_tray(enabled: bool) {
     CACHED_CLOSE_TO_TRAY.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "gui")]
+fn restore_main_window(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(win) = app.get_webview_window("main") {
+        let was_maximized = win.is_maximized().unwrap_or(false);
+        let _ = win.unminimize();
+        let _ = win.show();
+        if was_maximized {
+            let _ = win.maximize();
+        }
+        let _ = win.set_focus();
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -594,7 +674,9 @@ fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
             if msg_token != token {
                 continue;
             }
-            if let Some(game_id) = cmd.strip_prefix("launch:") {
+            if cmd == "focus" {
+                restore_main_window(&app);
+            } else if let Some(game_id) = cmd.strip_prefix("launch:") {
                 let game_id = game_id.trim();
                 if !game_id.is_empty() {
                     let app_handle = app.clone();
@@ -659,7 +741,7 @@ pub fn rebuild_tray_menu(app: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
 
     jump_list::set_app_user_model_id();
 
@@ -735,12 +817,7 @@ pub fn run() {
                         .on_menu_event(|app, event| {
                             let id = event.id().as_ref();
                             if id == "open" {
-                                if let Some(win) = app.get_webview_window("main") {
-                                    let _ = win.unminimize();
-                                    let _ = win.show();
-                                    let _ = win.maximize();
-                                    let _ = win.set_focus();
-                                }
+                                restore_main_window(app);
                             } else if id == "quit" {
                                 let app_handle = app.clone();
                                 std::thread::spawn(move || {
@@ -749,36 +826,14 @@ pub fn run() {
                                     app_handle.exit(0);
                                 });
                             } else if let Some(game_id) = id.strip_prefix("recent:") {
-                                if let Ok(conn) = db::open_db(&db::default_db_path()) {
-                                    if let Ok(sources) = db::list_sources_for_game(&conn, game_id) {
-                                        if let Some(source) =
-                                            sources.iter().find(|s| s.is_default).or(sources.first())
-                                        {
-                                            let emulator = source.emulator_id.as_deref().and_then(
-                                                |eid| db::get_emulator(&conn, eid).ok().flatten(),
-                                            );
-                                            let settings =
-                                                db::get_app_settings(&conn).ok().unwrap_or_default();
-                                            let launch_opts = launchers::LaunchOptions {
-                                                gog_launch_via_galaxy: settings
-                                                    .gog_launch_via_galaxy,
-                                                skip_game_launchers: settings.skip_game_launchers,
-                                            };
-                                            if launchers::launch_source(
-                                                source,
-                                                emulator.as_ref(),
-                                                &launch_opts,
-                                            )
-                                            .is_ok()
-                                            {
-                                                let _ = db::record_game_launched(&conn, game_id);
-                                                let _ = app.emit("library-updated", ());
-                                                let _ = jump_list::update_jump_list(&conn);
-                                                rebuild_tray_menu(app);
-                                            }
-                                        }
-                                    }
-                                }
+                                let app_handle = app.clone();
+                                let gid = game_id.to_string();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        commands::launch_game_from_ipc(&app_handle, &gid);
+                                    })
+                                    .await;
+                                });
                             }
                         })
                         .on_tray_icon_event(|tray, event| {
@@ -788,13 +843,7 @@ pub fn run() {
                                 ..
                             } = event
                             {
-                                let app = tray.app_handle();
-                                if let Some(win) = app.get_webview_window("main") {
-                                    let _ = win.unminimize();
-                                    let _ = win.show();
-                                    let _ = win.maximize();
-                                    let _ = win.set_focus();
-                                }
+                                restore_main_window(tray.app_handle());
                             }
                         });
 

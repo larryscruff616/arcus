@@ -67,8 +67,10 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
     }
   };
 
+  const busy = saving || importingShortcuts || scanningFolder;
+
   const submitManualGame = useCallback(async () => {
-    if (saving) return;
+    if (busy) return;
     const formattedTitle = toSmartTitleCase(title);
     if (!formattedTitle) return;
     if (!executablePath.trim()) {
@@ -88,14 +90,12 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
     } catch {
       setSaving(false);
     }
-  }, [addManualGame, executablePath, launchArgs, onClose, platform, pushToast, saving, title]);
+  }, [addManualGame, busy, executablePath, launchArgs, onClose, platform, pushToast, title]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void submitManualGame();
   };
-
-  const busy = saving || importingShortcuts || scanningFolder;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

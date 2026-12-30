@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   ArcusProvider,
-  useArcus,
+  useArcusContextMenu,
+  useArcusCore,
+  useArcusToasts,
   useCollectionDropHover,
 } from './store/ArcusStore';
 import { arcusApi, isTauriRuntime } from './lib/api';
@@ -66,6 +68,14 @@ function findCollectionDropId(physicalX: number, physicalY: number): string | nu
   return dropTarget?.getAttribute('data-collection-drop-id') || null;
 }
 
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el instanceof HTMLElement && el.isContentEditable) return true;
+  return false;
+}
+
 function ArcusShell() {
   const {
     games,
@@ -85,8 +95,6 @@ function ArcusShell() {
     closeSettingsModal,
     removeConfirm,
     closeRemoveConfirm,
-    contextMenu,
-    closeContextMenu,
     toggleDevMode,
     updateFilters,
     updateSettings,
@@ -97,8 +105,9 @@ function ArcusShell() {
     canGoBack,
     createSeries,
     refreshLibrary,
-    pushToast,
-  } = useArcus();
+  } = useArcusCore();
+  const { contextMenu, closeContextMenu } = useArcusContextMenu();
+  const { pushToast } = useArcusToasts();
   const { setHoveredCollectionDropId } = useCollectionDropHover();
 
   const closeModal = useCallback(() => {
@@ -182,10 +191,14 @@ function ArcusShell() {
 
     void getCurrentWebview()
       .onDragDropEvent(async (event) => {
+        const currentModal = activeModalRef.current;
+        const isEditSeriesDrop =
+          currentModal.type === 'edit_series' && removeConfirmRef.current === null;
         if (
-          activeModalRef.current.type !== 'none' ||
-          settingsModalOpenRef.current ||
-          removeConfirmRef.current !== null
+          !isEditSeriesDrop &&
+          (currentModal.type !== 'none' ||
+            settingsModalOpenRef.current ||
+            removeConfirmRef.current !== null)
         ) {
           draggedPathsRef.current = [];
           setHoveredCollectionDropId(null);
@@ -230,6 +243,22 @@ function ArcusShell() {
               : draggedPathsRef.current;
           draggedPathsRef.current = [];
           if (!paths || paths.length === 0) return;
+
+          if (isEditSeriesDrop) {
+            const imagePaths = paths.filter(isImagePath);
+            if (imagePaths.length > 0) {
+              window.dispatchEvent(
+                new CustomEvent('arcus-edit-series-drop', {
+                  detail: {
+                    seriesId: currentModal.seriesId,
+                    paths: imagePaths,
+                    position: payload.position,
+                  },
+                })
+              );
+            }
+            return;
+          }
 
           const shortcutPaths = paths.filter(isShortcutPath);
           if (shortcutPaths.length > 0) {
@@ -293,7 +322,11 @@ function ArcusShell() {
       if (!e.ctrlKey) return;
       e.preventDefault();
 
-      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) {
+      if (
+        activeModalRef.current.type !== 'none' ||
+        settingsModalOpenRef.current ||
+        removeConfirmRef.current !== null
+      ) {
         return;
       }
       const view = activeViewRef.current;
@@ -339,6 +372,14 @@ function ArcusShell() {
       // Ctrl+S -> toggle Dev Mode (never open WebView2 Save dialog)
       if (mod && !e.altKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
+        if (
+          activeModalRef.current.type !== 'none' ||
+          removeConfirmRef.current !== null ||
+          settingsModalOpenRef.current ||
+          isEditableElement(document.activeElement)
+        ) {
+          return;
+        }
         toggleDevMode();
         return;
       }
@@ -367,6 +408,9 @@ function ArcusShell() {
 
       // Ctrl+, -> Settings popup
       if (mod && !e.altKey && e.key === ',') {
+        if (activeModalRef.current.type !== 'none' || removeConfirmRef.current !== null) {
+          return;
+        }
         e.preventDefault();
         openSettingsModal();
         return;
@@ -430,8 +474,9 @@ function ArcusShell() {
           return;
         }
 
-        // 4. Clear search query or multi-selection
-        if (searchQueryRef.current.trim().length > 0) {
+        // 4. Clear search query (Library view only) or multi-selection
+        const view = activeViewRef.current;
+        if (view === 'library' && searchQueryRef.current.trim().length > 0) {
           e.preventDefault();
           updateFilters({ search_query: '' });
           return;
@@ -443,7 +488,6 @@ function ArcusShell() {
         }
 
         // 5. Navigate back from game_detail / series_hub to previous view / library
-        const view = activeViewRef.current;
         if (view === 'game_detail' || view === 'series_hub') {
           e.preventDefault();
           if (canGoBackRef.current) {
@@ -534,6 +578,7 @@ function ArcusShell() {
         <BulkMetadataModal
           key={activeModal.gameIds.join(',')}
           gameIds={activeModal.gameIds}
+          fromSeries={activeModal.fromSeries}
           onClose={closeModal}
         />
       )}

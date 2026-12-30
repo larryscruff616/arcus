@@ -20,6 +20,7 @@ import { toAssetUrl } from '../lib/artwork';
 import type { CompletionStatus } from '../types/arcus';
 import {
   CONTROLLER_LABELS,
+  DEFAULT_GENERATIONS,
   EDITION_TAG_LABELS,
   extractYear,
   formatBytes,
@@ -142,13 +143,15 @@ export function GameDetailView({ gameId }: { gameId: string }) {
   }, [playMenuOpen, moreMenuOpen]);
 
   const parentSeries = game?.series_id ? series.find((s) => s.id === game.series_id) : null;
+  const rootSeries = parentSeries?.parent_series_id
+    ? series.find((s) => s.id === parentSeries.parent_series_id) ?? parentSeries
+    : parentSeries;
   const moreInSeries = useMemo(() => {
-    if (!parentSeries) return [];
-    const rootId = parentSeries.parent_series_id ?? parentSeries.id;
-    return getSeriesMembers(rootId, true)
+    if (!rootSeries) return [];
+    return getSeriesMembers(rootSeries.id, true)
       .filter((g) => g.id !== gameId && !g.is_hidden)
       .slice(0, 12);
-  }, [parentSeries, getSeriesMembers, gameId]);
+  }, [rootSeries, getSeriesMembers, gameId]);
 
   const genres = useMemo(() => extractGenres(game?.metadata_json), [game?.metadata_json]);
 
@@ -170,15 +173,25 @@ export function GameDetailView({ gameId }: { gameId: string }) {
   const hasOpenableFolder = sources.some(
     (s) => Boolean(s.install_dir?.trim() || s.executable_path?.trim() || s.rom_path?.trim())
   );
-  const isPcGame =
-    sources.length === 0 || sources.some((s) => s.launcher_type !== 'emulator');
+  const isPcGame = sources.some((s) => {
+    if (s.launcher_type === 'emulator') return false;
+    if (s.launcher_type === 'custom') {
+      const label = (s.platform_label ?? '').toLowerCase();
+      return label.includes('pc') || label.includes('windows') || label.includes('win');
+    }
+    return true;
+  });
 
   const releaseYearStr = extractYear(game.release_date);
   const releaseYearNum = releaseYearStr ? Number(releaseYearStr) : null;
   const releaseDateFormatted = formatIsoToDDMMYYYY(game.release_date) || game.release_date || null;
 
-  const generationNames = getGameGenerations(game, settings.generations)
-    .map((genId) => settings.generations.find((g) => g.id === genId)?.name)
+  const availableGenerations =
+    settings.generations && settings.generations.length > 0
+      ? settings.generations
+      : DEFAULT_GENERATIONS;
+  const generationNames = getGameGenerations(game, availableGenerations)
+    .map((genId) => availableGenerations.find((g) => g.id === genId)?.name)
     .filter((name): name is string => Boolean(name));
 
   const platformNames = Array.from(
@@ -521,7 +534,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                           role="menuitem"
                           onClick={() => {
                             setMoreMenuOpen(false);
-                            void openInstallFolder(game.id);
+                            void openInstallFolder(game.id, activeSource?.id);
                           }}
                           className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/8"
                         >
@@ -598,15 +611,15 @@ export function GameDetailView({ gameId }: { gameId: string }) {
             )}
           </section>
 
-          {moreInSeries.length > 0 && parentSeries && (
+          {moreInSeries.length > 0 && rootSeries && (
             <section className="border-t border-white/[0.06] pt-6">
               <div className="mb-4 flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold text-slate-100">
-                  More in {parentSeries.name}
+                  More in {rootSeries.name}
                 </h2>
                 <button
                   type="button"
-                  onClick={() => navigateSeriesHub(parentSeries.id)}
+                  onClick={() => navigateSeriesHub(rootSeries.id)}
                   className="text-xs font-medium text-[#2DD4BF] transition-colors hover:text-[#5EEAD4]"
                 >
                   View Collection →

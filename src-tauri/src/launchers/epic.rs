@@ -193,8 +193,18 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
         .filter(|s| !s.is_empty());
 
     let executable_path = match (&install_dir, manifest.launch_executable.as_deref()) {
-        (Some(dir), Some(rel)) if !rel.trim().is_empty() => {
-            Some(PathBuf::from(dir).join(rel.trim()).to_string_lossy().to_string())
+        (Some(dir), Some(rel)) => {
+            let cleaned_rel = rel.trim().trim_start_matches(['\\', '/']);
+            if cleaned_rel.is_empty() {
+                None
+            } else {
+                Some(
+                    PathBuf::from(dir)
+                        .join(cleaned_rel)
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            }
         }
         _ => None,
     };
@@ -355,6 +365,7 @@ fn epic_manifests_dir() -> Option<PathBuf> {
 
 const EPIC_BASIC_AUTH: &str =
     "MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2MzNzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y=";
+const EPIC_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EpicGamesLauncher";
 
 #[derive(Deserialize)]
 struct EpicTokenResponse {
@@ -373,11 +384,12 @@ async fn refresh_epic_token(refresh_token: &str) -> Result<String, String> {
     let resp = client
         .post("https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token")
         .header("Authorization", format!("Basic {EPIC_BASIC_AUTH}"))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=refresh_token&refresh_token={}&token_type=eg1",
-            percent_encode_uri_component(refresh_token)
-        ))
+        .header("User-Agent", EPIC_USER_AGENT)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("token_type", "eg1"),
+        ])
         .send()
         .await
         .map_err(|e| format!("Epic token refresh failed: {e}"))?;
@@ -518,6 +530,7 @@ async fn send_epic_get_with_retry(
     for attempt in 0..MAX_ATTEMPTS {
         let resp = client
             .get(url)
+            .header("User-Agent", EPIC_USER_AGENT)
             .bearer_auth(bearer_token)
             .send()
             .await
@@ -878,6 +891,34 @@ mod tests {
         assert_eq!(
             parse_epic_manifest(huge_json).unwrap().install_size_bytes,
             Some(i64::MAX)
+        );
+
+        // EMU-15: leading slash/backslash on LaunchExecutable must not discard InstallLocation.
+        let leading_slash_json = r#"{
+            "DisplayName": "Leading Slash Game",
+            "AppName": "SlashGame",
+            "InstallLocation": "/games/epic/SlashGame",
+            "LaunchExecutable": "/Bin/SlashGame.exe"
+        }"#;
+        assert_eq!(
+            parse_epic_manifest(leading_slash_json)
+                .unwrap()
+                .executable_path
+                .as_deref(),
+            Some("/games/epic/SlashGame/Bin/SlashGame.exe")
+        );
+        let leading_backslash_json = r#"{
+            "DisplayName": "Leading Backslash Game",
+            "AppName": "BackslashGame",
+            "InstallLocation": "/games/epic/BackslashGame",
+            "LaunchExecutable": "\\Bin\\BackslashGame.exe"
+        }"#;
+        assert_eq!(
+            parse_epic_manifest(leading_backslash_json)
+                .unwrap()
+                .executable_path
+                .as_deref(),
+            Some(r"/games/epic/BackslashGame/Bin\BackslashGame.exe")
         );
     }
 }

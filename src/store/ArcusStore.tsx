@@ -79,7 +79,7 @@ export type ActiveModal =
   | { type: 'none' }
   | { type: 'edit_game'; gameId: string }
   | { type: 'bulk_edit_games'; gameIds: string[] }
-  | { type: 'bulk_search_metadata'; gameIds: string[] }
+  | { type: 'bulk_search_metadata'; gameIds: string[]; fromSeries?: boolean }
   | { type: 'merge_games'; gameIds: string[] }
   | { type: 'edit_series'; seriesId: string }
   | { type: 'add_manual_game' }
@@ -513,7 +513,11 @@ function writeStartupCache(snapshot: StartupCacheSnapshot): void {
         };
         window.localStorage.setItem(STARTUP_CACHE_KEY, JSON.stringify(compact));
       } catch {
-        // Ignore if even compact snapshot exceeds quota
+        try {
+          window.localStorage.removeItem(STARTUP_CACHE_KEY);
+        } catch {
+          // Ignore storage removal errors
+        }
       }
     }
   }
@@ -684,6 +688,7 @@ interface ArcusCoreContextValue {
   settings: AppSettings;
   bannerManifest: BannerManifest | null;
   refreshLibrary: () => Promise<void>;
+  reloadLibrary: () => Promise<void>;
   refreshBannerManifest: () => Promise<void>;
 
   // Filters & Selection
@@ -692,6 +697,7 @@ interface ArcusCoreContextValue {
   resetFilters: () => void;
   selectedKeys: string[];
   selectedGameIds: string[];
+  expandSelectedGameIds: (keys?: string[], scopedGameIds?: string[]) => string[];
   toggleSelectKey: (key: string, opts?: { ctrl?: boolean; shift?: boolean; visibleKeys?: string[] }) => void;
   selectAllKeys: (keys: string[]) => void;
   clearSelection: () => void;
@@ -744,12 +750,17 @@ interface ArcusCoreContextValue {
   recomputeGenerations: () => Promise<number>;
 
   createSeries: (name: string, parentSeriesId?: string | null) => Promise<Series | null>;
-  updateSeries: (seriesItem: Series) => Promise<void>;
+  updateSeries: (seriesItem: Series, opts?: { markManualOverride?: boolean }) => Promise<void>;
   deleteSeries: (seriesId: string) => Promise<void>;
   deleteUnusedSeries: () => Promise<number>;
   unmergeSubSeries: (seriesId: string) => Promise<void>;
   moveGamesToSeries: (gameIds: string[], seriesId: string | null) => Promise<void>;
-  reorderGameInSeries: (seriesId: string, draggedId: string, targetId: string) => Promise<void>;
+  reorderGameInSeries: (
+    seriesId: string,
+    draggedId: string,
+    targetId: string,
+    displayedOrderIds?: string[]
+  ) => Promise<void>;
   reorderSubSeries: (parentSeriesId: string, orderedSubIds: string[]) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
@@ -763,7 +774,7 @@ interface ArcusCoreContextValue {
   launchGame: (gameId: string, sourceId?: string) => Promise<void>;
   installGame: (gameId: string, sourceId?: string) => Promise<void>;
   uninstallGame: (gameId: string, sourceId?: string) => Promise<void>;
-  openInstallFolder: (gameId: string) => Promise<void>;
+  openInstallFolder: (gameId: string, sourceId?: string) => Promise<void>;
 
   saveEmulator: (emu: Emulator) => Promise<void>;
   deleteEmulator: (emuId: string) => Promise<void>;
@@ -903,7 +914,10 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   selectedSeriesIdRef.current = selectedSeriesId;
   const filtersRef = useRef<LibraryFilterState>(filters);
   filtersRef.current = filters;
+  const syncStatusRef = useRef<SyncStatus>(syncStatus);
+  syncStatusRef.current = syncStatus;
   const hasHydratedFiltersRef = useRef(false);
+  const userMutatedFiltersRef = useRef(false);
   const lastSavedFiltersJsonRef = useRef<string | null>(
     initialCache?.settings.saved_library_filters_json ?? null
   );
@@ -979,9 +993,33 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           setEmulators(payload.emulators ?? []);
           setBlacklist(payload.blacklist ?? []);
           const normSettings = normalizeSettings(payload.settings);
-          const mergedSettings = pendingSettingsPatchRef.current
-            ? applySettingsPatch(normSettings, pendingSettingsPatchRef.current)
-            : normSettings;
+          const hasLocalSettingsSaveActive =
+            settingsSaveTimerRef.current !== null ||
+            settingsSaveInFlightRef.current !== null ||
+            pendingSettingsPatchRef.current !== null;
+          let mergedSettings: AppSettings;
+          if (hasLocalSettingsSaveActive) {
+            const current = settingsRef.current;
+            const mergedStores = { ...current.stores };
+            for (const key of STORE_LAUNCHERS) {
+              if (normSettings.stores?.[key]) {
+                mergedStores[key] = {
+                  ...(mergedStores[key] ?? normSettings.stores[key]!),
+                  connected: normSettings.stores[key]!.connected,
+                  last_synced_at: normSettings.stores[key]!.last_synced_at,
+                  last_game_count: normSettings.stores[key]!.last_game_count,
+                };
+              }
+            }
+            mergedSettings = {
+              ...current,
+              stores: mergedStores,
+              has_igdb_credentials: normSettings.has_igdb_credentials,
+              has_steamgriddb_key: normSettings.has_steamgriddb_key,
+            };
+          } else {
+            mergedSettings = normSettings;
+          }
           setSettings(mergedSettings);
           settingsRef.current = mergedSettings;
           if (!hasHydratedFiltersRef.current && !mergedSettings.saved_library_filters_json) {
@@ -1039,9 +1077,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         } catch (err) {
           pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
         } finally {
-          settingsSaveInFlightRef.current = null;
           if (pendingSettingsPatchRef.current !== null) {
-            void drain();
+            const retryPromise = drain();
+            settingsSaveInFlightRef.current = retryPromise;
+          } else {
+            settingsSaveInFlightRef.current = null;
           }
         }
       };
@@ -1090,12 +1130,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       window.clearTimeout(settingsSaveTimerRef.current);
       settingsSaveTimerRef.current = null;
     }
-    if (pendingSettingsPatchRef.current !== null) {
-      const toFlush = pendingSettingsPatchRef.current;
-      pendingSettingsPatchRef.current = null;
-      await enqueueSettingsSave(toFlush);
-    } else if (settingsSaveInFlightRef.current) {
-      await settingsSaveInFlightRef.current;
+    while (pendingSettingsPatchRef.current !== null || settingsSaveInFlightRef.current !== null) {
+      if (pendingSettingsPatchRef.current !== null) {
+        const toFlush = pendingSettingsPatchRef.current;
+        pendingSettingsPatchRef.current = null;
+        await enqueueSettingsSave(toFlush);
+      } else if (settingsSaveInFlightRef.current) {
+        await settingsSaveInFlightRef.current;
+      }
     }
   }, [enqueueSettingsSave]);
 
@@ -1151,6 +1193,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       settings.library_view_mode
     );
     hasHydratedFiltersRef.current = true;
+    if (userMutatedFiltersRef.current) {
+      // User edited filters/search before backend hydration finished; keep their edits
+      lastSavedFiltersJsonRef.current = null;
+      return;
+    }
     if (restored) {
       const merged: LibraryFilterState = {
         ...filtersRef.current,
@@ -1158,6 +1205,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       };
       lastSavedFiltersJsonRef.current = buildPersistedFiltersJson(merged);
       setFilters(merged);
+    } else if (settings.saved_library_filters_json === null) {
+      const resetState: LibraryFilterState = {
+        ...DEFAULT_FILTERS,
+        view_mode: settings.library_view_mode,
+      };
+      lastSavedFiltersJsonRef.current = buildPersistedFiltersJson(resetState);
+      setFilters(resetState);
     } else {
       lastSavedFiltersJsonRef.current = buildPersistedFiltersJson(filtersRef.current);
     }
@@ -1206,13 +1260,24 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener('beforeunload', flushAllPending);
 
+    const runAsyncFlush = async () => {
+      flushPendingFilterSave();
+      await Promise.allSettled([
+        flushPendingSettingsSaveAsync(),
+        ...Array.from(beforeExitCallbacksRef.current, (fn) => fn()),
+      ]);
+    };
+
     let cancelled = false;
     let unlistenClose: (() => void) | undefined;
     let unlistenFlush: (() => void) | undefined;
     if (isTauriRuntime()) {
       void getCurrentWindow()
-        .onCloseRequested(() => {
-          flushAllPending();
+        .onCloseRequested((event) => {
+          if (settingsRef.current.close_to_tray) {
+            event.preventDefault();
+          }
+          void runAsyncFlush();
         })
         .then((fn) => {
           if (cancelled) fn();
@@ -1221,11 +1286,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         .catch(() => {});
 
       void listen('arcus-flush-before-exit', async () => {
-        flushPendingFilterSave();
-        await Promise.allSettled([
-          flushPendingSettingsSaveAsync(),
-          ...Array.from(beforeExitCallbacksRef.current, (fn) => fn()),
-        ]);
+        await runAsyncFlush();
         await arcusApi.ackShutdownFlush().catch(() => {});
       })
         .then((fn) => {
@@ -1585,6 +1646,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
             (opts.resetSource && prevFilters.sources.length > 0))
       );
       if (opts) {
+        userMutatedFiltersRef.current = true;
         setFilters((prev) => ({
           ...prev,
           sources: opts.resetSource ? [] : prev.sources,
@@ -1783,6 +1845,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const updateFilters = useCallback((patch: Partial<LibraryFilterState>) => {
+    userMutatedFiltersRef.current = true;
     setFilters((prev) => {
       const next: LibraryFilterState = { ...prev, ...patch };
       if (patch.visibility_mode !== undefined) {
@@ -1800,11 +1863,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const resetFilters = useCallback(() => {
+    userMutatedFiltersRef.current = true;
     setFilters((prev) => ({
       ...DEFAULT_FILTERS,
       view_mode: prev.view_mode,
       category_id: prev.category_id,
       favorites_only: prev.favorites_only,
+      sort_by: prev.sort_by,
+      search_query: prev.search_query,
     }));
   }, []);
 
@@ -1922,21 +1988,37 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     lastSelectedKeyRef.current = null;
   }, []);
 
-  // Expand selected keys (including merged collections) into unique game IDs
-  const selectedGameIds = useMemo(() => {
-    const out = new Set<string>();
-    for (const key of selectedKeys) {
-      if (key.startsWith('game:')) {
-        out.add(key.slice(5));
-      } else if (key.startsWith('series:')) {
-        const sid = key.slice(7);
-        for (const m of getSeriesMembers(sid, true)) {
-          out.add(m.id);
+  // Expand selected keys (including merged collections) into unique game IDs, optionally scoped to visible/matching games
+  const expandSelectedGameIds = useCallback(
+    (keys?: string[], scopedGameIds?: string[]): string[] => {
+      const targetKeys = keys ?? selectedKeysRef.current;
+      const scopeSet = scopedGameIds ? new Set(scopedGameIds) : null;
+      const out = new Set<string>();
+      for (const key of targetKeys) {
+        if (key.startsWith('game:')) {
+          const id = key.slice(5);
+          if (!scopeSet || scopeSet.has(id)) {
+            out.add(id);
+          }
+        } else if (key.startsWith('series:')) {
+          const sid = key.slice(7);
+          for (const m of getSeriesMembers(sid, true)) {
+            if (!scopeSet || scopeSet.has(m.id)) {
+              out.add(m.id);
+            }
+          }
         }
       }
-    }
-    return Array.from(out);
-  }, [selectedKeys, getSeriesMembers]);
+      return Array.from(out);
+    },
+    [getSeriesMembers]
+  );
+
+  // Expand selected keys (including merged collections) into unique game IDs
+  const selectedGameIds = useMemo(
+    () => expandSelectedGameIds(selectedKeys),
+    [selectedKeys, expandSelectedGameIds]
+  );
 
   const requestRemoveGames = useCallback((gameIds: string[]) => {
     if (gameIds.length === 0) return;
@@ -2011,12 +2093,19 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       try {
         await arcusApi.mergeGames(primaryGameId, secondaryGameIds, sourceLabels);
         clearSelection();
+        if (
+          activeViewRef.current === 'game_detail' &&
+          selectedGameIdRef.current &&
+          secondaryGameIds.includes(selectedGameIdRef.current)
+        ) {
+          navigateGameDetail(primaryGameId);
+        }
         await refreshLibrary();
       } catch (err) {
         pushToast(`Failed to merge games: ${errMessage(err)}`, 'error');
       }
     },
-    [clearSelection, refreshLibrary, pushToast]
+    [clearSelection, navigateGameDetail, refreshLibrary, pushToast]
   );
 
   const splitGameSource = useCallback(
@@ -2140,26 +2229,44 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       const idSet = new Set(gameIds);
 
       // Build blacklist entries from current gamesRef BEFORE clearing local state
-      const entries: BlacklistGameEntry[] = shouldBlacklist
-        ? gameIds.map((id) => {
-            const game = gamesRef.current.find((g) => g.id === id);
-            const src = game?.sources?.[0];
+      const entries: BlacklistGameEntry[] = [];
+      const removeOnlyGameIds: string[] = [];
+      if (shouldBlacklist) {
+        for (const id of gameIds) {
+          const game = gamesRef.current.find((g) => g.id === id);
+          const nonCustomSources = (game?.sources ?? []).filter(
+            (s) => s.launcher_type !== 'custom'
+          );
+          if (nonCustomSources.length === 0) {
+            removeOnlyGameIds.push(id);
+            continue;
+          }
+          const gameEntries = nonCustomSources.flatMap((src): BlacklistGameEntry[] => {
+            if (src.launcher_type === 'custom') return [];
             const sourceType: BlacklistSourceType =
-              src?.launcher_type === 'emulator'
-                ? 'rom'
-                : !src || src.launcher_type === 'custom'
-                  ? 'steam'
-                  : src.launcher_type;
+              src.launcher_type === 'emulator' ? 'rom' : src.launcher_type;
             const identifier =
-              src?.external_app_id ?? src?.rom_path ?? src?.executable_path ?? id;
-            return {
-              game_id: id,
-              source_type: sourceType,
-              identifier,
-              title: game?.title ?? id,
-            };
-          })
-        : [];
+              src.external_app_id?.trim() ||
+              src.rom_path?.trim() ||
+              src.executable_path?.trim() ||
+              '';
+            if (!identifier) return [];
+            return [
+              {
+                game_id: id,
+                source_type: sourceType,
+                identifier,
+                title: game?.title ?? id,
+              },
+            ];
+          });
+          if (gameEntries.length === 0) {
+            removeOnlyGameIds.push(id);
+          } else {
+            entries.push(...gameEntries);
+          }
+        }
+      }
 
       // Immediate optimistic UI update
       mutationVersionRef.current += 1;
@@ -2171,17 +2278,24 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         navigateLibraryRef.current();
       }
       pushToast(
-        shouldBlacklist
-          ? `Removed & blacklisted ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} (files untouched)`
+        shouldBlacklist && entries.length > 0
+          ? removeOnlyGameIds.length > 0
+            ? `Removed & blacklisted store/ROM sources; removed ${removeOnlyGameIds.length} manual game${removeOnlyGameIds.length === 1 ? '' : 's'} (files untouched)`
+            : `Removed & blacklisted ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} (files untouched)`
           : `Removed ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} from Arcus`,
         'warning'
       );
 
       try {
         if (shouldBlacklist) {
-          const added = await arcusApi.blacklistGamesBatch(entries);
-          if (added.length > 0) {
-            setBlacklist((prev) => [...prev, ...added]);
+          if (entries.length > 0) {
+            const added = await arcusApi.blacklistGamesBatch(entries);
+            if (added.length > 0) {
+              setBlacklist((prev) => [...prev, ...added]);
+            }
+          }
+          if (removeOnlyGameIds.length > 0) {
+            await arcusApi.removeGamesBatch(removeOnlyGameIds);
           }
         } else {
           await arcusApi.removeGamesBatch(gameIds);
@@ -2259,11 +2373,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateSeries = useCallback(
-    async (updated: Series) => {
+    async (updated: Series, opts?: { markManualOverride?: boolean }) => {
       const nextSeries: Series = {
         ...updated,
         name: toSmartTitleCase(updated.name),
-        is_manual_override: true,
+        is_manual_override: opts?.markManualOverride ?? updated.is_manual_override,
       };
       mutationVersionRef.current += 1;
       setSeries((prev) =>
@@ -2285,7 +2399,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const deleteSeries = useCallback(
     async (seriesId: string) => {
       mutationVersionRef.current += 1;
-      setSeries((prev) => prev.filter((s) => s.id !== seriesId));
+      setSeries((prev) =>
+        prev
+          .filter((s) => s.id !== seriesId)
+          .map((s) =>
+            s.parent_series_id === seriesId ? { ...s, parent_series_id: null } : s
+          )
+      );
       setGames((prev) =>
         prev.map((g) => (g.series_id === seriesId ? { ...g, series_id: null } : g))
       );
@@ -2362,24 +2482,37 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const reorderGameInSeries = useCallback(
-    async (seriesId: string, draggedId: string, targetId: string) => {
-      const members = gamesRef.current
-        .filter((g) => g.series_id === seriesId)
-        .sort((a, b) => a.series_position - b.series_position);
-      const fromIdx = members.findIndex((g) => g.id === draggedId);
-      const toIdx = members.findIndex((g) => g.id === targetId);
+    async (
+      seriesId: string,
+      draggedId: string,
+      targetId: string,
+      displayedOrderIds?: string[]
+    ) => {
+      const members =
+        displayedOrderIds && displayedOrderIds.length > 0
+          ? displayedOrderIds
+          : gamesRef.current
+              .filter((g) => g.series_id === seriesId)
+              .sort((a, b) => a.series_position - b.series_position)
+              .map((g) => g.id);
+      const fromIdx = members.indexOf(draggedId);
+      const toIdx = members.indexOf(targetId);
       if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
       const reordered = [...members];
       const [moved] = reordered.splice(fromIdx, 1);
       reordered.splice(toIdx, 0, moved);
       try {
-        await arcusApi.reorderGamesInSeries(reordered.map((g) => g.id));
+        const targetSeries = seriesRef.current.find((s) => s.id === seriesId);
+        if (targetSeries && targetSeries.sort_mode !== 'custom') {
+          await updateSeries({ ...targetSeries, sort_mode: 'custom' });
+        }
+        await arcusApi.reorderGamesInSeries(reordered);
         await refreshLibrary();
       } catch (err) {
         pushToast(`Failed to reorder: ${errMessage(err)}`, 'error');
       }
     },
-    [refreshLibrary, pushToast]
+    [updateSeries, refreshLibrary, pushToast]
   );
 
   const reorderSubSeries = useCallback(
@@ -2449,27 +2582,33 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         pendingSettingsPatchRef.current = null;
         return settingsRef.current;
       }
-      if (settingsSaveInFlightRef.current) {
-        await settingsSaveInFlightRef.current.catch(() => {});
+      while (pendingSettingsPatchRef.current !== null || settingsSaveInFlightRef.current !== null) {
+        if (settingsSaveInFlightRef.current) {
+          await settingsSaveInFlightRef.current;
+        }
+        const mergedPatch = pendingSettingsPatchRef.current;
+        if (!mergedPatch) continue;
+        pendingSettingsPatchRef.current = null;
+        const savePromise = (async () => {
+          try {
+            const saved = await arcusApi.patchAppSettings(mergedPatch);
+            const norm = normalizeSettings(saved);
+            const finalSettings = pendingSettingsPatchRef.current
+              ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
+              : norm;
+            settingsRef.current = finalSettings;
+            setSettings(finalSettings);
+          } catch (err) {
+            pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
+            throw err;
+          } finally {
+            settingsSaveInFlightRef.current = null;
+          }
+        })();
+        settingsSaveInFlightRef.current = savePromise;
+        await savePromise;
       }
-      const mergedPatch = pendingSettingsPatchRef.current;
-      pendingSettingsPatchRef.current = null;
-      if (!mergedPatch) {
-        return settingsRef.current;
-      }
-      try {
-        const saved = await arcusApi.patchAppSettings(mergedPatch);
-        const norm = normalizeSettings(saved);
-        const finalSettings = pendingSettingsPatchRef.current
-          ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
-          : norm;
-        settingsRef.current = finalSettings;
-        setSettings(finalSettings);
-        return finalSettings;
-      } catch (err) {
-        pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
-        throw err;
-      }
+      return settingsRef.current;
     },
     [pushToast]
   );
@@ -2510,6 +2649,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const triggerSync = useCallback(
     async (target: LauncherType | 'all', includeOwned = true) => {
+      if (syncStatusRef.current.is_syncing) {
+        return;
+      }
       setSyncStatus((prev) => ({
         ...prev,
         is_syncing: true,
@@ -2532,6 +2674,20 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
               },
       }));
 
+      const resetRunningStores = (
+        stores: Record<string, StoreSyncStatus>,
+        fallbackPhase: StoreSyncStatus['phase']
+      ): Record<string, StoreSyncStatus> => {
+        const next: Record<string, StoreSyncStatus> = {};
+        for (const [key, entry] of Object.entries(stores)) {
+          next[key] =
+            entry.is_running || entry.phase === 'cancelling'
+              ? { ...entry, is_running: false, phase: fallbackPhase }
+              : entry;
+        }
+        return next;
+      };
+
       try {
         await flushPendingSettingsSaveAsync();
         const result = await arcusApi.syncStore(target, includeOwned);
@@ -2539,7 +2695,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         const wasCancelled = Array.isArray(result)
           ? result.some((s) => s.phase === 'cancelled')
           : result?.phase === 'cancelled';
-        setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
+        setSyncStatus((prev) => ({
+          ...prev,
+          is_syncing: false,
+          active_store: null,
+          stores: resetRunningStores(prev.stores, wasCancelled ? 'cancelled' : 'complete'),
+        }));
         if (wasCancelled) {
           pushToast('Sync cancelled', 'info');
         } else {
@@ -2551,7 +2712,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           );
         }
       } catch (err) {
-        setSyncStatus((prev) => ({ ...prev, is_syncing: false, active_store: null }));
+        setSyncStatus((prev) => ({
+          ...prev,
+          is_syncing: false,
+          active_store: null,
+          stores: resetRunningStores(prev.stores, 'error'),
+        }));
         pushToast(`Sync failed: ${errMessage(err)}`, 'error');
       }
     },
@@ -2578,6 +2744,21 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       });
       pushToast('Cancelling sync…', 'info');
     } catch (err) {
+      setSyncStatus((prev) => {
+        const nextStores: Record<string, StoreSyncStatus> = {};
+        for (const [key, entry] of Object.entries(prev.stores)) {
+          nextStores[key] =
+            entry.is_running || entry.phase === 'cancelling'
+              ? { ...entry, is_running: false, phase: 'error' }
+              : entry;
+        }
+        return {
+          ...prev,
+          is_syncing: false,
+          active_store: null,
+          stores: nextStores,
+        };
+      });
       pushToast(`Failed to cancel sync: ${errMessage(err)}`, 'error');
     }
   }, [pushToast]);
@@ -2623,10 +2804,22 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const openInstallFolder = useCallback(
-    async (gameId: string) => {
+    async (gameId: string, sourceId?: string) => {
       const game = gamesRef.current.find((g) => g.id === gameId);
-      const src = game?.sources?.find((s) => s.install_dir || s.executable_path || s.rom_path);
-      const path = src?.install_dir ?? src?.executable_path ?? src?.rom_path;
+      const sources = game?.sources ?? [];
+      const targetSource = sourceId
+        ? sources.find((s) => s.id === sourceId)
+        : undefined;
+      const candidate =
+        targetSource ??
+        sources.find((s) =>
+          Boolean(s.install_dir?.trim() || s.executable_path?.trim() || s.rom_path?.trim())
+        );
+      const path =
+        candidate?.install_dir?.trim() ||
+        candidate?.executable_path?.trim() ||
+        candidate?.rom_path?.trim() ||
+        '';
       if (!path) {
         pushToast('No local install folder recorded for this game', 'warning');
         return;
@@ -2794,12 +2987,14 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       settings,
       bannerManifest,
       refreshLibrary,
+      reloadLibrary: refreshLibrary,
       refreshBannerManifest,
       filters,
       updateFilters,
       resetFilters,
       selectedKeys,
       selectedGameIds,
+      expandSelectedGameIds,
       toggleSelectKey,
       selectAllKeys,
       clearSelection,
@@ -2903,6 +3098,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       resetFilters,
       selectedKeys,
       selectedGameIds,
+      expandSelectedGameIds,
       toggleSelectKey,
       selectAllKeys,
       clearSelection,

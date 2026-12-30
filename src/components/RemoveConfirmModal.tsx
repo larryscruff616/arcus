@@ -11,6 +11,7 @@ export function RemoveConfirmModal() {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         closeRemoveConfirm();
       }
     };
@@ -75,7 +76,7 @@ export function RemoveConfirmModal() {
             <strong className="text-slate-100">Blacklist</strong> removes{' '}
             {isSingle ? 'it' : 'them'} and prevents future syncs from re-importing{' '}
             {isSingle ? 'it' : 'them'}. You can restore blacklisted items anytime in{' '}
-            <span className="text-slate-100">Settings → Blacklist</span>.
+            <span className="text-slate-100">Settings → Data → Blacklist</span>.
           </p>
         </div>
 

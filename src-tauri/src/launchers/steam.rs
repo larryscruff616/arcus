@@ -65,7 +65,7 @@ enum Token {
 
 fn tokenize_vdf(input: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
-    let chars: Vec<char> = input.chars().collect();
+    let chars: Vec<char> = input.trim_start_matches('\u{feff}').chars().collect();
     let mut i = 0;
 
     while i < chars.len() {
@@ -289,6 +289,25 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
         "dlc - ",
         "(beta)",
         "- beta",
+        "(test)",
+        "[test]",
+        "- test",
+        "test server",
+        "test client",
+        "public test",
+        "closed test",
+        "open test",
+        "tech test",
+        "technical test",
+        "network test",
+        "stress test",
+        "beta test",
+        "alpha test",
+        "test build",
+        "test branch",
+        "qa test",
+        "internal test",
+        "staging test",
     ];
     if phrase_keywords.iter().any(|kw| lower.contains(kw)) {
         return true;
@@ -296,7 +315,7 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
 
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest" | "test" | "beta"))
+        .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest" | "beta"))
 }
 
 /// Parses a single `appmanifest_*.acf` file into a `DiscoveredGame`, skipping
@@ -707,6 +726,40 @@ fn unescape_html_attr(s: &str) -> String {
     crate::launchers::unescape_xml_entities(s)
 }
 
+fn extract_json_array_slice(slice: &str) -> Option<&str> {
+    let mut chars = slice.char_indices();
+    if !matches!(chars.next(), Some((_, '['))) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (idx, ch) in chars {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&slice[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Parses owned games from a Steam Community `/games/?tab=all` HTML page.
 /// Supports both `data-profile-gameslist="..."` (newer React UI) and legacy `var rgGames = [...]`.
 pub fn parse_steamcommunity_games_html(html: &str) -> Vec<DiscoveredGame> {
@@ -734,8 +787,8 @@ pub fn parse_steamcommunity_games_html(html: &str) -> Vec<DiscoveredGame> {
         let rest = &html[pos + "var rgGames =".len()..];
         if let Some(arr_start) = rest.find('[') {
             let slice = &rest[arr_start..];
-            if let Some(arr_end) = slice.find("];") {
-                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&slice[..=arr_end]) {
+            if let Some(array_json) = extract_json_array_slice(slice) {
+                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(array_json) {
                     extract_games_from_json_array(&arr, &mut out, &mut seen);
                 }
             }
@@ -997,18 +1050,30 @@ mod tests {
         assert!(is_steam_non_game("99998", "Elden Ring Original Soundtrack"));
         assert!(is_steam_non_game("99997", "Valheim Dedicated Server"));
         assert!(is_steam_non_game("99996", "Half-Life 2 Demo"));
-        assert!(is_steam_non_game("99995", "Dota 2 Test"));
+        assert!(is_steam_non_game("99995", "Dota 2 - Test"));
+        assert!(is_steam_non_game("99995", "Foo (Test)"));
+        assert!(is_steam_non_game("99995", "Bar Test Server"));
         assert!(is_steam_non_game("99994", "Game Soundtrack"));
         assert!(is_steam_non_game("99993", "Dedicated Server"));
         assert!(is_steam_non_game("99992", "Foo Playtest"));
         assert!(is_steam_non_game("99991", "Bar (Beta)"));
         assert!(!is_steam_non_game("1091500", "Cyberpunk 2077"));
         assert!(!is_steam_non_game("1245620", "ELDEN RING"));
-        // Make sure substrings inside real words aren't falsely skipped.
+        // Make sure substrings/words inside real game titles aren't falsely skipped (EMU-30).
         assert!(!is_steam_non_game("2215430", "Ghost of Tsushima"));
         assert!(!is_steam_non_game("123456", "Demon's Souls"));
         assert!(!is_steam_non_game("123457", "Alphabet"));
         assert!(!is_steam_non_game("205650", "The Testament of Sherlock Holmes"));
+        assert!(!is_steam_non_game("222960", "Test Drive Unlimited 2"));
+        assert!(!is_steam_non_game("499520", "The Turing Test"));
+    }
+
+    #[test]
+    fn vdf_strips_utf8_bom() {
+        let bom_acf = "\u{feff}\"AppState\" { \"appid\" \"620\" \"name\" \"Portal 2\" \"StateFlags\" \"4\" }";
+        let game = parse_app_manifest(bom_acf, Path::new("/steam/steamapps")).unwrap();
+        assert_eq!(game.external_app_id.as_deref(), Some("620"));
+        assert_eq!(game.title, "Portal 2");
     }
 
     #[test]
@@ -1049,6 +1114,13 @@ mod tests {
         assert_eq!(games2.len(), 2);
         assert_eq!(games2[0].title, "ELDEN RING");
         assert_eq!(games2[1].title, "Cyberpunk 2077");
+
+        // EMU-30: `];` inside a quoted game name must not truncate the JSON array.
+        let tricky_html = r#"<script>var rgGames = [{"appid": 42, "name": "Game [Vol 1]; Remastered"}, {"appid": 99, "name": "After Bracket"}];</script>"#;
+        let games3 = parse_steamcommunity_games_html(tricky_html);
+        assert_eq!(games3.len(), 2);
+        assert_eq!(games3[0].title, "Game [Vol 1]; Remastered");
+        assert_eq!(games3[1].title, "After Bracket");
     }
 
     #[test]

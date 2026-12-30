@@ -410,7 +410,7 @@
       "product_name_hints": [
         "blueMSX"
       ],
-      "default_args": "/rom1 \"{rom_path}\" /fullscreen /machine \"COL - ColecoVision\"",
+      "default_args": "/rom1 \"{rom_path}\" /fullscreen",
       "platforms": [
         "Coleco ColecoVision",
         "Microsoft MSX",
@@ -1008,7 +1008,7 @@
       "name": "GBE+",
       "website": "https://github.com/shonumi/gbe-plus",
       "exe_patterns": [
-        "^gbe_plus_qt*\\.exe$"
+        "^gbe_plus_qt.*\\.exe$"
       ],
       "product_name_hints": [
         "GBE+"
@@ -1136,7 +1136,7 @@
       "product_name_hints": [
         "jgenesis"
       ],
-      "default_args": "--hardware MasterSystem --fullscreen \"{rom_path}\"",
+      "default_args": "--fullscreen \"{rom_path}\"",
       "platforms": [
         "Sega Master System",
         "Sega Game Gear",
@@ -1305,8 +1305,8 @@
         "Nintendo 64"
       ],
       "file_extensions": [
-        ".gzip",
-        ".bzip2",
+        ".gz",
+        ".bz2",
         ".zip",
         ".rar",
         ".7z",
@@ -1507,7 +1507,7 @@
       "name": "mGBA",
       "website": "https://mgba.io/",
       "exe_patterns": [
-        "^mGBA.exe$"
+        "^mGBA\\.exe$"
       ],
       "product_name_hints": [
         "mGBA"
@@ -1768,14 +1768,14 @@
         "Nintendo Entertainment System"
       ],
       "file_extensions": [
-        ".7zip",
+        ".7z",
         ".rar",
         ".nes",
         ".unf",
         ".unif",
         ".fds",
         ".nsf",
-        ".nfse",
+        ".nsfe",
         ".fm2",
         ".zip"
       ],
@@ -1786,13 +1786,12 @@
       "name": "RALibRetro",
       "website": "https://retroachievements.org/download.php#ralibretro",
       "exe_patterns": [
-        "^RALibretro\\.exe$",
-        "^RALibretro\\.exe\\\\$"
+        "^RALibretro\\.exe$"
       ],
       "product_name_hints": [
         "RALibRetro"
       ],
-      "default_args": "--core 81_libretro --system 31 --game \"{rom_path}\"",
+      "default_args": "--game \"{rom_path}\"",
       "platforms": [
         "Sinclair ZX81",
         "Arduboy",
@@ -2552,7 +2551,7 @@
       "product_name_hints": [
         "ScummVM"
       ],
-      "default_args": "-f {rom_name_ext}",
+      "default_args": "-f \"{rom_name_ext}\"",
       "platforms": [
         "PC (DOS)",
         "PC (Windows)"
@@ -2899,7 +2898,7 @@
       "product_name_hints": [
         "WinUAE"
       ],
-      "default_args": "-s use_gui=no -s gfx_fullscreen_amiga=true -0 \"{rom_path}\"",
+      "default_args": "-s use_gui=no -s gfx_fullscreen_amiga=true \"{rom_path}\"",
       "platforms": [
         "Commodore Amiga",
         "Commodore Amiga CD32"

@@ -184,15 +184,20 @@ pub fn detect_emulators(
                 continue;
             }
 
-            let matched_def = defs.iter().find(|def| {
-                def.exe_patterns
-                    .iter()
-                    .any(|pat| pattern_matches_exe(pat, file_name))
-            });
+            let matched_defs: Vec<&EmulatorDefinition> = defs
+                .iter()
+                .filter(|def| {
+                    def.exe_patterns
+                        .iter()
+                        .any(|pat| pattern_matches_exe(pat, file_name))
+                })
+                .collect();
 
-            if let Some(def) = matched_def {
+            if !matched_defs.is_empty() {
                 seen_paths.insert(canonical);
                 let pe_info = read_pe_version_info(path);
+                let def =
+                    disambiguate_emulator_def(&matched_defs, pe_info.product_name.as_deref());
                 let working_dir = path
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
@@ -215,6 +220,44 @@ pub fn detect_emulators(
 
     detected.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(detected)
+}
+
+fn disambiguate_emulator_def<'a>(
+    matches: &[&'a EmulatorDefinition],
+    product_name: Option<&str>,
+) -> &'a EmulatorDefinition {
+    if matches.len() == 1 {
+        return matches[0];
+    }
+    if let Some(pn) = product_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let pn_lower = pn.to_ascii_lowercase();
+        // Exact case-insensitive hint match wins immediately.
+        if let Some(exact) = matches.iter().find(|def| {
+            def.product_name_hints
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case(pn))
+        }) {
+            return exact;
+        }
+        // Otherwise pick the longest matching substring hint (e.g. "DOSBox Staging" over "DOSBox").
+        let best_sub = matches
+            .iter()
+            .filter_map(|def| {
+                let longest = def
+                    .product_name_hints
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty() && pn_lower.contains(h))
+                    .map(|h| h.len())
+                    .max()?;
+                Some((longest, *def))
+            })
+            .max_by_key(|(len, _)| *len);
+        if let Some((_, def)) = best_sub {
+            return def;
+        }
+    }
+    matches[0]
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -309,7 +352,8 @@ fn standard_emulator_dirs() -> Vec<(PathBuf, usize)> {
 fn read_pe_version_info(exe_path: &Path) -> PeVersionInfo {
     let escaped = exe_path.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "$vi = (Get-Item -LiteralPath '{escaped}').VersionInfo; \
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $vi = (Get-Item -LiteralPath '{escaped}').VersionInfo; \
          [PSCustomObject]@{{ \
            FileVersion = $vi.FileVersion; \
            ProductName = $vi.ProductName; \
@@ -782,7 +826,11 @@ fn scan_digital_games(
                         continue;
                     }
                     let dir_key = normalize_path_key(game_dir);
-                    if !seen_game_dirs.insert(dir_key) {
+                    if kind == DigitalGameEmulator::ShadPs4 {
+                        if rpcs3_by_dir.contains_key(&dir_key) {
+                            continue;
+                        }
+                    } else if !seen_game_dirs.insert(dir_key.clone()) {
                         continue;
                     }
                     let title = info
@@ -792,7 +840,7 @@ fn scan_digital_games(
                     let rom_path_str = path.to_string_lossy().to_string();
                     let install_size_bytes = compute_dir_size_capped(game_dir, MAX_SIZE_WALK_ENTRIES);
 
-                    digital_games.push(DiscoveredGame {
+                    let discovered = DiscoveredGame {
                         title,
                         launcher_type: "emulator".to_string(),
                         external_app_id: info.title_id.or_else(|| Some(rom_path_str.clone())),
@@ -811,7 +859,12 @@ fn scan_digital_games(
                         release_date: None,
                         controller_support: Some("controller".to_string()),
                         multi_disc_group_key: None,
-                    });
+                    };
+                    if kind == DigitalGameEmulator::ShadPs4 {
+                        rpcs3_by_dir.insert(dir_key, discovered);
+                    } else {
+                        digital_games.push(discovered);
+                    }
                 }
             }
         }
@@ -908,6 +961,13 @@ pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, St
             continue;
         }
 
+        if platform_exts.is_empty() {
+            return Err(format!(
+                "No file extensions configured for emulator '{}' platform '{}'. Add allowed extensions before scanning.",
+                emulator.name, platform.platform_name
+            ));
+        }
+
         let mut raw_files: Vec<PathBuf> = Vec::new();
         for folder in folders {
             let root = PathBuf::from(folder.trim());
@@ -930,7 +990,7 @@ pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, St
                     .map(|e| normalize_ext(e))
                     .unwrap_or_default();
 
-                if !platform_exts.is_empty() && !platform_exts.contains(&ext) {
+                if !platform_exts.contains(&ext) {
                     continue;
                 }
 
@@ -1038,10 +1098,11 @@ pub fn filter_and_group_roms_with_profile(
                 if let Some(content) = read_sheet_text(path) {
                     for line in content.lines() {
                         let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-                        if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("FILE") {
+                        let bytes = trimmed.as_bytes();
+                        if bytes.len() < 5 || !bytes[..4].eq_ignore_ascii_case(b"FILE") {
                             continue;
                         }
-                        if !trimmed.as_bytes()[4].is_ascii_whitespace() {
+                        if !bytes[4].is_ascii_whitespace() {
                             continue;
                         }
                         let rest = trimmed[4..].trim_start();
@@ -1114,10 +1175,12 @@ pub fn filter_and_group_roms_with_profile(
             .unwrap_or_default();
         let path_key = normalize_path_key(path);
 
-        if ext == ".bin" && sheet_stems.contains(&(parent.clone(), stem)) {
+        if matches!(ext.as_str(), ".bin" | ".img") && sheet_stems.contains(&(parent.clone(), stem)) {
             continue;
         }
-        if matches!(ext.as_str(), ".bin" | ".raw") && sheet_referenced.contains(&path_key) {
+        if !matches!(ext.as_str(), ".cue" | ".gdi" | ".ccd" | ".m3u")
+            && sheet_referenced.contains(&path_key)
+        {
             continue;
         }
         if group_multi_disc && ext != ".m3u" && m3u_referenced.contains(&path_key) {
@@ -1144,17 +1207,15 @@ pub fn filter_and_group_roms_with_profile(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let clean_title = clean_rom_title(raw_stem);
         let is_disc = group_multi_disc && has_disc_marker(raw_stem);
         let group_key = if is_disc {
             let parent_key = path
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
                 .unwrap_or_default();
-            format!(
-                "{emulator_id}::{platform_key}::{parent_key}::{}",
-                clean_title.to_ascii_lowercase()
-            )
+            // Keep non-disc metadata tags (e.g. "(USA)" vs "(Japan)") so distinct regions never collide.
+            let disc_group_stem = strip_disc_markers_only(raw_stem);
+            format!("{emulator_id}::{platform_key}::{parent_key}::{disc_group_stem}")
         } else {
             normalize_path_key(&path).to_string_lossy().to_string()
         };
@@ -1331,6 +1392,19 @@ pub fn has_disc_marker(stem: &str) -> bool {
     disc_paren_re().is_match(&s) || disc_delimited_re().is_match(&s)
 }
 
+fn strip_disc_markers_only(stem: &str) -> String {
+    static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
+    let multi_space_re = MULTI_SPACE_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
+    let mut s = stem.replace('_', " ");
+    s = disc_paren_re().replace_all(&s, " ").to_string();
+    s = disc_delimited_re().replace_all(&s, " ").to_string();
+    s = multi_space_re.replace_all(&s, " ").to_string();
+    s.trim()
+        .trim_end_matches(|c: char| c == '-' || c == ':' || c == ',')
+        .trim()
+        .to_ascii_lowercase()
+}
+
 /// Cleans a ROM filename stem by stripping region/revision/dump tags and
 /// multi-disc indicators (e.g., `(USA)`, `[!]`, `(Rev 1)`, `(Disc 1)`).
 pub fn clean_rom_title(stem: &str) -> String {
@@ -1342,10 +1416,15 @@ pub fn clean_rom_title(stem: &str) -> String {
     let paren_meta_re = PAREN_META_RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)\s*\(",
-            r"(?:usa|europe|japan|world|pal|ntsc(?:-[ju])?|en|fr|de|es|it|pt|nl|sv|ja|",
-            r"en,[a-z,]+|rev\s*[\da-z.]+|v\d+[\d.]*|beta|proto|demo|sample|unl|",
-            r"alt|track\s*\d+|greatest\s*hits|platinum|player's\s*choice)",
-            r"[^)]*\)"
+            r"(?:",
+            r"(?:usa|europe|japan|world|pal|ntsc(?:-[ju])?)(?:\s*,\s*(?:usa|europe|japan|world|pal|ntsc(?:-[ju])?))*",
+            r"|(?:en|fr|de|es|it|pt|nl|sv|ja|zh|ko|ru|pl|da|fi|no)(?:\s*,\s*(?:en|fr|de|es|it|pt|nl|sv|ja|zh|ko|ru|pl|da|fi|no))*",
+            r"|rev\s*[\da-z.]+",
+            r"|v\d+(?:\.\d+)*",
+            r"|beta(?:\s*\d+)?|proto(?:\s*\d+)?|demo(?:\s*\d+)?|sample(?:\s*\d+)?|unl",
+            r"|alt(?:\s*\d+)?|track\s*\d+",
+            r"|greatest\s*hits|platinum|player's\s*choice",
+            r")\s*\)"
         ))
         .unwrap()
     });
@@ -1386,6 +1465,58 @@ pub fn expand_rom_args_with_dir(
     expand_rom_args_with_context(template, rom_path, emulator_dir, None)
 }
 
+fn trim_trailing_slashes_non_root(dir: &str) -> String {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    // Preserve POSIX root "/" and Windows drive root "C:\" / "C:/".
+    if trimmed == "/"
+        || (bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+    {
+        return trimmed.to_string();
+    }
+    let stripped = trimmed.trim_end_matches(|c| c == '/' || c == '\\');
+    if stripped.is_empty() {
+        return "/".to_string();
+    }
+    // If trimming reduced "C:\" to "C:", restore the trailing separator.
+    let sb = stripped.as_bytes();
+    if sb.len() == 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
+        return trimmed[..3].to_string();
+    }
+    stripped.to_string()
+}
+
+/// Replaces `placeholder` with `value`. When an occurrence is immediately
+/// followed by a double quote (`"`), doubles any trailing backslashes in `value`
+/// so Windows `CommandLineToArgvW` doesn't treat `\"` as an escaped quote.
+fn replace_placeholder_quote_aware(input: &str, placeholder: &str, value: &str) -> String {
+    if !input.contains(placeholder) {
+        return input.to_string();
+    }
+    let trailing_bs = value.bytes().rev().take_while(|&b| b == b'\\').count();
+    let mut out = String::with_capacity(input.len() + value.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(placeholder) {
+        out.push_str(&rest[..pos]);
+        out.push_str(value);
+        let after = &rest[pos + placeholder.len()..];
+        if trailing_bs > 0 && after.starts_with('"') {
+            for _ in 0..trailing_bs {
+                out.push('\\');
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Expands Arcus and Playnite placeholders in an emulator launch argument
 /// template, resolving `{EmulatorDir}` and `{title_id}` (falling back to the
 /// ROM filename stem when `title_id` is absent or blank).
@@ -1401,10 +1532,11 @@ pub fn expand_rom_args_with_context(
     }
 
     let path = Path::new(rom_path);
-    let rom_dir = path
+    let raw_rom_dir = path
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
+    let rom_dir = trim_trailing_slashes_non_root(&raw_rom_dir);
     let rom_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1415,12 +1547,13 @@ pub fn expand_rom_args_with_context(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    let emu_dir = emulator_dir.unwrap_or("").trim();
+    let emu_dir = trim_trailing_slashes_non_root(emulator_dir.unwrap_or(""));
     let resolved_title_id = title_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&rom_name);
 
+    // Note: `{EmulatorDir}` alone does not supply a ROM path, so we still append `"{rom_path}"`.
     let has_placeholder = trimmed.contains("{rom_path}")
         || trimmed.contains("{rom_dir}")
         || trimmed.contains("{rom_name}")
@@ -1428,19 +1561,19 @@ pub fn expand_rom_args_with_context(
         || trimmed.contains("{title_id}")
         || trimmed.contains("{ImagePath}")
         || trimmed.contains("{ImageName}")
-        || trimmed.contains("{ImageNameNoExt}")
-        || trimmed.contains("{EmulatorDir}");
+        || trimmed.contains("{ImageNameNoExt}");
 
-    let mut expanded = trimmed
-        .replace("{rom_path}", rom_path)
-        .replace("{rom_dir}", &rom_dir)
+    let mut expanded = replace_placeholder_quote_aware(trimmed, "{rom_path}", rom_path);
+    expanded = replace_placeholder_quote_aware(&expanded, "{rom_dir}", &rom_dir);
+    expanded = expanded
         .replace("{rom_name}", &rom_name)
         .replace("{rom_name_ext}", &image_name)
-        .replace("{title_id}", resolved_title_id)
-        .replace("{ImagePath}", rom_path)
+        .replace("{title_id}", resolved_title_id);
+    expanded = replace_placeholder_quote_aware(&expanded, "{ImagePath}", rom_path);
+    expanded = expanded
         .replace("{ImageName}", &image_name)
-        .replace("{ImageNameNoExt}", &rom_name)
-        .replace("{EmulatorDir}", emu_dir);
+        .replace("{ImageNameNoExt}", &rom_name);
+    expanded = replace_placeholder_quote_aware(&expanded, "{EmulatorDir}", &emu_dir);
 
     if !has_placeholder {
         expanded.push_str(&format!(" \"{rom_path}\""));
@@ -1468,6 +1601,20 @@ fn strip_vendor_prefix(s: &str) -> &str {
 
 fn canonical_platform_alias(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
+    // Match full names before stripping vendor prefixes so "nintendo entertainment system"
+    // and "nintendo 64" aren't truncated to "entertainment system" / "64".
+    match lower.as_str() {
+        "nintendo entertainment system" => return "nes".to_string(),
+        "super nintendo entertainment system" => return "snes".to_string(),
+        "nintendo 64" => return "nintendo 64".to_string(),
+        "nintendo ds" => return "nintendo ds".to_string(),
+        "nintendo 3ds" => return "nintendo 3ds".to_string(),
+        "nintendo wii" => return "nintendo wii".to_string(),
+        "nintendo wii u" => return "nintendo wii u".to_string(),
+        "nintendo switch" => return "nintendo switch".to_string(),
+        "nintendo virtual boy" => return "virtual boy".to_string(),
+        _ => {}
+    }
     let stripped = strip_vendor_prefix(&lower);
     match stripped {
         "gba" | "game boy advance" => "game boy advance".to_string(),
@@ -2017,7 +2164,7 @@ const RETROARCH_CORES: &[RetroArchCoreDef] = &[
 ];
 
 fn retroarch_core_args(core_file: &str) -> String {
-    format!(r#"-f -L ".\cores\{core_file}" "{{rom_path}}""#)
+    format!(r#"-f -L "{{EmulatorDir}}/cores/{core_file}" "{{rom_path}}""#)
 }
 
 fn clean_core_display_name(stem: &str) -> String {
@@ -2179,17 +2326,16 @@ pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Op
                 .filter(|s| !s.is_empty())
         });
 
-    let expanded = expand_rom_args_with_dir(template, rom_path, emulator_dir);
+    let expanded = expand_rom_args_with_context(
+        template,
+        rom_path,
+        emulator_dir,
+        source.external_app_id.as_deref(),
+    );
 
     let mut cmd = Command::new(exe_path);
-    if let Some(ref wd) = emu.working_dir {
-        if !wd.trim().is_empty() && Path::new(wd.trim()).exists() {
-            cmd.current_dir(wd.trim());
-        }
-    } else if let Some(parent) = Path::new(exe_path).parent() {
-        if !parent.as_os_str().is_empty() && parent.exists() {
-            cmd.current_dir(parent);
-        }
+    if let Some(wd) = resolve_working_dir(emu.working_dir.as_deref(), exe_path) {
+        cmd.current_dir(wd);
     }
 
     cmd.args(split_args(&expanded));
@@ -2198,6 +2344,18 @@ pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Op
         .spawn()
         .map_err(|e| format!("Failed to launch emulator '{}': {e}", emu.executable_path))?;
     Ok(Some(child.id()))
+}
+
+fn resolve_working_dir<'a>(working_dir: Option<&'a str>, exe_path: &'a str) -> Option<&'a Path> {
+    working_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(Path::new)
+        .or_else(|| {
+            Path::new(exe_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        })
 }
 
 #[derive(Deserialize)]
@@ -2258,22 +2416,16 @@ pub async fn check_emulator_update(
         .map_err(|e| format!("Failed to parse GitHub release JSON: {e}"))?;
 
     let latest_version = release.tag_name.map(|t| t.trim().to_string());
-    let update_available = match (installed_version, latest_version.as_deref()) {
-        (Some(cur), Some(lat)) if !cur.trim().is_empty() => {
-            normalize_version(cur) != normalize_version(lat)
-        }
-        (None, Some(_)) => true,
-        _ => false,
-    };
+    let update_available = is_update_available(installed_version, latest_version.as_deref());
 
     let download_url = release
         .assets
         .as_deref()
         .and_then(|assets| {
             assets.iter().find(|a| {
-                let name = a.name.as_deref().unwrap_or("").to_ascii_lowercase();
-                (name.contains("win") || name.contains("x64"))
-                    && (name.ends_with(".zip") || name.ends_with(".7z") || name.ends_with(".exe"))
+                a.name
+                    .as_deref()
+                    .is_some_and(is_windows_release_asset)
             })
         })
         .and_then(|a| a.browser_download_url.clone())
@@ -2289,10 +2441,74 @@ pub async fn check_emulator_update(
     })
 }
 
+fn is_windows_release_asset(asset_name: &str) -> bool {
+    let name = asset_name.trim().to_ascii_lowercase();
+    let has_ext = name.ends_with(".zip") || name.ends_with(".7z") || name.ends_with(".exe");
+    if !has_ext {
+        return false;
+    }
+    const EXCLUDED: &[&str] = &[
+        "linux",
+        "macos",
+        "osx",
+        "darwin",
+        "appimage",
+        "flatpak",
+        "android",
+        "freebsd",
+    ];
+    if EXCLUDED.iter().any(|bad| name.contains(bad)) {
+        return false;
+    }
+    name.contains("win")
+        || name.contains("windows")
+        || name.contains("mingw")
+        || name.contains("msvc")
+        || name.ends_with(".exe")
+}
+
 fn normalize_version(v: &str) -> String {
     v.trim()
         .trim_start_matches(['v', 'V'])
         .to_ascii_lowercase()
+}
+
+fn parse_version_tuple(v: &str) -> Option<Vec<u64>> {
+    let norm = normalize_version(v);
+    if norm.is_empty() {
+        return None;
+    }
+    let core = norm
+        .split(['-', '+', ' '])
+        .next()
+        .unwrap_or(&norm);
+    let mut parts: Vec<u64> = Vec::new();
+    for seg in core.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some(parts)
+}
+
+fn is_update_available(installed: Option<&str>, latest: Option<&str>) -> bool {
+    match (installed, latest) {
+        (Some(cur), Some(lat)) if !cur.trim().is_empty() => {
+            match (parse_version_tuple(cur), parse_version_tuple(lat)) {
+                (Some(cur_t), Some(lat_t)) => lat_t > cur_t,
+                _ => normalize_version(cur) != normalize_version(lat),
+            }
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    }
 }
 
 fn normalize_ext(ext: &str) -> String {
@@ -2330,7 +2546,7 @@ fn unambiguous_platform_for_ext(ext: &str) -> Option<&'static str> {
         ".ngc" => Some("SNK Neo Geo Pocket Color"),
         ".ws" => Some("Bandai WonderSwan"),
         ".wsc" => Some("Bandai WonderSwan Color"),
-        ".gcm" | ".gcz" => Some("Nintendo GameCube"),
+        ".gcm" => Some("Nintendo GameCube"),
         ".wbfs" => Some("Nintendo Wii"),
         ".a26" => Some("Atari 2600"),
         ".a52" => Some("Atari 5200"),
@@ -2377,6 +2593,8 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
     const MAX_CD_BYTES: usize = 512 * 1024;
     const MAX_LOCAL_SCAN_BYTES: usize = 64 * 1024;
     const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
     const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
     const LFH_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 
@@ -2392,7 +2610,7 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
 
     let mut exts = Vec::new();
 
-    // 1. Try End of Central Directory + Central Directory File Headers.
+    // 1. Try End of Central Directory (and ZIP64 EOCD Locator if present) + Central Directory File Headers.
     let tail_len = file_len.min(MAX_EOCD_SCAN);
     let tail_start = file_len - tail_len;
     if file.seek(SeekFrom::Start(tail_start)).is_ok() {
@@ -2417,18 +2635,48 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
             }
 
             if let Some(pos) = eocd_pos {
-                let cd_size = u32::from_le_bytes([
+                let mut cd_size = u32::from_le_bytes([
                     tail[pos + 12],
                     tail[pos + 13],
                     tail[pos + 14],
                     tail[pos + 15],
                 ]) as u64;
-                let cd_offset = u32::from_le_bytes([
+                let mut cd_offset = u32::from_le_bytes([
                     tail[pos + 16],
                     tail[pos + 17],
                     tail[pos + 18],
                     tail[pos + 19],
                 ]) as u64;
+
+                // Check for ZIP64 End of Central Directory Locator (20 bytes immediately before EOCD).
+                if pos >= 20 && tail[pos - 20..pos - 16] == ZIP64_LOCATOR_SIG {
+                    let loc = pos - 20;
+                    let zip64_eocd_offset = u64::from_le_bytes([
+                        tail[loc + 8],
+                        tail[loc + 9],
+                        tail[loc + 10],
+                        tail[loc + 11],
+                        tail[loc + 12],
+                        tail[loc + 13],
+                        tail[loc + 14],
+                        tail[loc + 15],
+                    ]);
+                    if zip64_eocd_offset.checked_add(56).is_some_and(|end| end <= file_len)
+                        && file.seek(SeekFrom::Start(zip64_eocd_offset)).is_ok()
+                    {
+                        let mut z64 = [0u8; 56];
+                        if file.read_exact(&mut z64).is_ok() && z64[0..4] == ZIP64_EOCD_SIG {
+                            cd_size = u64::from_le_bytes([
+                                z64[40], z64[41], z64[42], z64[43], z64[44], z64[45], z64[46],
+                                z64[47],
+                            ]);
+                            cd_offset = u64::from_le_bytes([
+                                z64[48], z64[49], z64[50], z64[51], z64[52], z64[53], z64[54],
+                                z64[55],
+                            ]);
+                        }
+                    }
+                }
 
                 if cd_size > 0
                     && cd_offset < file_len
@@ -2489,6 +2737,7 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
                 if header_end > buf.len() || buf[cur..cur + 4] != LFH_SIG {
                     break;
                 }
+                let flags = u16::from_le_bytes([buf[cur + 6], buf[cur + 7]]);
                 let comp_size = u32::from_le_bytes([
                     buf[cur + 18],
                     buf[cur + 19],
@@ -2504,13 +2753,24 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
                     break;
                 }
                 push_entry_ext(&mut exts, &buf[header_end..name_end]);
-                let Some(next) = name_end
-                    .checked_add(extra_len)
-                    .and_then(|v| v.checked_add(comp_size))
-                else {
+                let Some(data_start) = name_end.checked_add(extra_len) else {
                     break;
                 };
-                cur = next;
+                if (flags & 0x0008) != 0 && comp_size == 0 {
+                    // Data descriptor mode: scan forward for the next Local File Header signature.
+                    match buf
+                        .get(data_start..)
+                        .and_then(|rest| rest.windows(4).position(|w| w == LFH_SIG))
+                    {
+                        Some(rel) => cur = data_start + rel,
+                        None => break,
+                    }
+                } else {
+                    let Some(next) = data_start.checked_add(comp_size) else {
+                        break;
+                    };
+                    cur = next;
+                }
             }
         }
     }
@@ -2544,11 +2804,7 @@ pub fn infer_platform_from_rom_path(path: &Path, fallback_platform: &str) -> Str
 }
 
 fn normalize_path_key(path: &Path) -> PathBuf {
-    PathBuf::from(
-        path.to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase(),
-    )
+    PathBuf::from(normalize_dedup_path_key(path))
 }
 
 fn normalize_dedup_path_key(path: &Path) -> String {
@@ -3022,11 +3278,14 @@ mod tests {
         assert!(cores[1].installed);
         assert!(!cores[2].installed);
 
-        // Both curated and custom cores must launch in fullscreen (-f).
-        assert_eq!(mgba.default_args, r#"-f -L ".\cores\mgba_libretro.dll" "{rom_path}""#);
+        // Both curated and custom cores must launch in fullscreen (-f) with {EmulatorDir}-resolved core paths.
+        assert_eq!(
+            mgba.default_args,
+            r#"-f -L "{EmulatorDir}/cores/mgba_libretro.dll" "{rom_path}""#
+        );
         assert_eq!(
             custom.default_args,
-            r#"-f -L ".\cores\custom_test_libretro.so" "{rom_path}""#
+            r#"-f -L "{EmulatorDir}/cores/custom_test_libretro.so" "{rom_path}""#
         );
     }
 
@@ -3715,5 +3974,364 @@ mod tests {
         assert_eq!(libs.len(), 2);
         assert_eq!(libs[0], PathBuf::from(r"C:\Program Files (x86)\Steam"));
         assert_eq!(libs[1], PathBuf::from(r"D:\SteamLibrary"));
+    }
+
+    #[test]
+    fn emu02_cue_parser_handles_multibyte_utf8_and_bom_without_panicking() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu02_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cue = tmp.join("Game.cue");
+        let t1 = tmp.join("Track 1.bin");
+        let mut content = String::from("\u{FEFF}REM \u{65E5}\u{672C}\u{8A9E}\n\u{00E9}\u{00E9}\u{00E9}\n");
+        content.push_str("\u{FEFF}FILE \"Track 1.bin\" BINARY\n  TRACK 01 MODE1/2352\n");
+        std::fs::write(&cue, content.as_bytes()).unwrap();
+        std::fs::write(&t1, b"data").unwrap();
+
+        let games = filter_and_group_roms(&[cue, t1], "duckstation", "PlayStation", true);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].title, "Game");
+    }
+
+    #[test]
+    fn emu06_windows_release_asset_filtering_strictly_matches_windows() {
+        assert!(is_windows_release_asset("pcsx2-v2.2.0-windows-x64-Qt.7z"));
+        assert!(is_windows_release_asset("Dolphin-x64-win.zip"));
+        assert!(is_windows_release_asset("retroarch-mingw-x64.7z"));
+        assert!(is_windows_release_asset("emu-msvc-setup.exe"));
+        assert!(is_windows_release_asset("installer.exe"));
+
+        assert!(!is_windows_release_asset("pcsx2-v2.2.0-linux-appimage-x64.AppImage"));
+        assert!(!is_windows_release_asset("emu-linux-x64.zip"));
+        assert!(!is_windows_release_asset("emu-macos-arm64.zip"));
+        assert!(!is_windows_release_asset("emu-osx-x64.7z"));
+        assert!(!is_windows_release_asset("emu-darwin.zip"));
+        assert!(!is_windows_release_asset("emu-flatpak-x64.zip"));
+        assert!(!is_windows_release_asset("emu-android.zip"));
+        assert!(!is_windows_release_asset("emu-freebsd-x64.7z"));
+        assert!(!is_windows_release_asset("emu-x64.zip"));
+        assert!(!is_windows_release_asset("emu-win.tar.gz"));
+    }
+
+    #[test]
+    fn emu08_canonical_platform_alias_preserves_full_nintendo_names() {
+        assert_eq!(canonical_platform_alias("Nintendo Entertainment System"), "nes");
+        assert_eq!(canonical_platform_alias("NES"), "nes");
+        assert_eq!(canonical_platform_alias("Nintendo 64"), "nintendo 64");
+        assert_eq!(canonical_platform_alias("N64"), "nintendo 64");
+        assert_eq!(canonical_platform_alias("Super Nintendo Entertainment System"), "snes");
+        assert_eq!(canonical_platform_alias("Nintendo DS"), "nintendo ds");
+    }
+
+    #[test]
+    fn emu09_resolve_working_dir_falls_back_to_exe_parent() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu09_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("emu.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let exe_str = exe.to_string_lossy().to_string();
+
+        assert_eq!(resolve_working_dir(None, &exe_str), Some(tmp.as_path()));
+        assert_eq!(resolve_working_dir(Some(""), &exe_str), Some(tmp.as_path()));
+        assert_eq!(resolve_working_dir(Some("   "), &exe_str), Some(tmp.as_path()));
+        assert_eq!(
+            resolve_working_dir(Some("/does/not/exist/anywhere"), &exe_str),
+            Some(tmp.as_path())
+        );
+        // Existing file (not a directory) should also fall back to exe parent.
+        assert_eq!(
+            resolve_working_dir(Some(&exe_str), &exe_str),
+            Some(tmp.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn emu10_scan_emulator_roms_errors_when_non_digital_extensions_empty() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu10_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("README.txt"), b"hi").unwrap();
+
+        let emu = Emulator {
+            id: "scummvm".to_string(),
+            name: "ScummVM".to_string(),
+            executable_path: "/emus/scummvm".to_string(),
+            working_dir: None,
+            launch_args_template: "-f \"{rom_name_ext}\"".to_string(),
+            file_extensions_json: "[]".to_string(),
+            preset_id: Some("scummvm".to_string()),
+            auto_update_enabled: false,
+            installed_version: None,
+            platforms: Some(vec![crate::models::EmulatorPlatform {
+                id: "prof-scumm".to_string(),
+                emulator_id: "scummvm".to_string(),
+                platform_name: "PC (DOS)".to_string(),
+                rom_folders_json: serde_json::to_string(&vec![tmp.to_string_lossy().to_string()])
+                    .unwrap(),
+                scan_subfolders: false,
+                group_multi_disc: false,
+                exclude_patterns_json: "[]".to_string(),
+                profile_name: None,
+                launch_args_template: None,
+                file_extensions_json: Some("[]".to_string()),
+            }]),
+        };
+
+        let res = scan_emulator_roms(&emu);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn emu12_and_emu24_trim_slashes_escape_root_quote_and_append_rom_path() {
+        assert_eq!(trim_trailing_slashes_non_root("/roms/ps2/"), "/roms/ps2");
+        assert_eq!(trim_trailing_slashes_non_root(r"D:\ROMs\PS2\"), r"D:\ROMs\PS2");
+        assert_eq!(trim_trailing_slashes_non_root(r"D:\"), r"D:\");
+        assert_eq!(trim_trailing_slashes_non_root("/"), "/");
+
+        // Windows root trailing backslash doubled before closing quote
+        assert_eq!(
+            expand_rom_args_with_dir(
+                r#"--emu "{EmulatorDir}" "{rom_path}""#,
+                "/roms/gba/test.gba",
+                Some(r"D:\"),
+            ),
+            r#"--emu "D:\\" "/roms/gba/test.gba""#
+        );
+
+        // EMU-24: {EmulatorDir} alone must still append "{rom_path}"
+        assert_eq!(
+            expand_rom_args_with_dir(
+                r#"-L "{EmulatorDir}/cores/mgba.dll""#,
+                "/roms/gba/Minish.gba",
+                Some("/emus/ra/"),
+            ),
+            r#"-L "/emus/ra/cores/mgba.dll" "/roms/gba/Minish.gba""#
+        );
+    }
+
+    #[test]
+    fn emu17_and_emu18_hide_img_and_referenced_non_sheet_files_and_collapse_paths() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu17_{}", uuid::Uuid::new_v4()));
+        let sub = tmp.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let ccd = tmp.join("Tekken 3.ccd");
+        let img = tmp.join("Tekken 3.img");
+        let cue = tmp.join("AudioGame.cue");
+        let wav = sub.join("track02.wav");
+        std::fs::write(&ccd, b"").unwrap();
+        std::fs::write(&img, b"").unwrap();
+        // Relative path with "./" and "../" that collapses via normalize_path_key
+        std::fs::write(&cue, b"\xEF\xBB\xBFFILE \"./sub/../sub/track02.wav\" WAVE\n").unwrap();
+        std::fs::write(&wav, b"").unwrap();
+
+        let games = filter_and_group_roms(
+            &[ccd, img, cue, wav],
+            "duckstation",
+            "PlayStation",
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, vec!["AudioGame", "Tekken 3"]);
+        assert_eq!(
+            normalize_path_key(Path::new("/roms/ps1/./sub/../track.wav")),
+            PathBuf::from("/roms/ps1/track.wav")
+        );
+    }
+
+    #[test]
+    fn emu19_multi_disc_group_key_separates_distinct_regions() {
+        let dir = PathBuf::from("/roms/ps1");
+        let files = vec![
+            dir.join("Xenogears (USA) (Disc 1).chd"),
+            dir.join("Xenogears (USA) (Disc 2).chd"),
+            dir.join("Xenogears (Japan) (Disc 1).chd"),
+            dir.join("Xenogears (Japan) (Disc 2).chd"),
+        ];
+        let games = filter_and_group_roms(&files, "duckstation", "PlayStation", true);
+        assert_eq!(games.len(), 4);
+        let jp: Vec<_> = games
+            .iter()
+            .filter(|g| g.rom_path.as_deref().unwrap().contains("(Japan)"))
+            .collect();
+        let us: Vec<_> = games
+            .iter()
+            .filter(|g| g.rom_path.as_deref().unwrap().contains("(USA)"))
+            .collect();
+        assert_eq!(jp.len(), 2);
+        assert_eq!(us.len(), 2);
+        assert_eq!(jp[0].multi_disc_group_key, jp[1].multi_disc_group_key);
+        assert_eq!(us[0].multi_disc_group_key, us[1].multi_disc_group_key);
+        assert_ne!(jp[0].multi_disc_group_key, us[0].multi_disc_group_key);
+    }
+
+    #[test]
+    fn emu20_clean_rom_title_preserves_subtitles_and_editions() {
+        assert_eq!(clean_rom_title("Persona 5 (Deluxe) (USA)"), "Persona 5 (Deluxe)");
+        assert_eq!(
+            clean_rom_title("Baldur's Gate (Enhanced Edition) (Europe)"),
+            "Baldur's Gate (Enhanced Edition)"
+        );
+        assert_eq!(
+            clean_rom_title("Street Fighter II (World Warrior) (Japan)"),
+            "Street Fighter II (World Warrior)"
+        );
+        assert_eq!(clean_rom_title("Shenmue (Pt. 2) (En,Fr,De,Es)"), "Shenmue (Pt. 2)");
+        assert_eq!(clean_rom_title("Zelda (USA, Europe) (Rev 1)"), "Zelda");
+    }
+
+    #[test]
+    fn emu21_peek_zip_handles_zip64_locator_and_data_descriptor_fallback() {
+        let tmp = std::env::temp_dir().join(format!("arcus_emu21_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Data-descriptor fallback: no EOCD, flags = 0x0008, comp_size = 0
+        let mut dd = Vec::new();
+        for (name, data) in [("first.nes", b"abcd".as_slice()), ("second.gba", b"ef".as_slice())] {
+            dd.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+            dd.extend_from_slice(&20u16.to_le_bytes());
+            dd.extend_from_slice(&0x0008u16.to_le_bytes()); // data descriptor flag
+            dd.extend_from_slice(&0u16.to_le_bytes()); // method
+            dd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            dd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            dd.extend_from_slice(&0u32.to_le_bytes()); // crc
+            dd.extend_from_slice(&0u32.to_le_bytes()); // comp_size = 0
+            dd.extend_from_slice(&0u32.to_le_bytes()); // uncomp_size = 0
+            dd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            dd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            dd.extend_from_slice(name.as_bytes());
+            dd.extend_from_slice(data);
+        }
+        let dd_path = tmp.join("dd.zip");
+        std::fs::write(&dd_path, &dd).unwrap();
+        assert_eq!(peek_zip_entry_extensions(&dd_path), vec![".nes", ".gba"]);
+
+        // ZIP64 EOCD Locator pointing to ZIP64 EOCD Record
+        let name = b"zelda.sfc";
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        cd.extend_from_slice(&[0u8; 24]);
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes()); // 28..30
+        cd.extend_from_slice(&[0u8; 16]); // 30..46
+        cd.extend_from_slice(name);
+
+        let z64_offset = cd.len() as u64;
+        let cd_size = cd.len() as u64;
+        let mut z64 = Vec::new();
+        z64.extend_from_slice(&cd);
+        // ZIP64 EOCD record (56 bytes)
+        z64.extend_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
+        z64.extend_from_slice(&44u64.to_le_bytes()); // size of remaining record
+        z64.extend_from_slice(&[0u8; 28]); // offsets 12..40
+        z64.extend_from_slice(&cd_size.to_le_bytes()); // 40..48
+        z64.extend_from_slice(&0u64.to_le_bytes()); // 48..56 (cd_offset = 0)
+        // ZIP64 EOCD locator (20 bytes)
+        z64.extend_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
+        z64.extend_from_slice(&0u32.to_le_bytes());
+        z64.extend_from_slice(&z64_offset.to_le_bytes());
+        z64.extend_from_slice(&1u32.to_le_bytes());
+        // Standard EOCD with 0xFFFFFFFF placeholders
+        z64.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        z64.extend_from_slice(&[0u8; 8]);
+        z64.extend_from_slice(&u32::MAX.to_le_bytes());
+        z64.extend_from_slice(&u32::MAX.to_le_bytes());
+        z64.extend_from_slice(&0u16.to_le_bytes());
+
+        let z64_path = tmp.join("z64.zip");
+        std::fs::write(&z64_path, &z64).unwrap();
+        assert_eq!(peek_zip_entry_extensions(&z64_path), vec![".sfc"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn emu22_version_tuple_comparison_ignores_trailing_zeros_and_downgrades() {
+        assert_eq!(parse_version_tuple("v1.2.0"), Some(vec![1, 2]));
+        assert_eq!(parse_version_tuple("1.2.0.0"), Some(vec![1, 2]));
+        assert!(!is_update_available(Some("1.2.0.0"), Some("v1.2")));
+        assert!(!is_update_available(Some("2.0.0"), Some("v1.9.9")));
+        assert!(is_update_available(Some("1.9.9"), Some("v2.0.0")));
+        assert!(is_update_available(None, Some("v2.0.0")));
+        assert!(!is_update_available(Some("1.0"), None));
+    }
+
+    #[test]
+    fn emu23_disambiguates_dosbox_vs_dosbox_staging_by_product_name() {
+        let defs = parse_emulator_definitions(include_str!("../../resources/emulators.json"))
+            .expect("valid emulators.json");
+        let matches: Vec<&EmulatorDefinition> = defs
+            .iter()
+            .filter(|d| d.exe_patterns.iter().any(|p| pattern_matches_exe(p, "dosbox.exe")))
+            .collect();
+        assert!(matches.len() >= 2, "both dosbox and dosbox_staging should match dosbox.exe");
+        assert_eq!(
+            disambiguate_emulator_def(&matches, Some("DOSBox Staging")).id,
+            "dosbox_staging"
+        );
+        assert_eq!(
+            disambiguate_emulator_def(&matches, Some("DOSBox")).id,
+            "dosbox"
+        );
+    }
+
+    #[test]
+    fn emu25_gcz_is_ambiguous() {
+        assert_eq!(unambiguous_platform_for_ext(".gcz"), None);
+        assert_eq!(unambiguous_platform_for_ext(".gcm"), Some("Nintendo GameCube"));
+    }
+
+    #[test]
+    fn bundled_emulators_json_validates_all_regexes_and_presets() {
+        let raw = include_str!("../../resources/emulators.json");
+        let defs = parse_emulator_definitions(raw).expect("valid emulators.json");
+        assert_eq!(defs.len(), 96, "expected 96 presets");
+
+        for def in &defs {
+            for pat in &def.exe_patterns {
+                let p = pat.trim();
+                assert!(!p.is_empty(), "empty pattern in {}", def.id);
+                let regex_pat = if p.starts_with("(?") {
+                    p.to_string()
+                } else {
+                    format!("(?i){p}")
+                };
+                Regex::new(&regex_pat).unwrap_or_else(|e| {
+                    panic!("invalid regex in {} ({p}): {e}", def.id);
+                });
+            }
+        }
+
+        let by_id = |id: &str| defs.iter().find(|d| d.id == id).expect(id);
+        // EMU-01
+        assert!(by_id("vita3k").default_args.contains("{title_id}"));
+        // EMU-04
+        assert!(by_id("scummvm").default_args.contains("\"{rom_name_ext}\""));
+        // EMU-05
+        assert!(!by_id("ares").default_args.contains("--system"));
+        assert!(!by_id("bluemsx").default_args.contains("ColecoVision"));
+        assert!(!by_id("jgenesis").default_args.contains("--hardware"));
+        assert!(!by_id("ralibretro").default_args.contains("81_libretro"));
+        // EMU-26
+        assert!(by_id("teknoparrot").default_args.contains("\"{rom_name}.xml\""));
+        assert!(by_id("mame").default_args.contains("\"{rom_name}\""));
+        assert!(by_id("model2emulator").default_args.contains("\"{rom_name}\""));
+        // EMU-27
+        let punes_exts = &by_id("punes").file_extensions;
+        assert!(punes_exts.contains(&".7z".to_string()) && !punes_exts.contains(&".7zip".to_string()));
+        assert!(punes_exts.contains(&".nsfe".to_string()) && !punes_exts.contains(&".nfse".to_string()));
+        let m64py_exts = &by_id("m64py").file_extensions;
+        assert!(m64py_exts.contains(&".gz".to_string()) && !m64py_exts.contains(&".gzip".to_string()));
+        assert!(m64py_exts.contains(&".bz2".to_string()) && !m64py_exts.contains(&".bzip2".to_string()));
+        assert!(!by_id("winuae").default_args.contains(" -0 "));
+        // EMU-37
+        assert_eq!(by_id("gbe+").exe_patterns, vec![r"^gbe_plus_qt.*\.exe$"]);
+        assert_eq!(by_id("mgba").exe_patterns, vec![r"^mGBA\.exe$"]);
+        assert_eq!(by_id("ralibretro").exe_patterns, vec![r"^RALibretro\.exe$"]);
     }
 }

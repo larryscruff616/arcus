@@ -25,6 +25,16 @@ pub fn extract_release_year(release_date: Option<&str>) -> Option<i32> {
     cap.get(1)?.as_str().parse::<i32>().ok()
 }
 
+/// Extracts a 4-digit release year enclosed in parentheses from a title like `"DOOM (2016)"`.
+pub fn extract_paren_year(title: &str) -> Option<i32> {
+    static RE_PAREN_YEAR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PAREN_YEAR.get_or_init(|| Regex::new(r"\((19\d{2}|20\d{2})\)").unwrap());
+    re.captures_iter(title)
+        .last()
+        .and_then(|cap| cap.get(1))
+        .and_then(|m| m.as_str().parse::<i32>().ok())
+}
+
 /// Cleans edition/region/revision tags and trademark symbols from a game or ROM title for matching.
 pub fn clean_title(raw: &str) -> String {
     static RE_PARENS: OnceLock<Regex> = OnceLock::new();
@@ -41,10 +51,10 @@ pub fn clean_title(raw: &str) -> String {
     });
     let re_spaces = RE_SPACES.get_or_init(|| Regex::new(r"\s+").unwrap());
 
-    let s = re_brackets.replace_all(raw, "");
+    let s = raw.replace(['™', '®', '©', '℠'], "");
+    let s = re_brackets.replace_all(&s, "");
     let s = re_parens.replace_all(&s, "");
     let s = re_editions.replace_all(&s, "");
-    let s = s.replace(['™', '®', '©', '℠'], "");
     re_spaces.replace_all(s.trim(), " ").to_string()
 }
 
@@ -256,8 +266,8 @@ pub fn should_merge_as_duplicate(
         return false;
     }
 
-    let year_a = extract_release_year(release_date_a);
-    let year_b = extract_release_year(release_date_b);
+    let year_a = extract_release_year(release_date_a).or_else(|| extract_paren_year(title_a));
+    let year_b = extract_release_year(release_date_b).or_else(|| extract_paren_year(title_b));
 
     match (year_a, year_b) {
         (Some(ya), Some(yb)) => (ya - yb).abs() <= 2,
@@ -406,5 +416,30 @@ mod tests {
         );
         assert_eq!(clean_title("Game (En,Fr,De) (v1.0.2a) (Disk 1)"), "Game");
         assert_eq!(clean_title("Game (3000)"), "Game (3000)");
+    }
+
+    #[test]
+    fn meta16_should_merge_falls_back_to_paren_year() {
+        assert_eq!(extract_paren_year("DOOM (2016)"), Some(2016));
+        assert_eq!(extract_paren_year("DOOM (1993)"), Some(1993));
+        assert_eq!(extract_paren_year("DOOM"), None);
+
+        // Both lack release_date, but parenthetical years conflict -> MUST NOT merge.
+        assert!(!should_merge_as_duplicate("DOOM (1993)", None, "DOOM (2016)", None));
+        // One has release_date, the other has paren year -> MUST NOT merge.
+        assert!(!should_merge_as_duplicate(
+            "Alone in the Dark (1992)",
+            None,
+            "Alone in the Dark",
+            Some("2024-03-20"),
+        ));
+        // Matching paren years within ±2 -> SHOULD merge.
+        assert!(should_merge_as_duplicate("Control (2019)", None, "Control (2020)", None));
+    }
+
+    #[test]
+    fn meta17_clean_title_strips_trademarks_before_editions() {
+        assert_eq!(clean_title("DOOM® - Definitive Edition™"), "DOOM");
+        assert_eq!(clean_title("Control™: Ultimate Edition®"), "Control");
     }
 }

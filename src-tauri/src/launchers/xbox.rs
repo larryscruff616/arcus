@@ -8,9 +8,15 @@ use crate::models::DiscoveredGame;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
+/// Scans installed Xbox / Microsoft Store PC games locally without any network requests,
+/// propagating PowerShell invocation or exit failures so callers can skip reconciliation.
+pub fn scan_installed_local_checked() -> Result<Vec<DiscoveredGame>, String> {
+    scan_installed_appx_checked()
+}
+
 /// Scans installed Xbox / Microsoft Store PC games locally without any network requests.
 pub fn scan_installed_local() -> Vec<DiscoveredGame> {
-    scan_installed_appx()
+    scan_installed_local_checked().unwrap_or_default()
 }
 
 /// Checks whether a specific Xbox PackageFamilyName is currently installed locally.
@@ -19,9 +25,12 @@ pub fn check_installed_game(pfn: &str) -> Option<DiscoveredGame> {
     if target.is_empty() {
         return None;
     }
-    scan_installed_local()
-        .into_iter()
-        .find(|g| g.external_app_id.as_deref() == Some(target))
+    let target_lower = target.to_ascii_lowercase();
+    scan_installed_local().into_iter().find(|g| {
+        g.external_app_id
+            .as_deref()
+            .is_some_and(|id| id.trim().eq_ignore_ascii_case(&target_lower))
+    })
 }
 
 /// Scans installed Xbox / Microsoft Store PC games and optionally fetches owned
@@ -52,6 +61,11 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         .flatten()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let refresh_opt = credentials::get_secret("xbox_refresh_token")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     // Best-effort fetch of PC Game Pass exclusion sets so installed Game Pass
     // games don't leak into an owned-only library when online.
@@ -63,6 +77,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
     let mut explicitly_owned_ids: HashSet<String> = HashSet::new();
     let mut mygames_ok = false;
+    let mut titlehistory_pc_by_pfn: HashMap<String, DiscoveredGame> = HashMap::new();
     let owned_games = if include_owned {
         if let (Some(ref xsts), Some(ref uhs), Some(ref xuid)) = (&xsts_opt, &uhs_opt, &xuid_opt) {
             let ctx = XboxFetchCtx {
@@ -70,12 +85,26 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                 uhs,
                 xuid,
                 msa_token: msa_opt.as_deref(),
+                refresh_token: refresh_opt.as_deref(),
                 gp_pfns: &gp_pfns,
                 gp_product_ids: &gp_product_ids,
             };
-            match fetch_owned_games(&ctx, &mut explicitly_owned_ids, &mut mygames_ok).await {
+            match fetch_owned_games(
+                &ctx,
+                &mut explicitly_owned_ids,
+                &mut mygames_ok,
+                &mut titlehistory_pc_by_pfn,
+            )
+            .await
+            {
                 Ok(games) => games,
                 Err(e) => {
+                    let auth_err = e.contains("401") || e.contains("403");
+                    if installed.is_empty() || auth_err {
+                        return Err(format!(
+                            "Xbox owned-library sync failed: {e}. Try signing out and back in under Settings → Stores."
+                        ));
+                    }
                     eprintln!("[arcus][xbox] owned library sync failed (keeping installed games): {e}");
                     Vec::new()
                 }
@@ -102,26 +131,70 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
             {
                 continue;
             }
-            games_by_id.insert(pfn.clone(), game);
+            games_by_id.insert(pfn_lower, game);
+        }
+    }
+
+    // When signed in, resolve non-system AppX packages that lacked a readable
+    // MicrosoftGame.config against titlehistory PC games and batched TitleHub lookup.
+    if include_owned {
+        if let (Some(ref xsts), Some(ref uhs)) = (&xsts_opt, &uhs_opt) {
+            if let Ok(raw_appx) = enumerate_installed_appx_raw() {
+                let mut missing_pfns: Vec<(String, AppxRawEntry)> = Vec::new();
+                for entry in raw_appx {
+                    let pfn_lower = entry.package_family_name.trim().to_ascii_lowercase();
+                    if pfn_lower.is_empty() || installed_by_pfn_lower.contains_key(&pfn_lower) {
+                        continue;
+                    }
+                    if let Some(th) = titlehistory_pc_by_pfn.get(&pfn_lower) {
+                        let mut g = th.clone();
+                        g.is_installed = true;
+                        g.install_dir = Some(entry.install_location.clone());
+                        g.launch_uri =
+                            Some(format!(r"shell:AppsFolder\{}!App", entry.package_family_name));
+                        installed_by_pfn_lower.insert(pfn_lower.clone(), g.clone());
+                        games_by_id.insert(pfn_lower, g);
+                    } else {
+                        missing_pfns.push((pfn_lower, entry));
+                    }
+                }
+                if !missing_pfns.is_empty() {
+                    let pfn_list: Vec<String> = missing_pfns
+                        .iter()
+                        .map(|(_, e)| e.package_family_name.clone())
+                        .collect();
+                    let batch_games =
+                        fetch_titlehub_batch_games(xsts, uhs, &pfn_list).await.unwrap_or_default();
+                    for (pfn_lower, entry) in missing_pfns {
+                        if let Some(mut g) = batch_games.get(&pfn_lower).cloned() {
+                            g.is_installed = true;
+                            g.install_dir = Some(entry.install_location);
+                            g.launch_uri = Some(format!(
+                                r"shell:AppsFolder\{}!App",
+                                entry.package_family_name
+                            ));
+                            installed_by_pfn_lower.insert(pfn_lower.clone(), g.clone());
+                            games_by_id.entry(pfn_lower).or_insert(g);
+                        }
+                    }
+                }
+            }
         }
     }
 
     for g in owned_games {
         if let Some(ref id) = g.external_app_id {
-            if games_by_id.contains_key(id) {
+            let id_lower = id.trim().to_ascii_lowercase();
+            if games_by_id.contains_key(&id_lower) {
                 continue;
             }
-            let id_lower = id.trim().to_ascii_lowercase();
             // If this owned title was previously stripped from `installed` because
             // mygames matched its productId/storeId rather than its PFN, restore
             // the installed entry so is_installed / install_dir are preserved.
             if let Some(inst) = installed_by_pfn_lower.get(&id_lower) {
-                games_by_id.insert(
-                    inst.external_app_id.clone().unwrap_or_else(|| id.clone()),
-                    inst.clone(),
-                );
+                games_by_id.insert(id_lower, inst.clone());
             } else {
-                games_by_id.insert(id.clone(), g);
+                games_by_id.insert(id_lower, g);
             }
         }
     }
@@ -338,38 +411,63 @@ struct AppxGameEntry {
     install_location: Option<String>,
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn find_microsoft_game_config(dir_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let root_cfg = dir_path.join("MicrosoftGame.config");
+    if root_cfg.is_file() {
+        return Some(root_cfg);
+    }
+    let content_cfg = dir_path.join("Content").join("MicrosoftGame.config");
+    if content_cfg.is_file() {
+        return Some(content_cfg);
+    }
+    None
+}
+
+/// Raw non-system AppX package metadata returned by PowerShell.
+#[derive(Debug, Clone)]
+pub struct AppxRawEntry {
+    pub name: String,
+    pub package_family_name: String,
+    pub install_location: String,
+}
+
 #[cfg(target_os = "windows")]
-fn scan_installed_appx() -> Vec<DiscoveredGame> {
+pub fn enumerate_installed_appx_raw() -> Result<Vec<AppxRawEntry>, String> {
     use std::path::Path;
     use std::process::Command;
 
-    let script = r#"Get-AppxPackage | Where-Object { $_.IsFramework -eq $false -and $_.Status -eq 'Ok' } | Select-Object Name, PackageFamilyName, InstallLocation | ConvertTo-Json -Compress"#;
+    let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-AppxPackage | Where-Object { $_.IsFramework -eq $false -and $_.Status -eq 'Ok' } | Select-Object Name, PackageFamilyName, InstallLocation | ConvertTo-Json -Compress"#;
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let Ok(output) = cmd.output() else {
-        return Vec::new();
-    };
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run PowerShell for Xbox package scan: {e}"))?;
     if !output.status.success() {
-        return Vec::new();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "PowerShell Xbox package scan failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let entries: Vec<AppxGameEntry> = if trimmed.starts_with('[') {
-        serde_json::from_str(trimmed).unwrap_or_default()
+        serde_json::from_str(trimmed)
+            .map_err(|e| format!("Failed to parse Xbox package list JSON: {e}"))?
     } else {
         serde_json::from_str::<AppxGameEntry>(trimmed)
-            .ok()
-            .into_iter()
-            .collect()
+            .map(|e| vec![e])
+            .map_err(|e| format!("Failed to parse Xbox package JSON: {e}"))?
     };
 
     let mut out = Vec::new();
@@ -384,15 +482,34 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
         if is_xbox_system_or_runtime_package(&raw_name, &pfn) {
             continue;
         }
-        let dir_path = Path::new(&install_dir);
-        if !dir_path.is_dir() {
+        if !Path::new(&install_dir).is_dir() {
             continue;
         }
-        // Only treat packages that ship a MicrosoftGame.config as Xbox PC games.
-        let cfg_path = dir_path.join("MicrosoftGame.config");
-        if !cfg_path.is_file() {
+        out.push(AppxRawEntry {
+            name: raw_name,
+            package_family_name: pfn,
+            install_location: install_dir,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn enumerate_installed_appx_raw() -> Result<Vec<AppxRawEntry>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "windows")]
+pub fn scan_installed_appx_checked() -> Result<Vec<DiscoveredGame>, String> {
+    use std::path::Path;
+
+    let mut out = Vec::new();
+    for entry in enumerate_installed_appx_raw()? {
+        let dir_path = Path::new(&entry.install_location);
+        // Only treat packages that ship a MicrosoftGame.config (root or Content\) as Xbox PC games.
+        let Some(cfg_path) = find_microsoft_game_config(dir_path) else {
             continue;
-        }
+        };
 
         let cfg_xml = read_xml_file(&cfg_path);
         let config_title = cfg_xml
@@ -408,6 +525,8 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             })
             .unwrap_or_else(|| "App".to_string());
 
+        let pfn = entry.package_family_name;
+        let raw_name = entry.name;
         let title = clean_xbox_title(&config_title.unwrap_or_else(|| {
             let fallback = if raw_name.trim().is_empty() {
                 pfn.clone()
@@ -427,7 +546,7 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
             emulator_profile_id: None,
             multi_disc_group_key: None,
             rom_path: None,
-            install_dir: Some(install_dir),
+            install_dir: Some(entry.install_location),
             executable_path: None,
             launch_uri: Some(format!(r"shell:AppsFolder\{pfn}!{app_id}")),
             install_uri: Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
@@ -439,12 +558,35 @@ fn scan_installed_appx() -> Vec<DiscoveredGame> {
         });
     }
 
-    out
+    Ok(out)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn scan_installed_appx() -> Vec<DiscoveredGame> {
-    Vec::new()
+pub fn scan_installed_appx_checked() -> Result<Vec<DiscoveredGame>, String> {
+    Ok(Vec::new())
+}
+
+fn normalize_xbox_release_date(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let date_part = s.split(['T', ' ']).next().unwrap_or(s).trim();
+    let mut parts = date_part.split('-');
+    let y = parts.next()?;
+    let m = parts.next()?;
+    let d = parts.next()?;
+    if y.len() == 4
+        && y.bytes().all(|b| b.is_ascii_digit())
+        && m.len() == 2
+        && m.bytes().all(|b| b.is_ascii_digit())
+        && d.len() == 2
+        && d.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(format!("{y}-{m}-{d}"))
+    } else {
+        None
+    }
 }
 
 /// TitleHub title record used for pure filtering & unit tests.
@@ -460,18 +602,22 @@ pub struct XboxTitleCandidate {
     pub product_id: Option<String>,
     pub acquisition_type: Option<String>,
     pub is_explicitly_owned: Option<bool>,
+    #[serde(default)]
+    pub release_date: Option<String>,
 }
 
 /// Filters Xbox Live TitleHub candidates to ONLY owned PC games:
 /// - `type == "Game"` (case-insensitive)
-/// - `devices` contains `"PC"` (case-insensitive)
+/// - `devices` contains `"PC"`, `"Win32"`, or `"WindowsOneCore"` (case-insensitive)
 /// - NOT a system/runtime package
-/// - NOT in the PC Game Pass exclusion sets unless explicitly owned
-pub fn filter_owned_pc_titles(
+/// - Always excludes explicit non-owned / `Recurring` titles; excludes Game Pass
+///   catalog matches only when `exclude_gamepass_catalog` is `true` (i.e. `mygames` succeeded).
+pub fn filter_owned_pc_titles_with_gp_mode(
     candidates: &[XboxTitleCandidate],
     gp_pfns: &HashSet<String>,
     gp_product_ids: &HashSet<String>,
     owned_override_ids: &HashSet<String>,
+    exclude_gamepass_catalog: bool,
 ) -> Vec<DiscoveredGame> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -489,7 +635,12 @@ pub fn filter_owned_pc_titles(
         let is_pc = t
             .devices
             .as_ref()
-            .map(|devs| devs.iter().any(|d| d.trim().eq_ignore_ascii_case("pc")))
+            .map(|devs| {
+                devs.iter().any(|d| {
+                    let dl = d.trim().to_ascii_lowercase();
+                    matches!(dl.as_str(), "pc" | "win32" | "windowsonecore")
+                })
+            })
             .unwrap_or(false);
         if !is_pc {
             continue;
@@ -507,6 +658,11 @@ pub fn filter_owned_pc_titles(
         let pfn_l = pfn.to_ascii_lowercase();
         let prod_l = product_id.to_ascii_lowercase();
 
+        let is_recurring = t
+            .acquisition_type
+            .as_deref()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("recurring"));
+        let explicitly_not_owned = t.is_explicitly_owned == Some(false);
         let explicitly_owned = t.is_explicitly_owned == Some(true)
             || t.acquisition_type
                 .as_deref()
@@ -515,10 +671,14 @@ pub fn filter_owned_pc_titles(
             || (!pfn_l.is_empty() && owned_override_ids.contains(&pfn_l))
             || (!prod_l.is_empty() && owned_override_ids.contains(&prod_l));
 
+        if (is_recurring || explicitly_not_owned) && !explicitly_owned {
+            continue;
+        }
+
         let in_game_pass = (!pfn_l.is_empty() && gp_pfns.contains(&pfn_l))
             || (!prod_l.is_empty() && gp_product_ids.contains(&prod_l));
 
-        if in_game_pass && !explicitly_owned {
+        if exclude_gamepass_catalog && in_game_pass && !explicitly_owned {
             continue;
         }
 
@@ -566,12 +726,23 @@ pub fn filter_owned_pc_titles(
             launch_args: None,
             is_installed: false,
             install_size_bytes: None,
-            release_date: None,
+            release_date: normalize_xbox_release_date(t.release_date.as_deref()),
             controller_support: None,
         });
     }
 
     out
+}
+
+/// Filters Xbox Live TitleHub candidates to ONLY owned PC games (with Game Pass
+/// catalog exclusion enabled).
+pub fn filter_owned_pc_titles(
+    candidates: &[XboxTitleCandidate],
+    gp_pfns: &HashSet<String>,
+    gp_product_ids: &HashSet<String>,
+    owned_override_ids: &HashSet<String>,
+) -> Vec<DiscoveredGame> {
+    filter_owned_pc_titles_with_gp_mode(candidates, gp_pfns, gp_product_ids, owned_override_ids, true)
 }
 
 async fn fetch_gamepass_pc_exclusions() -> (HashSet<String>, HashSet<String>) {
@@ -643,8 +814,60 @@ struct XboxFetchCtx<'a> {
     uhs: &'a str,
     xuid: &'a str,
     msa_token: Option<&'a str>,
+    refresh_token: Option<&'a str>,
     gp_pfns: &'a HashSet<String>,
     gp_product_ids: &'a HashSet<String>,
+}
+
+async fn refresh_msa_from_refresh_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<(String, Option<String>), String> {
+    let auth_gen = credentials::auth_generation("xbox");
+    let resp = client
+        .post("https://login.live.com/oauth20_token.srf")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", "38cd2fa8-66fd-4760-afb2-405eb65d5b0c"),
+            ("scope", "Xboxlive.signin Xboxlive.offline_access"),
+            ("redirect_uri", "https://login.live.com/oauth20_desktop.srf"),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Xbox MSA token refresh failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Xbox MSA token refresh returned HTTP {}",
+            resp.status()
+        ));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Xbox MSA token response: {e}"))?;
+    let new_msa = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Xbox MSA token refresh missing access_token".to_string())?
+        .to_string();
+    let new_refresh = val
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if credentials::auth_generation("xbox") != auth_gen {
+        return Err("Xbox account was disconnected while refreshing MSA token".to_string());
+    }
+    let _ = credentials::save_secret("xbox_msa_token", &new_msa);
+    if let Some(ref rt) = new_refresh {
+        let _ = credentials::save_secret("xbox_refresh_token", rt);
+    }
+    Ok((new_msa, new_refresh))
 }
 
 async fn refresh_xsts_from_msa(
@@ -652,28 +875,46 @@ async fn refresh_xsts_from_msa(
     msa_token: &str,
 ) -> Result<(String, String, Option<String>), String> {
     let auth_gen = credentials::auth_generation("xbox");
-    let user_body = serde_json::json!({
-        "Properties": {
-            "AuthMethod": "RPS",
-            "SiteName": "user.auth.xboxlive.com",
-            "RpsTicket": msa_token
-        },
-        "RelyingParty": "http://auth.xboxlive.com",
-        "TokenType": "JWT"
-    });
-    let user_resp = client
-        .post("https://user.auth.xboxlive.com/user/authenticate")
-        .header("Accept", "application/json")
-        .json(&user_body)
-        .send()
-        .await
-        .map_err(|e| format!("Xbox user authenticate failed: {e}"))?;
-    if !user_resp.status().is_success() {
-        return Err(format!(
-            "Xbox user authenticate returned HTTP {}",
-            user_resp.status()
-        ));
+    let raw = msa_token.trim();
+    let candidates = [raw.to_string(), format!("t={raw}"), format!("d={raw}")];
+    let mut user_resp_opt = None;
+    let mut last_status = None;
+
+    for ticket in &candidates {
+        let user_body = serde_json::json!({
+            "Properties": {
+                "AuthMethod": "RPS",
+                "SiteName": "user.auth.xboxlive.com",
+                "RpsTicket": ticket
+            },
+            "RelyingParty": "http://auth.xboxlive.com",
+            "TokenType": "JWT"
+        });
+        let resp = client
+            .post("https://user.auth.xboxlive.com/user/authenticate")
+            .header("Accept", "application/json")
+            .header("x-xbl-contract-version", "1")
+            .json(&user_body)
+            .send()
+            .await
+            .map_err(|e| format!("Xbox user authenticate failed: {e}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            user_resp_opt = Some(resp);
+            break;
+        }
+        last_status = Some(status);
+        if status != reqwest::StatusCode::BAD_REQUEST {
+            return Err(format!("Xbox user authenticate returned HTTP {status}"));
+        }
     }
+
+    let user_resp = user_resp_opt.ok_or_else(|| {
+        format!(
+            "Xbox user authenticate returned HTTP {}",
+            last_status.map(|s| s.to_string()).unwrap_or_else(|| "400".to_string())
+        )
+    })?;
     let user_json: serde_json::Value = user_resp
         .json()
         .await
@@ -695,6 +936,7 @@ async fn refresh_xsts_from_msa(
     let xsts_resp = client
         .post("https://xsts.auth.xboxlive.com/xsts/authorize")
         .header("Accept", "application/json")
+        .header("x-xbl-contract-version", "1")
         .json(&xsts_body)
         .send()
         .await
@@ -746,10 +988,106 @@ async fn refresh_xsts_from_msa(
     Ok((new_xsts, new_uhs, new_xuid))
 }
 
+async fn fetch_titlehub_batch_games(
+    xsts_token: &str,
+    uhs: &str,
+    pfns: &[String],
+) -> Result<HashMap<String, DiscoveredGame>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let auth = format!("XBL3.0 x={uhs};{xsts_token}");
+    let mut out: HashMap<String, DiscoveredGame> = HashMap::new();
+
+    for chunk in pfns.chunks(50) {
+        let body = serde_json::json!({
+            "pfns": chunk,
+            "windowsPhoneProductIds": []
+        });
+        let Ok(resp) = client
+            .post("https://titlehub.xboxlive.com/titles/batch/decoration/detail")
+            .header("x-xbl-contract-version", "2")
+            .header("Authorization", &auth)
+            .header("Accept-Language", "en-US")
+            .json(&body)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(titles) = val.get("titles").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in titles {
+            let is_game = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("game"));
+            if !is_game {
+                continue;
+            }
+            let Some(pfn) = item
+                .get("pfn")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(clean_xbox_title)
+                .unwrap_or_default();
+            if name.is_empty() || is_xbox_system_or_runtime_package(&name, pfn) {
+                continue;
+            }
+            let release_date = normalize_xbox_release_date(
+                item.get("detail")
+                    .and_then(|d| d.get("releaseDate"))
+                    .and_then(|v| v.as_str()),
+            );
+            out.insert(
+                pfn.to_ascii_lowercase(),
+                DiscoveredGame {
+                    title: name,
+                    launcher_type: "xbox".to_string(),
+                    external_app_id: Some(pfn.to_string()),
+                    edition_label: None,
+                    platform_label: "PC".to_string(),
+                    emulator_id: None,
+                    emulator_profile_id: None,
+                    multi_disc_group_key: None,
+                    rom_path: None,
+                    install_dir: None,
+                    executable_path: None,
+                    launch_uri: Some(format!(r"shell:AppsFolder\{pfn}!App")),
+                    install_uri: Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
+                    launch_args: None,
+                    is_installed: true,
+                    install_size_bytes: None,
+                    release_date,
+                    controller_support: None,
+                },
+            );
+        }
+    }
+
+    Ok(out)
+}
+
 async fn fetch_owned_games(
     ctx: &XboxFetchCtx<'_>,
     explicitly_owned_ids: &mut HashSet<String>,
     mygames_ok: &mut bool,
+    titlehistory_pc_by_pfn: &mut HashMap<String, DiscoveredGame>,
 ) -> Result<Vec<DiscoveredGame>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -824,8 +1162,23 @@ async fn fetch_owned_games(
         .map_err(|e| format!("Xbox TitleHub request failed: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
-        if let Some(msa) = ctx.msa_token.filter(|s| !s.trim().is_empty()) {
-            let (new_xsts, new_uhs, new_xuid) = refresh_xsts_from_msa(&client, msa).await?;
+        let mut xsts_res = match ctx.msa_token.filter(|s| !s.trim().is_empty()) {
+            Some(msa) => Some(refresh_xsts_from_msa(&client, msa).await),
+            None => None,
+        };
+        let needs_msa_refresh = match &xsts_res {
+            None => true,
+            Some(Err(e)) => e.contains("400") || e.contains("401"),
+            Some(Ok(_)) => false,
+        };
+        if needs_msa_refresh {
+            if let Some(rt) = ctx.refresh_token.filter(|s| !s.trim().is_empty()) {
+                let (new_msa, _) = refresh_msa_from_refresh_token(&client, rt).await?;
+                xsts_res = Some(refresh_xsts_from_msa(&client, &new_msa).await);
+            }
+        }
+        if let Some(res) = xsts_res {
+            let (new_xsts, new_uhs, new_xuid) = res?;
             refreshed_once = true;
             active_xbl_auth = format!("XBL3.0 x={new_uhs};{new_xsts}");
             if let Some(x) = new_xuid {
@@ -881,6 +1234,12 @@ async fn fetch_owned_games(
                 .or_else(|| item.get("acquisitionType"))
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            let release_date = item
+                .get("detail")
+                .and_then(|d| d.get("releaseDate"))
+                .or_else(|| item.get("releaseDate"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
 
             candidates.push(XboxTitleCandidate {
                 name,
@@ -891,15 +1250,32 @@ async fn fetch_owned_games(
                 product_id,
                 acquisition_type,
                 is_explicitly_owned: None,
+                release_date,
             });
         }
     }
 
-    Ok(filter_owned_pc_titles(
+    let empty_set = HashSet::new();
+    for g in filter_owned_pc_titles_with_gp_mode(
+        &candidates,
+        &empty_set,
+        &empty_set,
+        &owned_override_ids,
+        false,
+    ) {
+        if let Some(ref pfn) = g.external_app_id {
+            if pfn.contains('_') {
+                titlehistory_pc_by_pfn.insert(pfn.to_ascii_lowercase(), g);
+            }
+        }
+    }
+
+    Ok(filter_owned_pc_titles_with_gp_mode(
         &candidates,
         ctx.gp_pfns,
         ctx.gp_product_ids,
         &owned_override_ids,
+        *mygames_ok,
     ))
 }
 
@@ -1002,6 +1378,7 @@ mod tests {
                 product_id: None,
                 acquisition_type: Some("Single".into()),
                 is_explicitly_owned: Some(true),
+                release_date: None,
             },
             // Console-only -> reject
             XboxTitleCandidate {
@@ -1013,6 +1390,7 @@ mod tests {
                 product_id: None,
                 acquisition_type: Some("Single".into()),
                 is_explicitly_owned: Some(true),
+                release_date: None,
             },
             // Non-game application -> reject
             XboxTitleCandidate {
@@ -1024,6 +1402,7 @@ mod tests {
                 product_id: None,
                 acquisition_type: Some("Single".into()),
                 is_explicitly_owned: Some(true),
+                release_date: None,
             },
             // Game Pass only -> reject
             XboxTitleCandidate {
@@ -1035,6 +1414,7 @@ mod tests {
                 product_id: Some("9GPPROD".into()),
                 acquisition_type: Some("Recurring".into()),
                 is_explicitly_owned: Some(false),
+                release_date: None,
             },
             // Owned PC game NOT on Game Pass -> keep
             XboxTitleCandidate {
@@ -1046,6 +1426,7 @@ mod tests {
                 product_id: Some("9N94NCGM1Q2N".into()),
                 acquisition_type: None,
                 is_explicitly_owned: None,
+                release_date: Some("2021-10-28T00:00:00.0000000Z".into()),
             },
             // Owned PC game that is ALSO on Game Pass -> keep because explicitly owned
             XboxTitleCandidate {
@@ -1057,6 +1438,7 @@ mod tests {
                 product_id: Some("9NKX70BBCDRN".into()),
                 acquisition_type: None,
                 is_explicitly_owned: None,
+                release_date: None,
             },
         ];
 
@@ -1067,6 +1449,75 @@ mod tests {
             filtered[0].install_uri.as_deref(),
             Some("ms-windows-store://pdp/?PFN=Microsoft.Cardinal_8wekyb3d8bbwe")
         );
+        assert_eq!(filtered[0].release_date.as_deref(), Some("2021-10-28"));
+    }
+
+    #[test]
+    fn store04_win32_windowsonecore_and_gp_mode() {
+        let mut gp_pfns = HashSet::new();
+        gp_pfns.insert("studio.maybeowned_abc".to_string());
+        let gp_product_ids = HashSet::new();
+        let owned_override = HashSet::new();
+
+        let candidates = vec![
+            XboxTitleCandidate {
+                name: Some("Win32 Title".into()),
+                pfn: Some("Studio.Win32_abc".into()),
+                title_id: None,
+                title_type: Some("Game".into()),
+                devices: Some(vec!["Win32".into()]),
+                product_id: None,
+                acquisition_type: None,
+                is_explicitly_owned: None,
+                release_date: Some("2023-09-06T00:00:00Z".into()),
+            },
+            XboxTitleCandidate {
+                name: Some("OneCore Title".into()),
+                pfn: Some("Studio.MaybeOwned_abc".into()),
+                title_id: None,
+                title_type: Some("Game".into()),
+                devices: Some(vec!["WindowsOneCore".into()]),
+                product_id: None,
+                acquisition_type: None,
+                is_explicitly_owned: None,
+                release_date: Some("2022-01-15".into()),
+            },
+            XboxTitleCandidate {
+                name: Some("Recurring Sub".into()),
+                pfn: Some("Studio.SubOnly_abc".into()),
+                title_id: None,
+                title_type: Some("Game".into()),
+                devices: Some(vec!["PC".into()]),
+                product_id: None,
+                acquisition_type: Some("Recurring".into()),
+                is_explicitly_owned: None,
+                release_date: None,
+            },
+        ];
+
+        // When mygames_ok == false, catalog match is NOT excluded, but Recurring STILL is.
+        let offline = filter_owned_pc_titles_with_gp_mode(
+            &candidates,
+            &gp_pfns,
+            &gp_product_ids,
+            &owned_override,
+            false,
+        );
+        let titles_offline: Vec<&str> = offline.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles_offline, vec!["Win32 Title", "OneCore Title"]);
+        assert_eq!(offline[0].release_date.as_deref(), Some("2023-09-06"));
+        assert_eq!(offline[1].release_date.as_deref(), Some("2022-01-15"));
+
+        // When mygames_ok == true, catalog match without override IS excluded.
+        let online = filter_owned_pc_titles_with_gp_mode(
+            &candidates,
+            &gp_pfns,
+            &gp_product_ids,
+            &owned_override,
+            true,
+        );
+        let titles_online: Vec<&str> = online.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles_online, vec!["Win32 Title"]);
     }
 
     #[test]
@@ -1077,5 +1528,27 @@ mod tests {
         assert_eq!(clean_xbox_title("Minecraft for Windows"), "Minecraft");
         assert_eq!(clean_xbox_title("Gears 5 (Windows) (PC)"), "Gears 5");
         assert_eq!(clean_xbox_title("Starfield"), "Starfield");
+    }
+
+    #[test]
+    fn finds_microsoft_game_config_in_root_or_content_subdir() {
+        let base = std::env::temp_dir().join(format!(
+            "arcus_xbox_cfg_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(base.join("Content")).unwrap();
+        assert!(find_microsoft_game_config(&base).is_none());
+
+        let content_cfg = base.join("Content").join("MicrosoftGame.config");
+        std::fs::write(&content_cfg, b"<Game/>").unwrap();
+        assert_eq!(find_microsoft_game_config(&base), Some(content_cfg));
+
+        let root_cfg = base.join("MicrosoftGame.config");
+        std::fs::write(&root_cfg, b"<Game/>").unwrap();
+        assert_eq!(find_microsoft_game_config(&base), Some(root_cfg));
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(scan_installed_local_checked().is_ok());
     }
 }

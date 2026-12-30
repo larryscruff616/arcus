@@ -123,6 +123,18 @@ fn has_arg_ci(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a.eq_ignore_ascii_case(flag))
 }
 
+fn is_abs_any_os(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if Path::new(trimmed).is_absolute() || trimmed.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<(PathBuf, Vec<String>)> {
     let mut dirs = Vec::new();
     if let Some(parent) = exe.parent() {
@@ -143,7 +155,8 @@ fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<(PathBu
         let Ok(contents) = fs::read_to_string(&settings_path) else {
             continue;
         };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        let clean_contents = contents.trim_start_matches('\u{feff}');
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(clean_contents) else {
             continue;
         };
         let Some(exe_path_raw) = json.get("exePath").and_then(|v| v.as_str()) else {
@@ -154,7 +167,11 @@ fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<(PathBu
             continue;
         }
         let base_dir = settings_path.parent().unwrap_or(dir);
-        let candidate = join_normalized(base_dir, exe_path_raw);
+        let candidate = if is_abs_any_os(exe_path_raw) {
+            PathBuf::from(exe_path_raw)
+        } else {
+            join_normalized(base_dir, exe_path_raw)
+        };
         if candidate.is_file() {
             let exe_args = json
                 .get("exeArgs")
@@ -567,5 +584,28 @@ mod tests {
             apply_direct_skip(&sk_launcher, None, Some(vr_tmp.path()), vec![]).exe,
             sk_real
         );
+    }
+
+    #[test]
+    fn paradox_dowser_handles_bom_and_absolute_paths() {
+        let tmp = TempDir::new("paradox_bom_abs");
+        let launcher = tmp.touch("launcher/dowser.exe");
+        let real_exe = tmp.touch("real/stellaris.exe");
+        let settings = tmp.path().join("launcher/launcher-settings.json");
+        let json = format!(
+            "\u{feff}{{\"exePath\": {}}}",
+            serde_json::to_string(&real_exe.to_string_lossy()).unwrap()
+        );
+        fs::write(&settings, json).expect("write json");
+
+        let plan = apply_direct_skip(&launcher, launcher.parent(), Some(tmp.path()), vec![]);
+        assert_eq!(plan.exe, real_exe);
+
+        assert!(is_abs_any_os(r"C:\Games\Stellaris\stellaris.exe"));
+        assert!(is_abs_any_os("D:/Games/Stellaris/stellaris.exe"));
+        assert!(is_abs_any_os(r"\\server\share\game.exe"));
+        assert!(is_abs_any_os("/opt/games/stellaris"));
+        assert!(!is_abs_any_os(r"binaries\stellaris.exe"));
+        assert!(!is_abs_any_os("../binaries/stellaris.exe"));
     }
 }

@@ -843,7 +843,15 @@ fn parse_display_icon_path(raw: &str) -> Option<String> {
         _ => trimmed,
     };
     let cleaned = without_idx.trim().trim_matches('"').trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".bat") || lower.ends_with(".cmd") {
+        Some(cleaned.to_string())
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1570,6 +1578,17 @@ mod tests {
         assert_eq!(
             parse_display_icon_path(r#"C:\GOG Games\Papers, Please\PapersPlease.exe"#),
             Some(r"C:\GOG Games\Papers, Please\PapersPlease.exe".to_string())
+        );
+        // EMU-15: non-executable icon files must never become executable_path.
+        assert_eq!(parse_display_icon_path(r#"C:\GOG Games\Foo\goggame-123.ico"#), None);
+        assert_eq!(parse_display_icon_path(r#"C:\GOG Games\Foo\icon.dll,0"#), None);
+        assert_eq!(
+            parse_display_icon_path(r#"C:\GOG Games\Foo\launch.bat"#),
+            Some(r"C:\GOG Games\Foo\launch.bat".to_string())
+        );
+        assert_eq!(
+            parse_display_icon_path(r#"C:\GOG Games\Foo\launch.cmd,0"#),
+            Some(r"C:\GOG Games\Foo\launch.cmd".to_string())
         );
 
         // Garry's Mod must NOT be filtered out.

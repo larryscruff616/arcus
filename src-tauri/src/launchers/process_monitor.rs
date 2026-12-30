@@ -36,18 +36,40 @@ pub enum MonitorStrategy<'a> {
     None,
 }
 
+fn strip_extended_windows_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+    {
+        if rest.len() >= 4
+            && (rest.as_bytes()[..4].eq_ignore_ascii_case(b"UNC\\")
+                || rest.as_bytes()[..4].eq_ignore_ascii_case(b"UNC/"))
+        {
+            return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 fn normalize_windows_path(path: &str) -> Option<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let stripped = trimmed
-        .strip_prefix(r"\\?\")
-        .or_else(|| trimmed.strip_prefix("//?/"))
-        .unwrap_or(trimmed);
+    let stripped = strip_extended_windows_prefix(trimmed);
+    let is_unc = stripped.starts_with(r"\\") || stripped.starts_with("//");
+    let body = if is_unc {
+        &stripped[2..]
+    } else {
+        stripped.as_ref()
+    };
     let mut normalized = String::with_capacity(stripped.len());
+    if is_unc {
+        normalized.push_str(r"\\");
+    }
     let mut prev_sep = false;
-    for ch in stripped.chars() {
+    for ch in body.chars() {
         let mapped = if ch == '/' { '\\' } else { ch };
         if mapped == '\\' {
             if prev_sep {
@@ -62,7 +84,7 @@ fn normalize_windows_path(path: &str) -> Option<String> {
             }
         }
     }
-    if normalized.is_empty() {
+    if normalized.is_empty() || normalized == r"\\" {
         None
     } else {
         Some(normalized)
@@ -70,14 +92,39 @@ fn normalize_windows_path(path: &str) -> Option<String> {
 }
 
 /// Normalizes a directory path for prefix matching on Windows paths:
-/// trims whitespace, strips the `\\?\` extended-length prefix, replaces `/` with `\`,
-/// collapses repeated `\` separators, lowercases ASCII/Unicode, and ensures a trailing `\`.
+/// trims whitespace, strips the `\\?\` (and `\\?\UNC\`) extended-length prefix,
+/// replaces `/` with `\`, collapses repeated `\` separators, lowercases ASCII/Unicode,
+/// and ensures a trailing `\`.
 pub fn normalize_dir_prefix(dir: &str) -> Option<String> {
     let mut normalized = normalize_windows_path(dir)?;
     if !normalized.ends_with('\\') {
         normalized.push('\\');
     }
     Some(normalized)
+}
+
+/// Returns `true` if `dir` is narrow enough for directory-based process monitoring:
+/// requires at least 2 path segments below the drive root (e.g. `C:\Games\Hades`),
+/// UNC share root (`\\server\share\dir1\dir2`), or POSIX root (`/games/hades`).
+pub fn is_safe_monitor_dir(dir: &str) -> bool {
+    let Some(prefix) = normalize_dir_prefix(dir) else {
+        return false;
+    };
+    let bytes = prefix.as_bytes();
+    let tail = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        &prefix[3..]
+    } else if let Some(after_unc) = prefix.strip_prefix(r"\\") {
+        let mut parts = after_unc.split('\\').filter(|s| !s.is_empty());
+        // Require server + share + at least 2 segments below share
+        let _server = parts.next();
+        let _share = parts.next();
+        return parts.count() >= 2;
+    } else if let Some(after_root) = prefix.strip_prefix('\\') {
+        after_root
+    } else {
+        prefix.as_str()
+    };
+    tail.split('\\').filter(|s| !s.is_empty()).count() >= 2
 }
 
 /// Returns `true` if `exe_path` lies inside `normalized_dir_prefix`
@@ -368,13 +415,14 @@ mod imp {
         )
     }
 
-    fn is_any_process_in_dir(normalized_dir_prefix: &str) -> Option<bool> {
+    fn is_any_process_in_dir(normalized_dir_prefix: &str, excluded_pids: &HashSet<u32>) -> Option<bool> {
         let self_pid = std::process::id();
         let snapshot = snapshot_processes_with_names()?;
         for (pid, parent_pid, exe_name) in snapshot {
             if pid == 0
                 || pid == self_pid
                 || parent_pid == self_pid
+                || excluded_pids.contains(&pid)
                 || exe_name.eq_ignore_ascii_case("msedgewebview2.exe")
             {
                 continue;
@@ -388,6 +436,12 @@ mod imp {
             }
         }
         Some(false)
+    }
+
+    fn current_pids() -> HashSet<u32> {
+        snapshot_processes_with_names()
+            .map(|snap| snap.into_iter().map(|(pid, _, _)| pid).collect())
+            .unwrap_or_default()
     }
 
     /// Returns `Some(elapsed)` when the process tree exits (or hits retry cap),
@@ -421,9 +475,13 @@ mod imp {
     }
 
     fn monitor_directory(dir: &str) -> bool {
+        if !is_safe_monitor_dir(dir) {
+            return false;
+        }
         let Some(prefix) = normalize_dir_prefix(dir) else {
             return false;
         };
+        let pre_launch_pids = current_pids();
 
         let start = Instant::now();
         let mut seen = false;
@@ -432,7 +490,7 @@ mod imp {
             if is_shutdown_requested() {
                 return false;
             }
-            match is_any_process_in_dir(&prefix) {
+            match is_any_process_in_dir(&prefix, &pre_launch_pids) {
                 Some(true) => {
                     seen = true;
                     break;
@@ -463,7 +521,7 @@ mod imp {
             if is_shutdown_requested() {
                 return false;
             }
-            match is_any_process_in_dir(&prefix) {
+            match is_any_process_in_dir(&prefix, &pre_launch_pids) {
                 Some(true) => {
                     consecutive_absent = 0;
                     consecutive_none = 0;
@@ -494,7 +552,10 @@ mod imp {
 
     fn monitor_steam_app(app_id: &str, fallback_dir: Option<&str>) -> bool {
         let start = Instant::now();
-        let norm_dir = fallback_dir.and_then(normalize_dir_prefix);
+        let norm_dir = fallback_dir
+            .filter(|d| is_safe_monitor_dir(d))
+            .and_then(normalize_dir_prefix);
+        let pre_launch_pids = current_pids();
         let mut running_seen = false;
 
         while start.elapsed() < STEAM_START_TIMEOUT {
@@ -507,7 +568,7 @@ mod imp {
             }
             if start.elapsed() >= STEAM_DIR_FALLBACK_AFTER {
                 if let Some(ref prefix) = norm_dir {
-                    if is_any_process_in_dir(prefix) == Some(true) {
+                    if is_any_process_in_dir(prefix, &pre_launch_pids) == Some(true) {
                         if let Some(dir) = fallback_dir {
                             return monitor_directory(dir);
                         }
@@ -760,5 +821,48 @@ mod tests {
         };
         assert!(!step_process_tree_with_times(&mut tracked, &snap2, times2));
         assert!(tracked.is_empty());
+    }
+
+    #[test]
+    fn normalize_dir_prefix_handles_unc_extended_prefixes_case_insensitively() {
+        assert_eq!(
+            normalize_dir_prefix(r"\\?\UNC\Server\Share\Games\Hades"),
+            Some(r"\\server\share\games\hades\".to_string())
+        );
+        assert_eq!(
+            normalize_dir_prefix(r"\\?\unc\SERVER\share\Games\Hades/"),
+            Some(r"\\server\share\games\hades\".to_string())
+        );
+        assert_eq!(
+            normalize_dir_prefix("//?/Unc/Server/Share/Games/Hades"),
+            Some(r"\\server\share\games\hades\".to_string())
+        );
+        let prefix = normalize_dir_prefix(r"\\?\UNC\Server\Share\Games\Hades").unwrap();
+        assert!(is_path_in_directory(
+            r"\\server\share\games\hades\Hades.exe",
+            &prefix
+        ));
+        assert!(is_path_in_directory(
+            r"\\?\unc\server\share\games\hades\bin\Hades.exe",
+            &prefix
+        ));
+    }
+
+    #[test]
+    fn is_safe_monitor_dir_rejects_roots_and_shallow_dirs() {
+        assert!(!is_safe_monitor_dir(""));
+        assert!(!is_safe_monitor_dir(r"C:\"));
+        assert!(!is_safe_monitor_dir(r"C:\Windows"));
+        assert!(!is_safe_monitor_dir(r"C:\Program Files"));
+        assert!(!is_safe_monitor_dir(r"C:\Games"));
+        assert!(!is_safe_monitor_dir(r"\\?\C:\Windows\"));
+        assert!(!is_safe_monitor_dir("/"));
+        assert!(!is_safe_monitor_dir("/games"));
+        assert!(!is_safe_monitor_dir(r"\\server\share\games"));
+
+        assert!(is_safe_monitor_dir(r"C:\Games\Hades"));
+        assert!(is_safe_monitor_dir(r"C:\Program Files (x86)\Steam\steamapps\common\Hades"));
+        assert!(is_safe_monitor_dir("/games/hades"));
+        assert!(is_safe_monitor_dir(r"\\?\UNC\server\share\games\hades"));
     }
 }

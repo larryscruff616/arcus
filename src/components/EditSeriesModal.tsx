@@ -56,6 +56,8 @@ export function EditSeriesModal({
   const [busy, setBusy] = useState(false);
 
   const saveRef = useRef<() => void>(() => {});
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const prevTargetPosterRef = useRef<string | null | undefined>(target?.poster_path);
 
   // Close modal if target series disappears due to a concurrent delete or reload
@@ -64,6 +66,32 @@ export function EditSeriesModal({
       onClose();
     }
   }, [target, onClose]);
+
+  // Apply dropped image file path to collection cover via App.tsx custom event
+  useEffect(() => {
+    const onSeriesDrop = (e: Event) => {
+      const detail = (e as CustomEvent<{ seriesId?: string; paths?: string[] }>).detail;
+      if (!detail || detail.seriesId !== seriesId) return;
+      if (busyRef.current) return;
+      const firstPath = detail.paths?.[0];
+      if (!firstPath) return;
+      setBusy(true);
+      void arcusApi
+        .importArtworkLocal(seriesId, 'poster', firstPath)
+        .then((paths) => {
+          setPosterPath(paths.full_path);
+          pushToast('Imported cover — save changes to apply', 'info');
+        })
+        .catch((err) => {
+          pushToast(`Artwork import failed: ${String(err)}`, 'error');
+        })
+        .finally(() => {
+          setBusy(false);
+        });
+    };
+    window.addEventListener('arcus-edit-series-drop', onSeriesDrop);
+    return () => window.removeEventListener('arcus-edit-series-drop', onSeriesDrop);
+  }, [seriesId, pushToast]);
 
   // Keep local artwork previews synced if an external drag-and-drop updates target.poster_path
   useEffect(() => {
@@ -117,8 +145,8 @@ export function EditSeriesModal({
         saveRef.current();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [busy, confirmDelete, mediaSearchKind, name, urlTarget, onClose]);
 
   if (!target) return null;
@@ -194,19 +222,24 @@ export function EditSeriesModal({
   const handleSave = async () => {
     if (busy) return;
     const formattedName = toSmartTitleCase(name) || target.name;
-    await updateSeries({
-      ...target,
-      name: formattedName,
-      sort_title: formattedName,
-      overview: overview.trim() || null,
-      display_mode: 'sections',
-      sort_mode: sortMode,
-      poster_path: posterPath,
-      hero_path: heroPath,
-      logo_path: logoPath,
-      is_manual_override: true,
-    });
-    onClose();
+    setBusy(true);
+    try {
+      await updateSeries({
+        ...target,
+        name: formattedName,
+        sort_title: formattedName,
+        overview: overview.trim() || null,
+        display_mode: 'sections',
+        sort_mode: sortMode,
+        poster_path: posterPath,
+        hero_path: heroPath,
+        logo_path: logoPath,
+        is_manual_override: true,
+      });
+      onClose();
+    } finally {
+      setBusy(false);
+    }
   };
   saveRef.current = () => {
     void handleSave();
@@ -522,6 +555,15 @@ export function EditSeriesModal({
                   <input
                     value={urlInput}
                     onChange={(e) => setUrlInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (!busy && urlInput.trim()) {
+                          void handleApplyUrl();
+                        }
+                      }
+                    }}
                     placeholder={`Paste ${
                       urlTarget === 'poster'
                         ? 'cover'

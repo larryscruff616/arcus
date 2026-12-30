@@ -299,6 +299,7 @@ function ContextMenuPanel({
                 setActiveModal({
                   type: 'bulk_search_metadata',
                   gameIds: members.map((m) => m.id),
+                  fromSeries: true,
                 });
                 closeContextMenu();
               }}
@@ -353,8 +354,8 @@ function ContextMenuPanel({
       (game.sources ?? []).find(isStoreInstalled)
     : undefined;
   const targetGames = games.filter((g) => targetIds.includes(g.id));
-  const referenceGame = game ?? targetGames[0];
-  const targetIsHidden = referenceGame?.is_hidden ?? false;
+  const targetIsHidden =
+    targetGames.length > 0 && targetGames.every((g) => g.is_hidden);
   const commonCompletionStatus: CompletionStatus | null =
     targetGames.length > 0 &&
     targetGames.every((g) => g.completion_status === targetGames[0].completion_status)

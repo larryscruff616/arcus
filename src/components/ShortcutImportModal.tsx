@@ -30,6 +30,7 @@ interface DraftShortcutItem {
   launch_args: string;
   working_dir: string;
   store_app_id: string;
+  had_store_app_id: boolean;
   release_date: string | null;
   developer: string | null;
   publisher: string | null;
@@ -368,6 +369,7 @@ export function ShortcutImportModal({
       launch_args: item.launch_args || '',
       working_dir: item.working_dir || '',
       store_app_id: item.store_app_id || '',
+      had_store_app_id: Boolean(item.store_app_id),
       release_date: null,
       developer: null,
       publisher: null,
@@ -467,12 +469,14 @@ export function ShortcutImportModal({
 
     setSaving(true);
     let importedCount = 0;
+    const succeededIds = new Set<string>();
     const failures: string[] = [];
     const artworkWarnings: string[] = [];
 
     for (const draft of toImport) {
+      let created: Awaited<ReturnType<typeof arcusApi.createManualGame>>;
       try {
-        const created = await arcusApi.createManualGame({
+        created = await arcusApi.createManualGame({
           title: toSmartTitleCase(draft.title) || draft.title.trim(),
           executablePath: draft.launch_target.trim(),
           launchArgs: draft.launch_args.trim(),
@@ -481,7 +485,15 @@ export function ShortcutImportModal({
           launcherType: draft.source_type || 'custom',
           externalAppId: draft.store_app_id.trim() || null,
         });
+        // Count as imported immediately so retries never create duplicate entries.
+        importedCount += 1;
+        succeededIds.add(draft.id);
+      } catch (err) {
+        failures.push(`${draft.title}: ${errText(err)}`);
+        continue;
+      }
 
+      try {
         // Download any selected artwork URLs (best effort per slot) and capture saved local paths
         const [posterRes, heroRes, logoRes] = await Promise.allSettled([
           draft.cover_url
@@ -540,10 +552,8 @@ export function ShortcutImportModal({
             logo_path: importedLogo ?? created.logo_path,
           });
         }
-
-        importedCount += 1;
       } catch (err) {
-        failures.push(`${draft.title}: ${errText(err)}`);
+        artworkWarnings.push(`${draft.title} (metadata save failed: ${errText(err)})`);
       }
     }
 
@@ -553,7 +563,7 @@ export function ShortcutImportModal({
     if (failures.length === 0) {
       if (artworkWarnings.length > 0) {
         pushToast(
-          `Imported ${importedCount} ${importedCount === 1 ? 'game' : 'games'}, but some artwork failed: ${artworkWarnings[0]}`,
+          `Imported ${importedCount} ${importedCount === 1 ? 'game' : 'games'}, but some metadata/artwork failed: ${artworkWarnings[0]}`,
           'warning'
         );
       } else {
@@ -564,13 +574,14 @@ export function ShortcutImportModal({
       }
       onClose();
     } else if (importedCount > 0) {
+      setDrafts((prev) => prev.filter((d) => !succeededIds.has(d.id)));
+      setSelectedIndex(0);
       const artNote =
-        artworkWarnings.length > 0 ? ` (${artworkWarnings.length} artwork warning(s))` : '';
+        artworkWarnings.length > 0 ? ` (${artworkWarnings.length} metadata/artwork warning(s))` : '';
       pushToast(
         `Imported ${importedCount}, failed ${failures.length}: ${failures[0]}${artNote}`,
         'warning'
       );
-      onClose();
     } else {
       pushToast(`Failed to import: ${failures[0]}`, 'error');
     }
@@ -805,7 +816,7 @@ export function ShortcutImportModal({
                   />
                 </label>
 
-                {activeDraft.store_app_id && (
+                {(activeDraft.had_store_app_id || activeDraft.store_app_id) && (
                   <label className="block sm:col-span-2">
                     <span className="mb-1 block text-[11px] font-medium text-slate-400">
                       Store App ID

@@ -386,6 +386,7 @@ export function SettingsView() {
   const [loadingAutoBackups, setLoadingAutoBackups] = useState(false);
   const [runningAutoBackup, setRunningAutoBackup] = useState(false);
   const [pendingRestorePath, setPendingRestorePath] = useState<string | null>(null);
+  const [backingUp, setBackingUp] = useState(false);
   const [restoringLibrary, setRestoringLibrary] = useState(false);
 
   // Custom PC games import state
@@ -398,6 +399,7 @@ export function SettingsView() {
   const [presetDropdownOpen, setPresetDropdownOpen] = useState(false);
   const [detectingEmus, setDetectingEmus] = useState(false);
   const [detectedResults, setDetectedResults] = useState<DetectedEmulator[] | null>(null);
+  const [addingDetectedPaths, setAddingDetectedPaths] = useState<Record<string, boolean>>({});
   const [refreshingDefs, setRefreshingDefs] = useState(false);
   const [scanningEmuId, setScanningEmuId] = useState<string | null>(null);
 
@@ -832,6 +834,14 @@ export function SettingsView() {
     [settings.collection_visibility]
   );
 
+  const [minGamesDraft, setMinGamesDraft] = useState(() =>
+    String(collectionVis.min_games_for_collection)
+  );
+
+  useEffect(() => {
+    setMinGamesDraft(String(collectionVis.min_games_for_collection));
+  }, [collectionVis.min_games_for_collection]);
+
   const updateCollectionVisibility = (patch: Partial<CollectionVisibilitySettings>) => {
     void updateSettings({
       collection_visibility: {
@@ -839,6 +849,17 @@ export function SettingsView() {
         ...patch,
       },
     });
+  };
+
+  const commitMinGamesDraft = () => {
+    const parsed = parseInt(minGamesDraft, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(2, Math.min(50, parsed))
+      : DEFAULT_COLLECTION_VISIBILITY.min_games_for_collection;
+    setMinGamesDraft(String(clamped));
+    if (clamped !== collectionVis.min_games_for_collection) {
+      updateCollectionVisibility({ min_games_for_collection: clamped });
+    }
   };
 
   const handleCheckBannerUpdates = async () => {
@@ -877,45 +898,82 @@ export function SettingsView() {
     }
   };
 
+  const handleRemoveCustomBanner = async (platformId: string) => {
+    const currentCustom = settings.custom_platform_banners ?? {};
+    if (!(platformId in currentCustom)) return;
+    const nextCustom = { ...currentCustom };
+    delete nextCustom[platformId];
+    await updateSettings({ custom_platform_banners: nextCustom });
+    pushToast(`Removed custom banner for ${platformId}`, 'info');
+  };
+
   const handleTestIgdb = async () => {
+    const hadExisting = Boolean(settings.has_igdb_credentials);
+    const newClientId = igdbClientId.trim();
+    const newSecret = igdbSecret.trim();
+    let wroteClientId = false;
+    let wroteSecret = false;
     setTestingKey('igdb');
     try {
-      if (igdbClientId.trim()) {
-        await arcusApi.saveCredential('igdb_client_id', igdbClientId.trim());
+      if (newClientId) {
+        await arcusApi.saveCredential('igdb_client_id', newClientId);
+        wroteClientId = true;
       }
-      if (igdbSecret.trim()) {
-        await arcusApi.saveCredential('igdb_client_secret', igdbSecret.trim());
+      if (newSecret) {
+        await arcusApi.saveCredential('igdb_client_secret', newSecret);
+        wroteSecret = true;
       }
       const ok = await arcusApi.testIgdbConnection();
       if (ok) {
-        await refreshLibrary();
+        setIgdbClientId('');
+        setIgdbSecret('');
         pushToast('IGDB connection verified & saved', 'success');
       } else {
+        if (!hadExisting && (wroteClientId || wroteSecret)) {
+          await arcusApi.saveCredential('igdb_client_id', '').catch(() => {});
+          await arcusApi.saveCredential('igdb_client_secret', '').catch(() => {});
+        }
         pushToast('IGDB authentication failed — check Twitch Client ID & Secret', 'error');
       }
     } catch (err) {
+      if (!hadExisting && (wroteClientId || wroteSecret)) {
+        await arcusApi.saveCredential('igdb_client_id', '').catch(() => {});
+        await arcusApi.saveCredential('igdb_client_secret', '').catch(() => {});
+      }
       pushToast(`IGDB test failed: ${String(err)}`, 'error');
     } finally {
+      await refreshLibrary().catch(() => {});
       setTestingKey('none');
     }
   };
 
   const handleTestSgdb = async () => {
+    const hadExisting = Boolean(settings.has_steamgriddb_key);
+    const newKey = sgdbKey.trim();
+    let wroteKey = false;
     setTestingKey('sgdb');
     try {
-      if (sgdbKey.trim()) {
-        await arcusApi.saveCredential('steamgriddb_api_key', sgdbKey.trim());
+      if (newKey) {
+        await arcusApi.saveCredential('steamgriddb_api_key', newKey);
+        wroteKey = true;
       }
       const ok = await arcusApi.testSteamGridDbConnection();
       if (ok) {
-        await refreshLibrary();
+        setSgdbKey('');
         pushToast('SteamGridDB connection verified & saved', 'success');
       } else {
+        if (!hadExisting && wroteKey) {
+          await arcusApi.saveCredential('steamgriddb_api_key', '').catch(() => {});
+        }
         pushToast('SteamGridDB verification failed — check your API key', 'error');
       }
     } catch (err) {
+      if (!hadExisting && wroteKey) {
+        await arcusApi.saveCredential('steamgriddb_api_key', '').catch(() => {});
+      }
       pushToast(`SteamGridDB test failed: ${String(err)}`, 'error');
     } finally {
+      await refreshLibrary().catch(() => {});
       setTestingKey('none');
     }
   };
@@ -1062,18 +1120,30 @@ export function SettingsView() {
   };
 
   const handleAddCustomGeneration = () => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const usedDates = new Set<string>();
+    for (const g of genDraft) {
+      const raw = genDateDrafts[g.id];
+      const parsed = raw ? parseDDMMYYYYToIso(raw) : g.start_date;
+      if (parsed) usedDates.add(parsed);
+      else if (g.start_date) usedDates.add(g.start_date);
+    }
+    const cursor = new Date();
+    let candidateIso = cursor.toISOString().slice(0, 10);
+    while (usedDates.has(candidateIso)) {
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+      candidateIso = cursor.toISOString().slice(0, 10);
+    }
     const id = `gen-custom-${Date.now()}`;
     const nextNum = genDraft.length + 1;
     const newRule: GenerationRule = {
       id,
       name: `Generation ${nextNum}`,
-      start_date: todayIso,
+      start_date: candidateIso,
       platforms: [],
       is_custom: true,
     };
     setGenDraft((prev) => [...prev, newRule]);
-    setGenDateDrafts((prev) => ({ ...prev, [id]: formatIsoToDDMMYYYY(todayIso) }));
+    setGenDateDrafts((prev) => ({ ...prev, [id]: formatIsoToDDMMYYYY(candidateIso) }));
     setExpandedGens((prev) => ({ ...prev, [id]: true }));
     markGenDirty();
   };
@@ -1127,6 +1197,7 @@ export function SettingsView() {
     const errors: Record<string, string> = {};
     const emptyNameIds: string[] = [];
     const nextRules: GenerationRule[] = [];
+    const dateToIds = new Map<string, string[]>();
     for (const g of genDraft) {
       const trimmedName = toSmartTitleCase(g.name).trim();
       if (!trimmedName) {
@@ -1136,12 +1207,26 @@ export function SettingsView() {
       const iso = parseDDMMYYYYToIso(rawDate);
       if (!iso) {
         errors[g.id] = 'Invalid date — use DD/MM/YYYY';
-      } else if (trimmedName) {
-        nextRules.push({
-          ...g,
-          name: trimmedName,
-          start_date: iso,
-        });
+      } else {
+        const list = dateToIds.get(iso) ?? [];
+        list.push(g.id);
+        dateToIds.set(iso, list);
+        if (trimmedName) {
+          nextRules.push({
+            ...g,
+            name: trimmedName,
+            start_date: iso,
+          });
+        }
+      }
+    }
+    let hasDuplicateDate = false;
+    for (const [, ids] of dateToIds) {
+      if (ids.length > 1) {
+        hasDuplicateDate = true;
+        for (const id of ids) {
+          errors[id] = 'Duplicate start date — each generation must be unique';
+        }
       }
     }
     if (emptyNameIds.length > 0 || Object.keys(errors).length > 0) {
@@ -1158,11 +1243,14 @@ export function SettingsView() {
       });
       if (emptyNameIds.length > 0) {
         pushToast('Generation name cannot be empty', 'error');
+      } else if (hasDuplicateDate) {
+        pushToast('Each generation must have a unique start date before saving', 'error');
       } else {
         pushToast('Fix invalid generation start dates (DD/MM/YYYY) before saving', 'error');
       }
       return;
     }
+    setGenDateErrors({});
     setSavingGenerations(true);
     try {
       await updateSettingsNow({ generations: nextRules });
@@ -1209,7 +1297,7 @@ export function SettingsView() {
         : hasProfileExtDraft
           ? (() => {
               const norm = normalizeExtensionsInput(profExtDrafts[p.id]);
-              return norm.length > 0 ? JSON.stringify(norm) : (p.file_extensions_json ?? null);
+              return norm.length > 0 ? JSON.stringify(norm) : null;
             })()
           : (p.file_extensions_json ?? null);
       return {
@@ -1479,41 +1567,52 @@ export function SettingsView() {
   };
 
   const handleAddDetectedEmulator = async (det: DetectedEmulator) => {
-    await flushAutoSave();
-    const id = `emu-${det.preset_id}-${Date.now()}`;
-    const isRa = isRetroArchEmulator({
-      preset_id: det.preset_id,
-      name: det.name,
-      executable_path: det.executable_path,
-    });
-    await saveEmulator({
-      id,
-      name: det.name,
-      executable_path: det.executable_path,
-      working_dir: det.working_dir || null,
-      launch_args_template: isRa ? '"{rom_path}"' : det.launch_args_template || '"{rom_path}"',
-      file_extensions_json: JSON.stringify(det.file_extensions ?? []),
-      preset_id: det.preset_id,
-      auto_update_enabled: Boolean(det.update_repo),
-      installed_version: det.installed_version,
-      platforms: isRa
-        ? []
-        : [
-            {
-              id: `plat-${id}`,
-              emulator_id: id,
-              platform_name: det.platforms[0] ?? det.name,
-              rom_folders_json: '[]',
-              scan_subfolders: false,
-              group_multi_disc: true,
-              exclude_patterns_json: '[]',
-            },
-          ],
-    });
-    setSelectedEmuId(id);
-    setDetectedResults((prev) =>
-      prev ? prev.filter((x) => x.executable_path !== det.executable_path) : null
-    );
+    const key = det.executable_path;
+    if (addingDetectedPaths[key]) return;
+    setAddingDetectedPaths((prev) => ({ ...prev, [key]: true }));
+    try {
+      await flushAutoSave();
+      const id = `emu-${det.preset_id}-${Date.now()}`;
+      const isRa = isRetroArchEmulator({
+        preset_id: det.preset_id,
+        name: det.name,
+        executable_path: det.executable_path,
+      });
+      await saveEmulator({
+        id,
+        name: det.name,
+        executable_path: det.executable_path,
+        working_dir: det.working_dir || null,
+        launch_args_template: isRa ? '"{rom_path}"' : det.launch_args_template || '"{rom_path}"',
+        file_extensions_json: JSON.stringify(det.file_extensions ?? []),
+        preset_id: det.preset_id,
+        auto_update_enabled: Boolean(det.update_repo),
+        installed_version: det.installed_version,
+        platforms: isRa
+          ? []
+          : [
+              {
+                id: `plat-${id}`,
+                emulator_id: id,
+                platform_name: det.platforms[0] ?? det.name,
+                rom_folders_json: '[]',
+                scan_subfolders: false,
+                group_multi_disc: true,
+                exclude_patterns_json: '[]',
+              },
+            ],
+      });
+      setSelectedEmuId(id);
+      setDetectedResults((prev) =>
+        prev ? prev.filter((x) => x.executable_path !== det.executable_path) : null
+      );
+    } finally {
+      setAddingDetectedPaths((prev) => {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+    }
   };
 
   const handleRefreshEmulatorDefs = async () => {
@@ -1586,6 +1685,7 @@ export function SettingsView() {
 
   const handleResetEmuToPreset = () => {
     if (!emuDraftRef.current || !matchedEmuPreset) return;
+    const isRa = isRetroArchEmulator(emuDraftRef.current);
     const nextExts = (matchedEmuPreset.file_extensions ?? [])
       .map((ext) => ext.trim().replace(/^\.+/, '').toLowerCase())
       .filter(Boolean)
@@ -1594,7 +1694,9 @@ export function SettingsView() {
     setExtensionsDraft(nextExts);
     updateEmuDraft(
       {
-        launch_args_template: matchedEmuPreset.default_args || '"{rom_path}"',
+        launch_args_template: isRa
+          ? '"{rom_path}"'
+          : matchedEmuPreset.default_args || '"{rom_path}"',
       },
       true
     );
@@ -1603,6 +1705,7 @@ export function SettingsView() {
 
   const handleAddPlatformRow = () => {
     if (!emuDraftRef.current) return;
+    const isRa = isRetroArchEmulator(emuDraftRef.current);
     const newPlatId = `plat-${emuDraftRef.current.id}-${Date.now()}`;
     const newPlat: EmulatorPlatform = {
       id: newPlatId,
@@ -1612,7 +1715,7 @@ export function SettingsView() {
       scan_subfolders: false,
       group_multi_disc: true,
       exclude_patterns_json: '[]',
-      ...(isRetroArchEmulator(emuDraftRef.current)
+      ...(isRa
         ? {
             profile_name: null,
             launch_args_template: '',
@@ -1632,6 +1735,9 @@ export function SettingsView() {
     setEmuDraft(next);
     setExcludeDrafts(nextExcludes);
     setProfileExtDrafts(nextProfExts);
+    if (isRa) {
+      setExpandedRetroArchProfiles((prev) => ({ ...prev, [newPlatId]: true }));
+    }
     markEmuDirty(true);
   };
 
@@ -1666,6 +1772,7 @@ export function SettingsView() {
     setEmuDraft(next);
     setExcludeDrafts(nextExcludes);
     setProfileExtDrafts(nextProfExts);
+    setExpandedRetroArchProfiles((prev) => ({ ...prev, [newPlatId]: true }));
     setCorePickerOpen(false);
     setCorePickerSearch('');
     markEmuDirty(true);
@@ -1853,16 +1960,20 @@ export function SettingsView() {
     if (!emuDraftRef.current) return;
     setScanningEmuId(emuDraftRef.current.id);
     try {
-      let targetId = emuDraftRef.current.id;
       if (autoSaveTimerRef.current !== null) {
         window.clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
       }
-      if (emuDirtyRef.current) {
-        const saved = await handleSaveEmuDraft();
-        if (!saved) return;
-        targetId = saved.id;
+      if (
+        emuDirtyRef.current ||
+        inFlightSavePromiseRef.current !== null ||
+        queuedAutoSaveRef.current.size > 0
+      ) {
+        await flushAutoSave();
+        if (emuDirtyRef.current) return;
       }
+      const targetId = emuDraftRef.current?.id;
+      if (!targetId) return;
       await scanEmulatorRoms(targetId);
     } finally {
       setScanningEmuId(null);
@@ -1889,6 +2000,8 @@ export function SettingsView() {
   };
 
   const handleBackup = async () => {
+    if (backingUp || isAnySyncRunning || restoringLibrary) return;
+    setBackingUp(true);
     try {
       const dir = await arcusApi.pickFolder('Select Backup Destination Folder');
       if (!dir) return;
@@ -1902,11 +2015,13 @@ export function SettingsView() {
       pushToast(`Backup saved to ${result.backup_path}`, 'success');
     } catch (err) {
       pushToast(`Backup failed: ${String(err)}`, 'error');
+    } finally {
+      setBackingUp(false);
     }
   };
 
   const handleRestore = async () => {
-    if (isAnySyncRunning || restoringLibrary) return;
+    if (isAnySyncRunning || restoringLibrary || backingUp) return;
     try {
       const file = await arcusApi.pickFile('Select Arcus Backup File', ['sqlite', 'db']);
       if (!file) return;
@@ -1917,7 +2032,7 @@ export function SettingsView() {
   };
 
   const handleConfirmRestore = async (file: string) => {
-    if (isAnySyncRunning || restoringLibrary) return;
+    if (isAnySyncRunning || restoringLibrary || backingUp) return;
     setRestoringLibrary(true);
     try {
       cancelPendingSaves();
@@ -2277,7 +2392,12 @@ export function SettingsView() {
                     <input
                       type="checkbox"
                       checked={settings.start_with_windows}
-                      onChange={(e) => void updateSettings({ start_with_windows: e.target.checked })}
+                      onChange={(e) =>
+                        void updateSettings({
+                          start_with_windows: e.target.checked,
+                          ...(!e.target.checked ? { start_minimized: false } : {}),
+                        })
+                      }
                       className="h-3.5 w-3.5 accent-[#06C8C8]"
                     />
                   </label>
@@ -2292,7 +2412,7 @@ export function SettingsView() {
                     <input
                       type="checkbox"
                       disabled={!settings.start_with_windows}
-                      checked={Boolean(settings.start_minimized)}
+                      checked={Boolean(settings.start_with_windows && settings.start_minimized)}
                       onChange={(e) => void updateSettings({ start_minimized: e.target.checked })}
                       className="h-3.5 w-3.5 accent-[#06C8C8] disabled:cursor-not-allowed"
                     />
@@ -2722,8 +2842,17 @@ export function SettingsView() {
                                               className="aspect-[6/1] w-full bg-[#161B26] object-contain"
                                             />
                                           )}
-                                          <div className="truncate px-1.5 py-1 text-[10px] text-[#2DD4BF]">
-                                            Custom Upload
+                                          <div className="flex items-center justify-between gap-1 px-1.5 py-1">
+                                            <span className="truncate text-[10px] text-[#2DD4BF]">
+                                              Custom Upload
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => void handleRemoveCustomBanner(plat.id)}
+                                              className="shrink-0 rounded-none border border-rose-500/35 bg-rose-500/12 px-1.5 py-0.5 text-[9px] font-medium text-rose-300 hover:bg-rose-500/25"
+                                            >
+                                              Remove
+                                            </button>
                                           </div>
                                         </div>
                                       )}
@@ -2736,14 +2865,26 @@ export function SettingsView() {
                                           <button
                                             key={v.file}
                                             type="button"
-                                            onClick={() =>
-                                              void updateSettings({
-                                                selected_platform_banners: {
-                                                  ...settings.selected_platform_banners,
-                                                  [plat.id]: v.file,
-                                                },
-                                              })
-                                            }
+                                            onClick={() => {
+                                              const nextSelected = {
+                                                ...settings.selected_platform_banners,
+                                                [plat.id]: v.file,
+                                              };
+                                              if (settings.custom_platform_banners?.[plat.id]) {
+                                                const nextCustom = {
+                                                  ...settings.custom_platform_banners,
+                                                };
+                                                delete nextCustom[plat.id];
+                                                void updateSettings({
+                                                  selected_platform_banners: nextSelected,
+                                                  custom_platform_banners: nextCustom,
+                                                });
+                                              } else {
+                                                void updateSettings({
+                                                  selected_platform_banners: nextSelected,
+                                                });
+                                              }
+                                            }}
                                             className={`overflow-hidden rounded-none border text-left transition-colors ${
                                               active
                                                 ? 'border-[#06C8C8] ring-1 ring-[#06C8C8]/50'
@@ -2901,12 +3042,18 @@ export function SettingsView() {
                               </h3>
                               <span
                                 className={`rounded-none px-2 py-0.5 text-[10px] font-semibold ${
-                                  cfg.connected
-                                    ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]'
-                                    : 'border border-white/10 bg-white/5 text-slate-400'
+                                  store === 'ubisoft'
+                                    ? 'border border-[#06C8C8]/30 bg-[#06C8C8]/10 text-[#2DD4BF]'
+                                    : cfg.connected
+                                      ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]'
+                                      : 'border border-white/10 bg-white/5 text-slate-400'
                                 }`}
                               >
-                                {cfg.connected ? 'Connected' : 'Not Connected'}
+                                {store === 'ubisoft'
+                                  ? 'Local Client'
+                                  : cfg.connected
+                                    ? 'Connected'
+                                    : 'Not Connected'}
                               </span>
                             </div>
                             <p className="text-[11px] text-slate-400">
@@ -2934,7 +3081,7 @@ export function SettingsView() {
                             Enable
                           </label>
 
-                          {!cfg.connected ? (
+                          {store === 'ubisoft' ? null : !cfg.connected ? (
                             <button
                               type="button"
                               disabled={storeControlsDisabled}
@@ -3024,9 +3171,19 @@ export function SettingsView() {
                           Syncs owned PC games only — Xbox Game Pass subscription titles and console-only games are excluded.
                         </p>
                       )}
-                      {(store === 'ea' || store === 'ubisoft') && (
+                      {store === 'epic' && (
                         <p className="mt-2.5 text-[11px] text-slate-500">
-                          Installed games only (local scan)
+                          Signs in automatically — no link copying required.
+                        </p>
+                      )}
+                      {store === 'ea' && (
+                        <p className="mt-2.5 text-[11px] text-slate-500">
+                          Syncs owned EA App PC games and local installs
+                        </p>
+                      )}
+                      {store === 'ubisoft' && (
+                        <p className="mt-2.5 text-[11px] text-slate-500">
+                          Scans installed &amp; cached Ubisoft Connect games locally — no sign-in required (open Ubisoft Connect once to cache your library).
                         </p>
                       )}
                     </div>
@@ -3086,6 +3243,53 @@ export function SettingsView() {
                   Configure per-source routing for Metadata, Cover Art, Background, and Clear Logo, plus optional API keys.
                 </p>
               </div>
+
+              {syncStatus.is_syncing && (() => {
+                const activeStoreEntry = Object.values(syncStatus.stores).find((s) => s.is_running);
+                const msg =
+                  activeStoreEntry?.detail_message ||
+                  (syncStatus.active_store === 'all'
+                    ? 'Syncing enabled stores…'
+                    : syncStatus.active_store
+                      ? `Syncing ${formatLauncherLabel(syncStatus.active_store)}…`
+                      : 'Updating metadata…');
+                const cur = activeStoreEntry?.progress_current ?? 0;
+                const tot = activeStoreEntry?.progress_total ?? 0;
+                const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0;
+                return (
+                  <div className="space-y-2 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 p-3">
+                    <div className="flex items-center justify-between gap-3 text-[12px]">
+                      <span className="flex min-w-0 items-center gap-2 font-medium text-[#2DD4BF]">
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        <span className="truncate">{msg}</span>
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        {tot > 0 && (
+                          <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                            {cur} / {tot}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void cancelSync()}
+                          className="flex items-center gap-1 rounded-none border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+                        >
+                          <X className="h-3 w-3" />
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                    {tot > 0 && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-none bg-white/10">
+                        <div
+                          className="h-full rounded-none bg-[#06C8C8] transition-all duration-200"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Section 1 — Per-Source Metadata Routing */}
               <section className="rounded-none border border-white/[0.08] bg-[#161B26] p-4 space-y-3">
@@ -3622,10 +3826,14 @@ export function SettingsView() {
                       </div>
                       <button
                         type="button"
+                        disabled={Boolean(addingDetectedPaths[det.executable_path])}
                         onClick={() => void handleAddDetectedEmulator(det)}
-                        className="shrink-0 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214]"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        Add
+                        {addingDetectedPaths[det.executable_path] && (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        )}
+                        {addingDetectedPaths[det.executable_path] ? 'Adding…' : 'Add'}
                       </button>
                     </div>
                   ))}
@@ -4089,6 +4297,7 @@ export function SettingsView() {
                           <div className="space-y-2.5">
                             {(emuDraft.platforms ?? []).map((plat) => {
                               const romFolders = parseJsonStringArray(plat.rom_folders_json, true);
+                              const validRomFolderCount = romFolders.filter((f) => f.trim().length > 0).length;
                               const matchedCore = selectedIsRetroArch
                                 ? findMatchingRetroArchCore(plat, retroArchCores)
                                 : null;
@@ -4144,8 +4353,8 @@ export function SettingsView() {
                                           </span>
                                         )}
                                         <span className="truncate text-[10px] text-slate-500">
-                                          {romFolders.length}{' '}
-                                          {romFolders.length === 1 ? 'folder' : 'folders'}
+                                          {validRomFolderCount}{' '}
+                                          {validRomFolderCount === 1 ? 'folder' : 'folders'}
                                         </span>
                                       </button>
                                       {confirmRemovePlatformId === plat.id ? (
@@ -4870,13 +5079,13 @@ export function SettingsView() {
                     type="number"
                     min={2}
                     max={50}
-                    value={collectionVis.min_games_for_collection}
-                    onChange={(e) => {
-                      const parsed = parseInt(e.target.value, 10);
-                      const clamped = Number.isFinite(parsed)
-                        ? Math.max(2, Math.min(50, parsed))
-                        : 2;
-                      updateCollectionVisibility({ min_games_for_collection: clamped });
+                    value={minGamesDraft}
+                    onChange={(e) => setMinGamesDraft(e.target.value)}
+                    onBlur={commitMinGamesDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
                     }}
                     aria-label="Minimum games to show collection"
                     className="w-16 rounded-none border border-white/10 bg-[#0E1015] px-2 py-1 text-center text-[12px] font-medium text-slate-100 tabular-nums outline-none focus:border-[#06C8C8]/60"
@@ -5190,16 +5399,20 @@ export function SettingsView() {
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    disabled={isAnySyncRunning || restoringLibrary}
+                    disabled={isAnySyncRunning || restoringLibrary || backingUp}
                     onClick={() => void handleBackup()}
                     className="flex items-center gap-2 rounded-none bg-[#06C8C8] px-3 py-1.5 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <Database className="h-3.5 w-3.5" />
-                    Export Backup (.sqlite)
+                    {backingUp ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Database className="h-3.5 w-3.5" />
+                    )}
+                    {backingUp ? 'Exporting…' : 'Export Backup (.sqlite)'}
                   </button>
                   <button
                     type="button"
-                    disabled={isAnySyncRunning || restoringLibrary}
+                    disabled={isAnySyncRunning || restoringLibrary || backingUp}
                     onClick={() => void handleRestore()}
                     className="flex items-center gap-2 rounded-none border border-white/12 bg-[#1A202E] px-3 py-1.5 text-[12px] font-medium text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -5259,7 +5472,7 @@ export function SettingsView() {
                     </label>
                     <button
                       type="button"
-                      disabled={runningAutoBackup || isAnySyncRunning || restoringLibrary}
+                      disabled={runningAutoBackup || isAnySyncRunning || restoringLibrary || backingUp}
                       onClick={() => void handleRunAutoBackupNow()}
                       className="flex shrink-0 items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1.5 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
                     >
@@ -5315,7 +5528,7 @@ export function SettingsView() {
                               </button>
                               <button
                                 type="button"
-                                disabled={isAnySyncRunning || restoringLibrary}
+                                disabled={isAnySyncRunning || restoringLibrary || backingUp}
                                 onClick={() => setPendingRestorePath(snap.path)}
                                 className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
                               >

@@ -42,27 +42,39 @@ const ALL_FIELDS: FieldDef[] = [...DATA_FIELDS, ...ARTWORK_FIELDS];
 
 export function BulkMetadataModal({
   gameIds,
+  fromSeries = false,
   onClose,
 }: {
   gameIds: string[];
+  fromSeries?: boolean;
   onClose: () => void;
 }) {
-  const { bulkUpdateSelectedMetadata, selectedKeys } = useArcusCore();
+  const { bulkUpdateSelectedMetadata } = useArcusCore();
   const { syncStatus, cancelSync } = useArcusSync();
-  const hasSeriesSelected = selectedKeys.some((k) => k.startsWith('series:'));
+  const hasSeriesSelected = Boolean(fromSeries);
 
   const [source, setSource] = useState<'default' | MetadataSourceId>('igdb');
   const [selectedFields, setSelectedFields] = useState<BulkSelectedMetadataField[]>([]);
   const [overwriteExisting, setOverwriteExisting] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [awaitingStart, setAwaitingStart] = useState(false);
 
   const bulkStatus = syncStatus.stores['bulk_selected'];
   const running = Boolean(submitting || bulkStatus?.is_running);
   const anotherJobRunning = syncStatus.is_syncing && !bulkStatus?.is_running;
   const isArtworkOnlySource = source === 'steamgriddb';
 
-  const progressCurrent = bulkStatus?.progress_current ?? 0;
-  const progressTotal = bulkStatus?.progress_total ?? gameIds.length;
+  useEffect(() => {
+    if (bulkStatus?.is_running) {
+      setAwaitingStart(false);
+    }
+  }, [bulkStatus?.is_running]);
+
+  const progressCurrent = awaitingStart ? 0 : (bulkStatus?.progress_current ?? 0);
+  const progressTotal = awaitingStart ? gameIds.length : (bulkStatus?.progress_total ?? gameIds.length);
+  const progressMessage = awaitingStart
+    ? 'Updating metadata...'
+    : (bulkStatus?.detail_message || 'Updating metadata...');
   const progressPercent =
     progressTotal > 0 ? Math.min(100, Math.round((progressCurrent / progressTotal) * 100)) : 0;
 
@@ -110,6 +122,7 @@ export function BulkMetadataModal({
   const handleSubmit = useCallback(async () => {
     if (running || anotherJobRunning || selectedFields.length === 0) return;
     setSubmitting(true);
+    setAwaitingStart(true);
     try {
       const res = await bulkUpdateSelectedMetadata({
         game_ids: gameIds,
@@ -121,6 +134,7 @@ export function BulkMetadataModal({
         onClose();
       }
     } finally {
+      setAwaitingStart(false);
       setSubmitting(false);
     }
   }, [
@@ -322,7 +336,7 @@ export function BulkMetadataModal({
                 <span className="flex min-w-0 items-center gap-1.5 truncate font-medium text-[#2DD4BF]">
                   <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                   <span className="truncate">
-                    {bulkStatus?.detail_message || 'Updating metadata...'}
+                    {progressMessage}
                   </span>
                 </span>
                 <span className="shrink-0 font-mono text-slate-300">

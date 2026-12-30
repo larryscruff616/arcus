@@ -79,6 +79,85 @@ const HYPHEN_LOWERCASE_WORDS = new Set([
 
 const ORDINAL_RE = /^\d+(?:st|nd|rd|th)$/i;
 
+const TITLE_CASE_ACRONYMS = new Set([
+  'pc',
+  'ps',
+  'ps1',
+  'ps2',
+  'ps3',
+  'ps4',
+  'ps5',
+  'psp',
+  'psx',
+  'nes',
+  'snes',
+  'n64',
+  'gba',
+  'gbc',
+  'gb',
+  'nds',
+  'ds',
+  '3ds',
+  'ngc',
+  'vr',
+  'ar',
+  'ai',
+  'rpg',
+  'jrpg',
+  'fps',
+  'tps',
+  'rts',
+  'mmo',
+  'mmorpg',
+  'dlc',
+  'hd',
+  'uhd',
+  '4k',
+  '2d',
+  '3d',
+  'dx',
+  'dx11',
+  'dx12',
+  'cpu',
+  'gpu',
+  'usb',
+  'dvd',
+  'cd',
+  'tv',
+  'uk',
+  'us',
+  'usa',
+  'eu',
+  'jp',
+  'goty',
+  'ui',
+  'ux',
+  'api',
+  'os',
+  'dos',
+  'xp',
+]);
+
+const TITLE_CASE_ROMAN_NUMERALS = new Set([
+  'ii',
+  'iii',
+  'iv',
+  'vi',
+  'vii',
+  'viii',
+  'ix',
+  'xi',
+  'xii',
+  'xiii',
+  'xiv',
+  'xv',
+  'xvi',
+  'xvii',
+  'xviii',
+  'xix',
+  'xx',
+]);
+
 export function foldDiacritics(s: string): string {
   return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 }
@@ -122,6 +201,12 @@ export function toSmartTitleCase(raw: string): string {
             return m ? `${m[1]}${core.toLowerCase()}${m[3]}` : seg.toLowerCase();
           }
           const coreLower = core.toLowerCase();
+          if (
+            TITLE_CASE_ACRONYMS.has(coreLower) ||
+            TITLE_CASE_ROMAN_NUMERALS.has(coreLower)
+          ) {
+            return m ? `${m[1]}${core.toUpperCase()}${m[3]}` : seg.toUpperCase();
+          }
           const isInternal = segIdx !== firstSegIdx && segIdx !== lastSegIdx;
           if (isInternal && HYPHEN_LOWERCASE_WORDS.has(coreLower)) {
             return seg;
@@ -136,13 +221,20 @@ export function toSmartTitleCase(raw: string): string {
         parts[idx] = m ? `${m[1]}${core.toLowerCase()}${m[3]}` : token.toLowerCase();
       } else {
         const coreLower = core.toLowerCase();
-        const shouldKeepLower =
-          !isFirstWord &&
-          !isLastWord &&
-          !afterColonOrDash &&
-          TITLE_CASE_PREPOSITIONS.has(coreLower);
-        if (!shouldKeepLower) {
-          parts[idx] = token.replace(/\p{Ll}/u, (ch) => ch.toLocaleUpperCase());
+        if (
+          TITLE_CASE_ACRONYMS.has(coreLower) ||
+          TITLE_CASE_ROMAN_NUMERALS.has(coreLower)
+        ) {
+          parts[idx] = m ? `${m[1]}${core.toUpperCase()}${m[3]}` : token.toUpperCase();
+        } else {
+          const shouldKeepLower =
+            !isFirstWord &&
+            !isLastWord &&
+            !afterColonOrDash &&
+            TITLE_CASE_PREPOSITIONS.has(coreLower);
+          if (!shouldKeepLower) {
+            parts[idx] = token.replace(/\p{Ll}/u, (ch) => ch.toLocaleUpperCase());
+          }
         }
       }
     }
@@ -229,9 +321,18 @@ export function parseDDMMYYYYToIso(raw: string): string | null {
   }
   const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (isoMatch) {
+    const year = Number(isoMatch[1]);
     const month = Number(isoMatch[2]);
     const day = Number(isoMatch[3]);
     if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day
+    ) {
+      return null;
+    }
     return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
   }
   if (/^\d{4}$/.test(trimmed)) {
@@ -596,20 +697,25 @@ export function getGenerationRangeLabel(
   rule: GenerationRule,
   allRules: GenerationRule[]
 ): string {
-  const sorted = [...allRules]
-    .filter((r) => parseDateToYmdKey(r.start_date))
-    .sort((a, b) => (parseDateToYmdKey(a.start_date) ?? '').localeCompare(parseDateToYmdKey(b.start_date) ?? ''));
-  const idx = sorted.findIndex((r) => r.id === rule.id);
+  const startIso = parseDateToYmdKey(rule.start_date);
   const startLabel = formatIsoToDDMMYYYY(rule.start_date);
-  if (!startLabel) return rule.name;
-  if (idx === -1 || idx === sorted.length - 1) {
+  if (!startLabel || !startIso) return rule.name;
+
+  const sorted = [...allRules]
+    .map((r) => ({ rule: r, iso: parseDateToYmdKey(r.start_date) }))
+    .filter((entry): entry is { rule: GenerationRule; iso: string } => entry.iso !== null)
+    .sort((a, b) => a.iso.localeCompare(b.iso));
+
+  const nextEntry = sorted.find((entry) => entry.iso > startIso);
+  if (!nextEntry) {
     return `${startLabel} – Present`;
   }
-  const nextIso = parseDateToYmdKey(sorted[idx + 1].start_date);
-  if (!nextIso) return `${startLabel} – Present`;
-  const nextDate = new Date(`${nextIso}T00:00:00Z`);
+  const nextDate = new Date(`${nextEntry.iso}T00:00:00Z`);
   nextDate.setUTCDate(nextDate.getUTCDate() - 1);
   const endIso = nextDate.toISOString().slice(0, 10);
+  if (endIso < startIso) {
+    return startLabel;
+  }
   return `${startLabel} – ${formatIsoToDDMMYYYY(endIso)}`;
 }
 
@@ -619,16 +725,21 @@ export function getGameGenerations(
 ): string[] {
   const result: string[] = [];
   const seen = new Set<string>();
-  const primary = game.generation_id ?? computeGameGeneration(game, generations);
-  if (primary) {
-    const trimmed = primary.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      result.push(trimmed);
-    }
-  }
   const activeIds =
     generations.length > 0 ? new Set(generations.map((g) => g.id)) : null;
+
+  const rawPrimary = game.generation_id?.trim() || null;
+  const validPrimary =
+    rawPrimary && (!activeIds || activeIds.has(rawPrimary)) ? rawPrimary : null;
+  const computed = validPrimary ? null : computeGameGeneration(game, generations);
+  const primary =
+    validPrimary ??
+    (computed && (!activeIds || activeIds.has(computed.trim())) ? computed.trim() : null);
+
+  if (primary && !seen.has(primary)) {
+    seen.add(primary);
+    result.push(primary);
+  }
   for (const extra of game.extra_generation_ids ?? []) {
     const trimmed = extra.trim();
     if (!trimmed || seen.has(trimmed)) continue;

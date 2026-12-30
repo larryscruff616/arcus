@@ -151,9 +151,9 @@ export function SeriesListView() {
     pendingViewScrollRestore,
     clearPendingViewScrollRestore,
     isGameInstalled,
-    getSeriesMembers,
     seriesListShowHidden,
     setSeriesListShowHidden,
+    expandSelectedGameIds,
     requestRemoveGames,
     navigateSeriesHub,
     toggleSelectKey,
@@ -184,10 +184,10 @@ export function SeriesListView() {
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (!rect || rect.width < 100 || document.hidden) return;
-      setContainerWidth(Math.max(320, rect.width));
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (w < 100 || document.hidden) return;
+      setContainerWidth(Math.max(320, w));
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -207,14 +207,14 @@ export function SeriesListView() {
       viewScrollTopRef.current = target;
       setShowBackToTop(target > 360);
       clearPendingViewScrollRestore();
-      requestAnimationFrame(() => {
+      const raf = requestAnimationFrame(() => {
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = target;
           viewScrollTopRef.current = target;
           setShowBackToTop(target > 360);
         }
       });
-      return;
+      return () => cancelAnimationFrame(raf);
     }
     viewScrollTopRef.current = el.scrollTop;
     setShowBackToTop(el.scrollTop > 360);
@@ -308,18 +308,11 @@ export function SeriesListView() {
           .filter((g) => showHidden || !g.is_hidden)
           .map((g) => g.poster_path)
           .filter(Boolean) as string[];
-        const directPosters = directMembers
-          .map((g) => g.poster_path)
-          .filter(Boolean) as string[];
         const visiblePosters = visibleMembers
           .map((m) => m.poster_path)
           .filter(Boolean) as string[];
         const posters =
-          visibleDirectPosters.length > 0
-            ? visiblePosters
-            : directPosters.length > 0
-              ? directPosters
-              : visiblePosters;
+          visibleDirectPosters.length > 0 ? visibleDirectPosters : visiblePosters;
         const allHidden = rawMembers.length > 0 && rawMembers.every((g) => g.is_hidden);
         return { s, rawMembers, visibleMembers, posters, allHidden };
       })
@@ -336,20 +329,18 @@ export function SeriesListView() {
     [visibleSeriesEntries]
   );
 
-  const selectedSeriesGameIds = useMemo(() => {
+  const scopedVisibleGameIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const key of selectedKeys) {
-      if (key.startsWith('series:')) {
-        const sid = key.slice(7);
-        for (const g of getSeriesMembers(sid, true)) {
-          ids.add(g.id);
-        }
-      } else if (key.startsWith('game:')) {
-        ids.add(key.slice(5));
-      }
+    for (const entry of visibleSeriesEntries) {
+      for (const g of entry.visibleMembers) ids.add(g.id);
     }
     return Array.from(ids);
-  }, [selectedKeys, getSeriesMembers]);
+  }, [visibleSeriesEntries]);
+
+  const selectedSeriesGameIds = useMemo(
+    () => expandSelectedGameIds(selectedKeys, scopedVisibleGameIds),
+    [selectedKeys, scopedVisibleGameIds, expandSelectedGameIds]
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -394,11 +385,16 @@ export function SeriesListView() {
 
   // Clear selection on plain left-click outside cards, context menu, play menu, and bulk action bar
   useEffect(() => {
-    if (selectedKeys.length === 0 || activeModal.type !== 'none' || removeConfirm !== null) {
+    if (
+      selectedKeys.length === 0 ||
+      activeModal.type !== 'none' ||
+      settingsModalOpen ||
+      removeConfirm !== null
+    ) {
       return;
     }
     const onMouseDown = (e: MouseEvent) => {
-      if (activeModal.type !== 'none' || removeConfirm !== null) return;
+      if (activeModal.type !== 'none' || settingsModalOpen || removeConfirm !== null) return;
       if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (
         !(e.target instanceof Element) ||
@@ -411,7 +407,7 @@ export function SeriesListView() {
     };
     window.addEventListener('mousedown', onMouseDown);
     return () => window.removeEventListener('mousedown', onMouseDown);
-  }, [selectedKeys.length, activeModal.type, removeConfirm, clearSelection]);
+  }, [selectedKeys.length, activeModal.type, settingsModalOpen, removeConfirm, clearSelection]);
 
   return (
     <div
@@ -642,14 +638,14 @@ export function SeriesHubView({
       viewScrollTopRef.current = target;
       setShowBackToTop(target > 360);
       clearPendingViewScrollRestore();
-      requestAnimationFrame(() => {
+      const raf = requestAnimationFrame(() => {
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = target;
           viewScrollTopRef.current = target;
           setShowBackToTop(target > 360);
         }
       });
-      return;
+      return () => cancelAnimationFrame(raf);
     }
     if (prevSeriesIdRef.current !== seriesId) {
       prevSeriesIdRef.current = seriesId;
@@ -676,10 +672,10 @@ export function SeriesHubView({
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (!rect || rect.width < 100 || document.hidden) return;
-      setContainerWidth(Math.max(320, rect.width));
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (w < 100 || document.hidden) return;
+      setContainerWidth(Math.max(320, w));
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -756,11 +752,11 @@ export function SeriesHubView({
       : allowedCategoryGameIds
         ? list.filter((g) => allowedCategoryGameIds.has(g.id))
         : list;
+    if (libraryFilters?.visibility_mode === 'hidden') {
+      return showHidden ? pool.filter((g) => g.is_hidden) : [];
+    }
     if (!showHidden) {
       return pool.filter((g) => !g.is_hidden);
-    }
-    if (libraryFilters?.visibility_mode === 'hidden') {
-      return pool.filter((g) => g.is_hidden);
     }
     return pool;
   };
@@ -818,14 +814,14 @@ export function SeriesHubView({
     const visibleFirst = [
       ...directMembers,
       ...allMembers,
-      ...rawDirectMembers,
-      ...rawAllMembers,
+      ...(showHidden ? rawDirectMembers : rawDirectMembers.filter((g) => !g.is_hidden)),
+      ...(showHidden ? rawAllMembers : rawAllMembers.filter((g) => !g.is_hidden)),
     ];
     for (const g of visibleFirst) {
       if (g.hero_path) return g.hero_path;
     }
     return null;
-  }, [currentSeries?.hero_path, directMembers, allMembers, rawDirectMembers, rawAllMembers]);
+  }, [currentSeries?.hero_path, directMembers, allMembers, rawDirectMembers, rawAllMembers, showHidden]);
 
   const fallbackPosters = useMemo(
     () => allMembers.map((g) => g.poster_path).filter(Boolean) as string[],
@@ -842,11 +838,14 @@ export function SeriesHubView({
           : allowedCategoryGameIds
             ? rawSubGames.filter((g) => allowedCategoryGameIds.has(g.id))
             : rawSubGames;
-        const visibleSubGames = !showHidden
-          ? scopedSubGames.filter((g) => !g.is_hidden)
-          : libraryFilters?.visibility_mode === 'hidden'
-            ? scopedSubGames.filter((g) => g.is_hidden)
-            : scopedSubGames;
+        const visibleSubGames =
+          libraryFilters?.visibility_mode === 'hidden'
+            ? showHidden
+              ? scopedSubGames.filter((g) => g.is_hidden)
+              : []
+            : !showHidden
+              ? scopedSubGames.filter((g) => !g.is_hidden)
+              : scopedSubGames;
         const allHidden = scopedSubGames.length > 0 && scopedSubGames.every((g) => g.is_hidden);
         return { sub, rawSubGames: scopedSubGames, visibleSubGames, allHidden };
       })
@@ -917,19 +916,14 @@ export function SeriesHubView({
     if (!currentSeries) return copy;
     if (activeSort === 'recently_played') {
       return copy.sort((a, b) => {
-        const ta = a.last_played_at ?? '';
-        const tb = b.last_played_at ?? '';
-        if (ta && tb) {
-          const cmp = tb.localeCompare(ta);
-          if (cmp !== 0) return cmp;
-        } else if (ta && !tb) {
-          return -1;
-        } else if (!ta && tb) {
-          return 1;
-        }
-        return (a.sort_title || a.title).localeCompare(b.sort_title || b.title, undefined, {
-          sensitivity: 'base',
-        });
+        const ta = a.last_played_at ? new Date(a.last_played_at).getTime() : Number.NaN;
+        const tb = b.last_played_at ? new Date(b.last_played_at).getTime() : Number.NaN;
+        const aValid = Number.isFinite(ta);
+        const bValid = Number.isFinite(tb);
+        if (aValid && bValid && ta !== tb) return tb - ta;
+        if (aValid && !bValid) return -1;
+        if (!aValid && bValid) return 1;
+        return compareNamesAZ(a.sort_title || a.title, b.sort_title || b.title);
       });
     }
     if (activeSort === 'custom') {
@@ -947,7 +941,7 @@ export function SeriesHubView({
         return compareNamesAZ(a.sort_title || a.title, b.sort_title || b.title);
       });
     }
-    return copy.sort((a, b) => compareNamesAZ(a.sort_title, b.sort_title));
+    return copy.sort((a, b) => compareNamesAZ(a.sort_title || a.title, b.sort_title || b.title));
   };
 
   const mainGames = currentSeries ? sortGames(directMembers) : [];
@@ -1014,11 +1008,17 @@ export function SeriesHubView({
 
   // Clear selection on plain left-click outside cards, context menu, and bulk action bar
   useEffect(() => {
-    if (!currentSeries || selectedKeys.length === 0 || activeModal.type !== 'none' || removeConfirm !== null) {
+    if (
+      !currentSeries ||
+      selectedKeys.length === 0 ||
+      activeModal.type !== 'none' ||
+      settingsModalOpen ||
+      removeConfirm !== null
+    ) {
       return;
     }
     const onMouseDown = (e: MouseEvent) => {
-      if (activeModal.type !== 'none' || removeConfirm !== null) return;
+      if (activeModal.type !== 'none' || settingsModalOpen || removeConfirm !== null) return;
       if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (
         !(e.target instanceof Element) ||
@@ -1031,7 +1031,14 @@ export function SeriesHubView({
     };
     window.addEventListener('mousedown', onMouseDown);
     return () => window.removeEventListener('mousedown', onMouseDown);
-  }, [currentSeries, selectedKeys.length, activeModal.type, removeConfirm, clearSelection]);
+  }, [
+    currentSeries,
+    selectedKeys.length,
+    activeModal.type,
+    settingsModalOpen,
+    removeConfirm,
+    clearSelection,
+  ]);
 
   if (!currentSeries) {
     return (
@@ -1085,7 +1092,14 @@ export function SeriesHubView({
       if (currentSeries.sort_mode !== 'custom') {
         void updateSeries({ ...currentSeries, sort_mode: 'custom' });
       }
-      void reorderGameInSeries(targetSeriesId, draggedGameId, targetGameId);
+      const displayedOrderIds =
+        targetSeriesId === currentSeries.id
+          ? mainGames.map((g) => g.id)
+          : (() => {
+              const entry = visibleSubSeriesEntries.find((e) => e.sub.id === targetSeriesId);
+              return entry ? sortGames(entry.visibleSubGames).map((g) => g.id) : undefined;
+            })();
+      void reorderGameInSeries(targetSeriesId, draggedGameId, targetGameId, displayedOrderIds);
     }
     setDraggedGameId(null);
   };
@@ -1127,8 +1141,7 @@ export function SeriesHubView({
               type="button"
               onClick={() => {
                 if (hasActiveFilterScope) {
-                  if (canGoBack) goBack();
-                  else navigateLibrary();
+                  navigateLibrary();
                 } else {
                   navigateSeriesList();
                 }

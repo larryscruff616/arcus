@@ -55,6 +55,73 @@ impl Drop for ComGuard {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn format_launch_game_args(game_id: &str) -> Option<String> {
+    let trimmed = game_id.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '"' || c == '\0' || c.is_control()) {
+        return None;
+    }
+    Some(format!("--launch-game \"{trimmed}\""))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_launch_game_id_from_args(args: &str) -> Option<String> {
+    let rest = args.trim().strip_prefix("--launch-game")?.trim();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        let id = quoted[..end].trim();
+        if id.is_empty() { None } else { Some(id.to_string()) }
+    } else {
+        let id = rest.split_whitespace().next()?;
+        if id.is_empty() { None } else { Some(id.to_string()) }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct JumpListGuard<'a> {
+    cdl: &'a windows::Win32::UI::Shell::ICustomDestinationList,
+    committed: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for JumpListGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            unsafe {
+                let _ = self.cdl.AbortList();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn collect_removed_game_ids(
+    removed: &windows::Win32::UI::Shell::Common::IObjectArray,
+) -> std::collections::HashSet<String> {
+    use windows::Win32::UI::Shell::IShellLinkW;
+
+    let mut removed_ids = std::collections::HashSet::new();
+    let Ok(count) = removed.GetCount() else {
+        return removed_ids;
+    };
+    let mut buf = [0u16; 1024];
+    for idx in 0..count {
+        let Ok(link) = removed.GetAt::<IShellLinkW>(idx) else {
+            continue;
+        };
+        buf.fill(0);
+        if link.GetArguments(&mut buf).is_err() {
+            continue;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let args = String::from_utf16_lossy(&buf[..len]);
+        if let Some(id) = parse_launch_game_id_from_args(&args) {
+            removed_ids.insert(id);
+        }
+    }
+    removed_ids
+}
+
 #[cfg(target_os = "windows")]
 unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), String> {
     use std::path::Path;
@@ -103,9 +170,20 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
     let current_exe_w = to_wide_null(&current_exe_str);
 
     let mut min_slots: u32 = 0;
-    let _removed: IObjectArray = cdl
+    let removed: IObjectArray = cdl
         .BeginList(&mut min_slots)
         .map_err(|e| format!("ICustomDestinationList::BeginList failed: {}", e))?;
+    let mut list_guard = JumpListGuard {
+        cdl: &cdl,
+        committed: false,
+    };
+
+    let removed_ids = collect_removed_game_ids(&removed);
+    let max_items = if min_slots == 0 {
+        10usize
+    } else {
+        (min_slots as usize).min(10)
+    };
 
     let collection: IObjectCollection =
         CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)
@@ -113,17 +191,22 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
 
     let mut added = 0usize;
     for game in games {
+        if added >= max_items {
+            break;
+        }
         let title = game.title.trim();
-        if title.is_empty() {
+        if title.is_empty() || removed_ids.contains(game.id.trim()) {
             continue;
         }
+        let Some(args) = format_launch_game_args(&game.id) else {
+            continue;
+        };
 
         let link: IShellLinkW = match CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) {
             Ok(l) => l,
             Err(_) => continue,
         };
 
-        let args = format!("--launch-game {}", game.id);
         let args_w = to_wide_null(&args);
         let desc_w = to_wide_null(title);
 
@@ -151,7 +234,9 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
         if link.SetPath(PCWSTR(current_exe_w.as_ptr())).is_err() {
             continue;
         }
-        let _ = link.SetArguments(PCWSTR(args_w.as_ptr()));
+        if link.SetArguments(PCWSTR(args_w.as_ptr())).is_err() {
+            continue;
+        }
         let _ = link.SetDescription(PCWSTR(desc_w.as_ptr()));
         let _ = link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0);
 
@@ -174,7 +259,6 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
     }
 
     if added == 0 {
-        let _ = cdl.AbortList();
         return Ok(());
     }
 
@@ -187,6 +271,26 @@ unsafe fn update_jump_list_windows(games: &[crate::models::Game]) -> Result<(), 
 
     cdl.CommitList()
         .map_err(|e| format!("ICustomDestinationList::CommitList failed: {}", e))?;
+    list_guard.committed = true;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_and_parses_launch_game_args() {
+        let args = format_launch_game_args("game-123").unwrap();
+        assert_eq!(args, "--launch-game \"game-123\"");
+        assert_eq!(parse_launch_game_id_from_args(&args).as_deref(), Some("game-123"));
+        assert_eq!(
+            parse_launch_game_id_from_args("--launch-game legacy-id").as_deref(),
+            Some("legacy-id")
+        );
+        assert_eq!(format_launch_game_args(""), None);
+        assert_eq!(format_launch_game_args("bad\"id"), None);
+        assert_eq!(format_launch_game_args("bad\0id"), None);
+    }
 }

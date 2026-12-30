@@ -20,11 +20,71 @@ use std::sync::OnceLock;
 const DEFAULT_USER_AGENT: &str = "Arcus-Launcher/0.2.0 (+https://github.com/arcus-launcher/arcus)";
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(DEFAULT_USER_AGENT)
         .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
+fn normalize_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn escape_igdb_query(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
+}
+
+/// Computes the unified REQ-01 sort key for a candidate's release year:
+/// - ROMs (`is_rom == true`) or unknown `target_year`: prefer the earliest known year.
+/// - Store/PC games (`!is_rom`) with known `target_year`: prefer exact (0), then ±1 (1),
+///   then missing year (2), then explicit conflict (3, ordered by delta then earliest).
+pub fn year_match_sort_key(
+    candidate_year: Option<i32>,
+    is_rom: bool,
+    target_year: Option<i32>,
+) -> (u8, i32, i32) {
+    if is_rom || target_year.is_none() {
+        let missing = if candidate_year.is_some() { 0 } else { 1 };
+        return (missing, 0, candidate_year.unwrap_or(i32::MAX));
+    }
+    let want = target_year.unwrap();
+    match candidate_year {
+        Some(got) if got == want => (0, 0, got),
+        Some(got) if (got - want).abs() == 1 => (1, 1, got),
+        None => (2, i32::MAX / 2, i32::MAX),
+        Some(got) => (3, (got - want).abs(), got),
+    }
+}
+
+/// Picks the best candidate index under the unified REQ-01 release-year vs ROM-earliest rule.
+pub fn pick_best_by_year_rule<T, K: Ord>(
+    candidates: &[T],
+    is_rom: bool,
+    target_year: Option<i32>,
+    year_of: impl Fn(&T) -> Option<i32>,
+    tie_break: impl Fn(&T) -> K,
+) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, item)| {
+            (
+                year_match_sort_key(year_of(item), is_rom, target_year),
+                tie_break(item),
+            )
+        })
+        .map(|(idx, _)| idx)
 }
 
 fn percent_encode(input: &str) -> String {
@@ -418,7 +478,7 @@ pub async fn fetch_game_metadata(
 ) -> Result<FetchedMetadata, String> {
     let cleaned = clean_game_title(title);
     let mut meta = FetchedMetadata {
-        title: Some(cleaned.clone()),
+        title: None,
         release_year,
         controller_support: if is_rom {
             Some("controller".to_string())
@@ -450,11 +510,12 @@ pub async fn fetch_game_metadata(
                     credentials::get_secret("igdb_client_secret"),
                 ) {
                     if !client_id.trim().is_empty() && !client_secret.trim().is_empty() {
-                        if let Ok(Some((igdb_meta, _))) = fetch_from_igdb(
+                        if let Ok(Some((igdb_meta, _))) = fetch_from_igdb_with_rule(
                             client_id.trim(),
                             client_secret.trim(),
                             &cleaned,
                             release_year,
+                            is_rom,
                         )
                         .await
                         {
@@ -468,7 +529,11 @@ pub async fn fetch_game_metadata(
                 {
                     fetch_steam_appdetails(app_id.trim()).await.ok().flatten()
                 } else if !is_rom {
-                    match search_steam_app_id(&cleaned).await.ok().flatten() {
+                    match search_steam_app_id_with_year(&cleaned, release_year, is_rom)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
                         Some(found_id) => fetch_steam_appdetails(&found_id).await.ok().flatten(),
                         None => None,
                     }
@@ -480,12 +545,16 @@ pub async fn fetch_game_metadata(
                 }
             }
             "launchbox" => {
-                if let Ok(Some((lb_meta, _))) = fetch_from_launchbox(&cleaned).await {
+                if let Ok(Some((lb_meta, _))) =
+                    fetch_from_launchbox_with_year(&cleaned, release_year, is_rom).await
+                {
                     merge_missing(&mut meta, lb_meta, is_rom);
                 }
             }
             "gog" => {
-                if let Ok(Some((gog_meta, _))) = fetch_from_gog(&cleaned).await {
+                if let Ok(Some((gog_meta, _))) =
+                    fetch_from_gog_with_year(&cleaned, release_year, is_rom).await
+                {
                     merge_missing(&mut meta, gog_meta, is_rom);
                 }
             }
@@ -509,9 +578,16 @@ pub async fn fetch_game_metadata(
 
     // PCGamingWiki fallback for controller support on non-ROM PC games.
     if !is_rom && meta.controller_support.as_deref() != Some("controller") {
-        if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
+        if let Ok(Some(support)) =
+            fetch_pcgw_controller_support_with_ids(&cleaned, release_year, steam_app_id, None).await
+        {
             meta.controller_support = Some(support);
         }
+    }
+
+    // META-03: Fall back to cleaned title only if no provider supplied a canonical title.
+    if meta.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        meta.title = Some(cleaned);
     }
 
     // Final canonical normalization: only "controller" or "km_only".
@@ -542,11 +618,12 @@ async fn query_single_metadata_source_with_art(
                 credentials::get_secret("igdb_client_secret"),
             ) {
                 if !client_id.trim().is_empty() && !client_secret.trim().is_empty() {
-                    return fetch_from_igdb(
+                    return fetch_from_igdb_with_rule(
                         client_id.trim(),
                         client_secret.trim(),
                         cleaned_title,
                         release_year,
+                        is_rom,
                     )
                     .await
                     .ok()
@@ -559,7 +636,11 @@ async fn query_single_metadata_source_with_art(
             let meta = if let Some(app_id) = steam_app_id.filter(|s| !s.trim().is_empty()) {
                 fetch_steam_appdetails(app_id.trim()).await.ok().flatten()
             } else if !is_rom {
-                match search_steam_app_id(cleaned_title).await.ok().flatten() {
+                match search_steam_app_id_with_year(cleaned_title, release_year, is_rom)
+                    .await
+                    .ok()
+                    .flatten()
+                {
                     Some(found_id) => fetch_steam_appdetails(&found_id).await.ok().flatten(),
                     None => None,
                 }
@@ -571,7 +652,7 @@ async fn query_single_metadata_source_with_art(
                 (m, art)
             })
         }
-        "launchbox" => fetch_from_launchbox(cleaned_title)
+        "launchbox" => fetch_from_launchbox_with_year(cleaned_title, release_year, is_rom)
             .await
             .ok()
             .flatten(),
@@ -581,7 +662,10 @@ async fn query_single_metadata_source_with_art(
                     return Some(pair);
                 }
             }
-            fetch_from_gog(cleaned_title).await.ok().flatten()
+            fetch_from_gog_with_year(cleaned_title, release_year, is_rom)
+                .await
+                .ok()
+                .flatten()
         }
         _ => None,
     }
@@ -689,6 +773,8 @@ async fn fetch_artwork_by_source_with_ids(
     steam_app_id: Option<&str>,
     gog_product_id: Option<&str>,
     allow_steam_fallback_for_sgdb: bool,
+    release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<ArtworkCandidates, String> {
     if source.trim().eq_ignore_ascii_case("gog") {
         if let Some(pid) = gog_product_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -701,12 +787,13 @@ async fn fetch_artwork_by_source_with_ids(
         if let Ok(Some(api_key)) = credentials::get_secret("steamgriddb_api_key") {
             let key = api_key.trim();
             if !key.is_empty() {
-                return fetch_sgdb_with_key(key, cleaned_title, steam_app_id).await;
+                return fetch_sgdb_with_key_and_year(key, cleaned_title, steam_app_id, release_year, is_rom)
+                    .await;
             }
         }
         return Ok(ArtworkCandidates::default());
     }
-    fetch_artwork_by_source(cleaned_title, source, steam_app_id).await
+    fetch_artwork_by_source_with_year(cleaned_title, source, steam_app_id, release_year, is_rom).await
 }
 
 fn is_steam_cdn_url(url: &str) -> bool {
@@ -723,7 +810,7 @@ async fn fetch_game_metadata_with_route_and_art(
 ) -> Result<(FetchedMetadata, ArtworkCandidates), String> {
     let cleaned = clean_game_title(title);
     let mut meta = FetchedMetadata {
-        title: Some(cleaned.clone()),
+        title: None,
         release_year,
         controller_support: if is_rom {
             Some("controller".to_string())
@@ -790,6 +877,22 @@ async fn fetch_game_metadata_with_route_and_art(
         }
     }
 
+    // META-22: Forward discovered Steam App ID when primary/fallback resolved it via Steam search.
+    let discovered_steam_id: Option<String> = if meta.source == "steam" || meta.source == "steam_store"
+    {
+        meta.external_id
+            .as_deref()
+            .filter(|s| is_ascii_digits(s.trim()))
+            .map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+    let effective_steam_app_id: Option<String> = steam_app_id
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or(discovered_steam_id);
+    let effective_steam_app_id_ref = effective_steam_app_id.as_deref();
+
     let (cover_provider, hero_provider, logo_provider) = resolve_artwork_field_providers(route);
     let providers_to_fetch = unique_artwork_providers_to_fetch(
         &cover_provider,
@@ -805,9 +908,11 @@ async fn fetch_game_metadata_with_route_and_art(
         if let Ok(candidates) = fetch_artwork_by_source_with_ids(
             &cleaned,
             &provider,
-            steam_app_id,
+            effective_steam_app_id_ref,
             gog_product_id,
             allow_sgdb_steam_fallback,
+            release_year,
+            is_rom,
         )
         .await
         {
@@ -815,12 +920,16 @@ async fn fetch_game_metadata_with_route_and_art(
         }
     }
 
+    // META-22: Fall back to fb_key_opt in fetched_art when the chosen provider returned no candidates.
+    let fb_art = fb_key_opt.as_deref().and_then(|k| fetched_art.get(k));
     let combined_art = ArtworkCandidates {
         posters: if cover_provider == "none" {
             Vec::new()
         } else {
             fetched_art
                 .get(&cover_provider)
+                .filter(|c| !c.posters.is_empty())
+                .or_else(|| fb_art.filter(|c| !c.posters.is_empty()))
                 .map(|c| c.posters.clone())
                 .unwrap_or_default()
         },
@@ -829,6 +938,8 @@ async fn fetch_game_metadata_with_route_and_art(
         } else {
             fetched_art
                 .get(&hero_provider)
+                .filter(|c| !c.heroes.is_empty())
+                .or_else(|| fb_art.filter(|c| !c.heroes.is_empty()))
                 .map(|c| c.heroes.clone())
                 .unwrap_or_default()
         },
@@ -837,6 +948,8 @@ async fn fetch_game_metadata_with_route_and_art(
         } else {
             fetched_art
                 .get(&logo_provider)
+                .filter(|c| !c.logos.is_empty())
+                .or_else(|| fb_art.filter(|c| !c.logos.is_empty()))
                 .map(|c| c.logos.clone())
                 .unwrap_or_default()
         },
@@ -874,7 +987,7 @@ async fn fetch_game_metadata_with_route_and_art(
         if let Ok(Some(support)) = fetch_pcgw_controller_support_with_ids(
             &cleaned,
             release_year,
-            steam_app_id,
+            effective_steam_app_id_ref,
             gog_product_id,
         )
         .await
@@ -886,7 +999,9 @@ async fn fetch_game_metadata_with_route_and_art(
     // Lightweight keyless Steam Store fallback for controller support on non-ROM PC games
     // when neither the primary provider nor PCGamingWiki returned a value.
     if !is_rom && meta.controller_support.is_none() {
-        if let Ok(Some(found_id)) = search_steam_app_id(&cleaned).await {
+        if let Ok(Some(found_id)) =
+            search_steam_app_id_with_year(&cleaned, release_year, is_rom).await
+        {
             if let Ok(Some(sm)) = fetch_steam_appdetails(&found_id).await {
                 let title_matches = sm
                     .title
@@ -915,7 +1030,7 @@ async fn fetch_game_metadata_with_route_and_art(
                     fb_key,
                     &cleaned,
                     release_year,
-                    steam_app_id,
+                    effective_steam_app_id_ref,
                     gog_product_id,
                     is_rom,
                 )
@@ -932,7 +1047,7 @@ async fn fetch_game_metadata_with_route_and_art(
             "igdb",
             &cleaned,
             release_year,
-            steam_app_id,
+            effective_steam_app_id_ref,
             gog_product_id,
             is_rom,
         )
@@ -950,6 +1065,11 @@ async fn fetch_game_metadata_with_route_and_art(
                 meta.source = "wikidata".to_string();
             }
         }
+    }
+
+    // META-03: Fall back to cleaned title only if no provider supplied a canonical title.
+    if meta.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        meta.title = Some(cleaned);
     }
 
     // Normalize release date to strict YYYY-MM-DD when parseable (helps all providers).
@@ -980,7 +1100,7 @@ fn merge_missing(dst: &mut FetchedMetadata, src: FetchedMetadata, is_rom: bool) 
         dst.external_id = src.external_id;
     }
     if dst.title.is_none() {
-        dst.title = src.title;
+        dst.title = src.title.filter(|s| !s.trim().is_empty());
     }
     if dst.franchise_name.is_none() {
         dst.franchise_name = src.franchise_name;
@@ -1028,16 +1148,21 @@ fn merge_missing(dst: &mut FetchedMetadata, src: FetchedMetadata, is_rom: bool) 
 }
 
 /// Fetches poster, hero, clear-logo, and icon candidate URLs specifically from the
-/// requested source (`"steamgriddb"`, `"igdb"`, `"launchbox"`, `"gog"`, `"steam"`).
-pub async fn fetch_artwork_by_source(
+/// requested source (`"steamgriddb"`, `"igdb"`, `"launchbox"`, `"gog"`, `"steam"`),
+/// applying the REQ-01 release-year vs ROM-earliest matching rule.
+pub async fn fetch_artwork_by_source_with_year(
     title: &str,
     source: &str,
     steam_app_id: Option<&str>,
+    release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<ArtworkCandidates, String> {
     let stripped = strip_trademark_symbols(title);
     let cleaned = clean_game_title(&stripped);
     match source.trim().to_ascii_lowercase().as_str() {
-        "steamgriddb" => fetch_steamgriddb_artwork(&cleaned, steam_app_id).await,
+        "steamgriddb" => {
+            fetch_steamgriddb_artwork_with_year(&cleaned, steam_app_id, release_year, is_rom).await
+        }
         "igdb" => {
             let client_id = credentials::get_secret("igdb_client_id")?
                 .filter(|s| !s.trim().is_empty())
@@ -1045,16 +1170,26 @@ pub async fn fetch_artwork_by_source(
             let client_secret = credentials::get_secret("igdb_client_secret")?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "IGDB Client Secret is not configured".to_string())?;
-            match fetch_from_igdb(client_id.trim(), client_secret.trim(), &cleaned, None).await? {
+            match fetch_from_igdb_with_rule(
+                client_id.trim(),
+                client_secret.trim(),
+                &cleaned,
+                release_year,
+                is_rom,
+            )
+            .await?
+            {
                 Some((_, art)) => Ok(art),
                 None => Ok(ArtworkCandidates::default()),
             }
         }
-        "launchbox" => match fetch_from_launchbox(&cleaned).await? {
-            Some((_, art)) => Ok(art),
-            None => Ok(ArtworkCandidates::default()),
-        },
-        "gog" => match fetch_from_gog(&cleaned).await? {
+        "launchbox" => {
+            match fetch_from_launchbox_with_year(&cleaned, release_year, is_rom).await? {
+                Some((_, art)) => Ok(art),
+                None => Ok(ArtworkCandidates::default()),
+            }
+        }
+        "gog" => match fetch_from_gog_with_year(&cleaned, release_year, is_rom).await? {
             Some((_, art)) => Ok(art),
             None => Ok(ArtworkCandidates::default()),
         },
@@ -1062,12 +1197,22 @@ pub async fn fetch_artwork_by_source(
             let app_id = if let Some(id) = steam_app_id.filter(|s| !s.trim().is_empty()) {
                 Some(id.trim().to_string())
             } else {
-                search_steam_app_id(&cleaned).await?
+                search_steam_app_id_with_year(&cleaned, release_year, is_rom).await?
             };
             Ok(steam_cdn_candidates(app_id.as_deref()))
         }
         other => Err(format!("Unsupported artwork source '{other}'")),
     }
+}
+
+/// Fetches poster, hero, clear-logo, and icon candidate URLs specifically from the
+/// requested source (`"steamgriddb"`, `"igdb"`, `"launchbox"`, `"gog"`, `"steam"`).
+pub async fn fetch_artwork_by_source(
+    title: &str,
+    source: &str,
+    steam_app_id: Option<&str>,
+) -> Result<ArtworkCandidates, String> {
+    fetch_artwork_by_source_with_year(title, source, steam_app_id, None, false).await
 }
 
 fn steam_cdn_candidates(steam_app_id: Option<&str>) -> ArtworkCandidates {
@@ -1113,23 +1258,37 @@ fn steam_cdn_candidates(steam_app_id: Option<&str>) -> ArtworkCandidates {
     candidates
 }
 
-/// Fetches poster, hero, and clear-logo candidate URLs from SteamGridDB (with
-/// official Steam CDN fallback when no API key is configured).
-pub async fn fetch_steamgriddb_artwork(
+/// Fetches poster, hero, and clear-logo candidate URLs from SteamGridDB using the
+/// REQ-01 release-year vs ROM-earliest matching rule (with Steam CDN fallback when
+/// no API key is configured).
+pub async fn fetch_steamgriddb_artwork_with_year(
     title: &str,
     steam_app_id: Option<&str>,
+    release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<ArtworkCandidates, String> {
     if let Ok(Some(api_key)) = credentials::get_secret("steamgriddb_api_key") {
         let key = api_key.trim();
         if !key.is_empty() {
-            return fetch_sgdb_with_key(key, title, steam_app_id).await;
+            return fetch_sgdb_with_key_and_year(key, title, steam_app_id, release_year, is_rom)
+                .await;
         }
     }
 
     Ok(steam_cdn_candidates(steam_app_id))
 }
 
-/// Tests configured IGDB (Twitch) credentials by requesting an OAuth token.
+/// Fetches poster, hero, and clear-logo candidate URLs from SteamGridDB (with
+/// official Steam CDN fallback when no API key is configured).
+pub async fn fetch_steamgriddb_artwork(
+    title: &str,
+    steam_app_id: Option<&str>,
+) -> Result<ArtworkCandidates, String> {
+    fetch_steamgriddb_artwork_with_year(title, steam_app_id, None, false).await
+}
+
+/// Tests configured IGDB (Twitch) credentials by requesting a fresh OAuth token
+/// (bypassing the in-memory token cache).
 pub async fn test_igdb_connection() -> Result<bool, String> {
     let client_id = credentials::get_secret("igdb_client_id")?
         .filter(|s| !s.trim().is_empty())
@@ -1138,7 +1297,7 @@ pub async fn test_igdb_connection() -> Result<bool, String> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "IGDB Client Secret is not configured".to_string())?;
 
-    let token = fetch_twitch_token(client_id.trim(), client_secret.trim()).await?;
+    let token = fetch_twitch_token_inner(client_id.trim(), client_secret.trim(), true).await?;
     Ok(!token.is_empty())
 }
 
@@ -1175,8 +1334,16 @@ struct TwitchTokenResponse {
 
 struct CachedTwitchToken {
     client_id: String,
+    client_secret_hash: u64,
     access_token: String,
     expires_at: std::time::Instant,
+}
+
+fn hash_secret(secret: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    secret.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn twitch_token_cache() -> &'static tokio::sync::Mutex<Option<CachedTwitchToken>> {
@@ -1184,11 +1351,16 @@ fn twitch_token_cache() -> &'static tokio::sync::Mutex<Option<CachedTwitchToken>
     CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-async fn invalidate_twitch_token(client_id: &str, failed_token: &str) {
+async fn invalidate_twitch_token(client_id: &str, client_secret: &str, failed_token: &str) {
+    let secret_hash = hash_secret(client_secret);
     let mut guard = twitch_token_cache().lock().await;
     if guard
         .as_ref()
-        .map(|t| t.client_id == client_id && t.access_token == failed_token)
+        .map(|t| {
+            t.client_id == client_id
+                && t.client_secret_hash == secret_hash
+                && t.access_token == failed_token
+        })
         .unwrap_or(false)
     {
         *guard = None;
@@ -1196,12 +1368,24 @@ async fn invalidate_twitch_token(client_id: &str, failed_token: &str) {
 }
 
 async fn fetch_twitch_token(client_id: &str, client_secret: &str) -> Result<String, String> {
+    fetch_twitch_token_inner(client_id, client_secret, false).await
+}
+
+async fn fetch_twitch_token_inner(
+    client_id: &str,
+    client_secret: &str,
+    bypass_cache: bool,
+) -> Result<String, String> {
+    let secret_hash = hash_secret(client_secret);
     let refresh_margin = std::time::Duration::from_secs(60);
-    {
+    if !bypass_cache {
         let guard = twitch_token_cache().lock().await;
         let now = std::time::Instant::now();
         if let Some(cached) = guard.as_ref() {
-            if cached.client_id == client_id && cached.expires_at > now + refresh_margin {
+            if cached.client_id == client_id
+                && cached.client_secret_hash == secret_hash
+                && cached.expires_at > now + refresh_margin
+            {
                 return Ok(cached.access_token.clone());
             }
         }
@@ -1236,6 +1420,7 @@ async fn fetch_twitch_token(client_id: &str, client_secret: &str) -> Result<Stri
     let mut guard = twitch_token_cache().lock().await;
     *guard = Some(CachedTwitchToken {
         client_id: client_id.to_string(),
+        client_secret_hash: secret_hash,
         access_token: token.clone(),
         expires_at,
     });
@@ -1288,7 +1473,7 @@ async fn post_igdb_games_with_retry(
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_on_401 {
             refreshed_on_401 = true;
-            invalidate_twitch_token(client_id, &token).await;
+            invalidate_twitch_token(client_id, client_secret, &token).await;
             token = fetch_twitch_token(client_id, client_secret).await?;
             continue;
         }
@@ -1317,6 +1502,10 @@ struct IgdbGame {
     summary: Option<String>,
     first_release_date: Option<i64>,
     version_parent: Option<u64>,
+    #[serde(default)]
+    category: Option<u8>,
+    #[serde(default)]
+    game_type: Option<u8>,
     collection: Option<IgdbNamed>,
     collections: Option<Vec<IgdbNamed>>,
     franchises: Option<Vec<IgdbNamed>>,
@@ -1387,39 +1576,42 @@ struct IgdbCompanyName {
 }
 
 fn extract_igdb_franchise(g: &IgdbGame) -> (Option<String>, Option<String>) {
-    if let Some(c) = g.collection.as_ref() {
-        if let Some(name) = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return (Some(name.to_string()), Some(format!("igdb_col_{}", c.id)));
-        }
+    if let Some(pair) = g
+        .collection
+        .as_ref()
+        .and_then(|c| normalize_non_empty(c.name.as_deref()).map(|n| (n, format!("igdb_col_{}", c.id))))
+    {
+        return (Some(pair.0), Some(pair.1));
     }
-    if let Some(cols) = g.collections.as_ref() {
-        for c in cols {
-            if let Some(name) = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                return (Some(name.to_string()), Some(format!("igdb_col_{}", c.id)));
-            }
-        }
+    if let Some(pair) = g.collections.as_ref().and_then(|cols| {
+        cols.iter().find_map(|c| {
+            normalize_non_empty(c.name.as_deref()).map(|n| (n, format!("igdb_col_{}", c.id)))
+        })
+    }) {
+        return (Some(pair.0), Some(pair.1));
     }
-    if let Some(frs) = g.franchises.as_ref() {
-        for f in frs {
-            if let Some(name) = f.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                return (Some(name.to_string()), Some(format!("igdb_fr_{}", f.id)));
-            }
-        }
+    if let Some(pair) = g.franchises.as_ref().and_then(|frs| {
+        frs.iter().find_map(|f| {
+            normalize_non_empty(f.name.as_deref()).map(|n| (n, format!("igdb_fr_{}", f.id)))
+        })
+    }) {
+        return (Some(pair.0), Some(pair.1));
     }
     (None, None)
 }
 
-async fn fetch_from_igdb(
+async fn fetch_from_igdb_with_rule(
     client_id: &str,
     client_secret: &str,
     title: &str,
     release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
     let client = http_client()?;
     let run_query = |search_term: &str| {
-        let escaped = search_term.replace('"', "\\\"");
+        let escaped = escape_igdb_query(search_term);
         let query = format!(
-            r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 50;"#
+            r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,category,game_type,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 50;"#
         );
         let client = client.clone();
         async move {
@@ -1442,7 +1634,7 @@ async fn fetch_from_igdb(
                 .collect();
         }
     }
-    let Some(g) = pick_best_igdb_game(&matched_games, release_year) else {
+    let Some(g) = pick_best_igdb_game_with_rule(&matched_games, release_year, is_rom) else {
         return Ok(None);
     };
 
@@ -1459,10 +1651,16 @@ async fn fetch_from_igdb(
     if let Some(companies) = &g.involved_companies {
         for ic in companies {
             if ic.developer == Some(true) && developer.is_none() {
-                developer = ic.company.as_ref().and_then(|c| c.name.clone());
+                developer = ic
+                    .company
+                    .as_ref()
+                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
             }
             if ic.publisher == Some(true) && publisher.is_none() {
-                publisher = ic.company.as_ref().and_then(|c| c.name.clone());
+                publisher = ic
+                    .company
+                    .as_ref()
+                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
             }
         }
     }
@@ -1519,12 +1717,12 @@ async fn fetch_from_igdb(
     }
 
     let meta = FetchedMetadata {
-        title: g.name.clone(),
+        title: normalize_non_empty(g.name.as_deref()),
         franchise_name,
         external_franchise_id,
         release_date,
         release_year: ryear,
-        description: g.summary.clone(),
+        description: normalize_non_empty(g.summary.as_deref()),
         developer,
         publisher,
         controller_support: None,
@@ -1538,6 +1736,16 @@ async fn fetch_from_igdb(
     };
 
     Ok(Some((meta, art)))
+}
+
+#[allow(dead_code)]
+async fn fetch_from_igdb(
+    client_id: &str,
+    client_secret: &str,
+    title: &str,
+    release_year: Option<i32>,
+) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
+    fetch_from_igdb_with_rule(client_id, client_secret, title, release_year, false).await
 }
 
 fn igdb_completeness_score(g: &IgdbGame) -> u8 {
@@ -1569,16 +1777,40 @@ fn igdb_completeness_score(g: &IgdbGame) -> u8 {
     (has_cover as u8) + (has_summary as u8) + (fr.is_some() as u8) + (has_companies as u8)
 }
 
-fn pick_best_igdb_game(games: &[IgdbGame], _release_year: Option<i32>) -> Option<&IgdbGame> {
-    games.iter().min_by_key(|g| {
-        let missing_date = g.first_release_date.is_none();
-        (
-            g.version_parent.is_some() && missing_date,
-            g.first_release_date.unwrap_or(i64::MAX),
-            g.version_parent.is_some(),
-            std::cmp::Reverse(igdb_completeness_score(g)),
-        )
-    })
+fn igdb_is_non_base_game(g: &IgdbGame) -> bool {
+    let cat = g.game_type.or(g.category);
+    matches!(cat, Some(c) if c != 0)
+}
+
+fn pick_best_igdb_game_with_rule(
+    games: &[IgdbGame],
+    release_year: Option<i32>,
+    is_rom: bool,
+) -> Option<&IgdbGame> {
+    pick_best_by_year_rule(
+        games,
+        is_rom,
+        release_year,
+        |g| {
+            g.first_release_date
+                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                .map(|dt| dt.year())
+        },
+        |g| {
+            (
+                igdb_is_non_base_game(g),
+                g.version_parent.is_some(),
+                g.first_release_date.unwrap_or(i64::MAX),
+                std::cmp::Reverse(igdb_completeness_score(g)),
+            )
+        },
+    )
+    .map(|idx| &games[idx])
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn pick_best_igdb_game(games: &[IgdbGame], release_year: Option<i32>) -> Option<&IgdbGame> {
+    pick_best_igdb_game_with_rule(games, release_year, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1658,10 +1890,48 @@ fn html_unescape(s: &str) -> String {
         .into_owned()
 }
 
+fn extract_launchbox_overview(html: &str) -> Option<String> {
+    static OPEN_OVERVIEW_RE: OnceLock<Regex> = OnceLock::new();
+    let open_re = OPEN_OVERVIEW_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<(div|p|section|article)\b[^>]*\bclass="[^"]*overview[^"]*"[^>]*>"#)
+            .unwrap()
+    });
+    let cap = open_re.captures(html)?;
+    let tag_name = cap.get(1)?.as_str().to_ascii_lowercase();
+    let content_start = cap.get(0)?.end();
+    let rest = &html[content_start..];
+
+    let tag_token_re = Regex::new(&format!(
+        r"(?is)<(/?){}\b[^>]*>",
+        regex::escape(&tag_name)
+    ))
+    .ok()?;
+    let mut depth = 1usize;
+    let mut end_idx = None;
+    for m in tag_token_re.find_iter(rest) {
+        let token = m.as_str();
+        if token.starts_with("</") {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                end_idx = Some(m.start());
+                break;
+            }
+        } else if !token.ends_with("/>") {
+            depth += 1;
+        }
+    }
+    let inner = end_idx.map(|i| &rest[..i]).unwrap_or(rest);
+    let cleaned = strip_html_tags(inner);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetadata, ArtworkCandidates) {
     static H1_RE: OnceLock<Regex> = OnceLock::new();
     static OG_TITLE_RE: OnceLock<Regex> = OnceLock::new();
-    static OVERVIEW_RE: OnceLock<Regex> = OnceLock::new();
     static ROW_RE: OnceLock<Regex> = OnceLock::new();
     static IMG_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static ALT_ATTR_RE: OnceLock<Regex> = OnceLock::new();
@@ -1671,8 +1941,6 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
     let h1_re = H1_RE.get_or_init(|| Regex::new(r"(?is)<h1[^>]*>(.*?)</h1>").unwrap());
     let og_title_re = OG_TITLE_RE
         .get_or_init(|| Regex::new(r#"(?is)<meta[^>]+property="og:title"[^>]+content="([^"]+)""#).unwrap());
-    let overview_re = OVERVIEW_RE
-        .get_or_init(|| Regex::new(r#"(?is)class="[^"]*overview[^"]*"[^>]*>(.*?)</(?:div|p)>"#).unwrap());
     let row_re = ROW_RE.get_or_init(|| {
         Regex::new(r"(?is)<td[^>]*class=[^>]*row-header[^>]*>(.*?)</td>\s*<td[^>]*>(.*?)</td>")
             .unwrap()
@@ -1694,26 +1962,23 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
                 .captures(html)
                 .and_then(|c| c.get(1))
                 .map(|m| html_unescape(m.as_str()).trim().to_string())
+                .filter(|s| !s.is_empty())
         });
 
     let mut release_date = None;
     let mut developer = None;
     let mut publisher = None;
     let mut franchise_name = None;
-    let mut description = overview_re
-        .captures(html)
-        .and_then(|c| c.get(1))
-        .map(|m| strip_html_tags(m.as_str()))
-        .filter(|s| !s.is_empty());
+    let mut description = extract_launchbox_overview(html);
 
     for cap in row_re.captures_iter(html) {
         let label = strip_html_tags(&cap[1]).to_ascii_lowercase();
         let value = strip_html_tags(&cap[2]);
-        if value.is_empty() {
+        let Some(value) = normalize_non_empty(Some(&value)) else {
             continue;
-        }
+        };
         if label.contains("release date") && release_date.is_none() {
-            release_date = Some(value);
+            release_date = normalize_release_date_iso(&value);
         } else if label.contains("developer") && developer.is_none() {
             developer = Some(value);
         } else if label.contains("publisher") && publisher.is_none() {
@@ -1737,11 +2002,17 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
         else {
             continue;
         };
-        let alt = alt_attr_re
+        let alt_full = alt_attr_re
             .captures(tag)
             .and_then(|c| c.get(1))
             .map(|a| a.as_str().to_ascii_lowercase())
             .unwrap_or_default();
+        // META-09: Strip leading "<game title> - " prefix so game titles containing
+        // "background", "logo", or "fanart" don't misclassify artwork.
+        let alt = alt_full
+            .split_once(" - ")
+            .map(|(_, rest)| rest)
+            .unwrap_or(alt_full.as_str());
         let cand = ArtworkCandidate {
             url,
             thumb_url: None,
@@ -1753,10 +2024,6 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
             if !art.logos.iter().any(|c| c.url == cand.url) {
                 art.logos.push(cand);
             }
-        } else if alt.contains("fanart") || alt.contains("background") {
-            if !art.heroes.iter().any(|c| c.url == cand.url) {
-                art.heroes.push(cand);
-            }
         } else if (alt.contains("box - front") || alt.contains("box front") || alt.contains("cover"))
             && !alt.contains("back cover")
             && !alt.contains("box - back")
@@ -1764,6 +2031,10 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
         {
             if !art.posters.iter().any(|c| c.url == cand.url) {
                 art.posters.push(cand);
+            }
+        } else if alt.contains("fanart") || alt.contains("background") {
+            if !art.heroes.iter().any(|c| c.url == cand.url) {
+                art.heroes.push(cand);
             }
         }
     }
@@ -1827,8 +2098,32 @@ fn metadata_completeness_score(m: &FetchedMetadata) -> u8 {
         + (m.publisher.is_some() as u8)
 }
 
-async fn fetch_from_launchbox(
+fn pick_best_launchbox_match(
+    matches: Vec<(FetchedMetadata, ArtworkCandidates)>,
+    release_year: Option<i32>,
+    is_rom: bool,
+) -> Option<(FetchedMetadata, ArtworkCandidates)> {
+    let best_idx = pick_best_by_year_rule(
+        &matches,
+        is_rom,
+        release_year,
+        |(m, _)| m.release_year,
+        |(m, _)| {
+            let date_key = m
+                .release_date
+                .as_deref()
+                .and_then(normalize_release_date_iso)
+                .unwrap_or_else(|| "9999-99-99".to_string());
+            (date_key, std::cmp::Reverse(metadata_completeness_score(m)))
+        },
+    )?;
+    matches.into_iter().nth(best_idx)
+}
+
+async fn fetch_from_launchbox_with_year(
     title: &str,
+    release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
     let client = http_client()?;
     let run_query = |search_term: &str| {
@@ -1892,18 +2187,7 @@ async fn fetch_from_launchbox(
                 }
             }
 
-            Ok(matches.into_iter().min_by_key(|(m, _)| {
-                let date_key = m
-                    .release_date
-                    .as_deref()
-                    .and_then(normalize_release_date_iso)
-                    .unwrap_or_else(|| "9999-99-99".to_string());
-                (
-                    m.release_year.unwrap_or(i32::MAX),
-                    date_key,
-                    std::cmp::Reverse(metadata_completeness_score(m)),
-                )
-            }))
+            Ok(pick_best_launchbox_match(matches, release_year, is_rom))
         }
     };
 
@@ -1915,6 +2199,13 @@ async fn fetch_from_launchbox(
         }
     }
     Ok(best)
+}
+
+#[allow(dead_code)]
+async fn fetch_from_launchbox(
+    title: &str,
+) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
+    fetch_from_launchbox_with_year(title, None, false).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1941,13 +2232,13 @@ pub fn remove_gog_description_promos(html: &str) -> String {
     loop {
         let trimmed = current.trim_start();
         let matched_len = if let Some(m) = leading_a_re.find(trimmed) {
-            if promo_src_re.is_match(m.as_str()) {
+            if promo_src_re.is_match(m.as_str()) && strip_html_tags(m.as_str()).is_empty() {
                 Some(m.end())
             } else {
                 None
             }
         } else if let Some(m) = leading_div_re.find(trimmed) {
-            if promo_src_re.is_match(m.as_str()) {
+            if promo_src_re.is_match(m.as_str()) && strip_html_tags(m.as_str()).is_empty() {
                 Some(m.end())
             } else {
                 None
@@ -1977,9 +2268,7 @@ pub fn parse_gog_productcard_data(html: &str) -> Option<serde_json::Value> {
     let eq_idx = after_marker.find('=')?;
     let after_eq = after_marker[eq_idx + 1..].trim_start();
 
-    let json_slice = if let Some(end_marker) = after_eq.find("window.activeFeatures") {
-        after_eq[..end_marker].trim().trim_end_matches(';').trim()
-    } else if after_eq.starts_with('{') {
+    let json_slice = if after_eq.starts_with('{') {
         let mut depth = 0usize;
         let mut in_string = false;
         let mut escape = false;
@@ -2009,6 +2298,8 @@ pub fn parse_gog_productcard_data(html: &str) -> Option<serde_json::Value> {
             }
         }
         &after_eq[..end_pos?]
+    } else if let Some(end_marker) = after_eq.find("window.activeFeatures") {
+        after_eq[..end_marker].trim().trim_end_matches(';').trim()
     } else {
         return None;
     };
@@ -2068,14 +2359,16 @@ async fn fetch_gog_product_details(
         return Ok(None);
     }
     let dv: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let title = dv.get("title").and_then(|v| v.as_str()).map(String::from);
-    let description = dv
-        .pointer("/description/lead")
-        .or_else(|| dv.pointer("/description/full"))
-        .and_then(|v| v.as_str())
-        .map(remove_gog_description_promos)
-        .map(|s| strip_html_tags(&s))
-        .filter(|s| !s.is_empty());
+    let title = normalize_non_empty(dv.get("title").and_then(|v| v.as_str()));
+    let clean_gog_desc = |ptr: &str| {
+        dv.pointer(ptr)
+            .and_then(|v| v.as_str())
+            .map(remove_gog_description_promos)
+            .map(|s| strip_html_tags(&s))
+            .filter(|s| !s.is_empty())
+    };
+    let description = clean_gog_desc("/description/lead")
+        .or_else(|| clean_gog_desc("/description/full"));
     let mut release_date = dv
         .get("release_date")
         .and_then(|v| v.as_str())
@@ -2166,16 +2459,16 @@ async fn fetch_gog_product_details(
                     }
                 }
                 if developer.is_none() {
-                    developer = vv
-                        .pointer("/_embedded/developers/0/name")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
+                    developer = normalize_non_empty(
+                        vv.pointer("/_embedded/developers/0/name")
+                            .and_then(|v| v.as_str()),
+                    );
                 }
                 if publisher.is_none() {
-                    publisher = vv
-                        .pointer("/_embedded/publishers/0/name")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
+                    publisher = normalize_non_empty(
+                        vv.pointer("/_embedded/publishers/0/name")
+                            .and_then(|v| v.as_str()),
+                    );
                 }
                 if controller_support.is_none() {
                     controller_support = parse_gog_features_controller_support(&vv);
@@ -2238,11 +2531,16 @@ async fn fetch_gog_product_details(
                                 .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
                             {
                                 let mut bg_url = normalize_gog_img(bg_raw);
-                                if bg_url.ends_with(".jpg") && !bg_url.contains("_bg_crop_") {
-                                    bg_url = format!(
-                                        "{}_bg_crop_1920x655.jpg",
-                                        &bg_url[..bg_url.len() - 4]
-                                    );
+                                // META-08: Only append _bg_crop_1920x655.jpg to unformatted hash filenames.
+                                if bg_url.ends_with(".jpg") {
+                                    let filename = bg_url.rsplit('/').next().unwrap_or("");
+                                    let stem = filename.strip_suffix(".jpg").unwrap_or("");
+                                    if !stem.is_empty() && !stem.contains('_') {
+                                        bg_url = format!(
+                                            "{}_bg_crop_1920x655.jpg",
+                                            &bg_url[..bg_url.len() - 4]
+                                        );
+                                    }
                                 }
                                 if !art.heroes.iter().any(|c| c.url == bg_url) {
                                     art.heroes.insert(
@@ -2258,18 +2556,18 @@ async fn fetch_gog_product_details(
                                 }
                             }
                             if developer.is_none() {
-                                developer = card
-                                    .pointer("/developers/0/name")
-                                    .or_else(|| card.pointer("/developers/0"))
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
+                                developer = normalize_non_empty(
+                                    card.pointer("/developers/0/name")
+                                        .or_else(|| card.pointer("/developers/0"))
+                                        .and_then(|v| v.as_str()),
+                                );
                             }
                             if publisher.is_none() {
-                                publisher = card
-                                    .pointer("/publishers/0/name")
-                                    .or_else(|| card.pointer("/publishers/0"))
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
+                                publisher = normalize_non_empty(
+                                    card.pointer("/publishers/0/name")
+                                        .or_else(|| card.pointer("/publishers/0"))
+                                        .and_then(|v| v.as_str()),
+                                );
                             }
                             if release_date.is_none() {
                                 release_date = card
@@ -2298,22 +2596,28 @@ async fn fetch_gog_product_details(
             if let Ok(cr) = client.get(&cat_url).send().await {
                 if cr.status().is_success() {
                     if let Ok(cv) = cr.json::<serde_json::Value>().await {
-                        if let Some(prod) = cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
-                            arr.iter().find(|p| {
-                                let pid = p.get("id").and_then(|v| {
-                                    v.as_str()
-                                        .map(String::from)
-                                        .or_else(|| v.as_u64().map(|n| n.to_string()))
-                                });
-                                let exact_id = pid.as_deref() == Some(product_id);
-                                let title_match = p
-                                    .get("title")
-                                    .and_then(|v| v.as_str())
-                                    .map(|pt| is_title_match(&cleaned_t, pt))
-                                    .unwrap_or(false);
-                                exact_id || title_match
+                        if let Some(prod) =
+                            cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
+                                // META-21: Prefer exact_id match in a first pass.
+                                arr.iter()
+                                    .find(|p| {
+                                        let pid = p.get("id").and_then(|v| {
+                                            v.as_str()
+                                                .map(String::from)
+                                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                        });
+                                        pid.as_deref() == Some(product_id)
+                                    })
+                                    .or_else(|| {
+                                        arr.iter().find(|p| {
+                                            p.get("title")
+                                                .and_then(|v| v.as_str())
+                                                .map(|pt| is_title_match(&cleaned_t, pt))
+                                                .unwrap_or(false)
+                                        })
+                                    })
                             })
-                        }) {
+                        {
                             if let Some(cover) = prod
                                 .get("coverVertical")
                                 .and_then(|v| v.as_str())
@@ -2333,36 +2637,32 @@ async fn fetch_gog_product_details(
                                     );
                                 }
                             }
-                            if let Some(hero) = prod
-                                .get("coverHorizontal")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                            {
-                                let url = normalize_gog_img(hero);
-                                if !art.heroes.iter().any(|c| c.url == url) {
-                                    art.heroes.insert(
-                                        0,
-                                        ArtworkCandidate {
-                                            url,
-                                            thumb_url: None,
-                                            width: None,
-                                            height: None,
-                                            source: "gog".to_string(),
-                                        },
-                                    );
+                            // META-21: Only insert coverHorizontal if art.heroes is empty.
+                            if art.heroes.is_empty() {
+                                if let Some(hero) = prod
+                                    .get("coverHorizontal")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
+                                {
+                                    let url = normalize_gog_img(hero);
+                                    art.heroes.push(ArtworkCandidate {
+                                        url,
+                                        thumb_url: None,
+                                        width: None,
+                                        height: None,
+                                        source: "gog".to_string(),
+                                    });
                                 }
                             }
                             if developer.is_none() {
-                                developer = prod
-                                    .pointer("/developers/0")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
+                                developer = normalize_non_empty(
+                                    prod.pointer("/developers/0").and_then(|v| v.as_str()),
+                                );
                             }
                             if publisher.is_none() {
-                                publisher = prod
-                                    .pointer("/publishers/0")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from);
+                                publisher = normalize_non_empty(
+                                    prod.pointer("/publishers/0").and_then(|v| v.as_str()),
+                                );
                             }
                             if release_date.is_none() {
                                 release_date = prod
@@ -2404,8 +2704,53 @@ async fn fetch_gog_product_details(
     Ok(Some((meta, art)))
 }
 
-async fn fetch_from_gog(
+fn pick_best_gog_product(
+    products: &[serde_json::Value],
+    target_title: &str,
+    release_year: Option<i32>,
+    is_rom: bool,
+) -> Option<serde_json::Value> {
+    let matches: Vec<&serde_json::Value> = products
+        .iter()
+        .filter(|p| {
+            p.get("title")
+                .and_then(|v| v.as_str())
+                .map(|pt| is_title_match(target_title, pt))
+                .unwrap_or(false)
+        })
+        .collect();
+    let best_idx = pick_best_by_year_rule(
+        &matches,
+        is_rom,
+        release_year,
+        |p| {
+            p.get("releaseDate")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_release_date_iso)
+                .as_deref()
+                .and_then(extract_year_from_str)
+        },
+        |p| {
+            let is_pack = p
+                .get("productType")
+                .and_then(|v| v.as_str())
+                .map(|t| !t.eq_ignore_ascii_case("game"))
+                .unwrap_or(false);
+            let date_key = p
+                .get("releaseDate")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_release_date_iso)
+                .unwrap_or_else(|| "9999-99-99".to_string());
+            (is_pack, date_key)
+        },
+    )?;
+    Some(matches[best_idx].clone())
+}
+
+async fn fetch_from_gog_with_year(
     title: &str,
+    release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
     let client = http_client()?;
     let cleaned_title = clean_game_title(title);
@@ -2430,29 +2775,7 @@ async fn fetch_from_gog(
             Ok(val
                 .get("products")
                 .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter()
-                        .filter(|p| {
-                            p.get("title")
-                                .and_then(|v| v.as_str())
-                                .map(|pt| is_title_match(&target_title, pt))
-                                .unwrap_or(false)
-                        })
-                        .min_by_key(|p| {
-                            let is_pack = p
-                                .get("productType")
-                                .and_then(|v| v.as_str())
-                                .map(|t| !t.eq_ignore_ascii_case("game"))
-                                .unwrap_or(false);
-                            let date_key = p
-                                .get("releaseDate")
-                                .and_then(|v| v.as_str())
-                                .and_then(normalize_release_date_iso)
-                                .unwrap_or_else(|| "9999-99-99".to_string());
-                            (is_pack, date_key)
-                        })
-                        .cloned()
-                }))
+                .and_then(|arr| pick_best_gog_product(arr, &target_title, release_year, is_rom)))
         }
     };
 
@@ -2471,24 +2794,26 @@ async fn fetch_from_gog(
         .get("id")
         .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
 
-    let catalog_title = product.get("title").and_then(|v| v.as_str()).map(String::from);
+    let catalog_title = normalize_non_empty(product.get("title").and_then(|v| v.as_str()));
     let catalog_release_date = product
         .get("releaseDate")
         .and_then(|v| v.as_str())
         .and_then(normalize_release_date_iso);
     let catalog_controller_support = parse_gog_features_controller_support(product);
-    let catalog_developer = product
-        .get("developers")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let catalog_publisher = product
-        .get("publishers")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let catalog_developer = normalize_non_empty(
+        product
+            .get("developers")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str()),
+    );
+    let catalog_publisher = normalize_non_empty(
+        product
+            .get("publishers")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str()),
+    );
     let catalog_franchise_name = product.get("series").and_then(|s| {
         s.as_str()
             .or_else(|| s.get("name").and_then(|n| n.as_str()))
@@ -2616,24 +2941,14 @@ async fn fetch_from_gog(
     });
 
     let meta = FetchedMetadata {
-        title: product.get("title").and_then(|v| v.as_str()).map(String::from),
+        title: catalog_title,
         franchise_name,
         external_franchise_id: None,
         release_date,
         release_year,
         description,
-        developer: product
-            .get("developers")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        publisher: product
-            .get("publishers")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        developer: catalog_developer,
+        publisher: catalog_publisher,
         controller_support,
         is_non_numbered_mainline: false,
         source: "gog".to_string(),
@@ -2647,11 +2962,37 @@ async fn fetch_from_gog(
     Ok(Some((meta, art)))
 }
 
+#[allow(dead_code)]
+async fn fetch_from_gog(
+    title: &str,
+) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
+    fetch_from_gog_with_year(title, None, false).await
+}
+
 // ---------------------------------------------------------------------------
 // 4. Steam Store API (Keyless)
 // ---------------------------------------------------------------------------
 
-async fn search_steam_app_id(title: &str) -> Result<Option<String>, String> {
+fn pick_best_steam_app_by_year(
+    candidates: &[(String, Option<i32>, Option<String>)],
+    release_year: Option<i32>,
+    is_rom: bool,
+) -> Option<String> {
+    let best_idx = pick_best_by_year_rule(
+        candidates,
+        is_rom,
+        release_year,
+        |(_, year, _)| *year,
+        |(_, _, date)| date.as_deref().unwrap_or("9999-99-99").to_string(),
+    )?;
+    Some(candidates[best_idx].0.clone())
+}
+
+async fn search_steam_app_id_with_year(
+    title: &str,
+    release_year: Option<i32>,
+    is_rom: bool,
+) -> Result<Option<String>, String> {
     let client = http_client()?;
     let run_query = |search_term: &str| {
         let client = client.clone();
@@ -2669,20 +3010,45 @@ async fn search_steam_app_id(title: &str) -> Result<Option<String>, String> {
                 return Ok::<_, String>(None);
             }
             let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            Ok(val
+            let matched_ids: Vec<String> = val
                 .get("items")
                 .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter().find(|item| {
-                        item.get("name")
-                            .and_then(|n| n.as_str())
-                            .map(|name| is_title_match(&target, name))
-                            .unwrap_or(false)
-                    })
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|item| {
+                            // META-07: Only match actual Steam apps (exclude DLC/bundles/soundtracks).
+                            item.get("type").and_then(|v| v.as_str()) == Some("app")
+                        })
+                        .filter(|item| {
+                            item.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|name| is_title_match(&target, name))
+                                .unwrap_or(false)
+                        })
+                        .filter_map(|item| item.get("id").and_then(|id| id.as_u64()))
+                        .map(|id| id.to_string())
+                        .collect()
                 })
-                .and_then(|item| item.get("id"))
-                .and_then(|id| id.as_u64())
-                .map(|id| id.to_string()))
+                .unwrap_or_default();
+
+            if matched_ids.is_empty() {
+                return Ok(None);
+            }
+            if matched_ids.len() == 1 || (release_year.is_none() && !is_rom) {
+                return Ok(matched_ids.into_iter().next());
+            }
+
+            // REQ-01: Disambiguate multiple exact Steam title matches using release year rule.
+            let mut dated: Vec<(String, Option<i32>, Option<String>)> = Vec::new();
+            for app_id in matched_ids.into_iter().take(5) {
+                if let Ok(Some(meta)) = fetch_steam_appdetails(&app_id).await {
+                    dated.push((app_id, meta.release_year, meta.release_date));
+                }
+            }
+            if dated.is_empty() {
+                return Ok(None);
+            }
+            Ok(pick_best_steam_app_by_year(&dated, release_year, is_rom))
         }
     };
 
@@ -2694,6 +3060,11 @@ async fn search_steam_app_id(title: &str) -> Result<Option<String>, String> {
         }
     }
     Ok(found)
+}
+
+#[allow(dead_code)]
+async fn search_steam_app_id(title: &str) -> Result<Option<String>, String> {
+    search_steam_app_id_with_year(title, None, false).await
 }
 
 async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>, String> {
@@ -2734,11 +3105,12 @@ async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>,
 
     let controller_support = Some(parse_steam_controller_support(data));
 
+    // META-13: Normalize Steam release_date to strict ISO YYYY-MM-DD (None for "Coming soon"/unparseable).
     let release_date = data
         .get("release_date")
         .and_then(|r| r.get("date"))
         .and_then(|d| d.as_str())
-        .map(|s| s.to_string());
+        .and_then(normalize_release_date_iso);
     let release_year = release_date.as_deref().and_then(extract_year_from_str);
     let description = data
         .get("short_description")
@@ -2781,24 +3153,24 @@ async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>,
     );
 
     Ok(Some(FetchedMetadata {
-        title: data.get("name").and_then(|v| v.as_str()).map(String::from),
+        title: normalize_non_empty(data.get("name").and_then(|v| v.as_str())),
         franchise_name: None,
         external_franchise_id: None,
         release_date,
         release_year,
         description,
-        developer: data
-            .get("developers")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        publisher: data
-            .get("publishers")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        developer: normalize_non_empty(
+            data.get("developers")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str()),
+        ),
+        publisher: normalize_non_empty(
+            data.get("publishers")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str()),
+        ),
         controller_support,
         is_non_numbered_mainline: false,
         source: "steam".to_string(),
@@ -2860,7 +3232,7 @@ async fn fetch_sgdb_endpoint_assets(
     api_key: &str,
     endpoint_base: String,
     limit: usize,
-) -> Vec<ArtworkCandidate> {
+) -> Result<Vec<ArtworkCandidate>, String> {
     let mut out = Vec::new();
     let max_pages = 2usize;
     let sep = if endpoint_base.contains('?') { '&' } else { '?' };
@@ -2869,18 +3241,24 @@ async fn fetch_sgdb_endpoint_assets(
             break;
         }
         let url = format!("{endpoint_base}{sep}types=static&humor=false&epilepsy=false&page={page}");
-        let resp = get_with_429_retry(client, &url, Some(api_key)).await;
-        let Ok(r) = resp else {
-            break;
-        };
-        if !r.status().is_success() {
+        let r = get_with_429_retry(client, &url, Some(api_key))
+            .await
+            .map_err(|e| format!("SteamGridDB request failed: {e}"))?;
+        let status = r.status();
+        if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+            {
+                return Err(format!("SteamGridDB returned HTTP {status}"));
+            }
             break;
         }
         let page_items = r
             .json::<SgdbAssetResponse>()
             .await
-            .ok()
-            .and_then(|b| b.data)
+            .map_err(|e| format!("Failed to parse SteamGridDB response: {e}"))?
+            .data
             .unwrap_or_default();
         if page_items.is_empty() {
             break;
@@ -2902,14 +3280,14 @@ async fn fetch_sgdb_endpoint_assets(
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 async fn fetch_sgdb_assets_for_game_id(
     client: &reqwest::Client,
     api_key: &str,
     game_id: &str,
-) -> ArtworkCandidates {
+) -> Result<ArtworkCandidates, String> {
     let fetch_posters = async {
         let primary = fetch_sgdb_endpoint_assets(
             client,
@@ -2919,24 +3297,27 @@ async fn fetch_sgdb_assets_for_game_id(
             ),
             50,
         )
-        .await;
+        .await?;
         if primary.is_empty() {
-            fetch_sgdb_endpoint_assets(
+            let fallback = fetch_sgdb_endpoint_assets(
                 client,
                 api_key,
                 format!("https://www.steamgriddb.com/api/v2/grids/game/{game_id}"),
                 50,
             )
-            .await
-            .into_iter()
-            .filter(is_portrait_candidate)
-            .collect()
+            .await?;
+            Ok::<Vec<ArtworkCandidate>, String>(
+                fallback
+                    .into_iter()
+                    .filter(is_portrait_candidate)
+                    .collect(),
+            )
         } else {
-            primary
+            Ok(primary)
         }
     };
 
-    let (posters, heroes, logos) = tokio::join!(
+    let (posters_res, heroes_res, logos_res) = tokio::join!(
         fetch_posters,
         fetch_sgdb_endpoint_assets(
             client,
@@ -2952,12 +3333,12 @@ async fn fetch_sgdb_assets_for_game_id(
         ),
     );
 
-    ArtworkCandidates {
-        posters,
-        heroes,
-        logos,
+    Ok(ArtworkCandidates {
+        posters: posters_res?,
+        heroes: heroes_res?,
+        logos: logos_res?,
         icons: Vec::new(),
-    }
+    })
 }
 
 pub async fn fetch_steamgriddb_artwork_by_game_id(
@@ -2971,15 +3352,16 @@ pub async fn fetch_steamgriddb_artwork_by_game_id(
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| "SteamGridDB API key not configured in Settings -> Metadata".to_string())?;
     let client = http_client()?;
-    Ok(fetch_sgdb_assets_for_game_id(&client, api_key.trim(), trimmed).await)
+    fetch_sgdb_assets_for_game_id(&client, api_key.trim(), trimmed).await
 }
 
-fn select_sgdb_match_id_with_year(
+fn select_sgdb_match_id_with_rule(
     cleaned_query: &str,
     results: &[SgdbGame],
     release_year: Option<i32>,
+    is_rom: bool,
 ) -> Option<u64> {
-    let mut matches: Vec<&SgdbGame> = results
+    let matches: Vec<&SgdbGame> = results
         .iter()
         .filter(|g| {
             g.name
@@ -2991,29 +3373,41 @@ fn select_sgdb_match_id_with_year(
     if matches.is_empty() {
         return None;
     }
-    if let Some(target_year) = release_year {
-        if let Some(exact_year) = matches.iter().find(|g| {
+    let best_idx = pick_best_by_year_rule(
+        &matches,
+        is_rom,
+        release_year,
+        |g| {
             g.release_date
-                .filter(|&ts| ts > 0)
+                .filter(|&ts| ts != 0)
                 .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-                .map(|dt| dt.year() == target_year)
-                .unwrap_or(false)
-        }) {
-            return Some(exact_year.id);
-        }
-    }
-    matches.sort_by_key(|g| g.release_date.filter(|&ts| ts > 0).unwrap_or(i64::MAX));
-    matches.first().map(|g| g.id)
+                .map(|dt| dt.year())
+        },
+        |g| g.release_date.filter(|&ts| ts != 0).unwrap_or(i64::MAX),
+    )?;
+    Some(matches[best_idx].id)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn select_sgdb_match_id_with_year(
+    cleaned_query: &str,
+    results: &[SgdbGame],
+    release_year: Option<i32>,
+) -> Option<u64> {
+    select_sgdb_match_id_with_rule(cleaned_query, results, release_year, false)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn select_sgdb_match_id(cleaned_query: &str, results: &[SgdbGame]) -> Option<u64> {
-    select_sgdb_match_id_with_year(cleaned_query, results, None)
+    select_sgdb_match_id_with_rule(cleaned_query, results, None, false)
 }
 
-async fn fetch_sgdb_with_key(
+async fn fetch_sgdb_with_key_and_year(
     api_key: &str,
     title: &str,
     steam_app_id: Option<&str>,
+    release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<ArtworkCandidates, String> {
     let client = http_client()?;
     let game_id = if let Some(sid) = steam_app_id
@@ -3039,14 +3433,11 @@ async fn fetch_sgdb_with_key(
         None
     };
 
-    let game_id = match game_id {
-        Some(id) => id,
-        None => {
-            let cleaned = clean_game_title(title);
-            if cleaned.trim().is_empty() {
-                return Ok(ArtworkCandidates::default());
-            }
-            let encoded = percent_encode(&cleaned.replace('/', " "));
+    let search_sgdb = |term: &str, match_against: &str| {
+        let encoded = percent_encode(&term.replace('/', " "));
+        let client = client.clone();
+        let match_against = match_against.to_string();
+        async move {
             let resp = get_with_429_retry(
                 &client,
                 &format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"),
@@ -3064,18 +3455,44 @@ async fn fetch_sgdb_with_key(
                 .json()
                 .await
                 .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
-            match body
+            Ok(body
                 .data
                 .as_deref()
-                .and_then(|d| select_sgdb_match_id(&cleaned, d))
-            {
+                .and_then(|d| select_sgdb_match_id_with_rule(&match_against, d, release_year, is_rom)))
+        }
+    };
+
+    let game_id = match game_id {
+        Some(id) => id,
+        None => {
+            let cleaned = clean_game_title(title);
+            if cleaned.trim().is_empty() {
+                return Ok(ArtworkCandidates::default());
+            }
+            let mut found = search_sgdb(&cleaned, &cleaned).await?;
+            if found.is_none() {
+                let simplified = simplify_search_query(&cleaned);
+                if !simplified.is_empty() && !simplified.eq_ignore_ascii_case(cleaned.trim()) {
+                    found = search_sgdb(&simplified, &cleaned).await?;
+                }
+            }
+            match found {
                 Some(id) => id,
                 None => return Ok(ArtworkCandidates::default()),
             }
         }
     };
 
-    Ok(fetch_sgdb_assets_for_game_id(&client, api_key, &game_id.to_string()).await)
+    fetch_sgdb_assets_for_game_id(&client, api_key, &game_id.to_string()).await
+}
+
+#[allow(dead_code)]
+async fn fetch_sgdb_with_key(
+    api_key: &str,
+    title: &str,
+    steam_app_id: Option<&str>,
+) -> Result<ArtworkCandidates, String> {
+    fetch_sgdb_with_key_and_year(api_key, title, steam_app_id, None, false).await
 }
 
 // ---------------------------------------------------------------------------
@@ -3114,12 +3531,30 @@ async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, 
     };
 
     for item in items {
+        let label = item.get("label").and_then(|l| l.as_str()).unwrap_or("");
+        let match_text = item
+            .pointer("/match/text")
+            .and_then(|m| m.as_str())
+            .unwrap_or("");
+        if !is_title_match(title, label) && !is_title_match(title, match_text) {
+            continue;
+        }
         let desc = item
             .get("description")
             .and_then(|d| d.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         if !desc.contains("video game") {
+            continue;
+        }
+        if desc.contains("character")
+            || desc.contains("series")
+            || desc.contains("soundtrack")
+            || desc.contains("developer")
+            || desc.contains("album")
+            || desc.contains("film")
+            || desc.contains("movie")
+        {
             continue;
         }
         let Some(qid) = item.get("id").and_then(|i| i.as_str()).filter(|q| is_valid_wikidata_qid(q)) else {
@@ -3129,23 +3564,43 @@ async fn fetch_wikidata_series(title: &str) -> Result<Option<(String, String)>, 
         let Ok(er) = client.get(&entity_url).send().await else {
             continue;
         };
+        if !er.status().is_success() {
+            continue;
+        }
         let Ok(ev) = er.json::<serde_json::Value>().await else {
             continue;
         };
-        if let Some(series_qid) = ev
-            .pointer(&format!("/entities/{qid}/claims/P179/0/mainsnak/datavalue/value/id"))
-            .and_then(|v| v.as_str())
-            .filter(|q| is_valid_wikidata_qid(q))
-        {
+        let Some(claims) = ev
+            .pointer(&format!("/entities/{qid}/claims/P179"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for claim in claims {
+            if claim.get("rank").and_then(|r| r.as_str()) == Some("deprecated") {
+                continue;
+            }
+            let Some(series_qid) = claim
+                .pointer("/mainsnak/datavalue/value/id")
+                .and_then(|v| v.as_str())
+                .filter(|q| is_valid_wikidata_qid(q))
+            else {
+                continue;
+            };
             let series_url =
                 format!("https://www.wikidata.org/wiki/Special:EntityData/{series_qid}.json");
             if let Ok(sr) = client.get(&series_url).send().await {
+                if !sr.status().is_success() {
+                    continue;
+                }
                 if let Ok(sv) = sr.json::<serde_json::Value>().await {
-                    if let Some(label) = sv
+                    if let Some(series_label) = sv
                         .pointer(&format!("/entities/{series_qid}/labels/en/value"))
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
-                        return Ok(Some((label.to_string(), series_qid.to_string())));
+                        return Ok(Some((series_label.to_string(), series_qid.to_string())));
                     }
                 }
             }
@@ -3241,18 +3696,23 @@ async fn resolve_pcgamingwiki_page_name(
     release_year: Option<i32>,
     steam_app_id: Option<&str>,
     gog_product_id: Option<&str>,
+    is_rom: bool,
 ) -> Result<Option<String>, String> {
     if let Some(sid) = steam_app_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
         let escaped = escape_cargo_value(sid);
         let where_clause = format!("Steam_AppID HOLDS '{escaped}'");
-        if let Some(page) = query_pcgw_infobox_where(client, &where_clause, release_year).await? {
+        if let Some(page) =
+            query_pcgw_infobox_where(client, &where_clause, release_year, is_rom).await?
+        {
             return Ok(Some(page));
         }
     }
     if let Some(gid) = gog_product_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
         let escaped = escape_cargo_value(gid);
         let where_clause = format!("GOGcom_ID HOLDS '{escaped}'");
-        if let Some(page) = query_pcgw_infobox_where(client, &where_clause, release_year).await? {
+        if let Some(page) =
+            query_pcgw_infobox_where(client, &where_clause, release_year, is_rom).await?
+        {
             return Ok(Some(page));
         }
     }
@@ -3262,16 +3722,21 @@ async fn resolve_pcgamingwiki_page_name(
     }
     let escaped = escape_cargo_value(trimmed_title);
     if let Some(page) =
-        query_pcgw_infobox_where(client, &format!("_pageName='{escaped}'"), release_year).await?
+        query_pcgw_infobox_where(client, &format!("_pageName='{escaped}'"), release_year, is_rom)
+            .await?
     {
         return Ok(Some(page));
     }
     let cleaned = clean_game_title(trimmed_title);
     if !cleaned.is_empty() && cleaned != trimmed_title {
         let escaped_clean = escape_cargo_value(&cleaned);
-        if let Some(page) =
-            query_pcgw_infobox_where(client, &format!("_pageName='{escaped_clean}'"), release_year)
-                .await?
+        if let Some(page) = query_pcgw_infobox_where(
+            client,
+            &format!("_pageName='{escaped_clean}'"),
+            release_year,
+            is_rom,
+        )
+        .await?
         {
             return Ok(Some(page));
         }
@@ -3296,7 +3761,12 @@ async fn resolve_pcgamingwiki_page_name(
     if resp.status().is_success() {
         let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         if let Some(results) = val.pointer("/query/search").and_then(|v| v.as_array()) {
-            return Ok(select_pcgw_search_match(trimmed_title, results, release_year));
+            return Ok(select_pcgw_search_match_with_rule(
+                trimmed_title,
+                results,
+                release_year,
+                is_rom,
+            ));
         }
     }
     Ok(None)
@@ -3320,9 +3790,15 @@ async fn fetch_pcgw_controller_support_with_ids(
         }
     }
 
-    if let Some(page_name) =
-        resolve_pcgamingwiki_page_name(&client, title, release_year, steam_app_id, gog_product_id)
-            .await?
+    if let Some(page_name) = resolve_pcgamingwiki_page_name(
+        &client,
+        title,
+        release_year,
+        steam_app_id,
+        gog_product_id,
+        false,
+    )
+    .await?
     {
         if page_name != title.trim() && page_name != base_title {
             return query_pcgw_controller_exact(&client, &page_name).await;
@@ -3332,6 +3808,7 @@ async fn fetch_pcgw_controller_support_with_ids(
     Ok(None)
 }
 
+#[allow(dead_code)]
 async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, String> {
     fetch_pcgw_controller_support_with_ids(title, None, None, None).await
 }
@@ -3356,9 +3833,53 @@ fn format_pcgw_wiki_url(page_name: &str) -> Option<String> {
     ))
 }
 
-fn extract_pcgw_page_from_cargo_rows(
+fn pick_pcgw_candidate_strict(
+    candidates: &[(String, Option<i32>)],
+    release_year: Option<i32>,
+    is_rom: bool,
+    prefer_untagged_when_no_year: bool,
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if is_rom {
+        let idx = pick_best_by_year_rule(candidates, true, None, |(_, y)| *y, |_| 0)?;
+        return Some(candidates[idx].0.clone());
+    }
+    if let Some(target_year) = release_year {
+        // META-10: Exact -> ±1 -> unknown year -> None (never return an explicit year conflict).
+        let eligible: Vec<&(String, Option<i32>)> = candidates
+            .iter()
+            .filter(|(_, y)| match y {
+                None => true,
+                Some(got) => (*got - target_year).abs() <= 1,
+            })
+            .collect();
+        if eligible.is_empty() {
+            return None;
+        }
+        let idx = pick_best_by_year_rule(
+            &eligible,
+            false,
+            Some(target_year),
+            |(_, y)| *y,
+            |_| 0,
+        )?;
+        return Some(eligible[idx].0.clone());
+    }
+    if prefer_untagged_when_no_year {
+        if let Some((page, _)) = candidates.iter().find(|(_, y)| y.is_none()) {
+            return Some(page.clone());
+        }
+    }
+    let idx = pick_best_by_year_rule(candidates, false, None, |(_, y)| *y, |_| 0)?;
+    Some(candidates[idx].0.clone())
+}
+
+fn extract_pcgw_page_from_cargo_rows_with_rule(
     rows: &[serde_json::Value],
     release_year: Option<i32>,
+    is_rom: bool,
 ) -> Option<String> {
     let mut candidates: Vec<(String, Option<i32>)> = Vec::new();
     for row in rows {
@@ -3383,15 +3904,15 @@ fn extract_pcgw_page_from_cargo_rows(
         candidates.push((page_name.to_string(), row_year));
     }
 
-    if candidates.is_empty() {
-        return None;
-    }
-    if let Some(target_year) = release_year {
-        if let Some((page, _)) = candidates.iter().find(|(_, y)| *y == Some(target_year)) {
-            return Some(page.clone());
-        }
-    }
-    Some(candidates.remove(0).0)
+    pick_pcgw_candidate_strict(&candidates, release_year, is_rom, false)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn extract_pcgw_page_from_cargo_rows(
+    rows: &[serde_json::Value],
+    release_year: Option<i32>,
+) -> Option<String> {
+    extract_pcgw_page_from_cargo_rows_with_rule(rows, release_year, false)
 }
 
 fn split_trailing_year_suffix(title: &str) -> (&str, Option<i32>) {
@@ -3407,10 +3928,11 @@ fn split_trailing_year_suffix(title: &str) -> (&str, Option<i32>) {
     (title.trim(), None)
 }
 
-fn select_pcgw_search_match(
+fn select_pcgw_search_match_with_rule(
     query: &str,
     results: &[serde_json::Value],
     release_year: Option<i32>,
+    is_rom: bool,
 ) -> Option<String> {
     let cleaned_query = clean_game_title(query);
     let mut exact_matches: Vec<(String, Option<i32>)> = Vec::new();
@@ -3434,28 +3956,23 @@ fn select_pcgw_search_match(
         }
     }
 
-    if exact_matches.is_empty() {
-        return None;
-    }
-    if let Some(target_year) = release_year {
-        if let Some((page, _)) = exact_matches.iter().find(|(_, y)| *y == Some(target_year)) {
-            return Some(page.clone());
-        }
-        if exact_matches.len() == 1 {
-            return Some(exact_matches.remove(0).0);
-        }
-        return None;
-    }
-    if let Some((page, _)) = exact_matches.iter().find(|(_, y)| y.is_none()) {
-        return Some(page.clone());
-    }
-    Some(exact_matches.remove(0).0)
+    pick_pcgw_candidate_strict(&exact_matches, release_year, is_rom, true)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn select_pcgw_search_match(
+    query: &str,
+    results: &[serde_json::Value],
+    release_year: Option<i32>,
+) -> Option<String> {
+    select_pcgw_search_match_with_rule(query, results, release_year, false)
 }
 
 async fn query_pcgw_infobox_where(
     client: &reqwest::Client,
     where_clause: &str,
     release_year: Option<i32>,
+    is_rom: bool,
 ) -> Result<Option<String>, String> {
     const BACKOFF_MS: [u64; 2] = [500, 1200];
     let mut attempt = 0usize;
@@ -3489,7 +4006,33 @@ async fn query_pcgw_infobox_where(
     let Some(rows) = val.get("cargoquery").and_then(|v| v.as_array()) else {
         return Ok(None);
     };
-    Ok(extract_pcgw_page_from_cargo_rows(rows, release_year))
+    Ok(extract_pcgw_page_from_cargo_rows_with_rule(
+        rows,
+        release_year,
+        is_rom,
+    ))
+}
+
+/// Resolves a game's PCGamingWiki article URL via the Cargo API using the unified
+/// REQ-01 release-year vs ROM-earliest matching rule.
+pub async fn resolve_pcgamingwiki_url_with_year(
+    title: &str,
+    release_year: Option<i32>,
+    steam_app_id: Option<&str>,
+    gog_product_id: Option<&str>,
+    is_rom: bool,
+) -> Result<Option<String>, String> {
+    let client = http_client()?;
+    let page = resolve_pcgamingwiki_page_name(
+        &client,
+        title,
+        release_year,
+        steam_app_id,
+        gog_product_id,
+        is_rom,
+    )
+    .await?;
+    Ok(page.and_then(|p| format_pcgw_wiki_url(&p)))
 }
 
 /// Resolves a game's PCGamingWiki article URL via the Cargo API using
@@ -3501,11 +4044,7 @@ pub async fn resolve_pcgamingwiki_url(
     steam_app_id: Option<&str>,
     gog_product_id: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let client = http_client()?;
-    let page =
-        resolve_pcgamingwiki_page_name(&client, title, release_year, steam_app_id, gog_product_id)
-            .await?;
-    Ok(page.and_then(|p| format_pcgw_wiki_url(&p)))
+    resolve_pcgamingwiki_url_with_year(title, release_year, steam_app_id, gog_product_id, false).await
 }
 
 // ---------------------------------------------------------------------------
@@ -3614,9 +4153,9 @@ async fn search_metadata_by_source_once(
                 );
             };
             let client = http_client()?;
-            let escaped = trimmed.replace('"', "\\\"");
+            let escaped = escape_igdb_query(trimmed);
             let body = format!(
-                r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 150;"#
+                r#"search "{escaped}"; fields name,summary,first_release_date,version_parent,category,game_type,collections.name,collection.name,franchises.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height,screenshots.image_id,screenshots.width,screenshots.height; limit 150;"#
             );
             let games = post_igdb_games_with_retry(
                 &client,
@@ -3631,7 +4170,7 @@ async fn search_metadata_by_source_once(
             let mut results: Vec<MetadataSearchResult> = games
                 .into_iter()
                 .map(|g| {
-                    if g.version_parent.is_some() {
+                    if g.version_parent.is_some() || igdb_is_non_base_game(&g) {
                         is_variant_ids.insert(g.id.to_string());
                     }
                     let (release_date, release_year) = g
@@ -3646,10 +4185,16 @@ async fn search_metadata_by_source_once(
                     if let Some(companies) = &g.involved_companies {
                         for ic in companies {
                             if ic.developer == Some(true) && developer.is_none() {
-                                developer = ic.company.as_ref().and_then(|c| c.name.clone());
+                                developer = ic
+                                    .company
+                                    .as_ref()
+                                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
                             }
                             if ic.publisher == Some(true) && publisher.is_none() {
-                                publisher = ic.company.as_ref().and_then(|c| c.name.clone());
+                                publisher = ic
+                                    .company
+                                    .as_ref()
+                                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
                             }
                         }
                     }
@@ -3761,18 +4306,18 @@ async fn search_metadata_by_source_once(
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
                         .map(normalize_gog_img);
-                    let developer = p
-                        .get("developers")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    let publisher = p
-                        .get("publishers")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
+                    let developer = normalize_non_empty(
+                        p.get("developers")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str()),
+                    );
+                    let publisher = normalize_non_empty(
+                        p.get("publishers")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str()),
+                    );
 
                     MetadataSearchResult {
                         source: "gog".to_string(),
@@ -3822,6 +4367,7 @@ async fn search_metadata_by_source_once(
 
             let mut results: Vec<MetadataSearchResult> = items
                 .into_iter()
+                .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("app"))
                 .take(50)
                 .filter_map(|item| {
                     let app_id = item.get("id")?.as_u64()?.to_string();
@@ -3935,7 +4481,10 @@ async fn search_metadata_by_source_once(
                 return Err("LaunchBox detail requests failed for all search results".to_string());
             }
             results.sort_by_key(|(idx, _)| *idx);
-            Ok(results.into_iter().map(|(_, r)| r).collect())
+            let mut ranked: Vec<MetadataSearchResult> =
+                results.into_iter().map(|(_, r)| r).collect();
+            rank_search_results(rank_query, &mut ranked, &std::collections::HashSet::new());
+            Ok(ranked)
         }
         "steamgriddb" => {
             let api_key = credentials::get_secret("steamgriddb_api_key")
@@ -4003,7 +4552,7 @@ async fn search_metadata_by_source_once(
                     }
                     let (release_date, release_year) = g
                         .release_date
-                        .filter(|&ts| ts > 0)
+                        .filter(|&ts| ts != 0)
                         .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
                         .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
                         .unwrap_or((None, None));
@@ -4039,7 +4588,10 @@ async fn search_metadata_by_source_once(
                 }
             }
             results.sort_by_key(|(idx, _)| *idx);
-            Ok(results.into_iter().map(|(_, r)| r).collect())
+            let mut ranked: Vec<MetadataSearchResult> =
+                results.into_iter().map(|(_, r)| r).collect();
+            rank_search_results(rank_query, &mut ranked, &std::collections::HashSet::new());
+            Ok(ranked)
         }
         other => Err(format!("Unsupported metadata search source '{other}'")),
     }
@@ -4113,9 +4665,10 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                     } else if enriched.cover_url.is_none() {
                         enriched.cover_url = meta.steam_poster_url;
                     }
-                    if enriched.hero_url.is_none() {
-                        enriched.hero_url =
-                            art.heroes.first().map(|c| c.url.clone()).or(meta.steam_hero_url);
+                    if let Some(h) = art.heroes.first() {
+                        enriched.hero_url = Some(h.url.clone());
+                    } else if enriched.hero_url.is_none() {
+                        enriched.hero_url = meta.steam_hero_url;
                     }
                     if enriched.logo_url.is_none() {
                         enriched.logo_url =
@@ -4216,8 +4769,21 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
 
     let cleaned = clean_game_title(&enriched.title);
 
-    if enriched.controller_support.is_none() && !cleaned.is_empty() {
-        if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
+    if enriched.controller_support.as_deref() != Some("controller") && !cleaned.is_empty() {
+        let steam_id = if result.source.trim().eq_ignore_ascii_case("steam") {
+            Some(result.external_id.trim())
+        } else {
+            None
+        };
+        let gog_id = if result.source.trim().eq_ignore_ascii_case("gog") {
+            Some(result.external_id.trim())
+        } else {
+            None
+        };
+        if let Ok(Some(support)) =
+            fetch_pcgw_controller_support_with_ids(&cleaned, enriched.release_year, steam_id, gog_id)
+                .await
+        {
             enriched.controller_support = Some(support);
         }
     }
@@ -4292,9 +4858,11 @@ pub async fn fetch_selected_source_metadata(
         ));
     }
 
-    match source.trim().to_ascii_lowercase().as_str() {
+    let source_key = source.trim().to_ascii_lowercase();
+    let (mut meta, art) = match source_key.as_str() {
         "default" => {
-            let (mut meta, art) = fetch_game_metadata_with_route_and_art(
+            // META-25: fetch_game_metadata_with_route_and_art already runs Wikidata fallback.
+            let (meta, art) = fetch_game_metadata_with_route_and_art(
                 title,
                 release_year,
                 steam_app_id,
@@ -4303,22 +4871,14 @@ pub async fn fetch_selected_source_metadata(
                 route,
             )
             .await?;
-            if need_franchise && meta.franchise_name.is_none() && !cleaned.is_empty() {
-                if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
-                    meta.franchise_name = Some(franchise);
-                    if meta.external_franchise_id.is_none() {
-                        meta.external_franchise_id = Some(qid);
-                    }
-                }
-            }
-            Ok((
+            return Ok((
                 meta,
                 if need_artwork {
                     art
                 } else {
                     ArtworkCandidates::default()
                 },
-            ))
+            ));
         }
         "gog" => {
             let details = if let Some(pid) = gog_product_id.map(str::trim).filter(|s| !s.is_empty())
@@ -4326,39 +4886,44 @@ pub async fn fetch_selected_source_metadata(
                 fetch_gog_product_details(pid).await?
             } else {
                 let candidates = search_metadata_by_source(&cleaned, "gog").await?;
-                let best = candidates
+                let matched: Vec<MetadataSearchResult> = candidates
                     .into_iter()
                     .filter(|c| is_title_match(&cleaned, &c.title))
-                    .min_by_key(|c| {
-                        let date_key = c
-                            .release_date
+                    .collect();
+                let best_idx = pick_best_by_year_rule(
+                    &matched,
+                    is_rom,
+                    release_year,
+                    |c| c.release_year,
+                    |c| {
+                        c.release_date
                             .as_deref()
                             .and_then(normalize_release_date_iso)
-                            .unwrap_or_else(|| "9999-99-99".to_string());
-                        (c.release_year.unwrap_or(i32::MAX), date_key)
-                    });
-                if let Some(best) = best {
+                            .unwrap_or_else(|| "9999-99-99".to_string())
+                    },
+                );
+                if let Some(best) = best_idx.map(|i| &matched[i]) {
                     fetch_gog_product_details(&best.external_id).await?
                 } else {
                     None
                 }
             };
             match details {
-                Some((meta, art)) => Ok((
+                Some((meta, art)) => (
                     meta,
                     if need_artwork {
                         art
                     } else {
                         ArtworkCandidates::default()
                     },
-                )),
-                None => Ok((
+                ),
+                None => (
                     FetchedMetadata {
                         source: "gog".to_string(),
                         ..Default::default()
                     },
                     ArtworkCandidates::default(),
-                )),
+                ),
             }
         }
         "steam" | "steam_store" => {
@@ -4369,7 +4934,7 @@ pub async fn fetch_selected_source_metadata(
                 let exact_matches: Vec<_> = candidates
                     .into_iter()
                     .filter(|c| is_title_match(&cleaned, &c.title))
-                    .take(3)
+                    .take(5)
                     .collect();
                 let mut fetched: Vec<FetchedMetadata> = Vec::new();
                 for cand in exact_matches {
@@ -4377,26 +4942,19 @@ pub async fn fetch_selected_source_metadata(
                         fetched.push(meta);
                     }
                 }
-                fetched.into_iter().min_by_key(|m| {
-                    let year_mismatch = match (release_year, m.release_year) {
-                        (Some(want), Some(got)) => (want - got).abs(),
-                        _ => i32::MAX / 2,
-                    };
-                    let date_key = m
-                        .release_date
-                        .as_deref()
-                        .and_then(normalize_release_date_iso)
-                        .unwrap_or_else(|| "9999-99-99".to_string());
-                    (
-                        if release_year.is_some() {
-                            year_mismatch
-                        } else {
-                            0
-                        },
-                        m.release_year.unwrap_or(i32::MAX),
-                        date_key,
-                    )
-                })
+                let best_idx = pick_best_by_year_rule(
+                    &fetched,
+                    is_rom,
+                    release_year,
+                    |m| m.release_year,
+                    |m| {
+                        m.release_date
+                            .as_deref()
+                            .and_then(normalize_release_date_iso)
+                            .unwrap_or_else(|| "9999-99-99".to_string())
+                    },
+                );
+                best_idx.and_then(|i| fetched.into_iter().nth(i))
             };
             match details {
                 Some(meta) => {
@@ -4439,15 +4997,15 @@ pub async fn fetch_selected_source_metadata(
                     } else {
                         ArtworkCandidates::default()
                     };
-                    Ok((meta, art))
+                    (meta, art)
                 }
-                None => Ok((
+                None => (
                     FetchedMetadata {
                         source: "steam".to_string(),
                         ..Default::default()
                     },
                     ArtworkCandidates::default(),
-                )),
+                ),
             }
         }
         "igdb" => {
@@ -4461,67 +5019,119 @@ pub async fn fetch_selected_source_metadata(
                 .ok_or_else(|| {
                     "IGDB Client ID / Secret not configured in Settings -> Metadata".to_string()
                 })?;
-            match fetch_from_igdb(client_id.trim(), client_secret.trim(), &cleaned, release_year)
-                .await?
+            match fetch_from_igdb_with_rule(
+                client_id.trim(),
+                client_secret.trim(),
+                &cleaned,
+                release_year,
+                is_rom,
+            )
+            .await?
             {
-                Some((mut meta, mut art)) => {
-                    if need_controller && !is_rom && meta.controller_support.is_none() {
-                        if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
-                            meta.controller_support = Some(support);
-                        }
-                    }
-                    if !need_artwork {
-                        art = ArtworkCandidates::default();
-                    }
-                    Ok((meta, art))
-                }
-                None => Ok((
+                Some((meta, art)) => (
+                    meta,
+                    if need_artwork {
+                        art
+                    } else {
+                        ArtworkCandidates::default()
+                    },
+                ),
+                None => (
                     FetchedMetadata {
                         source: "igdb".to_string(),
                         ..Default::default()
                     },
                     ArtworkCandidates::default(),
-                )),
+                ),
             }
         }
-        "launchbox" => match fetch_from_launchbox(&cleaned).await? {
-            Some((mut meta, mut art)) => {
-                if need_controller && !is_rom && meta.controller_support.is_none() {
-                    if let Ok(Some(support)) = fetch_pcgw_controller_support(&cleaned).await {
-                        meta.controller_support = Some(support);
-                    }
-                }
-                if !need_artwork {
-                    art = ArtworkCandidates::default();
-                }
-                Ok((meta, art))
-            }
-            None => Ok((
+        "launchbox" => match fetch_from_launchbox_with_year(&cleaned, release_year, is_rom).await? {
+            Some((meta, art)) => (
+                meta,
+                if need_artwork {
+                    art
+                } else {
+                    ArtworkCandidates::default()
+                },
+            ),
+            None => (
                 FetchedMetadata {
                     source: "launchbox".to_string(),
                     ..Default::default()
                 },
                 ArtworkCandidates::default(),
-            )),
+            ),
         },
         "steamgriddb" => {
             let art = if need_artwork {
-                fetch_artwork_by_source(&cleaned, "steamgriddb", steam_app_id)
-                    .await
-                    .unwrap_or_default()
+                fetch_artwork_by_source_with_year(
+                    &cleaned,
+                    "steamgriddb",
+                    steam_app_id,
+                    release_year,
+                    is_rom,
+                )
+                .await?
             } else {
                 ArtworkCandidates::default()
             };
-            Ok((
+            (
                 FetchedMetadata {
                     source: "steamgriddb".to_string(),
                     ..Default::default()
                 },
                 art,
-            ))
+            )
         }
-        other => Err(format!("Unsupported metadata source '{other}'")),
+        other => return Err(format!("Unsupported metadata source '{other}'")),
+    };
+
+    // META-25: Apply need_controller, need_franchise, and is_rom consistently across all non-default sources.
+    if need_controller {
+        if is_rom {
+            meta.controller_support = Some("controller".to_string());
+        } else if meta.controller_support.as_deref() != Some("controller") {
+            let effective_steam_id = steam_app_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if meta.source == "steam" {
+                        meta.external_id.as_deref()
+                    } else {
+                        None
+                    }
+                });
+            let effective_gog_id = gog_product_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if meta.source == "gog" {
+                        meta.external_id.as_deref()
+                    } else {
+                        None
+                    }
+                });
+            if let Ok(Some(support)) = fetch_pcgw_controller_support_with_ids(
+                &cleaned,
+                meta.release_year.or(release_year),
+                effective_steam_id,
+                effective_gog_id,
+            )
+            .await
+            {
+                meta.controller_support = Some(support);
+            }
+        }
     }
+
+    if need_franchise && meta.franchise_name.is_none() && source_key != "steamgriddb" {
+        if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned).await {
+            meta.franchise_name = Some(franchise);
+            if meta.external_franchise_id.is_none() {
+                meta.external_franchise_id = Some(qid);
+            }
+        }
+    }
+
+    Ok((meta, art))
 }
 
 #[cfg(test)]
@@ -4857,6 +5467,8 @@ mod tests {
             artworks: None,
             screenshots: None,
             version_parent: None,
+            category: None,
+            game_type: None,
         };
         assert_eq!(
             collect_igdb_franchise_options(&g),
@@ -4883,6 +5495,8 @@ mod tests {
             artworks: None,
             screenshots: None,
             version_parent,
+            category: None,
+            game_type: None,
         };
 
         // 2024-10-08 vs 2001-09-24
@@ -4892,7 +5506,12 @@ mod tests {
         let undated = make_game(9999, None, None);
 
         let games = vec![undated, remake_2024, original_2001_port, original_2001];
-        assert_eq!(pick_best_igdb_game(&games, Some(2024)).map(|g| g.id), Some(2001));
+        // REQ-01: Store/PC game matches release_year first; ROM / unknown year picks earliest base entry.
+        assert_eq!(pick_best_igdb_game(&games, Some(2024)).map(|g| g.id), Some(2024));
+        assert_eq!(
+            pick_best_igdb_game_with_rule(&games, Some(2024), true).map(|g| g.id),
+            Some(2001)
+        );
         assert_eq!(pick_best_igdb_game(&games, None).map(|g| g.id), Some(2001));
     }
 
@@ -5232,6 +5851,8 @@ mod tests {
             summary: None,
             first_release_date: None,
             version_parent: None,
+            category: None,
+            game_type: None,
             collection: Some(IgdbNamed {
                 id: 1,
                 name: Some("   ".to_string()),
@@ -5354,5 +5975,202 @@ mod tests {
         let (_meta, art) = parse_launchbox_detail_page(detail, "https://gamesdb.launchbox-app.com/games/details/1");
         assert_eq!(art.posters.len(), 1);
         assert_eq!(art.posters[0].url, "https://images.launchbox-app.com/front.jpg");
+    }
+
+    #[test]
+    fn req01_year_match_rule_across_all_6_providers() {
+        // 1. Shared helper semantics
+        assert!(year_match_sort_key(Some(2016), false, Some(2016))
+            < year_match_sort_key(Some(2017), false, Some(2016)));
+        assert!(year_match_sort_key(Some(2017), false, Some(2016))
+            < year_match_sort_key(None, false, Some(2016)));
+        assert!(year_match_sort_key(None, false, Some(2016))
+            < year_match_sort_key(Some(1993), false, Some(2016)));
+        // ROMs always prefer earliest release regardless of target_year
+        assert!(year_match_sort_key(Some(1993), true, Some(2016))
+            < year_match_sort_key(Some(2016), true, Some(2016)));
+        assert!(year_match_sort_key(Some(1993), true, None)
+            < year_match_sort_key(None, true, None));
+
+        // 2. IGDB
+        let igdb_games = vec![
+            IgdbGame {
+                id: 1993,
+                name: Some("DOOM".to_string()),
+                summary: None,
+                first_release_date: Some(755_481_600), // 1993-12-10
+                version_parent: None,
+                category: Some(0),
+                game_type: None,
+                collection: None,
+                collections: None,
+                franchises: None,
+                involved_companies: None,
+                cover: None,
+                artworks: None,
+                screenshots: None,
+            },
+            IgdbGame {
+                id: 2016,
+                name: Some("DOOM".to_string()),
+                summary: None,
+                first_release_date: Some(1_463_097_600), // 2016-05-13
+                version_parent: None,
+                category: Some(0),
+                game_type: None,
+                collection: None,
+                collections: None,
+                franchises: None,
+                involved_companies: None,
+                cover: None,
+                artworks: None,
+                screenshots: None,
+            },
+            IgdbGame {
+                id: 2016_99,
+                name: Some("DOOM".to_string()),
+                summary: None,
+                first_release_date: Some(1_463_097_600), // 2016-05-13 DLC
+                version_parent: None,
+                category: Some(1),
+                game_type: None,
+                collection: None,
+                collections: None,
+                franchises: None,
+                involved_companies: None,
+                cover: None,
+                artworks: None,
+                screenshots: None,
+            },
+        ];
+        assert_eq!(pick_best_igdb_game_with_rule(&igdb_games, Some(2016), false).map(|g| g.id), Some(2016));
+        assert_eq!(pick_best_igdb_game_with_rule(&igdb_games, Some(2016), true).map(|g| g.id), Some(1993));
+        assert_eq!(pick_best_igdb_game_with_rule(&igdb_games, None, false).map(|g| g.id), Some(1993));
+
+        // 3. LaunchBox
+        let make_lb = |id: &str, year: i32, date: &str| {
+            (
+                FetchedMetadata {
+                    title: Some("DOOM".to_string()),
+                    external_id: Some(id.to_string()),
+                    release_year: Some(year),
+                    release_date: Some(date.to_string()),
+                    source: "launchbox".to_string(),
+                    ..Default::default()
+                },
+                ArtworkCandidates::default(),
+            )
+        };
+        let lb_matches = vec![make_lb("old", 1993, "1993-12-10"), make_lb("new", 2016, "2016-05-13")];
+        assert_eq!(
+            pick_best_launchbox_match(lb_matches.clone(), Some(2016), false)
+                .and_then(|(m, _)| m.external_id),
+            Some("new".to_string())
+        );
+        assert_eq!(
+            pick_best_launchbox_match(lb_matches, Some(2016), true)
+                .and_then(|(m, _)| m.external_id),
+            Some("old".to_string())
+        );
+
+        // 4. GOG
+        let gog_products = vec![
+            serde_json::json!({"id": "1", "title": "DOOM", "productType": "game", "releaseDate": "1993-12-10"}),
+            serde_json::json!({"id": "2", "title": "DOOM", "productType": "game", "releaseDate": "2016-05-13"}),
+        ];
+        assert_eq!(
+            pick_best_gog_product(&gog_products, "DOOM", Some(2016), false)
+                .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(String::from)),
+            Some("2".to_string())
+        );
+        assert_eq!(
+            pick_best_gog_product(&gog_products, "DOOM", Some(2016), true)
+                .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(String::from)),
+            Some("1".to_string())
+        );
+
+        // 5. SteamGridDB
+        let sgdb_games = vec![
+            SgdbGame { id: 1, name: Some("Silent Hill 2".to_string()), release_date: Some(1_001_289_600) }, // 2001
+            SgdbGame { id: 2, name: Some("Silent Hill 2".to_string()), release_date: Some(1_728_345_600) }, // 2024
+        ];
+        assert_eq!(select_sgdb_match_id_with_rule("Silent Hill 2", &sgdb_games, Some(2024), false), Some(2));
+        assert_eq!(select_sgdb_match_id_with_rule("Silent Hill 2", &sgdb_games, Some(2024), true), Some(1));
+
+        // 6. Steam title fallback
+        let steam_cands = vec![
+            ("2280".to_string(), Some(1993), Some("1993-12-10".to_string())),
+            ("379720".to_string(), Some(2016), Some("2016-05-13".to_string())),
+        ];
+        assert_eq!(pick_best_steam_app_by_year(&steam_cands, Some(2016), false), Some("379720".to_string()));
+        assert_eq!(pick_best_steam_app_by_year(&steam_cands, Some(2016), true), Some("2280".to_string()));
+
+        // 7. PCGamingWiki (META-10 strict conflict rejection + REQ-01 ROM earliest)
+        let pcgw_search = vec![
+            serde_json::json!({"title": "DOOM (1993)"}),
+            serde_json::json!({"title": "DOOM (2016)"}),
+        ];
+        assert_eq!(select_pcgw_search_match_with_rule("DOOM", &pcgw_search, Some(2016), false), Some("DOOM (2016)".to_string()));
+        assert_eq!(select_pcgw_search_match_with_rule("DOOM", &pcgw_search, Some(2015), false), Some("DOOM (2016)".to_string())); // ±1 allowed
+        assert_eq!(select_pcgw_search_match_with_rule("DOOM", &pcgw_search, Some(2024), false), None); // explicit conflict rejected
+        assert_eq!(select_pcgw_search_match_with_rule("DOOM", &pcgw_search, Some(2016), true), Some("DOOM (1993)".to_string())); // ROM earliest
+
+        let pcgw_rows = vec![
+            serde_json::json!({"title": {"Page": "Alone in the Dark (1992)", "Released": "1992-06-01"}}),
+        ];
+        assert_eq!(extract_pcgw_page_from_cargo_rows_with_rule(&pcgw_rows, Some(2024), false), None);
+        assert_eq!(extract_pcgw_page_from_cargo_rows_with_rule(&pcgw_rows, Some(1993), false), Some("Alone in the Dark (1992)".to_string()));
+        assert_eq!(extract_pcgw_page_from_cargo_rows_with_rule(&pcgw_rows, Some(2024), true), Some("Alone in the Dark (1992)".to_string()));
+    }
+
+    #[test]
+    fn meta02_06_09_11_13_14_15_18_27_and_emu20_regressions() {
+        // META-02: escape backslash first, then quotes, replace CR/LF with spaces
+        assert_eq!(
+            escape_igdb_query("A\\B \"C\"\r\nD"),
+            "A\\\\B \\\"C\\\"  D"
+        );
+
+        // META-06: keep leading <a>/<div> with promo img when it also has non-tag text
+        let mixed = r#"<div><img src="https://items.gog.com/promobanners/x.jpg"/>Important game text!</div>"#;
+        assert_eq!(strip_html_tags(&remove_gog_description_promos(mixed)), "Important game text!");
+
+        // META-09: strip "<game title> - " prefix and prefer box-front before fanart
+        let detail = r#"
+            <h1>Background Wars</h1>
+            <img alt="Background Wars - Box - Front" src="https://images.launchbox-app.com/box.jpg" />
+            <img alt="Background Wars - Fanart - Background" src="https://images.launchbox-app.com/fan.jpg" />
+            <div class="overview"><div class="inner">Nested paragraph</div> trailing text.</div>
+            <table><tr><td class="row-header">Release Date</td><td>Coming soon</td></tr>
+            <tr><td class="row-header">Developers</td><td>   </td></tr></table>
+        "#;
+        let (meta, art) = parse_launchbox_detail_page(detail, "https://gamesdb.launchbox-app.com/games/details/99");
+        assert_eq!(art.posters.len(), 1);
+        assert_eq!(art.posters[0].url, "https://images.launchbox-app.com/box.jpg");
+        assert_eq!(art.heroes.len(), 1);
+        assert_eq!(art.heroes[0].url, "https://images.launchbox-app.com/fan.jpg");
+        // META-15: balanced nested div overview
+        assert_eq!(meta.description.as_deref(), Some("Nested paragraph trailing text."));
+        // META-13: unparseable release date normalized to None
+        assert_eq!(meta.release_date, None);
+        // META-18: whitespace-only developer normalized to None
+        assert_eq!(meta.developer, None);
+
+        // META-14: brace-balanced extraction runs before window.activeFeatures search
+        let card_html = r#"<script>window.productcardData = {"cardProduct":{"id":42,"title":"Test"}}; var note = "window.activeFeatures";</script>"#;
+        let parsed = parse_gog_productcard_data(card_html).expect("should parse despite trailing marker string");
+        assert_eq!(parsed.get("id").and_then(|v| v.as_i64()), Some(42));
+
+        // META-11: secret hash differentiates secrets
+        assert_ne!(hash_secret("secret_a"), hash_secret("secret_b"));
+
+        // META-27b: &amp; is decoded in single pass without double-unescaping
+        assert_eq!(html_unescape("&amp;lt;tag&amp;gt; &apos;hi&apos;"), "&lt;tag&gt; 'hi'");
+
+        // EMU-20: metadata.rs must NOT strip (Deluxe), (Enhanced Edition), (World Warrior), (Pt. 2)
+        assert_eq!(clean_game_title("Game (Deluxe)"), "Game (Deluxe)");
+        assert_eq!(clean_game_title("Game (Enhanced Edition)"), "Game (Enhanced Edition)");
+        assert_eq!(clean_game_title("Street Fighter (World Warrior)"), "Street Fighter (World Warrior)");
+        assert_eq!(clean_game_title("Story (Pt. 2)"), "Story (Pt. 2)");
     }
 }

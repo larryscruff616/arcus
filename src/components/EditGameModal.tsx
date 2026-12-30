@@ -49,6 +49,18 @@ import { MediaSearchModal, MetadataSearchModal } from './MetadataSearchModal';
 type ModalTab = 'general' | 'collection' | 'artwork' | 'sources';
 type TriLock = 'mixed' | 'locked' | 'unlocked';
 
+function normalizeDateInputValue(raw: string | null | undefined): string {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return '';
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  const ymMatch = /^(\d{4})-(\d{2})$/.exec(trimmed);
+  if (ymMatch) return `${ymMatch[1]}-${ymMatch[2]}-01`;
+  const yMatch = /^(\d{4})$/.exec(trimmed);
+  if (yMatch) return `${yMatch[1]}-01-01`;
+  return '';
+}
+
 function FallbackImg({
   src,
   alt,
@@ -296,7 +308,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   // Single-game fields
   const [title, setTitle] = useState(singleGame?.title ?? '');
   const [sortTitle, setSortTitle] = useState(singleGame?.sort_title ?? '');
-  const [releaseDate, setReleaseDate] = useState(singleGame?.release_date ?? '');
+  const [releaseDate, setReleaseDate] = useState(() =>
+    normalizeDateInputValue(singleGame?.release_date)
+  );
+  const [touchedReleaseDate, setTouchedReleaseDate] = useState(false);
   const [description, setDescription] = useState(singleGame?.description ?? '');
   const [posterPath, setPosterPath] = useState<string | null>(singleGame?.poster_path ?? null);
   const [heroPath, setHeroPath] = useState<string | null>(singleGame?.hero_path ?? null);
@@ -389,8 +404,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [mediaSearchKind, setMediaSearchKind] = useState<SupportedArtworkKind | null>(null);
   const [urlPromptKind, setUrlPromptKind] = useState<SupportedArtworkKind | null>(null);
   const [urlInput, setUrlInput] = useState('');
+  const [downloadingUrl, setDownloadingUrl] = useState(false);
+  const [pendingAppliedSeriesId, setPendingAppliedSeriesId] = useState<string | null>(null);
   const [allowReplaceMixedExtraGens, setAllowReplaceMixedExtraGens] = useState(false);
   const [updatingSourceIds, setUpdatingSourceIds] = useState<Record<string, boolean>>({});
+  const [splittingSourceId, setSplittingSourceId] = useState<string | null>(null);
+  const splittingSourceIdRef = useRef<string | null>(null);
+  const dirtySourceLabelIdsRef = useRef<Set<string>>(new Set());
   const [sourceLabelDrafts, setSourceLabelDrafts] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {};
     for (const src of singleGame?.sources ?? []) {
@@ -398,14 +418,34 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     }
     return init;
   });
+  const sourceLabelDraftsRef = useRef(sourceLabelDrafts);
+  sourceLabelDraftsRef.current = sourceLabelDrafts;
 
   useEffect(() => {
-    const next: Record<string, string> = {};
-    for (const src of singleGame?.sources ?? []) {
-      next[src.id] = src.edition_label ?? '';
+    const dirty = dirtySourceLabelIdsRef.current;
+    const activeIds = new Set((singleGame?.sources ?? []).map((s) => s.id));
+    for (const id of Array.from(dirty)) {
+      if (!activeIds.has(id)) dirty.delete(id);
     }
-    setSourceLabelDrafts(next);
+    setSourceLabelDrafts((prev) => {
+      const next: Record<string, string> = {};
+      for (const src of singleGame?.sources ?? []) {
+        next[src.id] = dirty.has(src.id)
+          ? prev[src.id] ?? src.edition_label ?? ''
+          : src.edition_label ?? '';
+      }
+      return next;
+    });
   }, [singleGame?.sources]);
+
+  useEffect(() => {
+    if (!pendingAppliedSeriesId) return;
+    const resolved = series.find((s) => s.id === pendingAppliedSeriesId);
+    if (!resolved) return;
+    setMainSeriesId(resolved.parent_series_id ?? resolved.id);
+    setSubSeriesId(resolved.parent_series_id ? resolved.id : '');
+    setPendingAppliedSeriesId(null);
+  }, [pendingAppliedSeriesId, series]);
 
   useEffect(() => {
     if (franchiseLockRef.current) {
@@ -424,13 +464,15 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return computeGameGeneration(
       {
         ...singleGame,
-        release_date: releaseDate.trim() || null,
+        release_date: touchedReleaseDate
+          ? releaseDate.trim() || null
+          : singleGame.release_date ?? null,
         generation_id: null,
         is_generation_manual_override: false,
       },
       settings.generations
     );
-  }, [singleGame, releaseDate, settings.generations]);
+  }, [singleGame, releaseDate, touchedReleaseDate, settings.generations]);
 
   const autoDetectedGenLabel = useMemo(() => {
     if (!autoDetectedGenId) return 'None';
@@ -512,7 +554,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (showMetaSearch || mediaSearchKind) return;
-      if (saving) {
+      if (saving || downloadingUrl) {
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -525,27 +567,33 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         return;
       }
       if (franchiseDropdownOpen) {
+        e.preventDefault();
         e.stopPropagation();
         setFranchiseDropdownOpen(false);
         return;
       }
       if (mainDropdownOpen) {
+        e.preventDefault();
         e.stopPropagation();
         setMainDropdownOpen(false);
         return;
       }
       if (subDropdownOpen) {
+        e.preventDefault();
         e.stopPropagation();
         setSubDropdownOpen(false);
         return;
       }
+      e.preventDefault();
+      e.stopPropagation();
       onClose();
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [
     onClose,
     saving,
+    downloadingUrl,
     franchiseDropdownOpen,
     mainDropdownOpen,
     subDropdownOpen,
@@ -562,7 +610,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Enter' || e.shiftKey || e.defaultPrevented) return;
       const active = document.activeElement;
-      if (active instanceof HTMLTextAreaElement || active instanceof HTMLButtonElement) {
+      if (
+        active instanceof HTMLTextAreaElement ||
+        active instanceof HTMLButtonElement ||
+        active instanceof HTMLSelectElement
+      ) {
         return;
       }
       e.preventDefault();
@@ -654,6 +706,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (created) {
       setMainSeriesId(created.id);
       setSubSeriesId('');
+      setPendingAppliedSeriesId(null);
       setTouchedSeries(true);
       setCollectionLock('locked');
       setTouchedSeriesLock(true);
@@ -666,6 +719,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     const created = await createSeries(name, mainSeriesId);
     if (created) {
       setSubSeriesId(created.id);
+      setPendingAppliedSeriesId(null);
       setTouchedSeries(true);
       setCollectionLock('locked');
       setTouchedSeriesLock(true);
@@ -765,12 +819,33 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         new Set(extraGenerationIds.filter((id) => id && id !== finalGenId))
       );
 
+      let patchedAnySource = false;
+      const dirtyIds = Array.from(dirtySourceLabelIdsRef.current);
+      for (const src of singleGame.sources ?? []) {
+        if (!dirtyIds.includes(src.id)) continue;
+        const raw = sourceLabelDraftsRef.current[src.id] ?? '';
+        const nextLabel = raw.trim() || null;
+        const curLabel = src.edition_label?.trim() || null;
+        if (nextLabel !== curLabel) {
+          await arcusApi.patchGameSource(src.id, { edition_label: nextLabel });
+          patchedAnySource = true;
+        }
+        if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) {
+          dirtySourceLabelIdsRef.current.delete(src.id);
+        }
+      }
+      if (patchedAnySource) {
+        await refreshLibrary();
+      }
+
       await updateGame(
         {
           ...singleGame,
           title: finalTitle,
           sort_title: finalSortTitle,
-          release_date: releaseDate.trim() || null,
+          release_date: touchedReleaseDate
+            ? releaseDate.trim() || null
+            : singleGame.release_date ?? null,
           developer: finalDev,
           publisher: finalPub,
           description: description.trim() || null,
@@ -830,7 +905,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   };
 
   const handleApplyUrl = async () => {
-    if (!singleGame || !urlPromptKind || !urlInput.trim()) return;
+    if (!singleGame || !urlPromptKind || !urlInput.trim() || downloadingUrl) return;
+    setDownloadingUrl(true);
     try {
       const paths = await arcusApi.importArtworkUrl(
         singleGame.id,
@@ -843,6 +919,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       setUrlInput('');
     } catch (err) {
       pushToast(`URL import failed: ${String(err)}`, 'error');
+    } finally {
+      setDownloadingUrl(false);
     }
   };
 
@@ -1018,7 +1096,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       disabled={isBulk}
                       value={isBulk ? '' : releaseDate}
                       placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-                      onChange={(e) => setReleaseDate(e.target.value)}
+                      onChange={(e) => {
+                        setReleaseDate(e.target.value);
+                        setTouchedReleaseDate(true);
+                      }}
                       className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
@@ -1128,6 +1209,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                         onSelectUnchanged={() => {
                           setFranchise('__unchanged__');
                           setTouchedFranchise(false);
+                          setFranchiseLock(franchiseLockInit);
+                          setTouchedFranchiseLock(false);
                           setFranchiseDropdownOpen(false);
                         }}
                         showStandalone
@@ -1421,7 +1504,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                             onSelectUnchanged={() => {
                               setMainSeriesId('__unchanged__');
                               setSubSeriesId('');
+                              setPendingAppliedSeriesId(null);
                               setTouchedSeries(false);
+                              setCollectionLock(seriesLockInit);
+                              setTouchedSeriesLock(false);
                               setMainDropdownOpen(false);
                             }}
                             showStandalone
@@ -1430,6 +1516,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                             onSelectStandalone={() => {
                               setMainSeriesId('');
                               setSubSeriesId('');
+                              setPendingAppliedSeriesId(null);
                               setTouchedSeries(true);
                               setCollectionLock('locked');
                               setTouchedSeriesLock(true);
@@ -1438,6 +1525,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                             onSelect={(id) => {
                               setMainSeriesId(id);
                               setSubSeriesId('');
+                              setPendingAppliedSeriesId(null);
                               setTouchedSeries(true);
                               setCollectionLock('locked');
                               setTouchedSeriesLock(true);
@@ -1494,6 +1582,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                             standaloneActive={!subSeriesId}
                             onSelectStandalone={() => {
                               setSubSeriesId('');
+                              setPendingAppliedSeriesId(null);
                               setTouchedSeries(true);
                               setCollectionLock('locked');
                               setTouchedSeriesLock(true);
@@ -1501,6 +1590,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                             }}
                             onSelect={(id) => {
                               setSubSeriesId(id);
+                              setPendingAppliedSeriesId(null);
                               setTouchedSeries(true);
                               setCollectionLock('locked');
                               setTouchedSeriesLock(true);
@@ -1527,8 +1617,16 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                   <div className="flex items-center gap-2 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-2.5">
                     <Link2 className="h-4 w-4 shrink-0 text-[#2DD4BF]" />
                     <input
+                      disabled={downloadingUrl}
                       value={urlInput}
                       onChange={(e) => setUrlInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleApplyUrl();
+                        }
+                      }}
                       placeholder={`Paste HTTPS image URL for ${
                         urlPromptKind === 'poster'
                           ? 'cover art'
@@ -1536,22 +1634,24 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           ? 'background image'
                           : 'clear logo'
                       }...`}
-                      className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
+                      className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                     <button
                       type="button"
+                      disabled={downloadingUrl || !urlInput.trim()}
                       onClick={() => void handleApplyUrl()}
-                      className="rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA]"
+                      className="rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      Download
+                      {downloadingUrl ? 'Downloading...' : 'Download'}
                     </button>
                     <button
                       type="button"
+                      disabled={downloadingUrl}
                       onClick={() => {
                         setUrlPromptKind(null);
                         setUrlInput('');
                       }}
-                      className="rounded-none p-1 text-slate-400 hover:text-white"
+                      className="rounded-none p-1 text-slate-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
                       aria-label="Close URL prompt"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1779,25 +1879,34 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                               disabled={isSrcBusy}
                               value={sourceLabelDrafts[src.id] ?? ''}
                               placeholder="e.g. Main Game, Bonus Disc..."
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                dirtySourceLabelIdsRef.current.add(src.id);
                                 setSourceLabelDrafts((prev) => ({
                                   ...prev,
-                                  [src.id]: e.target.value,
-                                }))
-                              }
+                                  [src.id]: val,
+                                }));
+                              }}
                               onBlur={async () => {
                                 if (isSrcBusy) return;
-                                const raw = sourceLabelDrafts[src.id] ?? '';
+                                const raw = sourceLabelDraftsRef.current[src.id] ?? '';
                                 const nextLabel = raw.trim() || null;
                                 const curLabel = src.edition_label?.trim() || null;
-                                if (nextLabel === curLabel) return;
+                                if (nextLabel === curLabel) {
+                                  dirtySourceLabelIdsRef.current.delete(src.id);
+                                  return;
+                                }
                                 setSrcBusy(true);
                                 try {
                                   await arcusApi.patchGameSource(src.id, {
                                     edition_label: nextLabel,
                                   });
+                                  if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) {
+                                    dirtySourceLabelIdsRef.current.delete(src.id);
+                                  }
                                   await refreshLibrary();
                                 } catch (err) {
+                                  dirtySourceLabelIdsRef.current.delete(src.id);
                                   setSourceLabelDrafts((prev) => ({
                                     ...prev,
                                     [src.id]: src.edition_label ?? '',
@@ -1822,18 +1931,21 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                           {(singleGame.sources?.length ?? 0) > 1 && (
                             <button
                               type="button"
-                              disabled={isSrcBusy}
+                              disabled={isSrcBusy || splittingSourceId !== null}
                               onClick={async () => {
-                                if (isSrcBusy) return;
+                                if (isSrcBusy || splittingSourceIdRef.current !== null) return;
+                                splittingSourceIdRef.current = src.id;
+                                setSplittingSourceId(src.id);
                                 setSrcBusy(true);
                                 try {
-                                  const raw = sourceLabelDrafts[src.id] ?? '';
+                                  const raw = sourceLabelDraftsRef.current[src.id] ?? '';
                                   const nextLabel = raw.trim() || null;
                                   const curLabel = src.edition_label?.trim() || null;
                                   if (nextLabel !== curLabel) {
                                     await arcusApi.patchGameSource(src.id, {
                                       edition_label: nextLabel,
                                     });
+                                    dirtySourceLabelIdsRef.current.delete(src.id);
                                   }
                                   await splitGameSource(src.id);
                                 } catch (err) {
@@ -1842,13 +1954,17 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                                     'error'
                                   );
                                 } finally {
+                                  splittingSourceIdRef.current = null;
+                                  setSplittingSourceId(null);
                                   setSrcBusy(false);
                                 }
                               }}
                               className="flex shrink-0 items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-[#2DD4BF] disabled:cursor-not-allowed disabled:opacity-50"
                             >
                               <Split className="h-3 w-3" />
-                              Split into Separate Game
+                              {splittingSourceId === src.id
+                                ? 'Splitting...'
+                                : 'Split into Separate Game'}
                             </button>
                           )}
                         </div>
@@ -2056,7 +2172,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             setTouchedSortTitle(false);
           }
           if (applied.has('release_date')) {
-            setReleaseDate(updated.release_date ?? '');
+            setReleaseDate(normalizeDateInputValue(updated.release_date));
+            setTouchedReleaseDate(false);
           }
           if (applied.has('developer')) {
             setDeveloper(updated.developer ?? '');
@@ -2081,11 +2198,22 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             setTouchedFranchiseLock(false);
           }
           if (applied.has('series_id')) {
-            const nextSeriesObj = updated.series_id
-              ? series.find((s) => s.id === updated.series_id)
-              : null;
-            setMainSeriesId(nextSeriesObj?.parent_series_id ?? nextSeriesObj?.id ?? '');
-            setSubSeriesId(nextSeriesObj?.parent_series_id ? nextSeriesObj.id : '');
+            if (updated.series_id) {
+              const nextSeriesObj = series.find((s) => s.id === updated.series_id);
+              if (nextSeriesObj) {
+                setMainSeriesId(nextSeriesObj.parent_series_id ?? nextSeriesObj.id);
+                setSubSeriesId(nextSeriesObj.parent_series_id ? nextSeriesObj.id : '');
+                setPendingAppliedSeriesId(null);
+              } else {
+                setMainSeriesId(updated.series_id);
+                setSubSeriesId('');
+                setPendingAppliedSeriesId(updated.series_id);
+              }
+            } else {
+              setMainSeriesId('');
+              setSubSeriesId('');
+              setPendingAppliedSeriesId(null);
+            }
             setCollectionLock(updated.is_series_manual_override ? 'locked' : 'unlocked');
             setTouchedSeries(false);
             setTouchedSeriesLock(false);

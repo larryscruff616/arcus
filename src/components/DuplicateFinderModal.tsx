@@ -10,7 +10,12 @@ import {
 import { useArcusCore } from '../store/ArcusStore';
 import type { Game } from '../types/arcus';
 
-const PC_LAUNCHERS = new Set(['steam', 'epic', 'gog', 'ea', 'xbox', 'ubisoft', 'custom']);
+const PC_LAUNCHERS = new Set(['steam', 'epic', 'gog', 'ea', 'xbox', 'ubisoft']);
+
+function isCustomPcPlatform(label: string | null | undefined): boolean {
+  const normalized = (label ?? '').trim().toLowerCase();
+  return !normalized || normalized === 'pc' || normalized.includes('windows');
+}
 
 function normalizeTitle(raw: string): string {
   return raw
@@ -19,14 +24,18 @@ function normalizeTitle(raw: string): string {
     .replace(/[™®©℠]/g, '')
     .replace(/\((?:tm|r|c)\)/gi, '')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 }
 
 function getGamePlatformKey(game: Game): string {
   const sources = game.sources ?? [];
   if (sources.length === 0) return 'pc';
-  const hasPc = sources.some((s) => PC_LAUNCHERS.has(s.launcher_type));
+  const hasPc = sources.some(
+    (s) =>
+      PC_LAUNCHERS.has(s.launcher_type) ||
+      (s.launcher_type === 'custom' && isCustomPcPlatform(s.platform_label))
+  );
   if (hasPc) return 'pc';
   const primary = sources.find((s) => s.is_default) ?? sources[0];
   return (primary?.platform_label ?? 'unknown').trim().toLowerCase() || 'unknown';
@@ -67,7 +76,7 @@ interface DuplicateGroup {
 }
 
 export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
-  const { games, setActiveModal, toggleHideGame, requestRemoveGames } = useArcusCore();
+  const { games, setActiveModal, toggleHideGame, requestRemoveGames, removeConfirm } = useArcusCore();
   const [posterFallbackStage, setPosterFallbackStage] = useState<Record<string, 'full' | 'none'>>(
     {}
   );
@@ -151,6 +160,7 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (removeConfirm !== null) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
@@ -158,7 +168,7 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose]);
+  }, [onClose, removeConfirm]);
 
   const handleMergeGroup = (group: DuplicateGroup) => {
     setActiveModal({

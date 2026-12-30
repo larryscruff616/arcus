@@ -48,6 +48,140 @@ pub fn bump_auth_generation(store: &str) -> u64 {
     next
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_reserved_dos_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn dpapi_filename_for_target(target: &str) -> String {
+    use std::fmt::Write;
+    let raw_key = target.strip_prefix(TARGET_PREFIX).unwrap_or(target);
+    let bytes = raw_key.as_bytes();
+    let mut hex = String::with_capacity(bytes.len() * 2 + 8);
+    hex.push_str("k_");
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex.push_str(".dpapi");
+    hex
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn legacy_dpapi_filename_for_target(target: &str) -> Option<String> {
+    let raw_key = target.strip_prefix(TARGET_PREFIX).unwrap_or(target);
+    let sanitized: String = raw_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty()
+        || sanitized == "."
+        || sanitized == ".."
+        || is_reserved_dos_name(&sanitized)
+    {
+        return None;
+    }
+    Some(format!("{sanitized}.dpapi"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid DPAPI secret path: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create secrets directory: {e}"))?;
+    let tmp_name = format!(".{}.tmp", uuid::Uuid::new_v4());
+    let tmp_path = parent.join(tmp_name);
+    if let Err(e) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write temp DPAPI secret: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically move DPAPI secret into place: {e}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn save_dpapi_with_cleanup<F>(
+    file_path: &std::path::Path,
+    encrypted: &[u8],
+    cleanup_cred_manager: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let previous = match std::fs::read(file_path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "Failed to read existing DPAPI secret before overwrite: {e}"
+            ));
+        }
+    };
+    write_file_atomic(file_path, encrypted)?;
+    if let Err(e) = cleanup_cred_manager() {
+        match previous {
+            Some(prev_bytes) => {
+                if let Err(re) = write_file_atomic(file_path, &prev_bytes) {
+                    eprintln!(
+                        "[credentials] Failed to restore previous DPAPI secret '{}': {re}",
+                        file_path.display()
+                    );
+                }
+            }
+            None => {
+                if let Err(re) = std::fs::remove_file(file_path) {
+                    if re.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!(
+                            "[credentials] Failed to roll back DPAPI secret '{}': {re}",
+                            file_path.display()
+                        );
+                    }
+                }
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::path::PathBuf;
@@ -71,20 +205,22 @@ mod platform {
     }
 
     fn dpapi_file_path(target: &str) -> PathBuf {
-        let raw_key = target.strip_prefix(super::TARGET_PREFIX).unwrap_or(target);
-        let sanitized: String = raw_key
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
         crate::db::app_data_dir()
             .join("secrets")
-            .join(format!("{sanitized}.dpapi"))
+            .join(super::dpapi_filename_for_target(target))
+    }
+
+    fn legacy_dpapi_file_path(target: &str) -> Option<PathBuf> {
+        super::legacy_dpapi_filename_for_target(target)
+            .map(|name| crate::db::app_data_dir().join("secrets").join(name))
+    }
+
+    fn remove_file_if_exists(path: &std::path::Path, label: &str) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Failed to delete {label}: {e}")),
+        }
     }
 
     fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -177,17 +313,19 @@ mod platform {
     pub fn save_secret(target: &str, value: &str) -> Result<(), String> {
         let blob = value.as_bytes();
         let file_path = dpapi_file_path(target);
+        let legacy_path = legacy_dpapi_file_path(target);
 
         if blob.len() > CRED_DPAPI_THRESHOLD {
             let encrypted = dpapi_encrypt(blob)?;
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create secrets directory: {e}"))?;
-            }
-            std::fs::write(&file_path, &encrypted)
-                .map_err(|e| format!("Failed to write DPAPI secret for '{target}': {e}"))?;
-            if let Err(e) = delete_cred_manager_entry(target) {
-                eprintln!("[credentials] Failed to clear old CredMan entry for '{target}': {e}");
+            super::save_dpapi_with_cleanup(&file_path, &encrypted, || {
+                delete_cred_manager_entry(target)
+            })?;
+            if let Some(ref lp) = legacy_path {
+                if lp != &file_path {
+                    if let Err(e) = remove_file_if_exists(lp, &format!("legacy DPAPI secret for '{target}'")) {
+                        eprintln!("[credentials] {e}");
+                    }
+                }
             }
             return Ok(());
         }
@@ -216,11 +354,14 @@ mod platform {
             let err = unsafe { GetLastError() };
             return Err(format!("CredWriteW failed for '{target}' (error {err})"));
         }
-        match std::fs::remove_file(&file_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                eprintln!("[credentials] Failed to remove stale DPAPI secret for '{target}': {e}");
+        if let Err(e) = remove_file_if_exists(&file_path, &format!("stale DPAPI secret for '{target}'")) {
+            eprintln!("[credentials] {e}");
+        }
+        if let Some(ref lp) = legacy_path {
+            if lp != &file_path {
+                if let Err(e) = remove_file_if_exists(lp, &format!("stale legacy DPAPI secret for '{target}'")) {
+                    eprintln!("[credentials] {e}");
+                }
             }
         }
         Ok(())
@@ -261,7 +402,21 @@ mod platform {
         let file_path = dpapi_file_path(target);
         let encrypted = match std::fs::read(&file_path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Seamless fallback to legacy sanitized filename if safe.
+                let Some(legacy_path) = legacy_dpapi_file_path(target) else {
+                    return Ok(None);
+                };
+                match std::fs::read(&legacy_path) {
+                    Ok(bytes) => bytes,
+                    Err(le) if le.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(le) => {
+                        return Err(format!(
+                            "Failed to read legacy DPAPI secret for '{target}': {le}"
+                        ));
+                    }
+                }
+            }
             Err(e) => return Err(format!("Failed to read DPAPI secret for '{target}': {e}")),
         };
         let plaintext = dpapi_decrypt(&encrypted)?;
@@ -273,12 +428,14 @@ mod platform {
     pub fn delete_secret(target: &str) -> Result<(), String> {
         let cred_res = delete_cred_manager_entry(target);
         let file_path = dpapi_file_path(target);
-        let file_res = match std::fs::remove_file(&file_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Failed to delete DPAPI secret for '{target}': {e}")),
+        let file_res = remove_file_if_exists(&file_path, &format!("DPAPI secret for '{target}'"));
+        let legacy_res = match legacy_dpapi_file_path(target) {
+            Some(lp) if lp != file_path => {
+                remove_file_if_exists(&lp, &format!("legacy DPAPI secret for '{target}'"))
+            }
+            _ => Ok(()),
         };
-        cred_res.and(file_res)
+        cred_res.and(file_res).and(legacy_res)
     }
 }
 
@@ -363,7 +520,11 @@ pub fn is_store_connected(store: &str) -> bool {
         "epic" => has_secret("epic_access_token") || has_secret("epic_refresh_token"),
         "gog" => has_secret("gog_access_token") || has_secret("gog_refresh_token"),
         "ea" => has_secret("ea_access_token"),
-        "xbox" => has_secret("xbox_xsts_token") || has_secret("xbox_msa_token"),
+        "xbox" => {
+            has_secret("xbox_xsts_token")
+                || has_secret("xbox_msa_token")
+                || has_secret("xbox_refresh_token")
+        }
         "ubisoft" => has_secret("ubisoft_access_token"),
         _ => false,
     }
@@ -394,7 +555,14 @@ pub fn clear_store_credentials(store: &str) {
             "gog_token",
         ],
         "ea" => &["ea_access_token", "ea_token"],
-        "xbox" => &["xbox_xsts_token", "xbox_uhs", "xbox_xuid", "xbox_msa_token", "xbox_token"],
+        "xbox" => &[
+            "xbox_xsts_token",
+            "xbox_uhs",
+            "xbox_xuid",
+            "xbox_msa_token",
+            "xbox_refresh_token",
+            "xbox_token",
+        ],
         "ubisoft" => &["ubisoft_access_token", "ubisoft_token"],
         _ => &[],
     };
@@ -497,5 +665,57 @@ mod tests {
         assert!(is_store_connected("ubisoft"));
         clear_store_credentials("ubisoft");
         assert!(!is_store_connected("ubisoft"));
+    }
+
+    #[test]
+    fn dpapi_filenames_are_collision_free_case_safe_and_dos_safe() {
+        let a = dpapi_filename_for_target("Arcus:foo:bar");
+        let b = dpapi_filename_for_target("Arcus:foo/bar");
+        assert_ne!(a, b);
+        assert!(a.starts_with("k_") && a.ends_with(".dpapi"));
+
+        let lower = dpapi_filename_for_target("Arcus:SteamToken");
+        let upper = dpapi_filename_for_target("Arcus:steamtoken");
+        assert_ne!(lower, upper);
+
+        let con = dpapi_filename_for_target("Arcus:CON");
+        assert_ne!(con.to_ascii_uppercase(), "CON.DPAPI");
+        assert!(con.starts_with("k_"));
+
+        assert_eq!(legacy_dpapi_filename_for_target("Arcus:CON"), None);
+        assert_eq!(legacy_dpapi_filename_for_target("Arcus:nul.txt"), None);
+        assert_eq!(legacy_dpapi_filename_for_target("Arcus:.."), None);
+        assert_eq!(
+            legacy_dpapi_filename_for_target("Arcus:steam_login_secure").as_deref(),
+            Some("steam_login_secure.dpapi")
+        );
+    }
+
+    #[test]
+    fn save_dpapi_atomic_write_and_rollback_on_credman_delete_failure() {
+        let tmp = std::env::temp_dir().join(format!("arcus_dpapi_test_{}", uuid::Uuid::new_v4()));
+        let file = tmp.join("secret.dpapi");
+
+        // Rollback removes newly created file if cleanup fails.
+        let err = save_dpapi_with_cleanup(&file, b"new-bytes", || {
+            Err("simulated CredDeleteW error".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated CredDeleteW error"));
+        assert!(!file.exists());
+
+        // Successful save writes atomically.
+        save_dpapi_with_cleanup(&file, b"old-bytes", || Ok(())).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"old-bytes");
+
+        // Rollback restores previous bytes if subsequent cleanup fails.
+        let err2 = save_dpapi_with_cleanup(&file, b"replacement-bytes", || {
+            Err("simulated failure 2".to_string())
+        })
+        .unwrap_err();
+        assert!(err2.contains("simulated failure 2"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"old-bytes");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
