@@ -261,10 +261,90 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${Math.round(mb)} MB`;
 }
 
+const MONTH_NAME_TO_NUMBER: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+function validateYmd(
+  year: number,
+  month: number,
+  day: number
+): { year: number; month: number; day: number } | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+function parseLooseDateToYmd(
+  raw: string
+): { year: number; month: number; day: number } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const isoMatch = trimmed.match(/^(\d{4})([./-])(\d{1,2})\2(\d{1,2})(?:[T\s].*)?$/);
+  if (isoMatch) {
+    return validateYmd(Number(isoMatch[1]), Number(isoMatch[3]), Number(isoMatch[4]));
+  }
+
+  const dmyMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (dmyMatch) {
+    return validateYmd(Number(dmyMatch[3]), Number(dmyMatch[2]), Number(dmyMatch[1]));
+  }
+
+  const dayMonYearMatch = trimmed.match(/^(\d{1,2})\s+([A-Za-z]+)\.?,?\s+(\d{4})$/);
+  if (dayMonYearMatch) {
+    const month = MONTH_NAME_TO_NUMBER[dayMonYearMatch[2].toLowerCase()];
+    if (!month) return null;
+    return validateYmd(Number(dayMonYearMatch[3]), month, Number(dayMonYearMatch[1]));
+  }
+
+  const monDayYearMatch = trimmed.match(/^([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/);
+  if (monDayYearMatch) {
+    const month = MONTH_NAME_TO_NUMBER[monDayYearMatch[1].toLowerCase()];
+    if (!month) return null;
+    return validateYmd(Number(monDayYearMatch[3]), month, Number(monDayYearMatch[2]));
+  }
+
+  return null;
+}
+
 export function extractYear(releaseDate: string | null | undefined): string {
   if (!releaseDate) return '';
-  const match = releaseDate.match(/^(\d{4})/);
-  return match ? match[1] : '';
+  const trimmed = releaseDate.trim();
+  const match = trimmed.match(/^(\d{4})/);
+  if (match) return match[1];
+  const parsed = parseLooseDateToYmd(trimmed);
+  return parsed ? String(parsed.year) : '';
 }
 
 export function formatRelativeDate(iso: string | null | undefined): string {
@@ -286,13 +366,9 @@ export function formatRelativeDate(iso: string | null | undefined): string {
 export function formatIsoToDDMMYYYY(iso: string | null | undefined): string {
   if (!iso) return '';
   const trimmed = iso.trim();
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (isoMatch) {
-    return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
-  }
-  const dmyMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (dmyMatch) {
-    return trimmed;
+  const parsed = parseLooseDateToYmd(trimmed);
+  if (parsed) {
+    return `${String(parsed.day).padStart(2, '0')}/${String(parsed.month).padStart(2, '0')}/${parsed.year}`;
   }
   if (/^\d{4}$/.test(trimmed)) {
     return `01/01/${trimmed}`;
@@ -303,37 +379,9 @@ export function formatIsoToDDMMYYYY(iso: string | null | undefined): string {
 export function parseDDMMYYYYToIso(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const dmyMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (dmyMatch) {
-    const day = Number(dmyMatch[1]);
-    const month = Number(dmyMatch[2]);
-    const year = Number(dmyMatch[3]);
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-    const probe = new Date(Date.UTC(year, month - 1, day));
-    if (
-      probe.getUTCFullYear() !== year ||
-      probe.getUTCMonth() !== month - 1 ||
-      probe.getUTCDate() !== day
-    ) {
-      return null;
-    }
-    return `${dmyMatch[3]}-${dmyMatch[2]}-${dmyMatch[1]}`;
-  }
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (isoMatch) {
-    const year = Number(isoMatch[1]);
-    const month = Number(isoMatch[2]);
-    const day = Number(isoMatch[3]);
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-    const probe = new Date(Date.UTC(year, month - 1, day));
-    if (
-      probe.getUTCFullYear() !== year ||
-      probe.getUTCMonth() !== month - 1 ||
-      probe.getUTCDate() !== day
-    ) {
-      return null;
-    }
-    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  const parsed = parseLooseDateToYmd(trimmed);
+  if (parsed) {
+    return `${String(parsed.year).padStart(4, '0')}-${String(parsed.month).padStart(2, '0')}-${String(parsed.day).padStart(2, '0')}`;
   }
   if (/^\d{4}$/.test(trimmed)) {
     return `${trimmed}-01-01`;

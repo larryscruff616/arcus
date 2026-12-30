@@ -299,7 +299,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
       {/* Hero Section */}
       <div className="relative">
         {/* Full-bleed atmospheric backdrop */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-[440px] overflow-hidden">
+        <div className="pointer-events-none absolute inset-0 overflow-hidden">
           {heroSrc && failedHeroSrc !== heroSrc ? (
             <img
               src={heroSrc}
@@ -597,7 +597,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
       </div>
 
       {/* Balanced 2-Column Body */}
-      <div className="grid grid-cols-1 gap-8 border-t border-white/[0.06] px-8 py-7 lg:grid-cols-[minmax(0,1fr)_320px]">
+      <div className="relative z-0 grid grid-cols-1 gap-8 border-t border-white/[0.06] px-8 py-7 lg:grid-cols-[minmax(0,1fr)_320px]">
         {/* Left column: About + More in Collection */}
         <div className="min-w-0 space-y-8">
           <section>

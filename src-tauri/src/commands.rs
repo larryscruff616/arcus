@@ -2349,6 +2349,7 @@ async fn sync_store_inner(
 
             let was_cancelled = is_job_cancelled(job_id);
             let now = Utc::now().to_rfc3339();
+            let mut persisted_count = count;
             if let Ok(conn) = open_default_db() {
                 if let Ok(mut settings) = db::get_app_settings(&conn) {
                     let entry = settings
@@ -2358,7 +2359,7 @@ async fn sync_store_inner(
                     if !was_cancelled {
                         entry.last_synced_at = Some(now.clone());
                     }
-                    entry.last_game_count = count;
+                    persisted_count = entry.last_game_count;
                     let _ = db::save_app_settings(&conn, &settings);
                 }
             }
@@ -2371,10 +2372,10 @@ async fn sync_store_inner(
                     "complete".to_string()
                 },
                 is_running: false,
-                progress_current: count,
-                progress_total: count,
+                progress_current: persisted_count,
+                progress_total: persisted_count,
                 last_synced_at: if was_cancelled { None } else { Some(now) },
-                game_count: count,
+                game_count: persisted_count,
                 error_message: None,
                 detail_message: if was_cancelled {
                     Some("Sync cancelled".to_string())

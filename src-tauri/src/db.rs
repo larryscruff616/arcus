@@ -343,6 +343,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     migrate_v0_13_repair_multi_platform_rom_labels(conn)?;
     migrate_v0_14_updates(conn)?;
     migrate_v0_14_1_updates(conn)?;
+    migrate_v0_14_4_updates(conn)?;
     Ok(())
 }
 
@@ -1788,6 +1789,133 @@ fn migrate_v0_14_1_updates(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Removes category IDs for which `keep(id)` returns `false` from every array
+/// inside `app_settings.sidebar_layout`, writing back only if modified.
+fn prune_sidebar_layout_categories<F>(conn: &Connection, keep: F) -> Result<(), String>
+where
+    F: Fn(&str) -> bool,
+{
+    let raw_settings: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(json_str) = raw_settings else {
+        return Ok(());
+    };
+    let Ok(mut settings_val) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+        return Ok(());
+    };
+    let mut pruned = false;
+    if let Some(layout) = settings_val
+        .get_mut("sidebar_layout")
+        .and_then(|v| v.as_object_mut())
+    {
+        for (_k, v) in layout.iter_mut() {
+            if let Some(arr) = v.as_array_mut() {
+                let before = arr.len();
+                arr.retain(|item| item.as_str().map(&keep).unwrap_or(true));
+                if arr.len() != before {
+                    pruned = true;
+                }
+            }
+        }
+    }
+    if pruned {
+        let updated = serde_json::to_string(&settings_val)
+            .map_err(|e| format!("Failed to serialize pruned app_settings: {e}"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![updated],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Idempotent v0.14.4 migration:
+/// 1. Prunes orphan category UUIDs from `app_settings.sidebar_layout` arrays (DB2-21).
+/// 2. Normalizes non-ISO `games.release_date` strings (e.g. `"3 Aug, 2020"`, `"2008.04.08"`) to `"YYYY-MM-DD"`.
+fn migrate_v0_14_4_updates(conn: &Connection) -> Result<(), String> {
+    if !has_table(conn, "app_settings") {
+        return Ok(());
+    }
+    let already: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_14_4_updates'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already.is_some() {
+        return Ok(());
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin v0.14.4 migration transaction: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        if has_table(conn, "categories") {
+            let mut stmt = conn
+                .prepare("SELECT id FROM categories")
+                .map_err(|e| format!("Failed to query categories for v0.14.4 migration: {e}"))?;
+            let valid_ids: std::collections::HashSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+            prune_sidebar_layout_categories(conn, |id| valid_ids.contains(id))?;
+        }
+
+        if has_table(conn, "games") && has_column(conn, "games", "release_date") {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, release_date FROM games
+                     WHERE release_date IS NOT NULL AND TRIM(release_date) != ''",
+                )
+                .map_err(|e| format!("Failed to query release_date for v0.14.4 migration: {e}"))?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+            for (id, rd) in rows {
+                if let Some(norm) = crate::metadata::normalize_release_date_iso(&rd) {
+                    if norm != rd {
+                        conn.execute(
+                            "UPDATE games SET release_date = ?1 WHERE id = ?2",
+                            params![norm, id],
+                        )
+                        .map_err(|e| format!("Failed to normalize release_date for {id}: {e}"))?;
+                    }
+                }
+            }
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('migrated_v0_14_4_updates', 'true')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("Failed to commit v0.14.4 migration transaction: {e}")),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 /// One-time v0.4.0 cleanup removing stray `Xbox360BackwardCompat` entries.
@@ -5793,13 +5921,29 @@ pub fn set_category_poster(
 }
 
 pub fn delete_category(conn: &Connection, category_id: &str) -> Result<(), String> {
-    let affected = conn
-        .execute("DELETE FROM categories WHERE id = ?1", params![category_id])
-        .map_err(|e| e.to_string())?;
-    if affected == 0 {
-        return Err(format!("Category not found: {}", category_id));
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin delete_category transaction: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        let affected = conn
+            .execute("DELETE FROM categories WHERE id = ?1", params![category_id])
+            .map_err(|e| e.to_string())?;
+        if affected == 0 {
+            return Err(format!("Category not found: {}", category_id));
+        }
+        if has_table(conn, "app_settings") {
+            prune_sidebar_layout_categories(conn, |id| id != category_id)?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("Failed to commit delete_category transaction: {e}")),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
     }
-    Ok(())
 }
 
 pub fn add_games_to_category(conn: &Connection, category_id: &str, game_ids: &[String]) -> Result<(), String> {
@@ -10714,5 +10858,155 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prof_after_del, None);
+    }
+
+    #[test]
+    fn delete_category_prunes_sidebar_layout_hidden_categories() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO categories (id, name, is_smart_filter) VALUES ('cat-keep', 'Keep', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO categories (id, name, is_smart_filter) VALUES ('cat-del', 'Delete Me', 0)",
+            [],
+        )
+        .unwrap();
+        let settings_json = serde_json::json!({
+            "sidebar_layout": {
+                "hidden_categories": ["cat-keep", "cat-del"],
+                "pinned_categories": ["cat-del", "cat-keep"],
+                "category_order": ["cat-keep", "cat-del"]
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![settings_json],
+        )
+        .unwrap();
+
+        delete_category(&conn, "cat-del").unwrap();
+
+        let err = delete_category(&conn, "cat-del").unwrap_err();
+        assert!(err.contains("Category not found: cat-del"));
+
+        let saved: String = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            val["sidebar_layout"]["hidden_categories"],
+            serde_json::json!(["cat-keep"])
+        );
+        assert_eq!(
+            val["sidebar_layout"]["pinned_categories"],
+            serde_json::json!(["cat-keep"])
+        );
+        assert_eq!(
+            val["sidebar_layout"]["category_order"],
+            serde_json::json!(["cat-keep"])
+        );
+    }
+
+    #[test]
+    fn migrate_v0_14_4_updates_prunes_and_normalizes_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        // Reset migration marker so we can simulate a pre-v0.14.4 database.
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'migrated_v0_14_4_updates'",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO categories (id, name, is_smart_filter) VALUES ('cat-valid', 'Valid', 0)",
+            [],
+        )
+        .unwrap();
+        let settings_json = serde_json::json!({
+            "sidebar_layout": {
+                "hidden_categories": ["cat-valid", "cat-orphan-uuid"]
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
+            params![settings_json],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, release_date, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g-dmy', 'Game DMY', 'Game DMY', '3 Aug, 2020', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, release_date, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g-dot', 'Game Dot', 'Game Dot', '2008.04.08', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO games (id, title, sort_title, release_date, controller_support, completion_status, is_favorite, is_hidden, added_at)
+             VALUES ('g-iso', 'Game ISO', 'Game ISO', '2021-11-05', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        migrate_v0_14_4_updates(&conn).unwrap();
+
+        let saved: String = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            val["sidebar_layout"]["hidden_categories"],
+            serde_json::json!(["cat-valid"])
+        );
+
+        let get_rd = |id: &str| -> String {
+            conn.query_row(
+                "SELECT release_date FROM games WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(get_rd("g-dmy"), "2020-08-03");
+        assert_eq!(get_rd("g-dot"), "2008-04-08");
+        assert_eq!(get_rd("g-iso"), "2021-11-05");
+
+        let marker: String = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'migrated_v0_14_4_updates'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "true");
+
+        // Re-running migration must be a no-op (gated by marker).
+        conn.execute(
+            "UPDATE games SET release_date = '1 Jan, 1999' WHERE id = 'g-iso'",
+            [],
+        )
+        .unwrap();
+        migrate_v0_14_4_updates(&conn).unwrap();
+        assert_eq!(get_rd("g-iso"), "1 Jan, 1999");
     }
 }

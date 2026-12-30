@@ -1045,27 +1045,26 @@ pub fn parse_filtered_products_page(json_str: &str) -> Result<(Vec<DiscoveredGam
             continue;
         }
         let _ = (&p.slug, &p.url);
-        let release_date = p.release_date.and_then(|v| match v {
-            serde_json::Value::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(
-                        t.split([' ', 'T'])
-                            .next()
-                            .unwrap_or(t)
-                            .trim()
-                            .to_string(),
-                    )
-                }
+        let release_date = p.release_date.and_then(|v| {
+            let raw = match v {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Object(map) => map
+                    .get("date")
+                    .and_then(|d| d.as_str())
+                    .map(String::from)?,
+                _ => return None,
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
             }
-            serde_json::Value::Object(map) => map
-                .get("date")
-                .and_then(|d| d.as_str())
-                .map(|s| s.trim().split([' ', 'T']).next().unwrap_or(s).to_string())
-                .filter(|s| !s.trim().is_empty()),
-            _ => None,
+            crate::metadata::normalize_release_date_iso(trimmed).or_else(|| {
+                if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    Some(trimmed.to_string())
+                } else {
+                    None
+                }
+            })
         });
 
         out.push(DiscoveredGame {
