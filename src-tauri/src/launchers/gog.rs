@@ -207,7 +207,11 @@ pub enum GogPlayTask {
 
 fn is_abs_path(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.starts_with('/') || trimmed.starts_with(r"\\") {
+    if trimmed.starts_with(r"\\") {
+        return true;
+    }
+    #[cfg(not(target_os = "windows"))]
+    if trimmed.starts_with('/') {
         return true;
     }
     let bytes = trimmed.as_bytes();
@@ -215,6 +219,39 @@ fn is_abs_path(raw: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_allowed_gog_url(link: &str) -> bool {
+    let lower = link.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("goggalaxy://")
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => out.push(n),
+        }
+    }
+    out
+}
+
+fn is_path_within_dir(path: &Path, base: &Path) -> bool {
+    if let (Ok(canon_path), Ok(canon_base)) = (path.canonicalize(), base.canonicalize()) {
+        return canon_path.starts_with(&canon_base);
+    }
+    let norm_path = normalize_lexical(path);
+    let norm_base = normalize_lexical(base);
+    norm_path.starts_with(&norm_base)
 }
 
 fn join_rel(base: &Path, rel: &str) -> PathBuf {
@@ -287,7 +324,7 @@ pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Optio
             .get("link")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty() && is_allowed_gog_url(s))?;
         return Some(GogPlayTask::Url(link.to_string()));
     }
 
@@ -346,6 +383,12 @@ pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Optio
             .unwrap_or_else(|| install_dir.to_path_buf());
         (exe, wd)
     };
+
+    if !is_path_within_dir(&full_exe, install_dir)
+        || !is_path_within_dir(&full_working_dir, install_dir)
+    {
+        return None;
+    }
 
     let args = if raw_args.is_empty() {
         Vec::new()
@@ -622,20 +665,20 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let token_to_use = match (access_opt, refresh_opt.as_deref()) {
-            (Some(tok), _) => Some(tok),
-            (None, Some(rt)) => match refresh_gog_token(rt).await {
-                Ok(t) => Some(t),
+        let (token_to_use, effective_refresh) = match (access_opt, refresh_opt) {
+            (Some(tok), rt) => (Some(tok), rt),
+            (None, Some(rt)) => match refresh_gog_token(&rt).await {
+                Ok((new_access, new_refresh)) => (Some(new_access), Some(new_refresh)),
                 Err(e) => {
                     eprintln!("[arcus][gog] token refresh failed during scan: {e}");
-                    None
+                    (None, Some(rt))
                 }
             },
-            (None, None) => None,
+            (None, None) => (None, None),
         };
 
         if let Some(tok) = token_to_use {
-            match fetch_owned_games(&tok, refresh_opt.as_deref()).await {
+            match fetch_owned_games(&tok, effective_refresh.as_deref()).await {
                 Ok(owned) => {
                     for g in owned {
                         if let Some(ref id) = g.external_app_id {
@@ -1115,12 +1158,12 @@ struct GogTokenResponse {
     refresh_token: Option<String>,
 }
 
-async fn refresh_gog_token(refresh_token: &str) -> Result<String, String> {
+async fn refresh_gog_token(refresh_token: &str) -> Result<(String, String), String> {
     let auth_gen = credentials::auth_generation("gog");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+        .map_err(|e| format!("Failed to build HTTP client: {}", e.without_url()))?;
 
     let resp = client
         .get("https://auth.gog.com/token")
@@ -1132,14 +1175,14 @@ async fn refresh_gog_token(refresh_token: &str) -> Result<String, String> {
         ])
         .send()
         .await
-        .map_err(|e| format!("GOG token refresh failed: {e}"))?;
+        .map_err(|e| format!("GOG token refresh failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("GOG token refresh returned HTTP {}", resp.status()));
     }
     let body: GogTokenResponse = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse GOG token response: {e}"))?;
+        .map_err(|e| format!("Failed to parse GOG token response: {}", e.without_url()))?;
     let new_access = body
         .access_token
         .filter(|s| !s.trim().is_empty())
@@ -1147,11 +1190,18 @@ async fn refresh_gog_token(refresh_token: &str) -> Result<String, String> {
     if credentials::auth_generation("gog") != auth_gen {
         return Err("GOG account was disconnected while refreshing token".to_string());
     }
-    let _ = credentials::save_secret("gog_access_token", &new_access);
-    if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
-        let _ = credentials::save_secret("gog_refresh_token", &new_refresh);
-    }
-    Ok(new_access)
+    credentials::save_secret("gog_access_token", &new_access)
+        .map_err(|e| format!("Failed to persist refreshed GOG access token: {e}"))?;
+    let effective_refresh = if let Some(new_refresh) =
+        body.refresh_token.filter(|s| !s.trim().is_empty())
+    {
+        credentials::save_secret("gog_refresh_token", &new_refresh)
+            .map_err(|e| format!("Failed to persist rotated GOG refresh token: {e}"))?;
+        new_refresh
+    } else {
+        refresh_token.to_string()
+    };
+    Ok((new_access, effective_refresh))
 }
 
 async fn send_gog_get_with_retry(
@@ -1210,7 +1260,7 @@ async fn fetch_owned_games(
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
             if let Some(rt) = refresh_token {
                 match refresh_gog_token(rt).await {
-                    Ok(new_tok) => {
+                    Ok((new_tok, _)) => {
                         refreshed_once = true;
                         active_token = new_tok;
                         resp = send_gog_get_with_retry(&client, &url, Some(&active_token)).await?;
@@ -1253,7 +1303,8 @@ async fn fetch_owned_games(
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
         if let Some(rt) = refresh_token {
-            active_token = refresh_gog_token(rt).await?;
+            let (new_tok, _) = refresh_gog_token(rt).await?;
+            active_token = new_tok;
             resp = send_gog_get_with_retry(
                 &client,
                 "https://embed.gog.com/user/data/games",
@@ -1609,5 +1660,58 @@ mod tests {
             join_rel(Path::new("/games/gog/sub"), r"..\bin\game.exe"),
             PathBuf::from("/games/gog/bin/game.exe")
         );
+    }
+
+    #[test]
+    fn gog_play_task_security_and_abs_path_gating() {
+        let install = Path::new("/games/gog/test");
+
+        // SEC-03: allowed URL schemes
+        for url in [
+            "http://example.com/play",
+            "https://example.com/play",
+            "goggalaxy://openGameView/123",
+            "HTTPS://example.com/play",
+        ] {
+            let json = format!(
+                r#"{{"playTasks":[{{"isPrimary":true,"type":"URLTask","link":"{url}"}}]}}"#
+            );
+            assert_eq!(
+                parse_gog_primary_play_task(&json, install),
+                Some(GogPlayTask::Url(url.to_string()))
+            );
+        }
+
+        // SEC-03: rejected URL schemes
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "cmd://run",
+            "ms-settings:display",
+            "http:relative",
+        ] {
+            let json = format!(
+                r#"{{"playTasks":[{{"isPrimary":true,"type":"URLTask","link":"{bad}"}}]}}"#
+            );
+            assert_eq!(parse_gog_primary_play_task(&json, install), None);
+        }
+
+        // SEC-03: reject escaping relative and arbitrary absolute FileTask paths
+        let escape = r#"{"playTasks":[{"isPrimary":true,"type":"FileTask","path":"../../bin/sh"}]}"#;
+        assert_eq!(parse_gog_primary_play_task(escape, install), None);
+
+        let escape_wd = r#"{"playTasks":[{"isPrimary":true,"type":"FileTask","path":"game.exe","workingDir":"../other"}]}"#;
+        assert_eq!(parse_gog_primary_play_task(escape_wd, install), None);
+
+        let abs_outside = r#"{"playTasks":[{"isPrimary":true,"type":"FileTask","path":"C:\\Windows\\System32\\cmd.exe"}]}"#;
+        assert_eq!(parse_gog_primary_play_task(abs_outside, install), None);
+
+        // STORE-09: leading slash absolute check gated to non-Windows
+        assert!(is_abs_path(r"C:\Games\Test\game.exe"));
+        assert!(is_abs_path(r"\\server\share\game.exe"));
+        #[cfg(not(target_os = "windows"))]
+        assert!(is_abs_path("/opt/games/test"));
+        #[cfg(target_os = "windows")]
+        assert!(!is_abs_path("/opt/games/test"));
     }
 }

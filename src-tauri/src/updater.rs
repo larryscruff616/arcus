@@ -5,6 +5,9 @@ use serde::Deserialize;
 
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/larryscruff616/arcus/releases/latest";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const GITHUB_RELEASE_BY_TAG_PREFIX: &str =
+    "https://api.github.com/repos/larryscruff616/arcus/releases/tags/";
 const ALLOWED_DOWNLOAD_PATH_PREFIX: &str = "/larryscruff616/arcus/releases/download/";
 const ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "github.com",
@@ -26,6 +29,9 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +348,334 @@ fn validate_installer_filename(filename: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust FIPS 180-4 SHA-256 & release checksum verification (SEC-02)
+// ---------------------------------------------------------------------------
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let needed = 64 - self.buffer_len;
+            if data.len() < needed {
+                self.buffer[self.buffer_len..self.buffer_len + data.len()].copy_from_slice(data);
+                self.buffer_len += data.len();
+                return;
+            }
+            self.buffer[self.buffer_len..64].copy_from_slice(&data[..needed]);
+            Self::compress_block(&mut self.state, &self.buffer);
+            self.buffer_len = 0;
+            data = &data[needed..];
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress_block(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            Self::compress_block(&mut self.state, &self.buffer);
+            self.buffer_len = 0;
+        }
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.buffer);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn finalize_hex(self) -> String {
+        let digest = self.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 128
+        && tag != "."
+        && tag != ".."
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn extract_release_tag(download_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(download_url).ok()?;
+    let rest = parsed.path().strip_prefix(ALLOWED_DOWNLOAD_PATH_PREFIX)?;
+    let (tag, filename_part) = rest.split_once('/')?;
+    if filename_part.is_empty() || !is_valid_release_tag(tag) {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_asset_digest_sha256(digest: &str) -> Option<String> {
+    let trimmed = digest.trim();
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        parse_sha256_hex(&trimmed[7..])
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_sha256sums_for_file(contents: &str, filename: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash_raw = parts.next()?;
+        let Some(name_raw) = parts.next() else {
+            continue;
+        };
+        let Some(hash) = parse_sha256_hex(hash_raw) else {
+            continue;
+        };
+        let cleaned_name = name_raw.strip_prefix('*').unwrap_or(name_raw);
+        let base_name = cleaned_name.rsplit(['/', '\\']).next().unwrap_or(cleaned_name);
+        if cleaned_name.eq_ignore_ascii_case(filename) || base_name.eq_ignore_ascii_case(filename) {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_expected_sha256_from_sources(
+    asset_digest: Option<&str>,
+    sums_text: Option<&str>,
+    filename: &str,
+) -> Result<String, String> {
+    let from_digest = asset_digest.and_then(parse_asset_digest_sha256);
+    let from_sums = sums_text.and_then(|text| parse_sha256sums_for_file(text, filename));
+    match (from_digest, from_sums) {
+        (Some(d), Some(s)) => {
+            if d == s {
+                Ok(d)
+            } else {
+                Err(format!(
+                    "Conflicting SHA-256 checksums for '{filename}' (release asset digest does not match SHA256SUMS.txt)."
+                ))
+            }
+        }
+        (Some(d), None) => Ok(d),
+        (None, Some(s)) => Ok(s),
+        (None, None) => Err(format!(
+            "No SHA-256 checksum found for update installer '{filename}'."
+        )),
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn verify_sha256_digest(actual_hex: &str, expected_hex: &str) -> Result<(), String> {
+    let a = actual_hex.trim().to_ascii_lowercase();
+    let b = expected_hex.trim().to_ascii_lowercase();
+    let matches = a.len() == 64
+        && b.len() == 64
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0;
+    if matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "Update installer SHA-256 checksum mismatch (expected {b}, got {a})."
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn fetch_expected_installer_sha256(
+    client: &reqwest::Client,
+    download_url: &str,
+    filename: &str,
+) -> Result<String, String> {
+    let tag = extract_release_tag(download_url)
+        .ok_or_else(|| "Could not determine valid release tag from update URL.".to_string())?;
+    let release_api_url = format!("{GITHUB_RELEASE_BY_TAG_PREFIX}{tag}");
+    let api_redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects while fetching release metadata");
+        }
+        let allowed = attempt.url().scheme() == "https"
+            && attempt.url().host_str().is_some_and(|h| {
+                let lower = h.to_ascii_lowercase();
+                lower == "api.github.com" || is_allowed_redirect_url(attempt.url())
+            });
+        if !allowed {
+            return attempt.error("Refusing redirect to untrusted GitHub API URL");
+        }
+        attempt.follow()
+    });
+    let api_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("Arcus-Launcher")
+        .redirect(api_redirect_policy)
+        .build()
+        .map_err(|e| format!("Failed to build GitHub API client: {}", e))?;
+    let resp = api_client
+        .get(&release_api_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch release checksums: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub Releases tag API returned HTTP {} while verifying update checksum.",
+            resp.status()
+        ));
+    }
+    let release: GitHubRelease =
+        crate::artwork::read_response_json_limited(resp, 2 * 1024 * 1024).await?;
+
+    let asset_digest = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(filename))
+        .and_then(|a| a.digest.as_deref());
+
+    let sums_text = if let Some(sums_asset) = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+    {
+        validate_download_url(&sums_asset.browser_download_url)?;
+        let sums_resp = client
+            .get(&sums_asset.browser_download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to download SHA256SUMS.txt: {}", e.without_url()))?;
+        if !sums_resp.status().is_success() {
+            return Err(format!(
+                "SHA256SUMS.txt download failed with HTTP {}",
+                sums_resp.status()
+            ));
+        }
+        Some(crate::artwork::read_response_text_limited(sums_resp, 256 * 1024).await?)
+    } else {
+        None
+    };
+
+    resolve_expected_sha256_from_sources(asset_digest, sums_text.as_deref(), filename)
+}
+
 /// Downloads the Arcus installer to the temp directory and launches it.
 pub async fn download_and_launch_update(download_url: &str) -> Result<(), String> {
     validate_download_url(download_url)?;
@@ -408,6 +742,7 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
             .open(&dest_path)
             .map_err(|e| format!("Failed to create temp file for update installer: {}", e))?;
 
+        let mut hasher = Sha256::new();
         let mut total_bytes: usize = 0;
         loop {
             match resp.chunk().await {
@@ -421,6 +756,7 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
                             MAX_UPDATER_BYTES / (1024 * 1024)
                         ));
                     }
+                    hasher.update(&chunk);
                     if let Err(e) = file.write_all(&chunk) {
                         drop(file);
                         let _ = std::fs::remove_file(&dest_path);
@@ -445,6 +781,19 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
         if total_bytes == 0 {
             let _ = std::fs::remove_file(&dest_path);
             return Err("Downloaded update installer is empty.".to_string());
+        }
+
+        let actual_sha256 = hasher.finalize_hex();
+        let expected_sha256 = match fetch_expected_installer_sha256(&client, download_url, &filename).await {
+            Ok(hash) => hash,
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest_path);
+                return Err(e);
+            }
+        };
+        if let Err(e) = verify_sha256_digest(&actual_sha256, &expected_sha256) {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(e);
         }
 
         let lower = filename.to_ascii_lowercase();
@@ -611,14 +960,17 @@ mod tests {
             GitHubAsset {
                 name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
+                digest: None,
             },
             GitHubAsset {
                 name: "Arcus_0.4.0_portable.exe".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/other-exe".to_string(),
+                digest: None,
             },
             GitHubAsset {
                 name: "Arcus_0.4.0_x64-setup.exe".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/nsis-exe".to_string(),
+                digest: None,
             },
         ];
         assert_eq!(
@@ -630,10 +982,12 @@ mod tests {
             GitHubAsset {
                 name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
+                digest: None,
             },
             GitHubAsset {
                 name: "Arcus_0.4.0_Installer.exe".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/installer-exe".to_string(),
+                digest: None,
             },
         ];
         assert_eq!(
@@ -646,10 +1000,12 @@ mod tests {
             GitHubAsset {
                 name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
+                digest: None,
             },
             GitHubAsset {
                 name: "Arcus_0.4.0_portable.exe".to_string(),
                 browser_download_url: "https://github.com/larryscruff616/arcus/portable-exe".to_string(),
+                digest: None,
             },
         ];
         assert_eq!(
@@ -660,16 +1016,118 @@ mod tests {
         let portable_only = vec![GitHubAsset {
             name: "Arcus_0.4.0_portable.exe".to_string(),
             browser_download_url: "https://github.com/larryscruff616/arcus/portable-exe".to_string(),
+            digest: None,
         }];
         assert_eq!(select_installer_asset(&portable_only), None);
 
         let msi_only = vec![GitHubAsset {
             name: "Arcus_0.4.0_x64_en-US.msi".to_string(),
             browser_download_url: "https://github.com/larryscruff616/arcus/msi".to_string(),
+            digest: None,
         }];
         assert_eq!(
             select_installer_asset(&msi_only).as_deref(),
             Some("https://github.com/larryscruff616/arcus/msi")
         );
+    }
+
+    #[test]
+    fn computes_fips_180_4_sha256_vectors() {
+        let mut h_empty = Sha256::new();
+        h_empty.update(b"");
+        assert_eq!(
+            h_empty.finalize_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let mut h_abc = Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let multi = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let mut h_multi = Sha256::new();
+        h_multi.update(&multi[..17]);
+        h_multi.update(&multi[17..]);
+        assert_eq!(
+            h_multi.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn extracts_and_validates_release_tags() {
+        assert_eq!(
+            extract_release_tag(
+                "https://github.com/larryscruff616/arcus/releases/download/v0.14.5/Arcus_0.14.5_x64-setup.exe"
+            )
+            .as_deref(),
+            Some("v0.14.5")
+        );
+        assert_eq!(
+            extract_release_tag(
+                "https://github.com/larryscruff616/arcus/releases/download/v0.14.5-rc.1+build/Arcus.msi"
+            )
+            .as_deref(),
+            Some("v0.14.5-rc.1+build")
+        );
+        assert_eq!(
+            extract_release_tag(
+                "https://github.com/larryscruff616/arcus/releases/download/../evil.exe"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_release_tag(
+                "https://github.com/larryscruff616/arcus/releases/download/bad$tag/Arcus.exe"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_and_rejects_mismatches() {
+        let hash_exe = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let hash_other = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let sums = format!(
+            "# comment\n{hash_other}  Arcus_0.14.5_x64_en-US.msi\n{}  *nsis/Arcus_0.14.5_x64-setup.exe\n",
+            hash_exe.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_sha256sums_for_file(&sums, "Arcus_0.14.5_x64-setup.exe").as_deref(),
+            Some(hash_exe)
+        );
+        assert_eq!(
+            parse_sha256sums_for_file(&sums, "Arcus_0.14.5_x64_en-US.msi").as_deref(),
+            Some(hash_other)
+        );
+        assert_eq!(parse_sha256sums_for_file(&sums, "missing.exe"), None);
+
+        let digest_ok = format!("sha256:{hash_exe}");
+        let digest_bad = format!("sha256:{hash_other}");
+        assert_eq!(
+            resolve_expected_sha256_from_sources(
+                Some(&digest_ok),
+                Some(&sums),
+                "Arcus_0.14.5_x64-setup.exe"
+            )
+            .as_deref(),
+            Ok(hash_exe)
+        );
+        assert!(resolve_expected_sha256_from_sources(
+            Some(&digest_bad),
+            Some(&sums),
+            "Arcus_0.14.5_x64-setup.exe"
+        )
+        .is_err());
+        assert!(
+            resolve_expected_sha256_from_sources(None, None, "Arcus_0.14.5_x64-setup.exe").is_err()
+        );
+
+        assert!(verify_sha256_digest(hash_exe, &hash_exe.to_ascii_uppercase()).is_ok());
+        assert!(verify_sha256_digest(hash_exe, hash_other).is_err());
+        assert!(verify_sha256_digest("short", hash_exe).is_err());
     }
 }

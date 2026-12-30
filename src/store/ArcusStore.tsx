@@ -694,7 +694,7 @@ interface ArcusCoreContextValue {
   // Filters & Selection
   filters: LibraryFilterState;
   updateFilters: (patch: Partial<LibraryFilterState>) => void;
-  resetFilters: () => void;
+  resetFilters: (opts?: { includeSearch?: boolean }) => void;
   selectedKeys: string[];
   selectedGameIds: string[];
   expandSelectedGameIds: (keys?: string[], scopedGameIds?: string[]) => string[];
@@ -726,12 +726,12 @@ interface ArcusCoreContextValue {
   // Real IPC Mutations
   addManualGame: (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => Promise<void>;
   updateGame: (game: Game, categoryIds?: string[]) => Promise<void>;
-  bulkUpdateGames: (req: BulkUpdateGamesRequest) => Promise<void>;
+  bulkUpdateGames: (req: BulkUpdateGamesRequest) => Promise<boolean>;
   mergeGames: (
     primaryGameId: string,
     secondaryGameIds: string[],
     sourceLabels?: Record<string, string>
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   splitGameSource: (sourceId: string) => Promise<string | null>;
   bulkUpdateMetadata: (
     targetKind: 'store' | 'platform',
@@ -765,7 +765,7 @@ interface ArcusCoreContextValue {
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   updateSettingsNow: (patch: Partial<AppSettings>) => Promise<AppSettings>;
-  cancelPendingSaves: () => void;
+  cancelPendingSaves: () => Promise<void>;
   registerBeforeExitFlush: (fn: () => Promise<void>) => () => void;
   toggleStoreEnabled: (store: StoreLauncherType, enabled: boolean) => Promise<void>;
   connectStore: (store: StoreLauncherType) => Promise<void>;
@@ -925,8 +925,10 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const settingsSaveTimerRef = useRef<number | null>(null);
   const pendingSettingsPatchRef = useRef<Partial<AppSettings> | null>(null);
   const settingsSaveInFlightRef = useRef<Promise<void> | null>(null);
+  const settingsEpochRef = useRef<number>(0);
   const beforeExitCallbacksRef = useRef<Set<() => Promise<void>>>(new Set());
   const mutationVersionRef = useRef<number>(0);
+  const inFlightMutationsRef = useRef<number>(0);
   const hasOpenModal = activeModal.type !== 'none' || removeConfirm !== null || settingsModalOpen;
   const hasOpenModalRef = useRef<boolean>(hasOpenModal);
   hasOpenModalRef.current = hasOpenModal;
@@ -977,8 +979,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           refreshQueuedRef.current = false;
           const startVersion = mutationVersionRef.current;
           const payload = await arcusApi.loadLibrary();
-          // Discard stale snapshot if an optimistic local mutation committed mid-flight (CONF-14)
-          if (mutationVersionRef.current !== startVersion) {
+          // Discard stale snapshot if an optimistic local mutation is in flight or committed mid-flight (CONF-14, FE-05)
+          if (inFlightMutationsRef.current > 0 || mutationVersionRef.current !== startVersion) {
+            if (inFlightMutationsRef.current > 0) {
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 50));
+            }
             refreshQueuedRef.current = true;
             continue;
           }
@@ -1027,7 +1032,38 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           }
           setSettingsLoadedFromBackend(true);
           if (payload.sync_status) {
-            setSyncStatus(payload.sync_status);
+            const incoming = payload.sync_status;
+            setSyncStatus((prev) => {
+              const mergedStores: Record<string, StoreSyncStatus> = { ...incoming.stores };
+              let hasCancelling = false;
+              for (const [storeKey, prevEntry] of Object.entries(prev.stores)) {
+                const nextEntry = mergedStores[storeKey];
+                if (
+                  prevEntry.phase === 'cancelling' &&
+                  prevEntry.is_running &&
+                  nextEntry?.is_running &&
+                  nextEntry.phase !== 'cancelled' &&
+                  nextEntry.phase !== 'complete' &&
+                  nextEntry.phase !== 'error'
+                ) {
+                  mergedStores[storeKey] = {
+                    ...nextEntry,
+                    phase: 'cancelling',
+                    is_running: true,
+                  };
+                  hasCancelling = true;
+                }
+              }
+              if (!hasCancelling) {
+                return incoming;
+              }
+              return {
+                ...incoming,
+                is_syncing: true,
+                active_store: incoming.active_store ?? prev.active_store,
+                stores: mergedStores,
+              };
+            });
           }
           setLoadError(null);
           writeStartupCache({
@@ -1064,25 +1100,43 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       const drain = async () => {
         try {
           while (pendingSettingsPatchRef.current !== null) {
+            const epoch = settingsEpochRef.current;
             const nextPatch = pendingSettingsPatchRef.current;
             pendingSettingsPatchRef.current = null;
-            const saved = await arcusApi.patchAppSettings(nextPatch);
-            const norm = normalizeSettings(saved);
-            const finalSettings = pendingSettingsPatchRef.current
-              ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
-              : norm;
-            settingsRef.current = finalSettings;
-            setSettings(finalSettings);
+            try {
+              const saved = await arcusApi.patchAppSettings(nextPatch);
+              if (settingsEpochRef.current !== epoch) {
+                continue;
+              }
+              const norm = normalizeSettings(saved);
+              const finalSettings = pendingSettingsPatchRef.current
+                ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
+                : norm;
+              settingsRef.current = finalSettings;
+              setSettings(finalSettings);
+            } catch (err) {
+              if (settingsEpochRef.current !== epoch) {
+                continue;
+              }
+              pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
+              // Refresh authoritative settings so optimistic state does not stay drifted (FE-04)
+              try {
+                const fresh = await arcusApi.loadLibrary();
+                if (settingsEpochRef.current === epoch && fresh?.settings) {
+                  const norm = normalizeSettings(fresh.settings);
+                  const finalSettings = pendingSettingsPatchRef.current
+                    ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
+                    : norm;
+                  settingsRef.current = finalSettings;
+                  setSettings(finalSettings);
+                }
+              } catch {
+                // Best-effort rollback refresh
+              }
+            }
           }
-        } catch (err) {
-          pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
         } finally {
-          if (pendingSettingsPatchRef.current !== null) {
-            const retryPromise = drain();
-            settingsSaveInFlightRef.current = retryPromise;
-          } else {
-            settingsSaveInFlightRef.current = null;
-          }
+          settingsSaveInFlightRef.current = null;
         }
       };
       const promise = drain();
@@ -1134,14 +1188,15 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       if (pendingSettingsPatchRef.current !== null) {
         const toFlush = pendingSettingsPatchRef.current;
         pendingSettingsPatchRef.current = null;
-        await enqueueSettingsSave(toFlush);
+        await enqueueSettingsSave(toFlush).catch(() => {});
       } else if (settingsSaveInFlightRef.current) {
-        await settingsSaveInFlightRef.current;
+        await settingsSaveInFlightRef.current.catch(() => {});
       }
     }
   }, [enqueueSettingsSave]);
 
-  const cancelPendingSaves = useCallback(() => {
+  const cancelPendingSaves = useCallback(async (): Promise<void> => {
+    settingsEpochRef.current += 1;
     if (settingsSaveTimerRef.current !== null) {
       window.clearTimeout(settingsSaveTimerRef.current);
       settingsSaveTimerRef.current = null;
@@ -1152,6 +1207,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     }
     pendingSettingsPatchRef.current = null;
     lastSavedFiltersJsonRef.current = buildPersistedFiltersJson(filtersRef.current);
+    if (settingsSaveInFlightRef.current) {
+      await settingsSaveInFlightRef.current.catch(() => {});
+    }
   }, []);
 
   const registerBeforeExitFlush = useCallback((fn: () => Promise<void>) => {
@@ -1286,8 +1344,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         .catch(() => {});
 
       void listen('arcus-flush-before-exit', async () => {
-        await runAsyncFlush();
-        await arcusApi.ackShutdownFlush().catch(() => {});
+        try {
+          await runAsyncFlush();
+        } finally {
+          await arcusApi.ackShutdownFlush().catch(() => {});
+        }
       })
         .then((fn) => {
           if (cancelled) fn();
@@ -1377,6 +1438,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     if (!isTauriRuntime()) return;
     let active = true;
     let unlistenAuth: (() => void) | undefined;
+    let unlistenAuthError: (() => void) | undefined;
     let unlistenSync: (() => void) | undefined;
     let unlistenLibrary: (() => void) | undefined;
     let libraryDebounce: number | undefined;
@@ -1392,6 +1454,17 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     })
       .then((fn) => {
         if (active) unlistenAuth = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void listen<{ store: string; error: string }>('store-auth-error', (event) => {
+      const { store, error } = event.payload;
+      const label = LAUNCHER_LABELS[store as LauncherType] ?? store;
+      pushToast(`${label} sign-in failed: ${error}`, 'error');
+    })
+      .then((fn) => {
+        if (active) unlistenAuthError = fn;
         else fn();
       })
       .catch(() => {});
@@ -1436,6 +1509,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       active = false;
       if (libraryDebounce !== undefined) window.clearTimeout(libraryDebounce);
       if (unlistenAuth) unlistenAuth();
+      if (unlistenAuthError) unlistenAuthError();
       if (unlistenSync) unlistenSync();
       if (unlistenLibrary) unlistenLibrary();
     };
@@ -1862,7 +1936,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const resetFilters = useCallback(() => {
+  const resetFilters = useCallback((opts?: { includeSearch?: boolean }) => {
     userMutatedFiltersRef.current = true;
     setFilters((prev) => ({
       ...DEFAULT_FILTERS,
@@ -1870,7 +1944,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       category_id: prev.category_id,
       favorites_only: prev.favorites_only,
       sort_by: prev.sort_by,
-      search_query: prev.search_query,
+      search_query: opts?.includeSearch ? '' : prev.search_query,
     }));
   }, []);
 
@@ -2072,13 +2146,15 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const bulkUpdateGames = useCallback(
-    async (req: BulkUpdateGamesRequest) => {
+    async (req: BulkUpdateGamesRequest): Promise<boolean> => {
       try {
         await arcusApi.bulkUpdateGames(req);
         await refreshLibrary();
         pushToast(`Updated ${req.game_ids.length} game${req.game_ids.length === 1 ? '' : 's'}`, 'success');
+        return true;
       } catch (err) {
         pushToast(`Bulk update failed: ${errMessage(err)}`, 'error');
+        return false;
       }
     },
     [refreshLibrary, pushToast]
@@ -2089,7 +2165,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       primaryGameId: string,
       secondaryGameIds: string[],
       sourceLabels?: Record<string, string>
-    ) => {
+    ): Promise<boolean> => {
       try {
         await arcusApi.mergeGames(primaryGameId, secondaryGameIds, sourceLabels);
         clearSelection();
@@ -2101,8 +2177,10 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           navigateGameDetail(primaryGameId);
         }
         await refreshLibrary();
+        return true;
       } catch (err) {
         pushToast(`Failed to merge games: ${errMessage(err)}`, 'error');
+        return false;
       }
     },
     [clearSelection, navigateGameDetail, refreshLibrary, pushToast]
@@ -2178,11 +2256,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       setGames((prev) =>
         prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g))
       );
+      let mutationError: unknown = null;
+      inFlightMutationsRef.current += 1;
       try {
         await arcusApi.setGamesCompletionStatus([gameId], status);
       } catch (err) {
+        mutationError = err;
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      }
+      if (mutationError !== null) {
         await refreshLibrary();
-        pushToast(`Failed to update status: ${errMessage(err)}`, 'error');
+        pushToast(`Failed to update status: ${errMessage(mutationError)}`, 'error');
       }
     },
     [refreshLibrary, pushToast]
@@ -2201,11 +2286,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         `${hidden ? 'Hidden' : 'Unhidden'} ${gameIds.length} game${gameIds.length === 1 ? '' : 's'}`,
         'info'
       );
+      let mutationError: unknown = null;
+      inFlightMutationsRef.current += 1;
       try {
         await arcusApi.setGamesHidden(gameIds, hidden);
       } catch (err) {
+        mutationError = err;
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      }
+      if (mutationError !== null) {
         await refreshLibrary();
-        pushToast(`Failed to update visibility: ${errMessage(err)}`, 'error');
+        pushToast(`Failed to update visibility: ${errMessage(mutationError)}`, 'error');
       }
     },
     [refreshLibrary, clearSelection, pushToast]
@@ -2286,6 +2378,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         'warning'
       );
 
+      let mutationError: unknown = null;
+      inFlightMutationsRef.current += 1;
       try {
         if (shouldBlacklist) {
           if (entries.length > 0) {
@@ -2301,8 +2395,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           await arcusApi.removeGamesBatch(gameIds);
         }
       } catch (err) {
+        mutationError = err;
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      }
+      if (mutationError !== null) {
         await refreshLibrary();
-        pushToast(`Failed to remove game(s): ${errMessage(err)}`, 'error');
+        pushToast(`Failed to remove game(s): ${errMessage(mutationError)}`, 'error');
       }
     },
     [refreshLibrary, clearSelection, pushToast]
@@ -2386,11 +2485,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           .sort((a, b) => compareNamesAZ(a.name, b.name))
       );
       pushToast(`Updated "${nextSeries.name}"`, 'success');
+      let mutationError: unknown = null;
+      inFlightMutationsRef.current += 1;
       try {
         await arcusApi.updateSeries(nextSeries);
       } catch (err) {
+        mutationError = err;
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      }
+      if (mutationError !== null) {
         await refreshLibrary();
-        pushToast(`Failed to update collection: ${errMessage(err)}`, 'error');
+        pushToast(`Failed to update collection: ${errMessage(mutationError)}`, 'error');
       }
     },
     [refreshLibrary, pushToast]
@@ -2398,12 +2504,16 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const deleteSeries = useCallback(
     async (seriesId: string) => {
+      const targetParentId =
+        seriesRef.current.find((s) => s.id === seriesId)?.parent_series_id ?? null;
       mutationVersionRef.current += 1;
       setSeries((prev) =>
         prev
           .filter((s) => s.id !== seriesId)
           .map((s) =>
-            s.parent_series_id === seriesId ? { ...s, parent_series_id: null } : s
+            s.parent_series_id === seriesId
+              ? { ...s, parent_series_id: targetParentId }
+              : s
           )
       );
       setGames((prev) =>
@@ -2413,11 +2523,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         navigateSeriesListRef.current();
       }
       pushToast('Deleted collection', 'info');
+      let mutationError: unknown = null;
+      inFlightMutationsRef.current += 1;
       try {
         await arcusApi.deleteSeries(seriesId);
       } catch (err) {
+        mutationError = err;
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      }
+      if (mutationError !== null) {
         await refreshLibrary();
-        pushToast(`Failed to delete collection: ${errMessage(err)}`, 'error');
+        pushToast(`Failed to delete collection: ${errMessage(mutationError)}`, 'error');
       }
     },
     [refreshLibrary, pushToast]
@@ -2471,11 +2588,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       );
       clearSelection();
       pushToast(`Moved ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} to ${dest}`, 'success');
+      let mutationError: unknown = null;
+      inFlightMutationsRef.current += 1;
       try {
         await arcusApi.moveGamesToSeriesBatch(gameIds, targetSeriesId, true);
       } catch (err) {
+        mutationError = err;
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+      }
+      if (mutationError !== null) {
         await refreshLibrary();
-        pushToast(`Failed to move game(s): ${errMessage(err)}`, 'error');
+        pushToast(`Failed to move game(s): ${errMessage(mutationError)}`, 'error');
       }
     },
     [refreshLibrary, clearSelection, pushToast]
@@ -2533,13 +2657,19 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           return s;
         })
       );
+      let mutationError: unknown = null;
+      inFlightMutationsRef.current += 1;
       try {
         await arcusApi.reorderSubSeries(orderedSubIds);
-        await refreshLibrary();
       } catch (err) {
-        pushToast(`Failed to reorder sub-collections: ${errMessage(err)}`, 'error');
-        await refreshLibrary();
+        mutationError = err;
+      } finally {
+        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       }
+      if (mutationError !== null) {
+        pushToast(`Failed to reorder sub-collections: ${errMessage(mutationError)}`, 'error');
+      }
+      await refreshLibrary();
     },
     [refreshLibrary, pushToast]
   );
@@ -2582,16 +2712,28 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         pendingSettingsPatchRef.current = null;
         return settingsRef.current;
       }
+      const callerEpoch = settingsEpochRef.current;
       while (pendingSettingsPatchRef.current !== null || settingsSaveInFlightRef.current !== null) {
+        if (settingsEpochRef.current !== callerEpoch) {
+          break;
+        }
         if (settingsSaveInFlightRef.current) {
-          await settingsSaveInFlightRef.current;
+          await settingsSaveInFlightRef.current.catch(() => {});
+        }
+        if (settingsEpochRef.current !== callerEpoch) {
+          break;
         }
         const mergedPatch = pendingSettingsPatchRef.current;
         if (!mergedPatch) continue;
         pendingSettingsPatchRef.current = null;
-        const savePromise = (async () => {
+        const epoch = settingsEpochRef.current;
+        let savePromise: Promise<void> | null = null;
+        savePromise = (async () => {
           try {
             const saved = await arcusApi.patchAppSettings(mergedPatch);
+            if (settingsEpochRef.current !== epoch) {
+              return;
+            }
             const norm = normalizeSettings(saved);
             const finalSettings = pendingSettingsPatchRef.current
               ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
@@ -2599,10 +2741,29 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
             settingsRef.current = finalSettings;
             setSettings(finalSettings);
           } catch (err) {
+            if (settingsEpochRef.current !== epoch) {
+              return;
+            }
             pushToast(`Failed to save settings: ${errMessage(err)}`, 'error');
+            // Refresh authoritative settings so optimistic state does not stay drifted (FE-04)
+            try {
+              const fresh = await arcusApi.loadLibrary();
+              if (settingsEpochRef.current === epoch && fresh?.settings) {
+                const norm = normalizeSettings(fresh.settings);
+                const finalSettings = pendingSettingsPatchRef.current
+                  ? applySettingsPatch(norm, pendingSettingsPatchRef.current)
+                  : norm;
+                settingsRef.current = finalSettings;
+                setSettings(finalSettings);
+              }
+            } catch {
+              // Best-effort rollback refresh
+            }
             throw err;
           } finally {
-            settingsSaveInFlightRef.current = null;
+            if (settingsSaveInFlightRef.current === savePromise) {
+              settingsSaveInFlightRef.current = null;
+            }
           }
         })();
         settingsSaveInFlightRef.current = savePromise;

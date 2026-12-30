@@ -60,15 +60,16 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (removeConfirm !== null) return;
+      if (removeConfirm !== null || removingSourceId !== null) return;
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose, removeConfirm]);
+  }, [onClose, removeConfirm, removingSourceId]);
 
   const handleEditGame = (gameId: string) => {
     setActiveModal({ type: 'edit_game', gameId });

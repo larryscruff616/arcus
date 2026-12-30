@@ -125,6 +125,7 @@ export function EditSeriesModal({
         if (e.defaultPrevented) return;
         e.preventDefault();
         e.stopPropagation();
+        if (busy) return;
         if (urlTarget) {
           setUrlTarget(null);
           return;
@@ -136,9 +137,22 @@ export function EditSeriesModal({
         onClose();
         return;
       }
-      if (e.key === 'Enter' && !e.shiftKey && !busy && !urlTarget && name.trim()) {
+      if (
+        e.key === 'Enter' &&
+        !e.defaultPrevented &&
+        !e.shiftKey &&
+        !busy &&
+        !urlTarget &&
+        !confirmDelete &&
+        name.trim()
+      ) {
         const active = document.activeElement;
-        if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'BUTTON')) {
+        if (
+          active &&
+          (active.tagName === 'TEXTAREA' ||
+            active.tagName === 'BUTTON' ||
+            active.tagName === 'SELECT')
+        ) {
           return;
         }
         e.preventDefault();
@@ -263,8 +277,9 @@ export function EditSeriesModal({
             </h2>
             <button
               type="button"
+              disabled={busy}
               onClick={onClose}
-              className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/8 hover:text-white"
+              className="rounded-none p-1 text-slate-400 transition-colors hover:bg-white/8 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
               aria-label="Close"
             >
               <X className="h-4 w-4" />

@@ -1641,7 +1641,9 @@
         "PC (Windows)",
         "PC (DOS)"
       ],
-      "file_extensions": [],
+      "file_extensions": [
+        ".cfg"
+      ],
       "update_repo": null
     },
     {
@@ -2556,7 +2558,9 @@
         "PC (DOS)",
         "PC (Windows)"
       ],
-      "file_extensions": [],
+      "file_extensions": [
+        ".scummvm"
+      ],
       "update_repo": "scummvm/scummvm"
     },
     {

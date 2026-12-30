@@ -139,7 +139,7 @@ export const arcusApi = {
   clearBlacklist: () =>
     callIpc<number>('clear_blacklist'),
   launchGame: (gameId: string, sourceId?: string) =>
-    callIpc<void>('launch_game', { gameId, sourceId: sourceId ?? null }),
+    callIpc<number | null>('launch_game', { gameId, sourceId: sourceId ?? null }),
   installGame: (gameId: string, sourceId?: string) =>
     callIpc<void>('install_game', { gameId, sourceId: sourceId ?? null }),
   uninstallGame: (gameId: string, sourceId?: string) =>
@@ -234,11 +234,19 @@ export const arcusApi = {
     callIpc<boolean>('test_igdb_connection'),
   testSteamGridDbConnection: () =>
     callIpc<boolean>('test_steamgriddb_connection'),
-  fetchArtworkBySource: (title: string, source: string, steamAppId?: string | null) =>
+  fetchArtworkBySource: (
+    title: string,
+    source: string,
+    steamAppId?: string | null,
+    releaseYear?: number | null,
+    isRom?: boolean
+  ) =>
     callIpc<ArtworkCandidates>('fetch_artwork_by_source', {
       title,
       source,
       steamAppId: steamAppId ?? null,
+      releaseYear: releaseYear ?? null,
+      isRom: isRom ?? false,
     }),
   importArtworkUrl: (entityId: string, kind: ArtworkKind, url: string) =>
     callIpc<ArtworkPaths>('import_artwork_url', { url, kind, entityId }),

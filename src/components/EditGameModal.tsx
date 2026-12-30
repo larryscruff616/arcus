@@ -61,6 +61,23 @@ function normalizeDateInputValue(raw: string | null | undefined): string {
   return '';
 }
 
+function findRootSeriesId(
+  seriesId: string,
+  seriesById: Map<string, { id: string; parent_series_id: string | null }>
+): string {
+  let currentId = seriesId;
+  const visited = new Set<string>();
+  while (currentId) {
+    if (visited.has(currentId)) break;
+    visited.add(currentId);
+    const node = seriesById.get(currentId);
+    if (!node || !node.parent_series_id) break;
+    if (!seriesById.has(node.parent_series_id)) break;
+    currentId = node.parent_series_id;
+  }
+  return currentId;
+}
+
 function FallbackImg({
   src,
   alt,
@@ -257,6 +274,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   const [tab, setTab] = useState<ModalTab>('general');
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   // Shared value helpers for bulk mode
   const sharedString = (getter: (g: (typeof targetGames)[number]) => string | null | undefined) => {
@@ -371,11 +389,18 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [touchedSeriesLock, setTouchedSeriesLock] = useState(false);
 
   // Collection state
+  const seriesById = useMemo(() => new Map(series.map((s) => [s.id, s])), [series]);
   const currentSeriesObj = singleGame?.series_id
-    ? series.find((s) => s.id === singleGame.series_id)
+    ? seriesById.get(singleGame.series_id) ?? null
     : null;
-  const initialMainId = currentSeriesObj?.parent_series_id ?? currentSeriesObj?.id ?? '';
-  const initialSubId = currentSeriesObj?.parent_series_id ? currentSeriesObj.id : '';
+  const initialRootId = currentSeriesObj
+    ? findRootSeriesId(currentSeriesObj.id, seriesById)
+    : '';
+  const initialMainId = currentSeriesObj ? initialRootId : '';
+  const initialSubId =
+    currentSeriesObj && currentSeriesObj.id !== initialRootId
+      ? currentSeriesObj.id
+      : '';
 
   const [mainSeriesId, setMainSeriesId] = useState(isBulk ? '__unchanged__' : initialMainId);
   const [subSeriesId, setSubSeriesId] = useState(isBulk ? '' : initialSubId);
@@ -440,12 +465,13 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   useEffect(() => {
     if (!pendingAppliedSeriesId) return;
-    const resolved = series.find((s) => s.id === pendingAppliedSeriesId);
+    const resolved = seriesById.get(pendingAppliedSeriesId);
     if (!resolved) return;
-    setMainSeriesId(resolved.parent_series_id ?? resolved.id);
-    setSubSeriesId(resolved.parent_series_id ? resolved.id : '');
+    const rootId = findRootSeriesId(resolved.id, seriesById);
+    setMainSeriesId(rootId);
+    setSubSeriesId(resolved.id !== rootId ? resolved.id : '');
     setPendingAppliedSeriesId(null);
-  }, [pendingAppliedSeriesId, series]);
+  }, [pendingAppliedSeriesId, seriesById]);
 
   useEffect(() => {
     if (franchiseLockRef.current) {
@@ -527,8 +553,20 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   const subSeriesItems = useMemo<CollectionPickerItem[]>(() => {
     if (!mainSeriesId || mainSeriesId === '__unchanged__') return [];
+    const byId = new Map(series.map((s) => [s.id, s]));
+    const isDescendant = (id: string): boolean => {
+      const visited = new Set<string>([id]);
+      let cur = byId.get(id)?.parent_series_id ?? null;
+      while (cur) {
+        if (cur === mainSeriesId) return true;
+        if (visited.has(cur)) return false;
+        visited.add(cur);
+        cur = byId.get(cur)?.parent_series_id ?? null;
+      }
+      return false;
+    };
     return series
-      .filter((s) => s.parent_series_id === mainSeriesId)
+      .filter((s) => isDescendant(s.id))
       .sort((a, b) => compareNamesAZ(a.name, b.name))
       .map((s) => ({ id: s.id, label: s.name }));
   }, [series, mainSeriesId]);
@@ -605,7 +643,15 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   useEffect(() => {
     const anyDropdownOpen =
       franchiseDropdownOpen || mainDropdownOpen || subDropdownOpen;
-    if (saving || showMetaSearch || mediaSearchKind || urlPromptKind || anyDropdownOpen) return;
+    if (
+      saving ||
+      downloadingUrl ||
+      showMetaSearch ||
+      mediaSearchKind ||
+      urlPromptKind ||
+      anyDropdownOpen
+    )
+      return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Enter' || e.shiftKey || e.defaultPrevented) return;
@@ -625,6 +671,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     saving,
+    downloadingUrl,
     showMetaSearch,
     mediaSearchKind,
     urlPromptKind,
@@ -728,6 +775,8 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   };
 
   const handleSave = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       if (isBulk) {
@@ -778,13 +827,22 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         ) {
           req.lock_series = collectionLock === 'locked';
         }
-        await bulkUpdateGames(req);
+        const ok = await bulkUpdateGames(req);
+        if (!ok) {
+          setSaving(false);
+          savingRef.current = false;
+          return;
+        }
         clearSelection();
         onClose();
         return;
       }
 
-      if (!singleGame) return;
+      if (!singleGame) {
+        setSaving(false);
+        savingRef.current = false;
+        return;
+      }
       const finalSeriesId = subSeriesId || mainSeriesId || null;
       const isManualGen = generationId !== '';
       const finalGenId = isManualGen ? generationId : autoDetectedGenId;
@@ -821,18 +879,25 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
       let patchedAnySource = false;
       const dirtyIds = Array.from(dirtySourceLabelIdsRef.current);
-      for (const src of singleGame.sources ?? []) {
-        if (!dirtyIds.includes(src.id)) continue;
-        const raw = sourceLabelDraftsRef.current[src.id] ?? '';
-        const nextLabel = raw.trim() || null;
-        const curLabel = src.edition_label?.trim() || null;
-        if (nextLabel !== curLabel) {
-          await arcusApi.patchGameSource(src.id, { edition_label: nextLabel });
-          patchedAnySource = true;
+      try {
+        for (const src of singleGame.sources ?? []) {
+          if (!dirtyIds.includes(src.id)) continue;
+          const raw = sourceLabelDraftsRef.current[src.id] ?? '';
+          const nextLabel = raw.trim() || null;
+          const curLabel = src.edition_label?.trim() || null;
+          if (nextLabel !== curLabel) {
+            await arcusApi.patchGameSource(src.id, { edition_label: nextLabel });
+            patchedAnySource = true;
+          }
+          if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) {
+            dirtySourceLabelIdsRef.current.delete(src.id);
+          }
         }
-        if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) {
-          dirtySourceLabelIdsRef.current.delete(src.id);
-        }
+      } catch (err) {
+        pushToast(`Failed to update play menu label: ${String(err)}`, 'error');
+        setSaving(false);
+        savingRef.current = false;
+        return;
       }
       if (patchedAnySource) {
         await refreshLibrary();
@@ -867,6 +932,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       onClose();
     } catch {
       setSaving(false);
+      savingRef.current = false;
     }
   };
   handleSaveRef.current = handleSave;
@@ -962,7 +1028,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           </div>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || downloadingUrl}
             onClick={onClose}
             className="rounded-none p-1 text-slate-400 hover:bg-white/6 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
             aria-label="Close"
@@ -986,9 +1052,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               <button
                 key={item.id}
                 type="button"
-                disabled={item.disabled || saving}
+                disabled={item.disabled || saving || downloadingUrl}
                 onClick={() => {
-                  if (item.disabled || saving) return;
+                  if (item.disabled || saving || downloadingUrl) return;
                   if (item.id !== tab) {
                     setUrlPromptKind(null);
                     setUrlInput('');
@@ -997,7 +1063,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 }}
                 title={item.disabled ? 'Unavailable in multi-game edit' : undefined}
                 className={`relative flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
-                  item.disabled || saving
+                  item.disabled || saving || downloadingUrl
                     ? 'cursor-not-allowed text-slate-600'
                     : tab === item.id
                     ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
@@ -1681,30 +1747,34 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <div className="flex flex-wrap gap-1.5">
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => setMediaSearchKind('poster')}
-                          className="flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                          className="flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Search className="h-3 w-3" /> Search
                         </button>
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => openUrlPrompt('poster')}
-                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
                         </button>
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => void handleLocalFile('poster')}
-                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
                         {posterPath && (
                           <button
                             type="button"
+                            disabled={saving || downloadingUrl}
                             onClick={() => setPosterPath(null)}
-                            className="flex items-center gap-1 rounded-none border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                            className="flex items-center gap-1 rounded-none border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Trash2 className="h-3 w-3" /> Clear
                           </button>
@@ -1734,30 +1804,34 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => setMediaSearchKind('hero')}
-                          className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                          className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Search className="h-3 w-3" /> Search
                         </button>
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => openUrlPrompt('hero')}
-                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
                         </button>
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => void handleLocalFile('hero')}
-                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
                         {heroPath && (
                           <button
                             type="button"
+                            disabled={saving || downloadingUrl}
                             onClick={() => setHeroPath(null)}
-                            className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                            className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Trash2 className="h-3 w-3" /> Clear
                           </button>
@@ -1782,30 +1856,34 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => setMediaSearchKind('logo')}
-                          className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60"
+                          className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Search className="h-3 w-3" /> Search
                         </button>
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => openUrlPrompt('logo')}
-                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Link2 className="h-3 w-3" /> From URL
                         </button>
                         <button
                           type="button"
+                          disabled={saving || downloadingUrl}
                           onClick={() => void handleLocalFile('logo')}
-                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50"
+                          className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <FolderOpen className="h-3 w-3" /> Local File
                         </button>
                         {logoPath && (
                           <button
                             type="button"
+                            disabled={saving || downloadingUrl}
                             onClick={() => setLogoPath(null)}
-                            className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                            className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Trash2 className="h-3 w-3" /> Clear
                           </button>
@@ -2117,7 +2195,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || downloadingUrl}
             onClick={() => {
               onClose();
               requestRemoveGames(targetGames.map((g) => g.id));
@@ -2131,7 +2209,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || downloadingUrl}
               onClick={onClose}
               className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -2139,9 +2217,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || downloadingUrl}
               onClick={() => void handleSave()}
-              className="rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:opacity-50"
+              className="rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {saving
                 ? 'Saving...'
@@ -2199,10 +2277,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           }
           if (applied.has('series_id')) {
             if (updated.series_id) {
-              const nextSeriesObj = series.find((s) => s.id === updated.series_id);
+              const nextSeriesObj = seriesById.get(updated.series_id);
               if (nextSeriesObj) {
-                setMainSeriesId(nextSeriesObj.parent_series_id ?? nextSeriesObj.id);
-                setSubSeriesId(nextSeriesObj.parent_series_id ? nextSeriesObj.id : '');
+                const rootId = findRootSeriesId(nextSeriesObj.id, seriesById);
+                setMainSeriesId(rootId);
+                setSubSeriesId(nextSeriesObj.id !== rootId ? nextSeriesObj.id : '');
                 setPendingAppliedSeriesId(null);
               } else {
                 setMainSeriesId(updated.series_id);

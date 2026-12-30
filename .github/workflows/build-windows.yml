@@ -68,6 +68,9 @@ jobs:
           name: arcus-windows-installers
           path: release-artifacts
 
+      - name: Generate SHA256SUMS.txt
+        run: (cd release-artifacts && sha256sum msi/*.msi nsis/*.exe | sed 's|msi/||; s|nsis/||' > SHA256SUMS.txt)
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -77,3 +80,4 @@ jobs:
           files: |
             release-artifacts/msi/*.msi
             release-artifacts/nsis/*.exe
+            release-artifacts/SHA256SUMS.txt

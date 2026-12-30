@@ -91,8 +91,10 @@ export function MergeGamesModal({
 
     setSubmitting(true);
     try {
-      await mergeGames(primaryId, secondaryIds, sourceLabels).catch(() => {});
-      onClose();
+      const ok = await mergeGames(primaryId, secondaryIds, sourceLabels);
+      if (ok === true) {
+        onClose();
+      }
     } finally {
       setSubmitting(false);
     }

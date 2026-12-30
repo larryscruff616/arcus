@@ -350,18 +350,16 @@ fn standard_emulator_dirs() -> Vec<(PathBuf, usize)> {
 
 #[cfg(target_os = "windows")]
 fn read_pe_version_info(exe_path: &Path) -> PeVersionInfo {
-    let escaped = exe_path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-         $vi = (Get-Item -LiteralPath '{escaped}').VersionInfo; \
-         [PSCustomObject]@{{ \
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $vi = (Get-Item -LiteralPath $env:ARCUS_EXE_PATH).VersionInfo; \
+         [PSCustomObject]@{ \
            FileVersion = $vi.FileVersion; \
            ProductName = $vi.ProductName; \
            OriginalFilename = $vi.OriginalFilename \
-         }} | ConvertTo-Json -Compress"
-    );
+         } | ConvertTo-Json -Compress";
     let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    cmd.env("ARCUS_EXE_PATH", exe_path);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1093,7 +1091,7 @@ pub fn filter_and_group_roms_with_profile(
             .unwrap_or_default();
 
         if matches!(ext.as_str(), ".cue" | ".gdi" | ".ccd") {
-            sheet_stems.insert((parent.clone(), stem));
+            sheet_stems.insert((normalize_path_key(&parent), stem));
             if ext == ".cue" {
                 if let Some(content) = read_sheet_text(path) {
                     for line in content.lines() {
@@ -1175,7 +1173,9 @@ pub fn filter_and_group_roms_with_profile(
             .unwrap_or_default();
         let path_key = normalize_path_key(path);
 
-        if matches!(ext.as_str(), ".bin" | ".img") && sheet_stems.contains(&(parent.clone(), stem)) {
+        if matches!(ext.as_str(), ".bin" | ".img")
+            && sheet_stems.contains(&(normalize_path_key(&parent), stem))
+        {
             continue;
         }
         if !matches!(ext.as_str(), ".cue" | ".gdi" | ".ccd" | ".m3u")
@@ -1203,21 +1203,27 @@ pub fn filter_and_group_roms_with_profile(
     let platform_key = platform_name.trim().to_ascii_lowercase();
 
     for path in candidates {
+        let norm_full = normalize_dedup_path_key(&path);
+        let (parent_key, norm_file_name) = norm_full
+            .rsplit_once('/')
+            .unwrap_or(("", norm_full.as_str()));
         let raw_stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or_default();
+            .filter(|s| !s.contains('\\') && !s.contains('/'))
+            .unwrap_or_else(|| {
+                norm_file_name
+                    .rsplit_once('.')
+                    .map(|(stem, _)| stem)
+                    .unwrap_or(norm_file_name)
+            });
         let is_disc = group_multi_disc && has_disc_marker(raw_stem);
         let group_key = if is_disc {
-            let parent_key = path
-                .parent()
-                .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
-                .unwrap_or_default();
             // Keep non-disc metadata tags (e.g. "(USA)" vs "(Japan)") so distinct regions never collide.
             let disc_group_stem = strip_disc_markers_only(raw_stem);
             format!("{emulator_id}::{platform_key}::{parent_key}::{disc_group_stem}")
         } else {
-            normalize_path_key(&path).to_string_lossy().to_string()
+            norm_full
         };
 
         if !grouped.contains_key(&group_key) {
@@ -1419,7 +1425,7 @@ pub fn clean_rom_title(stem: &str) -> String {
             r"(?:",
             r"(?:usa|europe|japan|world|pal|ntsc(?:-[ju])?)(?:\s*,\s*(?:usa|europe|japan|world|pal|ntsc(?:-[ju])?))*",
             r"|(?:en|fr|de|es|it|pt|nl|sv|ja|zh|ko|ru|pl|da|fi|no)(?:\s*,\s*(?:en|fr|de|es|it|pt|nl|sv|ja|zh|ko|ru|pl|da|fi|no))*",
-            r"|rev\s*[\da-z.]+",
+            r"|rev(?:\s+[\da-z.]+|\d+(?:\.\d+)*|[a-d]\b)",
             r"|v\d+(?:\.\d+)*",
             r"|beta(?:\s*\d+)?|proto(?:\s*\d+)?|demo(?:\s*\d+)?|sample(?:\s*\d+)?|unl",
             r"|alt(?:\s*\d+)?|track\s*\d+",
@@ -1492,29 +1498,17 @@ fn trim_trailing_slashes_non_root(dir: &str) -> String {
     stripped.to_string()
 }
 
-/// Replaces `placeholder` with `value`. When an occurrence is immediately
-/// followed by a double quote (`"`), doubles any trailing backslashes in `value`
-/// so Windows `CommandLineToArgvW` doesn't treat `\"` as an escaped quote.
-fn replace_placeholder_quote_aware(input: &str, placeholder: &str, value: &str) -> String {
-    if !input.contains(placeholder) {
-        return input.to_string();
-    }
-    let trailing_bs = value.bytes().rev().take_while(|&b| b == b'\\').count();
-    let mut out = String::with_capacity(input.len() + value.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(placeholder) {
-        out.push_str(&rest[..pos]);
-        out.push_str(value);
-        let after = &rest[pos + placeholder.len()..];
-        if trailing_bs > 0 && after.starts_with('"') {
-            for _ in 0..trailing_bs {
-                out.push('\\');
-            }
+/// Appends `value` to `out`. When `quote_aware` is true and `after` starts with
+/// a double quote (`"`), doubles any trailing backslashes in `value` so Windows
+/// `CommandLineToArgvW` doesn't treat `\"` as an escaped quote.
+fn push_placeholder_value(out: &mut String, value: &str, after: &str, quote_aware: bool) {
+    out.push_str(value);
+    if quote_aware && after.starts_with('"') {
+        let trailing_bs = value.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing_bs {
+            out.push('\\');
         }
-        rest = after;
     }
-    out.push_str(rest);
-    out
 }
 
 /// Expands Arcus and Playnite placeholders in an emulator launch argument
@@ -1554,26 +1548,40 @@ pub fn expand_rom_args_with_context(
         .unwrap_or(&rom_name);
 
     // Note: `{EmulatorDir}` alone does not supply a ROM path, so we still append `"{rom_path}"`.
-    let has_placeholder = trimmed.contains("{rom_path}")
-        || trimmed.contains("{rom_dir}")
-        || trimmed.contains("{rom_name}")
-        || trimmed.contains("{rom_name_ext}")
-        || trimmed.contains("{title_id}")
-        || trimmed.contains("{ImagePath}")
-        || trimmed.contains("{ImageName}")
-        || trimmed.contains("{ImageNameNoExt}");
+    let placeholders: [(&str, &str, bool, bool); 9] = [
+        ("{rom_path}", rom_path, true, true),
+        ("{rom_dir}", &rom_dir, true, true),
+        ("{rom_name}", &rom_name, false, true),
+        ("{rom_name_ext}", &image_name, false, true),
+        ("{title_id}", resolved_title_id, false, true),
+        ("{ImagePath}", rom_path, true, true),
+        ("{ImageName}", &image_name, false, true),
+        ("{ImageNameNoExt}", &rom_name, false, true),
+        ("{EmulatorDir}", &emu_dir, true, false),
+    ];
 
-    let mut expanded = replace_placeholder_quote_aware(trimmed, "{rom_path}", rom_path);
-    expanded = replace_placeholder_quote_aware(&expanded, "{rom_dir}", &rom_dir);
-    expanded = expanded
-        .replace("{rom_name}", &rom_name)
-        .replace("{rom_name_ext}", &image_name)
-        .replace("{title_id}", resolved_title_id);
-    expanded = replace_placeholder_quote_aware(&expanded, "{ImagePath}", rom_path);
-    expanded = expanded
-        .replace("{ImageName}", &image_name)
-        .replace("{ImageNameNoExt}", &rom_name);
-    expanded = replace_placeholder_quote_aware(&expanded, "{EmulatorDir}", &emu_dir);
+    let mut expanded = String::with_capacity(trimmed.len() + rom_path.len());
+    let mut has_placeholder = false;
+    let mut rest = trimmed;
+    while let Some(brace_pos) = rest.find('{') {
+        expanded.push_str(&rest[..brace_pos]);
+        let at_brace = &rest[brace_pos..];
+        if let Some((token, value, quote_aware, counts_as_rom)) = placeholders
+            .iter()
+            .find(|(token, _, _, _)| at_brace.starts_with(token))
+        {
+            let after = &at_brace[token.len()..];
+            push_placeholder_value(&mut expanded, value, after, *quote_aware);
+            if *counts_as_rom {
+                has_placeholder = true;
+            }
+            rest = after;
+        } else {
+            expanded.push('{');
+            rest = &at_brace[1..];
+        }
+    }
+    expanded.push_str(rest);
 
     if !has_placeholder {
         expanded.push_str(&format!(" \"{rom_path}\""));
@@ -2814,13 +2822,30 @@ fn normalize_dedup_path_key(path: &Path) -> String {
         .or_else(|| raw.strip_prefix("//?/"))
         .unwrap_or(&raw);
     let unified = stripped.replace('\\', "/");
+    let (is_unc, body) = if stripped.len() != raw.len()
+        && unified.len() >= 4
+        && unified[..4].eq_ignore_ascii_case("unc/")
+    {
+        (true, &unified[4..])
+    } else if unified.starts_with("//") && !unified.starts_with("///") {
+        (true, &unified[2..])
+    } else {
+        (false, unified.as_str())
+    };
     let mut parts: Vec<&str> = Vec::new();
-    for seg in unified.split('/') {
+    for seg in body.split('/') {
         match seg {
             "" | "." => continue,
             ".." => {
-                // Preserve drive letter prefix like "c:" at root
-                if parts.len() > 1 || (parts.len() == 1 && !parts[0].ends_with(':')) {
+                // Preserve UNC server/share or drive letter prefix like "c:" at root
+                let min_len = if is_unc {
+                    2
+                } else if parts.first().is_some_and(|p| p.ends_with(':')) {
+                    1
+                } else {
+                    0
+                };
+                if parts.len() > min_len {
                     parts.pop();
                 }
             }
@@ -2828,7 +2853,13 @@ fn normalize_dedup_path_key(path: &Path) -> String {
         }
     }
     let joined = parts.join("/");
-    let prefix = if unified.starts_with('/') { "/" } else { "" };
+    let prefix = if is_unc {
+        "//"
+    } else if unified.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
     format!("{prefix}{joined}").to_ascii_lowercase()
 }
 
@@ -4333,5 +4364,105 @@ mod tests {
         assert_eq!(by_id("gbe+").exe_patterns, vec![r"^gbe_plus_qt.*\.exe$"]);
         assert_eq!(by_id("mgba").exe_patterns, vec![r"^mGBA\.exe$"]);
         assert_eq!(by_id("ralibretro").exe_patterns, vec![r"^RALibretro\.exe$"]);
+        // EMU-04 (v0.1.4.4 audit)
+        assert_eq!(by_id("pcem").file_extensions, vec![".cfg"]);
+        assert_eq!(by_id("scummvm").file_extensions, vec![".scummvm"]);
+    }
+
+    #[test]
+    fn emu05_expand_rom_args_is_single_pass() {
+        let out = expand_rom_args_with_context(
+            "--rom \"{rom_name}\" --id \"{title_id}\" --path \"{rom_path}\"",
+            "/roms/{rom_dir}/{title_id}.iso",
+            Some("/emus/{rom_name}"),
+            Some("{ImagePath}"),
+        );
+        assert_eq!(
+            out,
+            "--rom \"{title_id}\" --id \"{ImagePath}\" --path \"/roms/{rom_dir}/{title_id}.iso\""
+        );
+    }
+
+    #[test]
+    fn emu06_sheet_stems_use_normalized_parent_key() {
+        let files = vec![
+            PathBuf::from(r"/ROMS/PS1/./Game.cue"),
+            PathBuf::from(r"/roms/ps1/Game.bin"),
+        ];
+        let games = filter_and_group_roms_with_profile(
+            &files,
+            "duckstation",
+            None,
+            "PlayStation",
+            true,
+        );
+        assert_eq!(games.len(), 1);
+        assert!(games[0]
+            .rom_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("Game.cue")));
+    }
+
+    #[test]
+    fn emu08_multi_disc_parent_key_uses_normalized_path() {
+        let files = vec![
+            PathBuf::from(r"\\?\C:\Roms\PS1\Game (USA) (Disc 1).chd"),
+            PathBuf::from(r"c:/roms/ps1/./sub/../Game (USA) (Disc 2).chd"),
+        ];
+        let games = filter_and_group_roms_with_profile(
+            &files,
+            "duckstation",
+            None,
+            "PlayStation",
+            true,
+        );
+        assert_eq!(games.len(), 2);
+        assert!(games[0].multi_disc_group_key.is_some());
+        assert_eq!(games[0].multi_disc_group_key, games[1].multi_disc_group_key);
+    }
+
+    #[test]
+    fn emu09_normalize_dedup_path_key_preserves_unc_paths() {
+        assert_eq!(
+            normalize_dedup_path_key(Path::new(r"\\?\UNC\Server\Share\Roms\game.iso")),
+            "//server/share/roms/game.iso"
+        );
+        assert_eq!(
+            normalize_dedup_path_key(Path::new("//?/unc/SERVER/share/Roms/./a/../game.iso")),
+            "//server/share/roms/game.iso"
+        );
+        assert_eq!(
+            normalize_dedup_path_key(Path::new(r"\\Server\Share\Roms\game.iso")),
+            "//server/share/roms/game.iso"
+        );
+        assert_eq!(
+            normalize_dedup_path_key(Path::new(r"\\Server\Share\..\..\Roms\game.iso")),
+            "//server/share/roms/game.iso"
+        );
+        assert_eq!(
+            normalize_dedup_path_key(Path::new(r"\\?\C:\Roms\game.iso")),
+            "c:/roms/game.iso"
+        );
+    }
+
+    #[test]
+    fn emu11_clean_rom_title_preserves_rev_words_and_strips_revisions() {
+        assert_eq!(
+            clean_rom_title("Shinobi (Revenge) (USA)"),
+            "Shinobi (Revenge)"
+        );
+        assert_eq!(
+            clean_rom_title("Dance Dance (Revolution) (Japan)"),
+            "Dance Dance (Revolution)"
+        );
+        assert_eq!(
+            clean_rom_title("Quake (Revisited) (Europe)"),
+            "Quake (Revisited)"
+        );
+        assert_eq!(clean_rom_title("Metroid (USA) (Rev 1)"), "Metroid");
+        assert_eq!(clean_rom_title("Metroid (USA) (Rev1)"), "Metroid");
+        assert_eq!(clean_rom_title("Metroid (USA) (Rev1.2)"), "Metroid");
+        assert_eq!(clean_rom_title("Metroid (USA) (RevA)"), "Metroid");
+        assert_eq!(clean_rom_title("Metroid (USA) (Rev B)"), "Metroid");
     }
 }

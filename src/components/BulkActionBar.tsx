@@ -89,7 +89,7 @@ export function BulkActionBar() {
     <div
       ref={barRef}
       data-bulk-action-bar="true"
-      className="arcus-animate-in fixed bottom-5 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-nowrap items-center gap-2 rounded-none border border-[#06C8C8]/40 bg-[#131722]/96 px-4 py-2.5 shadow-[0_14px_40px_rgba(0,0,0,0.6)] backdrop-blur select-none"
+      className="arcus-animate-in fixed inset-x-4 bottom-5 z-40 mx-auto flex w-fit max-w-[calc(100vw-2rem)] flex-wrap items-center justify-center gap-2 rounded-none border border-[#06C8C8]/40 bg-[#131722]/96 px-4 py-2.5 shadow-[0_14px_40px_rgba(0,0,0,0.6)] backdrop-blur select-none"
     >
       <span className="mr-1 shrink-0 whitespace-nowrap rounded-none bg-[#06C8C8]/18 px-2.5 py-0.5 text-xs font-semibold text-[#2DD4BF]">
         ({selectedGameIds.length})
@@ -197,11 +197,11 @@ export function BulkActionBar() {
                   setOpenMenu('none');
                   void (async () => {
                     try {
-                      const ok: unknown = await bulkUpdateGames({
+                      const ok = await bulkUpdateGames({
                         game_ids: selectedGameIds,
                         completion_status: st,
                       });
-                      if (ok !== false) {
+                      if (ok) {
                         clearSelection();
                       }
                     } catch {

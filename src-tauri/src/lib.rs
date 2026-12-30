@@ -127,6 +127,53 @@ pub mod playnite_yaml {
         out
     }
 
+    fn strip_yaml_inline_comment(s: &str) -> &str {
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut prev_escaped = false;
+        let mut prev_ws = true;
+        for (idx, ch) in s.char_indices() {
+            if in_double {
+                if prev_escaped {
+                    prev_escaped = false;
+                } else if ch == '\\' {
+                    prev_escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+            } else if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+            } else if ch == '"' {
+                in_double = true;
+            } else if ch == '\'' {
+                in_single = true;
+            } else if ch == '#' && prev_ws {
+                return s[..idx].trim_end();
+            }
+            prev_ws = ch.is_whitespace();
+        }
+        s.trim_end()
+    }
+
+    fn is_yaml_mapping_item(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("- ") else {
+            return false;
+        };
+        let Some((key, after)) = rest.split_once(':') else {
+            return false;
+        };
+        let key = key.trim();
+        !key.is_empty()
+            && !key.starts_with('"')
+            && !key.starts_with('\'')
+            && (after.is_empty() || after.starts_with(char::is_whitespace))
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
     struct ProfileEntry {
         name: String,
         startup_args: Option<String>,
@@ -228,12 +275,13 @@ pub mod playnite_yaml {
                 continue;
             }
 
-            let is_new_profile = active_list.is_none()
-                && trimmed.starts_with("- ")
-                && match profile_indent {
-                    None => true,
-                    Some(pi) => indent <= pi,
-                };
+            let at_profile_level = match profile_indent {
+                None => true,
+                Some(pi) => indent <= pi,
+            };
+            let is_new_profile = trimmed.starts_with("- ")
+                && at_profile_level
+                && (active_list.is_none() || is_yaml_mapping_item(trimmed));
 
             if is_new_profile {
                 active_list = None;
@@ -297,7 +345,7 @@ pub mod playnite_yaml {
                     }
                 }
             } else if key_val.starts_with("Platforms:") {
-                let rest = key_val["Platforms:".len()..].trim();
+                let rest = strip_yaml_inline_comment(key_val["Platforms:".len()..].trim());
                 if rest.is_empty() {
                     active_list = Some("platforms");
                 } else if rest.starts_with('[') && rest.ends_with(']') {
@@ -312,7 +360,7 @@ pub mod playnite_yaml {
                     }
                 }
             } else if key_val.starts_with("ImageExtensions:") {
-                let rest = key_val["ImageExtensions:".len()..].trim();
+                let rest = strip_yaml_inline_comment(key_val["ImageExtensions:".len()..].trim());
                 if rest.is_empty() {
                     active_list = Some("extensions");
                 } else if rest.starts_with('[') && rest.ends_with(']') {
@@ -568,6 +616,68 @@ Profiles:
             assert_eq!(unquote_yaml("'it''s \\\\ literal \\\"'"), r#"it's \\ literal \""#);
             assert_eq!(unquote_yaml("plain"), "plain");
         }
+
+        #[test]
+        fn starts_new_profile_after_block_list_when_next_line_is_mapping_item() {
+            let mut plat_map = HashMap::new();
+            plat_map.insert("sony_ps2".to_string(), "Sony PlayStation 2".to_string());
+            let repos = HashMap::new();
+            let emulator_yaml = r#"
+Id: blocklist
+Name: BlockList
+Profiles:
+  - Name: Legacy 32bit
+    StartupArguments: '"{ImagePath}" --nogui'
+    Platforms:
+      - sony_ps2
+  - Name: Modern Qt
+    StartupArguments: '-batch -- "{ImagePath}"'
+    ImageExtensions:
+      - iso
+      - chd
+  - Name: Extra Qt
+    StartupArguments: '-fullscreen -- "{ImagePath}"'
+"#;
+            let parsed = parse_emulator_yaml("blocklist", emulator_yaml, &plat_map, &repos)
+                .expect("should parse block list followed by new profile");
+            assert_eq!(parsed["default_args"], "-batch -- \"{rom_path}\"");
+            let platforms = parsed["platforms"].as_array().unwrap();
+            assert_eq!(platforms.len(), 1);
+            assert_eq!(platforms[0], "Sony PlayStation 2");
+            let exts = parsed["file_extensions"].as_array().unwrap();
+            assert_eq!(exts.len(), 2);
+            assert!(exts.iter().any(|v| v == ".iso"));
+            assert!(exts.iter().any(|v| v == ".chd"));
+        }
+
+        #[test]
+        fn strips_unquoted_inline_comments_on_flow_lists() {
+            let mut plat_map = HashMap::new();
+            plat_map.insert("sony_ps2".to_string(), "Sony PlayStation 2".to_string());
+            let repos = HashMap::new();
+            let emulator_yaml = r#"
+Id: flowcomments
+Name: FlowComments
+Profiles:
+  - Name: Default
+    StartupArguments: '"{ImagePath}"'
+    Platforms: [sony_ps2] # PlayStation 2 only
+    ImageExtensions: [iso, chd] # compressed formats
+"#;
+            let parsed = parse_emulator_yaml("flowcomments", emulator_yaml, &plat_map, &repos)
+                .expect("should parse flow lists with inline comments");
+            assert_eq!(parsed["platforms"][0], "Sony PlayStation 2");
+            assert_eq!(parsed["file_extensions"][0], ".iso");
+            assert_eq!(parsed["file_extensions"][1], ".chd");
+            assert_eq!(
+                strip_yaml_inline_comment(r#"["a # b", c] # trailing"#),
+                r#"["a # b", c]"#
+            );
+            assert_eq!(
+                strip_yaml_inline_comment("'it''s # ok' # trailing"),
+                "'it''s # ok'"
+            );
+        }
     }
 }
 
@@ -618,6 +728,10 @@ static CACHED_CLOSE_TO_TRAY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "gui")]
+static SHUTDOWN_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "gui")]
 pub fn set_cached_close_to_tray(enabled: bool) {
     CACHED_CLOSE_TO_TRAY.store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
@@ -638,7 +752,7 @@ fn restore_main_window(app: &tauri::AppHandle) {
 
 #[cfg(feature = "gui")]
 fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
 
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
@@ -652,7 +766,14 @@ fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
     if let Some(parent) = ipc_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if std::fs::write(&ipc_path, format!("{}:{token}", addr.port())).is_err() {
+    let tmp_path = ipc_path.with_extension(format!("ipc.tmp.{}", std::process::id()));
+    let content = format!("{}:{token}", addr.port());
+    if std::fs::write(&tmp_path, content).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if std::fs::rename(&tmp_path, &ipc_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
         return;
     }
 
@@ -663,8 +784,8 @@ fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
             };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
             let mut line = String::new();
-            let mut reader = BufReader::new(stream);
-            if reader.read_line(&mut line).is_err() {
+            let reader = BufReader::new(stream);
+            if reader.take(4096).read_line(&mut line).is_err() {
                 continue;
             }
             let Some((msg_token, cmd)) = line.trim_end_matches(&['\r', '\n'][..]).split_once('\t')
@@ -769,9 +890,10 @@ pub fn run() {
 
     if startup_settings.auto_daily_backup {
         std::thread::spawn(|| {
-            if commands::is_job_in_flight() {
+            // Requires `commands::JobGuard` and `JobGuard::try_acquire` to be `pub(crate)` (Wave 2).
+            let Ok(_job) = commands::JobGuard::try_acquire() else {
                 return;
-            }
+            };
             let _ = db::run_daily_auto_backup(
                 &db::default_db_path(),
                 &commands::auto_backups_dir(),
@@ -819,12 +941,16 @@ pub fn run() {
                             if id == "open" {
                                 restore_main_window(app);
                             } else if id == "quit" {
-                                let app_handle = app.clone();
-                                std::thread::spawn(move || {
-                                    commands::emit_flush_and_wait(&app_handle);
-                                    commands::request_shutdown_cleanup(&app_handle);
-                                    app_handle.exit(0);
-                                });
+                                if !SHUTDOWN_IN_PROGRESS
+                                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    let app_handle = app.clone();
+                                    std::thread::spawn(move || {
+                                        commands::emit_flush_and_wait(&app_handle);
+                                        commands::request_shutdown_cleanup(&app_handle);
+                                        app_handle.exit(0);
+                                    });
+                                }
                             } else if let Some(game_id) = id.strip_prefix("recent:") {
                                 let app_handle = app.clone();
                                 let gid = game_id.to_string();
@@ -875,11 +1001,28 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        commands::request_shutdown_cleanup(window.app_handle());
+                        api.prevent_close();
+                        if !SHUTDOWN_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            let app_handle = window.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    commands::emit_flush_and_wait(&app_handle);
+                                    commands::request_shutdown_cleanup(&app_handle);
+                                    app_handle.exit(0);
+                                })
+                                .await;
+                            });
+                        }
                     }
                 }
             }
         })
+        // FE-11: Reserved/internal commands kept registered with zero current TS callers:
+        //   Diagnostics/lifecycle: `health_check`, `get_sync_status`
+        //   Library/category API:  `search_games`, `get_game`, `set_default_game_source`,
+        //                          `remove_game_from_category`
+        //   Media/artwork API:     `generate_category_collage`, `fetch_artwork_candidates`
+        //   Credentials API:       `delete_credential`, `has_credential`
         .invoke_handler(tauri::generate_handler![
             commands::health_check,
             commands::ack_shutdown_flush,

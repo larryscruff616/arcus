@@ -24,6 +24,7 @@ import { arcusApi, isTauriRuntime } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
 import {
   DEFAULT_GENERATIONS,
+  extractYear,
   foldDiacritics,
   formatRelativeDate,
   LAUNCHER_LABELS,
@@ -522,6 +523,8 @@ export function Header() {
         return 'Fetching metadata';
       case 'complete':
         return 'Complete';
+      case 'cancelling':
+        return 'Cancelling…';
       case 'cancelled':
         return 'Cancelled';
       case 'error':
@@ -1327,7 +1330,7 @@ export function Header() {
                         const flatIdx = searchResults.matchedSeries.length + gIdx;
                         const isActive = activeResultIndex === flatIdx;
                         const defaultSrc = g.sources?.find((s) => s.is_default) ?? g.sources?.[0];
-                        const year = g.release_date?.slice(0, 4) ?? '';
+                        const year = extractYear(g.release_date);
                         const plat = defaultSrc?.platform_label?.trim() ?? '';
                         const subtitle = [year, plat].filter(Boolean).join(' • ') || '—';
                         const posterPath = g.poster_path;

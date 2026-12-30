@@ -95,6 +95,9 @@ fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     for _ in 0..10 {
         let &b = buf.get(*pos)?;
         *pos += 1;
+        if shift == 63 && (b & 0x7F) > 1 {
+            return None;
+        }
         result |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
             return Some(result);
@@ -147,8 +150,8 @@ fn decode_uplay_cache_game(buf: &[u8]) -> Option<UplayCacheGame> {
         let field = tag >> 3;
         let wire = tag & 0x07;
         match (field, wire) {
-            (1, 0) => entry.uplay_id = read_pb_varint(buf, &mut pos)? as u32,
-            (2, 0) => entry.install_id = read_pb_varint(buf, &mut pos)? as u32,
+            (1, 0) => entry.uplay_id = u32::try_from(read_pb_varint(buf, &mut pos)?).ok()?,
+            (2, 0) => entry.install_id = u32::try_from(read_pb_varint(buf, &mut pos)?).ok()?,
             (3, 2) => {
                 let len = usize::try_from(read_pb_varint(buf, &mut pos)?).ok()?;
                 let end = pos.checked_add(len)?;
@@ -195,15 +198,95 @@ fn decode_uplay_cache_collection(buf: &[u8]) -> Vec<UplayCacheGame> {
     out
 }
 
-fn unquote_yaml_value(raw: &str) -> String {
-    let t = raw.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        t[1..t.len() - 1].trim().to_string()
-    } else {
-        t.to_string()
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    let _ = chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return raw[..idx].trim_end(),
+                _ => {}
+            }
+        }
     }
+    raw.trim_end()
+}
+
+fn unquote_yaml_value(raw: &str) -> String {
+    let t = strip_yaml_comment(raw).trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(esc) = chars.next() {
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                } else {
+                    out.push('\\');
+                }
+            } else if ch == '"' {
+                closed = chars.next().is_none();
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        if closed {
+            return out.trim().to_string();
+        }
+    } else if let Some(rest) = t.strip_prefix('\'') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                    out.push('\'');
+                } else {
+                    closed = chars.next().is_none();
+                    break;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        if closed {
+            return out.trim().to_string();
+        }
+    }
+    t.to_string()
 }
 
 #[derive(Debug, Default)]
@@ -221,6 +304,7 @@ fn parse_ubisoft_game_yaml(yaml: &str) -> ParsedUbisoftYaml {
     let mut top_section = "";
     let mut root_sub = "";
     let mut root_sub_indent = 0usize;
+    let mut root_child_indent: Option<usize> = None;
     let mut loc_sub = "";
     let mut loc_sub_indent = 0usize;
 
@@ -230,31 +314,48 @@ fn parse_ubisoft_game_yaml(yaml: &str) -> ParsedUbisoftYaml {
             continue;
         }
         let indent = raw_line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+        let no_comment = strip_yaml_comment(trimmed).trim();
+        if no_comment.is_empty() {
+            continue;
+        }
 
         if indent == 0 {
-            if let Some(key) = trimmed.strip_suffix(':') {
-                top_section = key.trim();
-                root_sub = "";
-                loc_sub = "";
+            top_section = "";
+            root_sub = "";
+            root_child_indent = None;
+            loc_sub = "";
+            if let Some((key, val)) = no_comment.split_once(':') {
+                if val.trim().is_empty() {
+                    top_section = key.trim();
+                }
             }
             continue;
         }
 
         if top_section == "root" {
-            if root_sub == "addons" && indent > root_sub_indent {
-                let item = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
+            if root_sub == "addons"
+                && (indent > root_sub_indent
+                    || (indent == root_sub_indent && no_comment.starts_with('-')))
+            {
+                let item = no_comment.strip_prefix('-').unwrap_or(no_comment).trim();
                 if let Some(id_str) = item.strip_prefix("id:") {
-                    if let Ok(id) = id_str.trim().parse::<u32>() {
+                    if let Ok(id) = unquote_yaml_value(id_str).parse::<u32>() {
                         parsed.addons.push(id);
                     }
                 }
                 continue;
             }
-            if !root_sub.is_empty() && indent <= root_sub_indent {
+            if !root_sub.is_empty()
+                && (indent < root_sub_indent
+                    || (indent == root_sub_indent && !no_comment.starts_with('-')))
+            {
                 root_sub = "";
             }
-            if indent <= 2 {
-                if let Some((k, v)) = trimmed.split_once(':') {
+            if root_child_indent.is_none() {
+                root_child_indent = Some(indent);
+            }
+            if root_child_indent == Some(indent) {
+                if let Some((k, v)) = no_comment.split_once(':') {
                     let key = k.trim();
                     let val = v.trim();
                     match key {
@@ -275,7 +376,7 @@ fn parse_ubisoft_game_yaml(yaml: &str) -> ParsedUbisoftYaml {
                             });
                         }
                         "is_ulc" => {
-                            let v_l = val.to_ascii_lowercase();
+                            let v_l = unquote_yaml_value(val).to_ascii_lowercase();
                             parsed.is_ulc = matches!(v_l.as_str(), "yes" | "true" | "1");
                         }
                         _ => {}
@@ -284,8 +385,8 @@ fn parse_ubisoft_game_yaml(yaml: &str) -> ParsedUbisoftYaml {
             }
         } else if top_section == "localizations" {
             if loc_sub == "default" && indent > loc_sub_indent {
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    let key = k.trim().to_string();
+                if let Some((k, v)) = no_comment.split_once(':') {
+                    let key = unquote_yaml_value(k);
                     let val = unquote_yaml_value(v);
                     if !key.is_empty() && !val.is_empty() {
                         parsed.localizations.insert(key, val);
@@ -296,8 +397,8 @@ fn parse_ubisoft_game_yaml(yaml: &str) -> ParsedUbisoftYaml {
             if !loc_sub.is_empty() && indent <= loc_sub_indent {
                 loc_sub = "";
             }
-            if let Some(sub) = trimmed.strip_suffix(':') {
-                if sub.trim() == "default" {
+            if let Some((sub, val)) = no_comment.split_once(':') {
+                if val.trim().is_empty() && unquote_yaml_value(sub) == "default" {
                     loc_sub = "default";
                     loc_sub_indent = indent;
                 }
@@ -619,5 +720,49 @@ mod tests {
         // Truncated/corrupt protobuf must not panic
         assert!(parse_ubisoft_cache_bytes(&[0x0A, 0xFF, 0xFF]).is_empty());
         assert!(parse_ubisoft_cache_bytes(&blob[..10]).is_empty());
+    }
+
+    #[test]
+    fn ubisoft_yaml_edge_cases_and_comments() {
+        let yaml = "\
+root: # section comment
+    name: \"Game \\\"Title\\\"\" # trailing comment
+    is_ulc: 'yes' # bonus flag
+    addons:
+    - id: 42 # dlc comment
+    - id: 43
+    start_game:
+        online: {}
+version: 2.0
+    name: Leaked After Version
+localizations: # loc comment
+    default: # default comment
+        \"l1\": 'Localized ''Name'' # kept' # inline comment
+";
+        let parsed = parse_ubisoft_game_yaml(yaml);
+        assert_eq!(parsed.name.as_deref(), Some("Game \"Title\""));
+        assert!(parsed.is_ulc);
+        assert!(parsed.has_start_game);
+        assert_eq!(parsed.addons, vec![42, 43]);
+        assert_eq!(
+            parsed.localizations.get("l1").map(String::as_str),
+            Some("Localized 'Name' # kept")
+        );
+
+        // Non-spanning quotes must not be stripped
+        assert_eq!(unquote_yaml_value(r#""foo" and "bar""#), r#""foo" and "bar""#);
+    }
+
+    #[test]
+    fn ubisoft_varint_and_u32_overflow_rejected() {
+        // shift == 63 with payload > 1 overflows u64
+        let overflow_u64 = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02];
+        let mut pos = 0;
+        assert_eq!(read_pb_varint(&overflow_u64, &mut pos), None);
+
+        // uplay_id = u32::MAX + 1 (0x1_0000_0000) must be rejected, not truncated to 0
+        let mut entry = vec![0x08]; // field 1, wire type 0
+        entry.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
+        assert!(decode_uplay_cache_game(&entry).is_none());
     }
 }

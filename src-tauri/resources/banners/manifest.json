@@ -6,6 +6,8 @@
   "format": "webp",
   "platform_count": 52,
   "banner_count": 167,
+  "variant_count": 168,
+  "banner_count_note": "banner_count reflects unique image files on disk (167); variant_count counts all platform variant entries (xbox-series-natspectrum.webp is shared by Xbox Series S and Series X).",
   "platforms": [
     {
       "id": "3do",

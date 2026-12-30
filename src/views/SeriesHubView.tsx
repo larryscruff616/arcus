@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -20,6 +20,7 @@ import {
   doesGameMatchLibraryFilters,
   extractYear,
   hasActiveLibraryFilters,
+  parseDDMMYYYYToIso,
   toSmartTitleCase,
 } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
@@ -102,17 +103,20 @@ function CollectionDropPoster({
             onError={() => markFailed(validCoverUrl)}
             className="h-full w-full object-cover"
           />
-        ) : collageUrls.length >= 4 ? (
-          <div className="grid h-full w-full grid-cols-2 grid-rows-2">
-            {collageUrls.map((src, idx) => (
-              <img
-                key={`${src}-${idx}`}
-                src={src}
-                alt=""
-                onError={() => markFailed(src)}
-                className="h-full w-full object-cover"
-              />
-            ))}
+        ) : collageUrls.length >= 2 ? (
+          <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-[2px] bg-[#0E1015]">
+            {[0, 1, 2, 3].map((idx) => {
+              const src = collageUrls[idx % collageUrls.length];
+              return (
+                <img
+                  key={`${src}-${idx}`}
+                  src={src}
+                  alt=""
+                  onError={() => markFailed(src)}
+                  className="h-full w-full object-cover"
+                />
+              );
+            })}
           </div>
         ) : collageUrls.length > 0 ? (
           <img
@@ -206,13 +210,13 @@ export function SeriesListView() {
       el.scrollTop = target;
       viewScrollTopRef.current = target;
       setShowBackToTop(target > 360);
-      clearPendingViewScrollRestore();
       const raf = requestAnimationFrame(() => {
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = target;
           viewScrollTopRef.current = target;
           setShowBackToTop(target > 360);
         }
+        clearPendingViewScrollRestore();
       });
       return () => cancelAnimationFrame(raf);
     }
@@ -637,13 +641,13 @@ export function SeriesHubView({
       el.scrollTop = target;
       viewScrollTopRef.current = target;
       setShowBackToTop(target > 360);
-      clearPendingViewScrollRestore();
       const raf = requestAnimationFrame(() => {
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = target;
           viewScrollTopRef.current = target;
           setShowBackToTop(target > 360);
         }
+        clearPendingViewScrollRestore();
       });
       return () => cancelAnimationFrame(raf);
     }
@@ -781,11 +785,14 @@ export function SeriesHubView({
   const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    if (!draggedGameId) return;
-    const onDragEnd = () => setDraggedGameId(null);
+    if (!draggedGameId && !draggedSubId) return;
+    const onDragEnd = () => {
+      setDraggedGameId(null);
+      setDraggedSubId(null);
+    };
     window.addEventListener('dragend', onDragEnd);
     return () => window.removeEventListener('dragend', onDragEnd);
-  }, [draggedGameId]);
+  }, [draggedGameId, draggedSubId]);
 
   const subSeriesList = useMemo(
     () => (currentSeries ? getSubSeries(currentSeries.id) : []),
@@ -832,7 +839,7 @@ export function SeriesHubView({
     const hasCustomSubOrder = Boolean(currentSeries?.custom_sub_order);
     return subSeriesList
       .map((sub) => {
-        const rawSubGames = gamesBySeriesId.get(sub.id) ?? [];
+        const rawSubGames = getSeriesMembers(sub.id, true);
         const scopedSubGames = libraryFilters
           ? rawSubGames.filter((g) => doesGameMatchLibraryFilters(g, libraryFilters, filterMatchCtx))
           : allowedCategoryGameIds
@@ -869,7 +876,7 @@ export function SeriesHubView({
       });
   }, [
     subSeriesList,
-    gamesBySeriesId,
+    getSeriesMembers,
     currentSeries?.custom_sub_order,
     libraryFilters,
     filterMatchCtx,
@@ -911,7 +918,7 @@ export function SeriesHubView({
 
   const activeSort: HubSortOption = localSortOverride ?? currentSeries?.sort_mode ?? 'release_date';
 
-  const sortGames = (list: Game[]): Game[] => {
+  const sortGames = useCallback((list: Game[]): Game[] => {
     const copy = [...list];
     if (!currentSeries) return copy;
     if (activeSort === 'recently_played') {
@@ -931,8 +938,10 @@ export function SeriesHubView({
     }
     if (activeSort === 'release_date') {
       return copy.sort((a, b) => {
-        const ta = a.release_date ? new Date(a.release_date).getTime() : Number.NaN;
-        const tb = b.release_date ? new Date(b.release_date).getTime() : Number.NaN;
+        const isoA = a.release_date ? parseDDMMYYYYToIso(a.release_date) : null;
+        const isoB = b.release_date ? parseDDMMYYYYToIso(b.release_date) : null;
+        const ta = isoA ? new Date(`${isoA}T00:00:00Z`).getTime() : Number.NaN;
+        const tb = isoB ? new Date(`${isoB}T00:00:00Z`).getTime() : Number.NaN;
         const aValid = Number.isFinite(ta);
         const bValid = Number.isFinite(tb);
         if (aValid && bValid && ta !== tb) return ta - tb;
@@ -942,9 +951,12 @@ export function SeriesHubView({
       });
     }
     return copy.sort((a, b) => compareNamesAZ(a.sort_title || a.title, b.sort_title || b.title));
-  };
+  }, [currentSeries, activeSort]);
 
-  const mainGames = currentSeries ? sortGames(directMembers) : [];
+  const mainGames = useMemo(
+    () => (currentSeries ? sortGames(directMembers) : []),
+    [currentSeries, sortGames, directMembers]
+  );
 
   const visibleGameKeys = useMemo(() => {
     if (!currentSeries) return [];
@@ -956,7 +968,7 @@ export function SeriesHubView({
       for (const g of subGames) keys.push(`game:${g.id}`);
     }
     return keys;
-  }, [currentSeries, visibleSubSeriesEntries, collapsedSubs, mainGames]);
+  }, [currentSeries, visibleSubSeriesEntries, collapsedSubs, mainGames, sortGames]);
 
   const selectedGameIds = useMemo(
     () => selectedKeys.filter((k) => k.startsWith('game:')).map((k) => k.slice(5)),
@@ -1089,9 +1101,6 @@ export function SeriesHubView({
       void moveGamesToSeries([draggedGameId], targetSeriesId);
     } else if (targetGameId) {
       if (localSortOverride !== null) setLocalSortOverride(null);
-      if (currentSeries.sort_mode !== 'custom') {
-        void updateSeries({ ...currentSeries, sort_mode: 'custom' });
-      }
       const displayedOrderIds =
         targetSeriesId === currentSeries.id
           ? mainGames.map((g) => g.id)
@@ -1554,8 +1563,10 @@ export function SeriesHubView({
                           }}
                           onDragOver={(e) => e.preventDefault()}
                           onDrop={(e) => {
-                            e.stopPropagation();
-                            handleGameDropOnTarget(sub.id, game.id);
+                            if (draggedGameId !== null) {
+                              e.stopPropagation();
+                              handleGameDropOnTarget(sub.id, game.id);
+                            }
                           }}
                           onClick={(e) => {
                             e.stopPropagation();

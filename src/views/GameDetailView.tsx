@@ -509,7 +509,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                     <div
                       role="menu"
                       data-context-menu
-                      className="arcus-animate-in absolute top-full right-0 z-30 mt-1 w-48 rounded-none border border-white/12 bg-[#161B26] py-1 shadow-2xl"
+                      className="arcus-animate-in absolute top-full left-0 md:left-auto md:right-0 z-30 mt-1 w-48 rounded-none border border-white/12 bg-[#161B26] py-1 shadow-2xl"
                     >
                       <button
                         type="button"

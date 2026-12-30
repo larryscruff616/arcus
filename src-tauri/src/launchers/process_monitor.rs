@@ -218,14 +218,13 @@ pub fn step_process_tree_with_times(
         if !alive.contains(&pid) {
             return false;
         }
-        if let Some(orig) = *expected_time {
-            if let Some(current) = query_creation_time(pid) {
-                if current != orig {
-                    return false;
-                }
+        match *expected_time {
+            Some(orig) => query_creation_time(pid) == Some(orig),
+            None => {
+                *expected_time = query_creation_time(pid);
+                true
             }
         }
-        true
     });
 
     loop {
@@ -478,15 +477,26 @@ mod imp {
         if !is_safe_monitor_dir(dir) {
             return false;
         }
+        let pre_launch_pids = current_pids();
+        monitor_directory_with_baseline(dir, pre_launch_pids, false)
+    }
+
+    fn monitor_directory_with_baseline(
+        dir: &str,
+        pre_launch_pids: HashSet<u32>,
+        already_seen: bool,
+    ) -> bool {
+        if !is_safe_monitor_dir(dir) {
+            return false;
+        }
         let Some(prefix) = normalize_dir_prefix(dir) else {
             return false;
         };
-        let pre_launch_pids = current_pids();
 
         let start = Instant::now();
-        let mut seen = false;
+        let mut seen = already_seen;
         let mut consecutive_none = 0u32;
-        while start.elapsed() < DIR_START_TIMEOUT {
+        while !seen && start.elapsed() < DIR_START_TIMEOUT {
             if is_shutdown_requested() {
                 return false;
             }
@@ -570,7 +580,7 @@ mod imp {
                 if let Some(ref prefix) = norm_dir {
                     if is_any_process_in_dir(prefix, &pre_launch_pids) == Some(true) {
                         if let Some(dir) = fallback_dir {
-                            return monitor_directory(dir);
+                            return monitor_directory_with_baseline(dir, pre_launch_pids, true);
                         }
                     }
                 }
@@ -627,12 +637,15 @@ mod imp {
                 fallback_dir,
             } => monitor_steam_app(app_id, fallback_dir),
             MonitorStrategy::ProcessTree { pid, fallback_dir } => {
+                let pre_launch_pids = fallback_dir
+                    .filter(|d| is_safe_monitor_dir(d))
+                    .map(|_| current_pids());
                 let Some(elapsed) = monitor_process_tree(pid) else {
                     return false;
                 };
                 if elapsed < STUB_EXIT_THRESHOLD {
-                    if let Some(dir) = fallback_dir {
-                        return monitor_directory(dir);
+                    if let (Some(dir), Some(baseline)) = (fallback_dir, pre_launch_pids) {
+                        return monitor_directory_with_baseline(dir, baseline, false);
                     }
                 }
                 true
@@ -864,5 +877,30 @@ mod tests {
         assert!(is_safe_monitor_dir(r"C:\Program Files (x86)\Steam\steamapps\common\Hades"));
         assert!(is_safe_monitor_dir("/games/hades"));
         assert!(is_safe_monitor_dir(r"\\?\UNC\server\share\games\hades"));
+    }
+
+    #[test]
+    fn step_process_tree_with_times_prunes_unverifiable_and_backfills_none() {
+        // 1. Some(orig) PID whose creation time returns None must be pruned and not adopt children.
+        let mut tracked = HashMap::from([(100u32, Some(1000u64))]);
+        let snap = vec![(100, 10), (200, 100)];
+        let times = |pid| match pid {
+            100 => None,
+            200 => Some(2000),
+            _ => None,
+        };
+        assert!(!step_process_tree_with_times(&mut tracked, &snap, times));
+        assert!(tracked.is_empty());
+
+        // 2. None creation time entry is retried and backfilled on subsequent ticks.
+        let mut tracked = HashMap::from([(300u32, None)]);
+        let snap2 = vec![(300, 10)];
+        let times_none = |_| None;
+        assert!(step_process_tree_with_times(&mut tracked, &snap2, times_none));
+        assert_eq!(tracked.get(&300), Some(&None));
+
+        let times_ready = |pid| if pid == 300 { Some(3333) } else { None };
+        assert!(step_process_tree_with_times(&mut tracked, &snap2, times_ready));
+        assert_eq!(tracked.get(&300), Some(&Some(3333)));
     }
 }
