@@ -125,7 +125,10 @@ fn has_arg_ci(args: &[String], flag: &str) -> bool {
 
 fn is_abs_any_os(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if Path::new(trimmed).is_absolute() || trimmed.starts_with(r"\\") {
+    if Path::new(trimmed).is_absolute()
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with('/')
+    {
         return true;
     }
     let bytes = trimmed.as_bytes();

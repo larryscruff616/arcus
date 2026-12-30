@@ -904,6 +904,8 @@ mod tests {
             parse_epic_manifest(leading_slash_json)
                 .unwrap()
                 .executable_path
+                .as_deref()
+                .map(|p| p.replace('\\', "/"))
                 .as_deref(),
             Some("/games/epic/SlashGame/Bin/SlashGame.exe")
         );
@@ -917,8 +919,10 @@ mod tests {
             parse_epic_manifest(leading_backslash_json)
                 .unwrap()
                 .executable_path
+                .as_deref()
+                .map(|p| p.replace('\\', "/"))
                 .as_deref(),
-            Some(r"/games/epic/BackslashGame/Bin\BackslashGame.exe")
+            Some("/games/epic/BackslashGame/Bin/BackslashGame.exe")
         );
     }
 }
