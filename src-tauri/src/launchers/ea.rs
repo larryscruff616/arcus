@@ -7,7 +7,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::launchers::unescape_xml_entities;
+use crate::launchers::{strip_xml_comments, unescape_xml_entities};
 
 /// Parses basic fields from an EA `InstallerData.xml` file.
 pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Option<DiscoveredGame> {
@@ -22,10 +22,8 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
     static IS_TRIAL_RE: OnceLock<Regex> = OnceLock::new();
     static IS_DLC_RE: OnceLock<Regex> = OnceLock::new();
 
-    static XML_COMMENT_RE: OnceLock<Regex> = OnceLock::new();
-    let comment_re = XML_COMMENT_RE.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
-    let cleaned_xml = comment_re.replace_all(xml, "");
-    let xml = cleaned_xml.as_ref();
+    let cleaned_xml = strip_xml_comments(xml);
+    let xml = cleaned_xml.as_str();
 
     let content_id_re = CONTENT_ID_RE.get_or_init(|| tag_re("contentID"));
     let game_title_re = GAME_TITLE_RE.get_or_init(|| tag_re("gameTitle"));

@@ -8,6 +8,7 @@ import {
   EyeOff,
   FolderOpen,
   Loader2,
+  type LucideIcon,
   MoreHorizontal,
   Pencil,
   Play,
@@ -20,6 +21,7 @@ import { toAssetUrl } from '../lib/artwork';
 import type { CompletionStatus } from '../types/arcus';
 import {
   CONTROLLER_LABELS,
+  COVER_ASPECT_CLASS,
   DEFAULT_GENERATIONS,
   EDITION_TAG_LABELS,
   extractYear,
@@ -33,12 +35,44 @@ import { GamePosterCard } from '../components/PosterCard';
 import { StoreIcon } from '../components/StoreIcons';
 
 const STATUS_OPTIONS: CompletionStatus[] = ['unplayed', 'playing', 'completed'];
+const CTA_SECONDARY =
+  'flex h-9 items-center gap-1.5 rounded-none border border-white/12 bg-[#161B26]/90 px-3.5 text-xs font-medium text-slate-100 backdrop-blur-sm transition-colors hover:border-white/25 hover:bg-[#1E2534]';
+
+function MoreMenuItem({
+  icon: Icon,
+  label,
+  danger = false,
+  disabled = false,
+  spin = false,
+  onClick,
+}: {
+  icon: LucideIcon;
+  label: string;
+  danger?: boolean;
+  disabled?: boolean;
+  spin?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      onClick={onClick}
+      className={`flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs transition-colors disabled:opacity-50 ${
+        danger ? 'text-rose-300 hover:bg-rose-500/12' : 'text-slate-200 hover:bg-white/8'
+      }`}
+    >
+      <Icon className={`h-3.5 w-3.5 ${danger ? '' : 'text-slate-400'} ${spin ? 'animate-spin' : ''}`} />
+      <span>{label}</span>
+    </button>
+  );
+}
 
 function extractGenres(metadataJson: string | null | undefined): string[] {
   if (!metadataJson) return [];
   try {
-    const parsed = JSON.parse(metadataJson) as Record<string, unknown>;
-    const raw = parsed?.genres;
+    const raw = (JSON.parse(metadataJson) as Record<string, unknown>)?.genres;
     if (!Array.isArray(raw)) return [];
     const seen = new Set<string>();
     const out: string[] = [];
@@ -47,8 +81,8 @@ function extractGenres(metadataJson: string | null | undefined): string[] {
         typeof entry === 'string'
           ? entry.trim()
           : entry && typeof entry === 'object' && 'name' in entry
-            ? String((entry as { name?: unknown }).name ?? '').trim()
-            : '';
+          ? String((entry as { name?: unknown }).name ?? '').trim()
+          : '';
       if (!name) continue;
       const key = name.toLowerCase();
       if (seen.has(key)) continue;
@@ -119,12 +153,9 @@ export function GameDetailView({ gameId }: { gameId: string }) {
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
-      if (playMenuRef.current && !playMenuRef.current.contains(e.target as Node)) {
-        setPlayMenuOpen(false);
-      }
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false);
-      }
+      const target = e.target as Node;
+      if (playMenuRef.current && !playMenuRef.current.contains(target)) setPlayMenuOpen(false);
+      if (moreMenuRef.current && !moreMenuRef.current.contains(target)) setMoreMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && (playMenuOpen || moreMenuOpen)) {
@@ -170,8 +201,8 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     Boolean(activeSource) &&
     activeSource!.launcher_type !== 'emulator' &&
     activeSource!.launcher_type !== 'custom';
-  const hasOpenableFolder = sources.some(
-    (s) => Boolean(s.install_dir?.trim() || s.executable_path?.trim() || s.rom_path?.trim())
+  const hasOpenableFolder = sources.some((s) =>
+    Boolean(s.install_dir?.trim() || s.executable_path?.trim() || s.rom_path?.trim())
   );
   const isPcGame = sources.some((s) => {
     if (s.launcher_type === 'emulator') return false;
@@ -187,9 +218,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
   const releaseDateFormatted = formatIsoToDDMMYYYY(game.release_date) || game.release_date || null;
 
   const availableGenerations =
-    settings.generations && settings.generations.length > 0
-      ? settings.generations
-      : DEFAULT_GENERATIONS;
+    settings.generations?.length ? settings.generations : DEFAULT_GENERATIONS;
   const generationNames = getGameGenerations(game, availableGenerations)
     .map((genId) => availableGenerations.find((g) => g.id === genId)?.name)
     .filter((name): name is string => Boolean(name));
@@ -197,9 +226,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
   const platformNames = Array.from(
     new Set(sources.map((s) => s.platform_label?.trim()).filter((p): p is string => Boolean(p)))
   );
-  const sourceLabels = Array.from(
-    new Set(sources.map((s) => LAUNCHER_LABELS[s.launcher_type]))
-  );
+  const sourceLabels = Array.from(new Set(sources.map((s) => LAUNCHER_LABELS[s.launcher_type])));
 
   const subtitleParts = [
     releaseYearStr || null,
@@ -216,20 +243,16 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     setWikiBusy(true);
     try {
       const steamAppId =
-        sources.find((s) => s.launcher_type === 'steam' && s.external_app_id)?.external_app_id ??
-        null;
+        sources.find((s) => s.launcher_type === 'steam' && s.external_app_id)?.external_app_id ?? null;
       const gogProductId =
-        sources.find((s) => s.launcher_type === 'gog' && s.external_app_id)?.external_app_id ??
-        null;
+        sources.find((s) => s.launcher_type === 'gog' && s.external_app_id)?.external_app_id ?? null;
       const url = await arcusApi.openPcgamingwiki({
         title: game.title,
         releaseYear: releaseYearNum,
         steamAppId,
         gogProductId,
       });
-      if (!url) {
-        pushToast(`No PCGamingWiki page found for "${game.title}".`, 'warning');
-      }
+      if (!url) pushToast(`No PCGamingWiki page found for "${game.title}".`, 'warning');
     } catch (err) {
       pushToast(`PCGamingWiki lookup failed: ${String(err)}`, 'error');
     } finally {
@@ -265,40 +288,28 @@ export function GameDetailView({ gameId }: { gameId: string }) {
     }
   };
 
-  const detailRows: { label: string; value: string }[] = [];
-  if (releaseDateFormatted) detailRows.push({ label: 'Release Date', value: releaseDateFormatted });
-  if (game.developer?.trim()) detailRows.push({ label: 'Developer', value: game.developer.trim() });
-  if (game.publisher?.trim()) detailRows.push({ label: 'Publisher', value: game.publisher.trim() });
-  if (platformNames.length > 0) {
-    detailRows.push({ label: 'Platform', value: platformNames.join(', ') });
-  }
-  if (generationNames.length > 0) {
-    detailRows.push({ label: 'Generation', value: generationNames.join(', ') });
-  }
-  detailRows.push({
-    label: 'Controller Support',
-    value: CONTROLLER_LABELS[game.controller_support],
-  });
-  if (genres.length > 0) {
-    detailRows.push({ label: 'Genres', value: genres.join(', ') });
-  }
-  if (sourceLabels.length > 0) {
-    detailRows.push({
+  const detailRows: { label: string; value: string }[] = [
+    releaseDateFormatted && { label: 'Release Date', value: releaseDateFormatted },
+    game.developer?.trim() && { label: 'Developer', value: game.developer.trim() },
+    game.publisher?.trim() && { label: 'Publisher', value: game.publisher.trim() },
+    platformNames.length > 0 && { label: 'Platform', value: platformNames.join(', ') },
+    generationNames.length > 0 && { label: 'Generation', value: generationNames.join(', ') },
+    { label: 'Controller Support', value: CONTROLLER_LABELS[game.controller_support] },
+    genres.length > 0 && { label: 'Genres', value: genres.join(', ') },
+    sourceLabels.length > 0 && {
       label: sourceLabels.length > 1 ? 'Sources' : 'Source',
       value: sourceLabels.join(', '),
-    });
-  }
-  if (game.edition_tag) {
-    detailRows.push({ label: 'Release Type', value: EDITION_TAG_LABELS[game.edition_tag] });
-  } else if (activeSource?.edition_label?.trim()) {
-    detailRows.push({ label: 'Edition', value: activeSource.edition_label.trim() });
-  }
+    },
+    game.edition_tag
+      ? { label: 'Release Type', value: EDITION_TAG_LABELS[game.edition_tag] }
+      : activeSource?.edition_label?.trim()
+      ? { label: 'Edition', value: activeSource.edition_label.trim() }
+      : null,
+  ].filter((row): row is { label: string; value: string } => Boolean(row));
 
   return (
     <div className="relative flex-1 overflow-y-auto bg-[#0E1015]">
-      {/* Hero Section */}
       <div className="relative">
-        {/* Full-bleed atmospheric backdrop */}
         <div className="pointer-events-none absolute inset-0 overflow-hidden">
           {heroSrc && failedHeroSrc !== heroSrc ? (
             <img
@@ -314,9 +325,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
           <div className="absolute inset-0 bg-gradient-to-r from-[#0E1015] via-[#0E1015]/45 to-transparent" />
         </div>
 
-        {/* Hero foreground */}
         <div className="relative z-10 px-8 pt-4 pb-8">
-          {/* Floating Back Link */}
           <div className="mb-8 flex items-center">
             <button
               type="button"
@@ -329,8 +338,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
           </div>
 
           <div className="flex flex-col gap-7 md:flex-row md:items-end">
-            {/* Sharp 0px cover poster (NOT a collection drop target) */}
-            <div className="aspect-[264/374] w-48 shrink-0 overflow-hidden rounded-none border border-white/15 bg-[#161B26] shadow-2xl">
+            <div className={`${COVER_ASPECT_CLASS} w-48 shrink-0 overflow-hidden rounded-none border border-white/15 bg-[#161B26] shadow-2xl`}>
               {coverSrc && failedCoverSrc !== coverSrc ? (
                 <img
                   src={coverSrc}
@@ -345,7 +353,6 @@ export function GameDetailView({ gameId }: { gameId: string }) {
               )}
             </div>
 
-            {/* Title / Clear Logo + Meta + Unified CTA Row */}
             <div className="min-w-0 flex-1 pb-0.5">
               {logoSrc && !logoFailed ? (
                 <img
@@ -366,9 +373,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                 </p>
               )}
 
-              {/* Unified Single CTA Row */}
               <div className="flex flex-wrap items-center gap-2">
-                {/* Primary Play / Install button */}
                 <div ref={playMenuRef} className="relative">
                   <button
                     type="button"
@@ -446,14 +451,11 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                   )}
                 </div>
 
-                {/* Completion Status select (Unplayed / Playing / Completed) */}
                 <label className="relative flex h-9 items-center rounded-none border border-white/12 bg-[#161B26]/90 px-2.5 text-xs backdrop-blur-sm transition-colors hover:border-white/25">
                   <span className="sr-only">Completion Status</span>
                   <select
                     value={safeStatus}
-                    onChange={(e) =>
-                      void setGameStatus(game.id, e.target.value as CompletionStatus)
-                    }
+                    onChange={(e) => void setGameStatus(game.id, e.target.value as CompletionStatus)}
                     className="h-full cursor-pointer appearance-none bg-transparent pr-5 text-xs font-medium text-[#2DD4BF] outline-none"
                   >
                     {STATUS_OPTIONS.map((st) => (
@@ -465,23 +467,21 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                   <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-slate-400" />
                 </label>
 
-                {/* Edit button */}
                 <button
                   type="button"
                   onClick={() => setActiveModal({ type: 'edit_game', gameId: game.id })}
-                  className="flex h-9 items-center gap-1.5 rounded-none border border-white/12 bg-[#161B26]/90 px-3.5 text-xs font-medium text-slate-100 backdrop-blur-sm transition-colors hover:border-white/25 hover:bg-[#1E2534]"
+                  className={CTA_SECONDARY}
                 >
                   <Pencil className="h-3.5 w-3.5" />
                   <span>Edit</span>
                 </button>
 
-                {/* PCGamingWiki button (PC games only) */}
                 {isPcGame && (
                   <button
                     type="button"
                     disabled={wikiBusy}
                     onClick={() => void handleOpenWiki()}
-                    className="flex h-9 items-center gap-1.5 rounded-none border border-white/12 bg-[#161B26]/90 px-3.5 text-xs font-medium text-slate-100 backdrop-blur-sm transition-colors hover:border-[#06C8C8]/50 hover:text-[#2DD4BF] disabled:opacity-60"
+                    className={`${CTA_SECONDARY} hover:border-[#06C8C8]/50 hover:text-[#2DD4BF] disabled:opacity-60`}
                   >
                     {wikiBusy ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -492,7 +492,6 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                   </button>
                 )}
 
-                {/* More Menu */}
                 <div ref={moreMenuRef} className="relative">
                   <button
                     type="button"
@@ -509,84 +508,53 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                     <div
                       role="menu"
                       data-context-menu
-                      className="arcus-animate-in absolute top-full left-0 md:left-auto md:right-0 z-30 mt-1 w-48 rounded-none border border-white/12 bg-[#161B26] py-1 shadow-2xl"
+                      className="arcus-animate-in absolute top-full left-0 z-30 mt-1 w-48 rounded-none border border-white/12 bg-[#161B26] py-1 shadow-2xl md:right-0 md:left-auto"
                     >
-                      <button
-                        type="button"
-                        role="menuitem"
+                      <MoreMenuItem
+                        icon={game.is_hidden ? Eye : EyeOff}
+                        label={game.is_hidden ? 'Unhide' : 'Hide'}
                         onClick={() => {
                           setMoreMenuOpen(false);
                           void toggleHideGame([game.id], !game.is_hidden);
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/8"
-                      >
-                        {game.is_hidden ? (
-                          <Eye className="h-3.5 w-3.5 text-slate-400" />
-                        ) : (
-                          <EyeOff className="h-3.5 w-3.5 text-slate-400" />
-                        )}
-                        <span>{game.is_hidden ? 'Unhide' : 'Hide'}</span>
-                      </button>
-
+                      />
                       {hasOpenableFolder && (
-                        <button
-                          type="button"
-                          role="menuitem"
+                        <MoreMenuItem
+                          icon={FolderOpen}
+                          label="Open Folder"
                           onClick={() => {
                             setMoreMenuOpen(false);
                             void openInstallFolder(game.id, activeSource?.id);
                           }}
-                          className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/8"
-                        >
-                          <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
-                          <span>Open Folder</span>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={refreshingMeta}
-                        onClick={() => void handleRefreshMetadata()}
-                        className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/8 disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 text-slate-400 ${
-                            refreshingMeta ? 'animate-spin' : ''
-                          }`}
                         />
-                        <span>Refresh Metadata</span>
-                      </button>
-
+                      )}
+                      <MoreMenuItem
+                        icon={RefreshCw}
+                        label="Refresh Metadata"
+                        disabled={refreshingMeta}
+                        spin={refreshingMeta}
+                        onClick={() => void handleRefreshMetadata()}
+                      />
                       {canUninstall && (
-                        <button
-                          type="button"
-                          role="menuitem"
+                        <MoreMenuItem
+                          icon={Trash2}
+                          label="Uninstall"
                           onClick={() => {
                             setMoreMenuOpen(false);
                             void uninstallGame(game.id, activeSource?.id);
                           }}
-                          className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/8"
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-slate-400" />
-                          <span>Uninstall</span>
-                        </button>
+                        />
                       )}
-
                       <div className="my-1 border-t border-white/8" />
-
-                      <button
-                        type="button"
-                        role="menuitem"
+                      <MoreMenuItem
+                        icon={Trash2}
+                        label="Remove"
+                        danger
                         onClick={() => {
                           setMoreMenuOpen(false);
                           requestRemoveGames([game.id]);
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-rose-300 transition-colors hover:bg-rose-500/12"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>Remove</span>
-                      </button>
+                      />
                     </div>
                   )}
                 </div>
@@ -596,9 +564,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
         </div>
       </div>
 
-      {/* Balanced 2-Column Body */}
       <div className="relative z-0 grid grid-cols-1 gap-8 border-t border-white/[0.06] px-8 py-7 lg:grid-cols-[minmax(0,1fr)_320px]">
-        {/* Left column: About + More in Collection */}
         <div className="min-w-0 space-y-8">
           <section>
             <h2 className="mb-3 text-sm font-semibold text-slate-100">About</h2>
@@ -614,9 +580,7 @@ export function GameDetailView({ gameId }: { gameId: string }) {
           {moreInSeries.length > 0 && rootSeries && (
             <section className="border-t border-white/[0.06] pt-6">
               <div className="mb-4 flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-slate-100">
-                  More in {rootSeries.name}
-                </h2>
+                <h2 className="text-sm font-semibold text-slate-100">More in {rootSeries.name}</h2>
                 <button
                   type="button"
                   onClick={() => navigateSeriesHub(rootSeries.id)}
@@ -625,7 +589,6 @@ export function GameDetailView({ gameId }: { gameId: string }) {
                   View Collection →
                 </button>
               </div>
-
               <div className="arcus-no-scrollbar flex gap-4 overflow-x-auto pb-2">
                 {moreInSeries.map((item) => (
                   <div key={item.id} className="w-36 shrink-0">
@@ -652,11 +615,9 @@ export function GameDetailView({ gameId }: { gameId: string }) {
           )}
         </div>
 
-        {/* Right column: Static Details Panel */}
         <aside className="min-w-0">
           <div className="rounded-none border border-white/10 bg-[#161B26] p-5">
             <h2 className="mb-4 text-sm font-semibold text-slate-100">Details</h2>
-
             <dl className="space-y-3 text-xs">
               {detailRows.map((row) => (
                 <div

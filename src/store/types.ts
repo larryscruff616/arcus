@@ -10,7 +10,6 @@ import type {
   CategoryItem,
   CompletionStatus,
   ControllerFilterMode,
-  CoverAspectRatio,
   CoverFitMode,
   EditionTag,
   Emulator,
@@ -135,7 +134,6 @@ export interface BannerSettingsContextValue {
   bannerManifest: BannerManifest | null;
   selectedPlatformBanners: Record<string, string>;
   customPlatformBanners: Record<string, string>;
-  coverAspectRatio: CoverAspectRatio;
   coverFitMode: CoverFitMode;
   dimUninstalledGames: boolean;
   showCollectionStackEdge: boolean;
@@ -181,9 +179,7 @@ export interface ArcusCoreContextValue {
   devMode: boolean;
   toggleDevMode: () => void;
   canGoBack: boolean;
-  canGoForward: boolean;
   goBack: () => void;
-  goForward: () => void;
   libraryScrollTopRef: React.MutableRefObject<number>;
   pendingLibraryScrollRestore: number | null;
   clearPendingLibraryScrollRestore: () => void;
@@ -244,7 +240,6 @@ export interface ArcusCoreContextValue {
   // Derived helpers
   getSeriesMembers: (seriesId: string, includeSubSeries?: boolean) => Game[];
   getSubSeries: (parentId: string) => Series[];
-  getGameCategoryIds: (gameId: string) => string[];
   getCategoryGames: (categoryId: string, includeHidden?: boolean) => Game[];
   isGameInstalled: (game: Game) => boolean;
 

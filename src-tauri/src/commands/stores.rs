@@ -9,7 +9,7 @@ use crate::credentials;
 use crate::db;
 use crate::launchers;
 use crate::models::{
-    default_source_metadata_routes, StoreConnectionSettings, StoreSyncStatus, SyncStatus,
+    default_source_metadata_routes, StoreConnectionSettings, StoreSyncStatus,
 };
 use chrono::Utc;
 use std::sync::atomic::Ordering;
@@ -27,7 +27,9 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
 #[tauri::command]
 pub async fn disconnect_store(app: AppHandle, store: String) -> Result<(), String> {
     let key = store.trim().to_ascii_lowercase();
-    crate::store_auth::store_login_url(&key)?;
+    if key != "ubisoft" {
+        crate::store_auth::store_login_url(&key)?;
+    }
     let expected_gen = credentials::bump_auth_generation(&key);
 
     if let Some(active_store) = get_active_sync_store() {
@@ -93,81 +95,9 @@ pub async fn disconnect_store(app: AppHandle, store: String) -> Result<(), Strin
     Ok(())
 }
 
-#[tauri::command]
-pub fn save_store_connection(
-    store: String,
-    connected: bool,
-    token: Option<String>,
-    account_id: Option<String>,
-) -> Result<(), String> {
-    let key = store.trim().to_ascii_lowercase();
-    const ALLOWED_STORES: &[&str] = &["steam", "gog", "epic", "ea", "xbox", "ubisoft"];
-    if !ALLOWED_STORES.contains(&key.as_str()) {
-        return Err(format!("Unsupported store: {key}"));
-    }
-
-    if let Some(ref t) = token {
-        if !t.trim().is_empty() {
-            let token_key = match key.as_str() {
-                "steam" => "steam_web_token".to_string(),
-                "gog" => "gog_access_token".to_string(),
-                "ea" => "ea_access_token".to_string(),
-                "epic" => "epic_access_token".to_string(),
-                "xbox" => "xbox_xsts_token".to_string(),
-                "ubisoft" => "ubisoft_access_token".to_string(),
-                _ => return Err(format!("Unsupported store: {key}")),
-            };
-            credentials::save_secret(&token_key, t.trim())?;
-        }
-    }
-    if let Some(ref acct) = account_id {
-        if !acct.trim().is_empty() {
-            let acct_key = match key.as_str() {
-                "gog" => "gog_user_id".to_string(),
-                "xbox" => "xbox_xuid".to_string(),
-                other => format!("{other}_account_id"),
-            };
-            credentials::save_secret(&acct_key, acct.trim())?;
-        }
-    }
-    if !connected {
-        credentials::bump_auth_generation(&key);
-        credentials::clear_store_credentials(&key);
-    }
-
-    let conn = open_default_db()?;
-    update_app_settings_json(&conn, |base| {
-        let base_obj = base
-            .as_object_mut()
-            .ok_or_else(|| "Stored app_settings is not a JSON object".to_string())?;
-        let stores_obj = base_obj
-            .entry("stores".to_string())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-            .as_object_mut()
-            .ok_or_else(|| "Stored app_settings.stores is not a JSON object".to_string())?;
-        let entry = stores_obj
-            .entry(key)
-            .or_insert_with(|| serde_json::to_value(StoreConnectionSettings::default()).unwrap_or_default());
-        if let Some(entry_obj) = entry.as_object_mut() {
-            entry_obj.insert("connected".to_string(), serde_json::Value::Bool(connected));
-            if connected {
-                entry_obj.insert("enabled".to_string(), serde_json::Value::Bool(true));
-            }
-        }
-        Ok(())
-    })
-}
-
-
 // ---------------------------------------------------------------------------
 // Store Sync & Metadata Enrichment
 // ---------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn get_sync_status() -> Result<SyncStatus, String> {
-    let conn = open_default_db()?;
-    db::get_sync_status(&conn)
-}
 
 #[tauri::command]
 pub fn cancel_sync(app: AppHandle) -> Result<(), String> {

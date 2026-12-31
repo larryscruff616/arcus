@@ -88,7 +88,7 @@ fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
 }
 
 /// Best-effort cleanup helper for superseded full/thumb cached WebP artwork files.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn remove_artwork_pair(full_path: Option<&str>, thumb_path: Option<&str>) {
     for p in [full_path, thumb_path].into_iter().flatten() {
         if p.trim().is_empty() {
@@ -404,7 +404,6 @@ async fn read_response_bytes_limited(
 }
 
 /// Reads an HTTP response body as UTF-8 text with a strict maximum byte cap (SEC-06).
-#[allow(dead_code)]
 pub(crate) async fn read_response_text_limited(
     resp: reqwest::Response,
     max_bytes: usize,
@@ -414,7 +413,6 @@ pub(crate) async fn read_response_text_limited(
 }
 
 /// Reads and deserializes a JSON HTTP response body with a strict maximum byte cap (SEC-06).
-#[allow(dead_code)]
 pub(crate) async fn read_response_json_limited<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     max_bytes: usize,

@@ -1,5 +1,5 @@
 use rusqlite::Connection;
-use super::{has_column, migrate_emulator_platform_columns, migrate_game_columns, migrate_game_source_columns, migrate_series_columns, migrate_split_cross_source_games_v1, migrate_v0_11_emulator_igdb_default, migrate_v0_11_repair_corrupted_rom_titles, migrate_v0_12_cover_defaults, migrate_v0_12_strip_trademarks, migrate_v0_13_emulator_args, migrate_v0_13_repair_multi_platform_rom_labels, migrate_v0_14_1_updates, migrate_v0_14_4_updates, migrate_v0_14_updates, migrate_v0_3_store_reset, migrate_v0_4_cleanup, migrate_v0_5_updates, migrate_v0_6_updates, migrate_v0_7_updates, migrate_v0_8_updates};
+use super::{has_column, migrate_emulator_platform_columns, migrate_game_columns, migrate_game_source_columns, migrate_series_columns, migrate_v0_13_emulator_args, migrate_v0_13_repair_multi_platform_rom_labels, migrate_v0_14_1_updates, migrate_v0_14_4_updates, migrate_v0_14_updates};
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -216,17 +216,6 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Failed to create idx_games_franchise_norm: {}", e))?;
     }
 
-    migrate_v0_3_store_reset(conn)?;
-    migrate_v0_4_cleanup(conn)?;
-    migrate_v0_5_updates(conn)?;
-    migrate_v0_6_updates(conn)?;
-    migrate_v0_7_updates(conn)?;
-    migrate_v0_8_updates(conn)?;
-    migrate_split_cross_source_games_v1(conn)?;
-    migrate_v0_11_emulator_igdb_default(conn)?;
-    migrate_v0_11_repair_corrupted_rom_titles(conn)?;
-    migrate_v0_12_cover_defaults(conn)?;
-    migrate_v0_12_strip_trademarks(conn)?;
     migrate_v0_13_emulator_args(conn)?;
     migrate_v0_13_repair_multi_platform_rom_labels(conn)?;
     migrate_v0_14_updates(conn)?;

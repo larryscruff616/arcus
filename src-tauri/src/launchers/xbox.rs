@@ -307,18 +307,7 @@ pub fn is_xbox_system_or_runtime_package(name: &str, pfn: &str) -> bool {
         .any(|m| name_l.contains(m) || pfn_l.contains(m))
 }
 
-use crate::launchers::unescape_xml_entities;
-
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn strip_xml_comments(xml: &str) -> String {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static COMMENT_RE: OnceLock<Regex> = OnceLock::new();
-    COMMENT_RE
-        .get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap())
-        .replace_all(xml, "")
-        .into_owned()
-}
+use crate::launchers::{strip_xml_comments, unescape_xml_entities};
 
 fn read_xml_file(path: &std::path::Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
@@ -608,26 +597,7 @@ pub fn scan_installed_appx_checked() -> Result<Vec<DiscoveredGame>, String> {
 }
 
 fn normalize_xbox_release_date(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let date_part = s.split(['T', ' ']).next().unwrap_or(s).trim();
-    let mut parts = date_part.split('-');
-    let y = parts.next()?;
-    let m = parts.next()?;
-    let d = parts.next()?;
-    if y.len() == 4
-        && y.bytes().all(|b| b.is_ascii_digit())
-        && m.len() == 2
-        && m.bytes().all(|b| b.is_ascii_digit())
-        && d.len() == 2
-        && d.bytes().all(|b| b.is_ascii_digit())
-    {
-        Some(format!("{y}-{m}-{d}"))
-    } else {
-        None
-    }
+    raw.and_then(crate::metadata::normalize_release_date_iso)
 }
 
 /// TitleHub title record used for pure filtering & unit tests.

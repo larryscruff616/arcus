@@ -9,7 +9,6 @@ import type {
   LibrarySortField,
   LibraryViewMode,
   Series,
-  SidebarLayoutSettings,
   SyncStatus,
   VisibilityFilterMode,
 } from '../types/arcus';
@@ -18,7 +17,6 @@ import {
   DEFAULT_COLLECTION_VISIBILITY,
   DEFAULT_GENERATIONS,
   DEFAULT_METADATA_SOURCES,
-  DEFAULT_SIDEBAR_LAYOUT,
   DEFAULT_SOURCE_METADATA_ROUTES,
   METADATA_ROUTING_KEYS,
   normalizeControllerSupport,
@@ -48,7 +46,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   restore_after_game_exit: true,
   gog_launch_via_galaxy: false,
   skip_game_launchers: true,
-  cover_aspect_ratio: 'igdb',
   cover_fit_mode: 'auto',
   dim_uninstalled_games: true,
   show_collection_stack_edge: true,
@@ -62,7 +59,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   metadata_sources: DEFAULT_METADATA_SOURCES,
   source_metadata_routes: DEFAULT_SOURCE_METADATA_ROUTES,
   generations: DEFAULT_GENERATIONS,
-  sidebar_layout: DEFAULT_SIDEBAR_LAYOUT,
   collection_visibility: DEFAULT_COLLECTION_VISIBILITY,
   stores: makeEmptyStores(),
   has_igdb_credentials: false,
@@ -262,36 +258,6 @@ export function normalizeSettings(incoming: AppSettings | undefined): AppSetting
       ? incoming.generations
       : DEFAULT_GENERATIONS;
 
-  const rawLayout = incoming.sidebar_layout;
-  const sidebarLayout: SidebarLayoutSettings = rawLayout
-    ? {
-        nav_order:
-          Array.isArray(rawLayout.nav_order) && rawLayout.nav_order.length > 0
-            ? rawLayout.nav_order
-            : [...DEFAULT_SIDEBAR_LAYOUT.nav_order],
-        hidden_nav: Array.isArray(rawLayout.hidden_nav) ? rawLayout.hidden_nav : [],
-        categories_order: Array.isArray(rawLayout.categories_order)
-          ? rawLayout.categories_order
-          : [],
-        hidden_categories: Array.isArray(rawLayout.hidden_categories)
-          ? rawLayout.hidden_categories
-          : [],
-        show_categories_section:
-          typeof rawLayout.show_categories_section === 'boolean'
-            ? rawLayout.show_categories_section
-            : true,
-        sources_order:
-          Array.isArray(rawLayout.sources_order) && rawLayout.sources_order.length > 0
-            ? rawLayout.sources_order
-            : [...DEFAULT_SIDEBAR_LAYOUT.sources_order],
-        hidden_sources: Array.isArray(rawLayout.hidden_sources) ? rawLayout.hidden_sources : [],
-        show_sources_section:
-          typeof rawLayout.show_sources_section === 'boolean'
-            ? rawLayout.show_sources_section
-            : true,
-      }
-    : DEFAULT_SIDEBAR_LAYOUT;
-
   return {
     ...DEFAULT_SETTINGS,
     ...incoming,
@@ -304,7 +270,6 @@ export function normalizeSettings(incoming: AppSettings | undefined): AppSetting
     metadata_sources: metadataSources,
     source_metadata_routes: sourceMetadataRoutes,
     generations,
-    sidebar_layout: sidebarLayout,
     collection_visibility: {
       ...DEFAULT_COLLECTION_VISIBILITY,
       ...(incoming.collection_visibility ?? {}),
@@ -327,7 +292,6 @@ export function normalizeSettings(incoming: AppSettings | undefined): AppSetting
       typeof incoming.restore_after_game_exit === 'boolean'
         ? incoming.restore_after_game_exit
         : true,
-    cover_aspect_ratio: 'igdb',
     cover_fit_mode:
       incoming.cover_fit_mode === 'auto' ||
       incoming.cover_fit_mode === 'cover' ||

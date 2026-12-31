@@ -15,12 +15,10 @@ import type {
   BulkSelectedMetadataField,
   BulkSelectedMetadataRequest,
   BulkUpdateGamesRequest,
-  Category,
   CompletionStatus,
   DetectedEmulator,
   Emulator,
   EmulatorPresetDatabase,
-  EmulatorUpdateInfo,
   FetchedMetadata,
   Game,
   GameSource,
@@ -50,9 +48,6 @@ export const arcusApi = {
   // Library & Settings hydration
   loadLibrary: () => callIpc<LibraryPayload>('load_library'),
   loadBannerManifest: () => callIpc<BannerManifest>('load_banner_manifest'),
-  getAppSettings: () => callIpc<AppSettings>('get_app_settings'),
-  saveSettings: (settings: AppSettings) =>
-    callIpc<void>('save_app_settings', { settings }),
   patchAppSettings: (patch: Partial<AppSettings>) =>
     callIpc<AppSettings>('patch_app_settings', { patch }),
 
@@ -88,8 +83,6 @@ export const arcusApi = {
     }),
   updateGame: (game: Game) =>
     callIpc<void>('update_game', { game }),
-  updateGameSource: (source: GameSource) =>
-    callIpc<void>('update_game_source', { source }),
   patchGameSource: (sourceId: string, patch: GameSourcePatch) =>
     callIpc<GameSource>('patch_game_source', { sourceId, patch }),
   bulkUpdateGames: (request: BulkUpdateGamesRequest) =>
@@ -98,22 +91,8 @@ export const arcusApi = {
     callIpc<void>('set_game_categories', { gameId, categoryIds }),
   setGamesCompletionStatus: (gameIds: string[], completionStatus: CompletionStatus) =>
     callIpc<void>('set_games_completion_status', { gameIds, status: completionStatus }),
-  removeGame: (gameId: string) =>
-    callIpc<void>('remove_game', { gameId }),
   removeGamesBatch: (gameIds: string[]) =>
     callIpc<void>('remove_games_batch', { gameIds }),
-  blacklistGame: (input: {
-    gameId: string;
-    sourceType: string;
-    identifier: string;
-    title: string;
-  }) =>
-    callIpc<BlacklistedItem>('blacklist_game', {
-      gameId: input.gameId,
-      sourceType: input.sourceType,
-      identifier: input.identifier,
-      title: input.title,
-    }),
   blacklistGamesBatch: (items: BlacklistGameEntry[]) =>
     callIpc<BlacklistedItem[]>('blacklist_games_batch', { items }),
   setGamesHidden: (gameIds: string[], isHidden: boolean) =>
@@ -132,8 +111,6 @@ export const arcusApi = {
     callIpc<string>('split_game_source', { sourceId }),
   unlinkGameSource: (sourceId: string) =>
     callIpc<void>('unlink_game_source', { sourceId }),
-  listBlacklistedItems: () =>
-    callIpc<BlacklistedItem[]>('list_blacklisted_items'),
   removeBlacklistedItem: (id: string) =>
     callIpc<void>('remove_blacklisted_item', { id }),
   clearBlacklist: () =>
@@ -165,13 +142,6 @@ export const arcusApi = {
     callIpc<number>('delete_unused_series'),
   unmergeSubSeries: (seriesId: string) =>
     callIpc<void>('unmerge_sub_series', { seriesId }),
-  moveGameToSeries: (gameId: string, seriesId: string | null, lockManualOverride = true) =>
-    callIpc<void>('move_game_to_series', {
-      gameId,
-      seriesId,
-      position: null,
-      lockManualOverride,
-    }),
   moveGamesToSeriesBatch: (
     gameIds: string[],
     seriesId: string | null,
@@ -187,39 +157,11 @@ export const arcusApi = {
   reorderSubSeries: (orderedSeriesIds: string[]) =>
     callIpc<void>('reorder_sub_series', { orderedSeriesIds }),
 
-  // Categories
-  listCategories: () => callIpc<Category[]>('list_categories'),
-  createCategory: (name: string, pinToHome = false) =>
-    callIpc<Category>('create_category', {
-      name,
-      isSmartFilter: false,
-      filterRulesJson: null,
-      pinToHome,
-    }),
-  updateCategory: (category: Category) =>
-    callIpc<void>('update_category', { category }),
-  deleteCategory: (categoryId: string) =>
-    callIpc<void>('delete_category', { categoryId }),
-  addGamesToCategory: (gameIds: string[], categoryId: string) =>
-    callIpc<void>('add_games_to_category', { categoryId, gameIds }),
-
   // Store Auth & Real Sync
   openStoreLogin: (store: string) =>
     callIpc<void>('open_store_login', { store }),
   disconnectStore: (store: string) =>
     callIpc<void>('disconnect_store', { store }),
-  saveStoreConnection: (
-    store: string,
-    connected: boolean,
-    token?: string | null,
-    accountId?: string | null
-  ) =>
-    callIpc<void>('save_store_connection', {
-      store,
-      connected,
-      token: token ?? null,
-      accountId: accountId ?? null,
-    }),
   syncStore: (store: LauncherType | 'all', includeOwned = true) =>
     store === 'all'
       ? callIpc<StoreSyncStatus[]>('sync_all_stores', { includeOwned })
@@ -304,7 +246,6 @@ export const arcusApi = {
     callIpc<BannerUpdateStatus>('check_banner_updates'),
 
   // Emulators (Playnite 96+ database)
-  listEmulators: () => callIpc<Emulator[]>('list_emulators'),
   listEmulatorPresets: () => callIpc<EmulatorPresetDatabase>('list_emulator_presets'),
   refreshEmulatorDefinitions: () => callIpc<number>('refresh_emulator_definitions'),
   saveEmulator: (emulator: Emulator) =>
@@ -315,11 +256,6 @@ export const arcusApi = {
     callIpc<DetectedEmulator[]>('detect_emulators', { searchDirs }),
   scanEmulatorRoms: (emulatorId: string) =>
     callIpc<number>('scan_emulator_roms', { emulatorId }),
-  checkEmulatorUpdate: (updateRepo: string, installedVersion?: string | null) =>
-    callIpc<EmulatorUpdateInfo>('check_emulator_update', {
-      updateRepo,
-      installedVersion: installedVersion ?? null,
-    }),
   listRetroArchCores: (executablePath?: string | null): Promise<RetroArchCoreInfo[]> => {
     if (!isTauriRuntime()) {
       return Promise.resolve([]);

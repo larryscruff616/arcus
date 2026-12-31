@@ -406,16 +406,6 @@ pub(super) async fn fetch_from_igdb_with_rule(
     Ok(Some((meta, art)))
 }
 
-#[allow(dead_code)]
-async fn fetch_from_igdb(
-    client_id: &str,
-    client_secret: &str,
-    title: &str,
-    release_year: Option<i32>,
-) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
-    fetch_from_igdb_with_rule(client_id, client_secret, title, release_year, false).await
-}
-
 fn igdb_completeness_score(g: &IgdbGame) -> u8 {
     let has_cover = g
         .cover

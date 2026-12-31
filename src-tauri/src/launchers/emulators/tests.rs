@@ -8,9 +8,6 @@ use super::roms::{
     unambiguous_platform_for_ext,
 };
 use super::sfo::fallback_dir_title;
-use super::updates::{
-    is_update_available, is_valid_github_repo, is_windows_release_asset, parse_version_tuple,
-};
 use super::*;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -1082,24 +1079,6 @@ fn shadps4_and_rpcs3_ignore_standalone_iso_bin_edat() {
 }
 
 #[test]
-fn check_emulator_update_validates_github_owner_repo() {
-    assert!(is_valid_github_repo("PCSX2/pcsx2"));
-    assert!(is_valid_github_repo("libretro/RetroArch"));
-    assert!(is_valid_github_repo("shadps4-emu/shadPS4"));
-    assert!(is_valid_github_repo("org/repo.name_1-2"));
-
-    assert!(!is_valid_github_repo(""));
-    assert!(!is_valid_github_repo("noslash"));
-    assert!(!is_valid_github_repo("owner/repo/extra"));
-    assert!(!is_valid_github_repo("owner/repo?foo=bar"));
-    assert!(!is_valid_github_repo("owner/repo#frag"));
-    assert!(!is_valid_github_repo("../evil"));
-    assert!(!is_valid_github_repo("owner/.."));
-    assert!(!is_valid_github_repo("-bad/repo"));
-    assert!(!is_valid_github_repo("owner/repo with space"));
-}
-
-#[test]
 fn normalize_dedup_path_key_and_steam_vdf_parser_work() {
     assert_eq!(
         normalize_dedup_path_key(Path::new(r"\\?\C:\Emulators\PCSX2\..\PCSX2\pcsx2-qt.exe")),
@@ -1141,26 +1120,6 @@ fn emu02_cue_parser_handles_multibyte_utf8_and_bom_without_panicking() {
 
     assert_eq!(games.len(), 1);
     assert_eq!(games[0].title, "Game");
-}
-
-#[test]
-fn emu06_windows_release_asset_filtering_strictly_matches_windows() {
-    assert!(is_windows_release_asset("pcsx2-v2.2.0-windows-x64-Qt.7z"));
-    assert!(is_windows_release_asset("Dolphin-x64-win.zip"));
-    assert!(is_windows_release_asset("retroarch-mingw-x64.7z"));
-    assert!(is_windows_release_asset("emu-msvc-setup.exe"));
-    assert!(is_windows_release_asset("installer.exe"));
-
-    assert!(!is_windows_release_asset("pcsx2-v2.2.0-linux-appimage-x64.AppImage"));
-    assert!(!is_windows_release_asset("emu-linux-x64.zip"));
-    assert!(!is_windows_release_asset("emu-macos-arm64.zip"));
-    assert!(!is_windows_release_asset("emu-osx-x64.7z"));
-    assert!(!is_windows_release_asset("emu-darwin.zip"));
-    assert!(!is_windows_release_asset("emu-flatpak-x64.zip"));
-    assert!(!is_windows_release_asset("emu-android.zip"));
-    assert!(!is_windows_release_asset("emu-freebsd-x64.7z"));
-    assert!(!is_windows_release_asset("emu-x64.zip"));
-    assert!(!is_windows_release_asset("emu-win.tar.gz"));
 }
 
 #[test]
@@ -1396,17 +1355,6 @@ fn emu21_peek_zip_handles_zip64_locator_and_data_descriptor_fallback() {
     assert_eq!(peek_zip_entry_extensions(&z64_path), vec![".sfc"]);
 
     let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn emu22_version_tuple_comparison_ignores_trailing_zeros_and_downgrades() {
-    assert_eq!(parse_version_tuple("v1.2.0"), Some(vec![1, 2]));
-    assert_eq!(parse_version_tuple("1.2.0.0"), Some(vec![1, 2]));
-    assert!(!is_update_available(Some("1.2.0.0"), Some("v1.2")));
-    assert!(!is_update_available(Some("2.0.0"), Some("v1.9.9")));
-    assert!(is_update_available(Some("1.9.9"), Some("v2.0.0")));
-    assert!(is_update_available(None, Some("v2.0.0")));
-    assert!(!is_update_available(Some("1.0"), None));
 }
 
 #[test]

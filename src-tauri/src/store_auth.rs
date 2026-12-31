@@ -162,9 +162,6 @@ pub fn store_login_url(store: &str) -> Result<&'static str, String> {
         "xbox" => Ok(
             "https://login.live.com/oauth20_authorize.srf?client_id=38cd2fa8-66fd-4760-afb2-405eb65d5b0c&redirect_uri=https%3A%2F%2Flogin.live.com%2Foauth20_desktop.srf&response_type=code&approval_prompt=auto&scope=Xboxlive.signin%20Xboxlive.offline_access",
         ),
-        "ubisoft" => Ok(
-            "https://connect.ubisoft.com/login?appId=4391c956-8943-48eb-8859-07b0778f47b9&genomeId=1a6f2698-1350-416e-b8e8-29d77fb86437&lang=en-US&nextUrl=https%3A%2F%2Fconnect.ubisoft.com%2Flogged-in.html%3FappId%3D4391c956-8943-48eb-8859-07b0778f47b9%26lang%3Den-US%26genomeId%3D1a6f2698-1350-416e-b8e8-29d77fb86437",
-        ),
         other => Err(format!("Unsupported store for login popup: {}", other)),
     }
 }
@@ -180,7 +177,6 @@ fn store_display_name(store: &str) -> &'static str {
         "epic" => "Epic Games",
         "ea" => "EA",
         "xbox" => "Xbox",
-        "ubisoft" => "Ubisoft Connect",
         _ => "Store",
     }
 }
@@ -524,13 +520,6 @@ fn spawn_store_poller(
                     PollOutcome::Pending
                 }
                 "xbox" => poll_xbox(&win, auth_gen).await,
-                "ubisoft" => {
-                    if poll_ubisoft(&win, auth_gen).await {
-                        PollOutcome::Captured
-                    } else {
-                        PollOutcome::Pending
-                    }
-                }
                 _ => PollOutcome::Pending,
             };
 
@@ -552,6 +541,46 @@ fn spawn_store_poller(
                     }
                 }
                 PollOutcome::Pending => {}
+            }
+        }
+    });
+}
+
+fn spawn_nav_callback<F>(
+    app: &AppHandle,
+    store: &'static str,
+    label: &str,
+    done: &Arc<AtomicBool>,
+    in_flight: &Arc<AtomicBool>,
+    auth_gen: u64,
+    fut: F,
+) where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    if in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let app_c = app.clone();
+    let label_c = label.to_string();
+    let done_c = Arc::clone(done);
+    let in_flight_c = Arc::clone(in_flight);
+    tauri::async_runtime::spawn(async move {
+        let _in_flight_guard = FlagGuard(in_flight_c);
+        match fut.await {
+            Ok(()) => {
+                if credentials::auth_generation(store) == auth_gen
+                    && !done_c.swap(true, Ordering::SeqCst)
+                {
+                    finalize_store_auth_checked(&app_c, store, &label_c, auth_gen);
+                }
+            }
+            Err(e) => {
+                if !done_c.load(Ordering::SeqCst) {
+                    report_auth_error(&app_c, store, &label_c, &e);
+                }
             }
         }
     });
@@ -660,67 +689,39 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                     && url.path().contains("on_login_success")
                 {
                     if let Some(code) = extract_query_param(url, "code") {
-                        if nav_in_flight
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let app_c = nav_app.clone();
-                            let label_c = nav_label.clone();
-                            let done_c = Arc::clone(&nav_done);
-                            let in_flight_c = Arc::clone(&nav_in_flight);
-                            tauri::async_runtime::spawn(async move {
-                                let _in_flight_guard = FlagGuard(in_flight_c);
-                                match exchange_gog_code(&code, auth_gen).await {
-                                    Ok(()) => {
-                                        if credentials::auth_generation("gog") == auth_gen
-                                            && !done_c.swap(true, Ordering::SeqCst)
-                                        {
-                                            finalize_store_auth_checked(&app_c, "gog", &label_c, auth_gen);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if !done_c.load(Ordering::SeqCst) {
-                                            report_auth_error(&app_c, "gog", &label_c, &e);
-                                        }
-                                    }
-                                }
-                            });
-                        }
+                        spawn_nav_callback(
+                            &nav_app,
+                            "gog",
+                            &nav_label,
+                            &nav_done,
+                            &nav_in_flight,
+                            auth_gen,
+                            async move { exchange_gog_code(&code, auth_gen).await },
+                        );
                         return false;
                     }
                 }
             }
             "epic" => {
-                if url.host_str() == Some("arcus.local") && url.path() == "/epic-callback" {
+                let is_arcus_cb =
+                    url.host_str() == Some("arcus.local") && url.path() == "/epic-callback";
+                let is_localhost_cb = url.host_str() == Some("localhost")
+                    && url.path().contains("/launcher/authorized");
+                if is_arcus_cb || is_localhost_cb {
                     if let Some(code) = extract_query_param(url, "code") {
-                        if nav_in_flight
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let app_c = nav_app.clone();
-                            let label_c = nav_label.clone();
-                            let done_c = Arc::clone(&nav_done);
-                            let in_flight_c = Arc::clone(&nav_in_flight);
-                            tauri::async_runtime::spawn(async move {
-                                let _in_flight_guard = FlagGuard(in_flight_c);
-                                match exchange_epic_code(&code, auth_gen).await {
-                                    Ok(()) => {
-                                        if credentials::auth_generation("epic") == auth_gen
-                                            && !done_c.swap(true, Ordering::SeqCst)
-                                        {
-                                            finalize_store_auth_checked(&app_c, "epic", &label_c, auth_gen);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if !done_c.load(Ordering::SeqCst) {
-                                            report_auth_error(&app_c, "epic", &label_c, &e);
-                                        }
-                                    }
-                                }
-                            });
-                        }
+                        spawn_nav_callback(
+                            &nav_app,
+                            "epic",
+                            &nav_label,
+                            &nav_done,
+                            &nav_in_flight,
+                            auth_gen,
+                            async move { exchange_epic_code(&code, auth_gen).await },
+                        );
                         return false;
                     }
+                }
+                if is_arcus_cb {
                     if extract_query_param(url, "error").as_deref() == Some("null_code") {
                         let app_c = nav_app.clone();
                         let label_c = nav_label.clone();
@@ -753,42 +754,8 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                                 );
                             });
                         }
-                        return false;
                     }
                     return false;
-                }
-                if url.host_str() == Some("localhost")
-                    && url.path().contains("/launcher/authorized")
-                {
-                    if let Some(code) = extract_query_param(url, "code") {
-                        if nav_in_flight
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let app_c = nav_app.clone();
-                            let label_c = nav_label.clone();
-                            let done_c = Arc::clone(&nav_done);
-                            let in_flight_c = Arc::clone(&nav_in_flight);
-                            tauri::async_runtime::spawn(async move {
-                                let _in_flight_guard = FlagGuard(in_flight_c);
-                                match exchange_epic_code(&code, auth_gen).await {
-                                    Ok(()) => {
-                                        if credentials::auth_generation("epic") == auth_gen
-                                            && !done_c.swap(true, Ordering::SeqCst)
-                                        {
-                                            finalize_store_auth_checked(&app_c, "epic", &label_c, auth_gen);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if !done_c.load(Ordering::SeqCst) {
-                                            report_auth_error(&app_c, "epic", &label_c, &e);
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                        return false;
-                    }
                 }
             }
             "ea" => {
@@ -797,32 +764,17 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                 }
                 if url.host_str() == Some("arcus.local") && url.path() == "/ea-callback" {
                     if let Some(token) = extract_query_param(url, "token") {
-                        if nav_in_flight
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let app_c = nav_app.clone();
-                            let label_c = nav_label.clone();
-                            let done_c = Arc::clone(&nav_done);
-                            let in_flight_c = Arc::clone(&nav_in_flight);
-                            tauri::async_runtime::spawn(async move {
-                                let _in_flight_guard = FlagGuard(in_flight_c);
-                                match save_secrets_atomic("ea", auth_gen, &[("ea_access_token", &token)]) {
-                                    Ok(()) => {
-                                        if credentials::auth_generation("ea") == auth_gen
-                                            && !done_c.swap(true, Ordering::SeqCst)
-                                        {
-                                            finalize_store_auth_checked(&app_c, "ea", &label_c, auth_gen);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if !done_c.load(Ordering::SeqCst) {
-                                            report_auth_error(&app_c, "ea", &label_c, &e);
-                                        }
-                                    }
-                                }
-                            });
-                        }
+                        spawn_nav_callback(
+                            &nav_app,
+                            "ea",
+                            &nav_label,
+                            &nav_done,
+                            &nav_in_flight,
+                            auth_gen,
+                            async move {
+                                save_secrets_atomic("ea", auth_gen, &[("ea_access_token", &token)])
+                            },
+                        );
                     }
                     return false;
                 }
@@ -832,99 +784,37 @@ pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), Strin
                     && url.path().contains("oauth20_desktop.srf")
                 {
                     if let Some(code) = extract_query_param(url, "code") {
-                        if nav_in_flight
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let app_c = nav_app.clone();
-                            let label_c = nav_label.clone();
-                            let done_c = Arc::clone(&nav_done);
-                            let in_flight_c = Arc::clone(&nav_in_flight);
-                            tauri::async_runtime::spawn(async move {
-                                let _in_flight_guard = FlagGuard(in_flight_c);
-                                match exchange_xbox_code(&code, auth_gen).await {
-                                    Ok(()) => {
-                                        if credentials::auth_generation("xbox") == auth_gen
-                                            && !done_c.swap(true, Ordering::SeqCst)
-                                        {
-                                            finalize_store_auth_checked(&app_c, "xbox", &label_c, auth_gen);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if !done_c.load(Ordering::SeqCst) {
-                                            report_auth_error(&app_c, "xbox", &label_c, &e);
-                                        }
-                                    }
-                                }
-                            });
-                        }
+                        spawn_nav_callback(
+                            &nav_app,
+                            "xbox",
+                            &nav_label,
+                            &nav_done,
+                            &nav_in_flight,
+                            auth_gen,
+                            async move { exchange_xbox_code(&code, auth_gen).await },
+                        );
                         return false;
                     }
                     if let Some(msa_token) = extract_fragment_param(url, "access_token") {
                         let refresh_token = extract_fragment_param(url, "refresh_token");
-                        if nav_in_flight
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            let app_c = nav_app.clone();
-                            let label_c = nav_label.clone();
-                            let done_c = Arc::clone(&nav_done);
-                            let in_flight_c = Arc::clone(&nav_in_flight);
-                            tauri::async_runtime::spawn(async move {
-                                let _in_flight_guard = FlagGuard(in_flight_c);
-                                match handle_xbox_msa_token(
+                        spawn_nav_callback(
+                            &nav_app,
+                            "xbox",
+                            &nav_label,
+                            &nav_done,
+                            &nav_in_flight,
+                            auth_gen,
+                            async move {
+                                handle_xbox_msa_token(
                                     &msa_token,
                                     refresh_token.as_deref(),
                                     auth_gen,
                                 )
                                 .await
-                                {
-                                    Ok(()) => {
-                                        if credentials::auth_generation("xbox") == auth_gen
-                                            && !done_c.swap(true, Ordering::SeqCst)
-                                        {
-                                            finalize_store_auth_checked(&app_c, "xbox", &label_c, auth_gen);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if !done_c.load(Ordering::SeqCst) {
-                                            report_auth_error(&app_c, "xbox", &label_c, &e);
-                                        }
-                                    }
-                                }
-                            });
-                        }
+                            },
+                        );
                         return false;
                     }
-                }
-            }
-            "ubisoft" => {
-                let path = url.path();
-                if url.host_str() == Some("connect.ubisoft.com")
-                    && (path.contains("/logged-in.html") || path.contains("/ready"))
-                {
-                    if nav_in_flight
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        let app_c = nav_app.clone();
-                        let label_c = nav_label.clone();
-                        let done_c = Arc::clone(&nav_done);
-                        let in_flight_c = Arc::clone(&nav_in_flight);
-                        tauri::async_runtime::spawn(async move {
-                            let _in_flight_guard = FlagGuard(in_flight_c);
-                            if let Some(win) = app_c.get_webview_window(&label_c) {
-                                if capture_ubisoft_cookies(&win, auth_gen)
-                                    && credentials::auth_generation("ubisoft") == auth_gen
-                                    && !done_c.swap(true, Ordering::SeqCst)
-                                {
-                                    finalize_store_auth_checked(&app_c, "ubisoft", &label_c, auth_gen);
-                                }
-                            }
-                        });
-                    }
-                    // Allow navigation so poll_ubisoft can capture cookies once set.
-                    return true;
                 }
             }
             _ => {}
@@ -1474,52 +1364,6 @@ async fn handle_xbox_msa_token(
     }
 
     save_secrets_atomic("xbox", expected_gen, &pairs)
-}
-
-fn capture_ubisoft_cookies(win: &WebviewWindow, expected_gen: u64) -> bool {
-    let Ok(parsed_base) = "https://connect.ubisoft.com".parse::<Url>() else {
-        return false;
-    };
-    let Ok(cookies) = win.cookies_for_url(parsed_base) else {
-        return false;
-    };
-
-    let mut ubi_ticket: Option<String> = None;
-    let mut prod_session: Option<String> = None;
-    let mut remember_me: Option<String> = None;
-    for c in cookies {
-        let val = c.value().trim();
-        if val.is_empty() {
-            continue;
-        }
-        match c.name() {
-            "ubi_ticket" => ubi_ticket = Some(val.to_string()),
-            "PROD_UBI_SESSION" => prod_session = Some(val.to_string()),
-            "rememberMe" => remember_me = Some(val.to_string()),
-            _ => {}
-        }
-    }
-
-    let Some(token) = ubi_ticket.or(prod_session).or(remember_me) else {
-        return false;
-    };
-
-    save_secrets_atomic("ubisoft", expected_gen, &[("ubisoft_access_token", &token)]).is_ok()
-}
-
-async fn poll_ubisoft(win: &WebviewWindow, expected_gen: u64) -> bool {
-    let on_done_page = win
-        .url()
-        .map(|u| {
-            u.host_str() == Some("connect.ubisoft.com")
-                && (u.path().contains("/logged-in.html") || u.path().contains("/ready"))
-        })
-        .unwrap_or(false);
-    if !on_done_page {
-        return false;
-    }
-
-    capture_ubisoft_cookies(win, expected_gen)
 }
 
 #[cfg(test)]

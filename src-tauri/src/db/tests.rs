@@ -239,61 +239,6 @@ fn reconciles_uninstalled_store_games() {
 }
 
 #[test]
-fn resets_polluted_v010_store_state() {
-    for s in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
-        crate::credentials::clear_store_credentials(s);
-    }
-
-    let conn = Connection::open_in_memory().unwrap();
-    configure_connection(&conn).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
-         CREATE TABLE sync_state (store TEXT PRIMARY KEY, status_json TEXT NOT NULL);
-         CREATE TABLE game_sources (
-            id TEXT PRIMARY KEY,
-            game_id TEXT NOT NULL,
-            launcher_type TEXT NOT NULL,
-            external_app_id TEXT NULL,
-            rom_path TEXT NULL
-         );",
-    )
-    .unwrap();
-
-    let polluted = serde_json::json!({
-        "stores": {
-            "steam": { "enabled": true, "connected": true, "last_synced_at": "2026-01-01T00:00:00Z", "last_game_count": 412 },
-            "gog": { "enabled": true, "connected": true, "last_synced_at": "2026-01-01T00:00:00Z", "last_game_count": 88 },
-            "epic": { "enabled": false, "connected": true, "last_synced_at": "2026-01-01T00:00:00Z", "last_game_count": 55 }
-        }
-    });
-    conn.execute(
-        "INSERT INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![polluted.to_string()],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO sync_state (store, status_json) VALUES ('steam', '{}')",
-        [],
-    )
-    .unwrap();
-
-    init_schema(&conn).unwrap();
-
-    let settings = get_app_settings(&conn).unwrap();
-    for s in ["steam", "epic", "gog", "ea", "xbox", "ubisoft"] {
-        let cfg = settings.stores.get(s).expect("store entry present");
-        assert!(!cfg.connected, "{s} should be disconnected");
-        assert_eq!(cfg.last_game_count, 0, "{s} should have 0 games");
-        assert!(cfg.last_synced_at.is_none(), "{s} should have no last_synced_at");
-        assert!(!cfg.enabled, "{s} should be disabled with 0 games and no creds");
-    }
-    let sync_count: i32 = conn
-        .query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(sync_count, 0);
-}
-
-#[test]
 fn v040_batch_upsert_dedup_and_blacklist_and_generations() {
     let conn = open_in_memory().unwrap();
     let rules = crate::models::default_generations();
@@ -484,59 +429,6 @@ fn v040_reset_stale_sync_states_and_recently_played_and_recompute() {
 }
 
 #[test]
-fn v040_cleanup_removes_xbox360_backward_compat_once() {
-    let conn = Connection::open_in_memory().unwrap();
-    configure_connection(&conn).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
-         CREATE TABLE games (
-            id TEXT PRIMARY KEY,
-            series_id TEXT NULL,
-            series_position INTEGER NOT NULL DEFAULT 0,
-            title TEXT NOT NULL,
-            sort_title TEXT NOT NULL,
-            description TEXT NULL,
-            release_date TEXT NULL,
-            developer TEXT NULL,
-            publisher TEXT NULL,
-            controller_support TEXT NOT NULL DEFAULT 'km_only',
-            completion_status TEXT NOT NULL DEFAULT 'unplayed',
-            is_favorite INTEGER NOT NULL DEFAULT 0,
-            is_hidden INTEGER NOT NULL DEFAULT 0,
-            poster_path TEXT NULL,
-            hero_path TEXT NULL,
-            logo_path TEXT NULL,
-            metadata_json TEXT NULL,
-            added_at TEXT NOT NULL,
-            is_series_manual_override INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE game_sources (
-            id TEXT PRIMARY KEY,
-            game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-            launcher_type TEXT NOT NULL,
-            external_app_id TEXT NULL,
-            rom_path TEXT NULL
-         );
-         INSERT INTO games (id, title, sort_title, added_at) VALUES
-            ('bad1', 'Xbox360BackwardCompat_Foo', 'Xbox360BackwardCompat_Foo', '2026-01-01T00:00:00Z'),
-            ('bad2', 'Some Hidden Package', 'Some Hidden Package', '2026-01-01T00:00:00Z'),
-            ('good1', 'Halo Infinite', 'Halo Infinite', '2026-01-01T00:00:00Z');
-         INSERT INTO game_sources (id, game_id, launcher_type, external_app_id) VALUES
-            ('s1', 'bad2', 'xbox', 'Microsoft.Xbox360BackwardCompat.123'),
-            ('s2', 'good1', 'xbox', 'Microsoft.254428597CFE2');",
-    )
-    .unwrap();
-
-    init_schema(&conn).unwrap();
-    // Idempotent second call
-    init_schema(&conn).unwrap();
-
-    let games = list_games(&conn, true).unwrap();
-    assert_eq!(games.len(), 1);
-    assert_eq!(games[0].id, "good1");
-}
-
-#[test]
 fn batch_delete_move_and_blacklist_transactions() {
     let conn = open_in_memory().unwrap();
     let series = create_series(&conn, "Halo", None, None, None, false).unwrap();
@@ -584,85 +476,6 @@ fn batch_delete_move_and_blacklist_transactions() {
 }
 
 #[test]
-fn v050_migration_renames_generations_and_flattens_auto_subgroups_once() {
-    let conn = open_in_memory().unwrap();
-    // Reset migration guard to simulate upgrading from v0.4.0
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_5_updates'",
-        [],
-    )
-    .unwrap();
-
-    let legacy_settings = serde_json::json!({
-        "generations": [
-            { "id": "gen-1", "name": "Gen 1", "sort_order": 0, "platforms": [], "year_start": 1972, "year_end": 1982 },
-            { "id": "gen-5", "name": "Gen 5", "sort_order": 4, "platforms": [], "year_start": 1993, "year_end": 1999 },
-            { "id": "gen-custom", "name": "Gen 1", "sort_order": 9, "platforms": [], "year_start": 2000, "year_end": 2005 }
-        ]
-    });
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![legacy_settings.to_string()],
-    )
-    .unwrap();
-
-    let parent = create_series(&conn, "Final Fantasy", None, None, None, false).unwrap();
-    conn.execute(
-        "INSERT INTO series (id, parent_series_id, name, sort_title, is_manual_override) VALUES
-            ('sub-auto', ?1, 'Spin-offs & Subtitled Titles', 'Spin-offs & Subtitled Titles', 0),
-            ('sub-manual', ?1, 'Spin-offs & Subtitled Titles', 'Spin-offs & Subtitled Titles', 1),
-            ('sub-renamed', ?1, 'My Tactics Shelf', 'My Tactics Shelf', 0)",
-        params![parent.id],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO games (id, series_id, title, sort_title, added_at) VALUES
-            ('g-auto', 'sub-auto', 'Final Fantasy Tactics', 'Final Fantasy Tactics', '2026-01-01T00:00:00Z'),
-            ('g-manual', 'sub-manual', 'Final Fantasy X-2', 'Final Fantasy X-2', '2026-01-01T00:00:00Z'),
-            ('g-renamed', 'sub-renamed', 'Final Fantasy Tactics Advance', 'Final Fantasy Tactics Advance', '2026-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-
-    migrate_v0_5_updates(&conn).unwrap();
-    // Idempotent second call
-    migrate_v0_5_updates(&conn).unwrap();
-
-    // Check generation names renamed only for gen-1..=gen-9
-    let raw: String = conn
-        .query_row(
-            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let gens = val["generations"].as_array().unwrap();
-    assert_eq!(gens[0]["name"], "Generation 1");
-    assert_eq!(gens[1]["name"], "Generation 5");
-    assert_eq!(gens[2]["name"], "Gen 1");
-
-    // Auto sub-group flattened & deleted; manual and renamed preserved
-    let series_list = list_series(&conn).unwrap();
-    assert!(!series_list.iter().any(|s| s.id == "sub-auto"));
-    assert!(series_list.iter().any(|s| s.id == "sub-manual"));
-    assert!(series_list.iter().any(|s| s.id == "sub-renamed"));
-
-    assert_eq!(
-        get_game(&conn, "g-auto").unwrap().unwrap().series_id.as_deref(),
-        Some(parent.id.as_str())
-    );
-    assert_eq!(
-        get_game(&conn, "g-manual").unwrap().unwrap().series_id.as_deref(),
-        Some("sub-manual")
-    );
-    assert_eq!(
-        get_game(&conn, "g-renamed").unwrap().unwrap().series_id.as_deref(),
-        Some("sub-renamed")
-    );
-}
-
-#[test]
 fn list_series_sorts_alphabetically_case_insensitive() {
     let conn = open_in_memory().unwrap();
     create_series(&conn, "Zelda", None, None, None, false).unwrap();
@@ -704,115 +517,6 @@ fn v060_icon_path_roundtrip() {
     let fts_hits = search_games_fts(&conn, "Icon").unwrap();
     assert_eq!(fts_hits.len(), 1);
     assert_eq!(fts_hits[0].icon_path.as_deref(), Some("/cache/icons/icon-test.webp"));
-}
-
-#[test]
-fn v060_emulator_defaults_to_installed_and_migration_repairs_gog_icons() {
-    let conn = open_in_memory().unwrap();
-
-    // Upsert an emulator ROM with is_installed = false -> must become true
-    let rom = DiscoveredGame {
-        title: "Chrono Trigger".into(),
-        launcher_type: "emulator".into(),
-        external_app_id: None,
-        edition_label: None,
-        platform_label: "SNES".into(),
-        emulator_id: None,
-        emulator_profile_id: None,
-        multi_disc_group_key: None,
-        rom_path: Some("/roms/snes/chrono.sfc".into()),
-        install_dir: None,
-        executable_path: None,
-        launch_uri: None,
-        install_uri: None,
-        launch_args: None,
-        is_installed: false,
-        install_size_bytes: None,
-        release_date: None,
-        controller_support: None,
-    };
-    let rom_game_id = upsert_discovered_game(&conn, &rom).unwrap().unwrap();
-    let rom_sources = list_sources_for_game(&conn, &rom_game_id).unwrap();
-    assert!(rom_sources[0].is_installed);
-
-    // Simulate pre-v0.6 state: emulator marked uninstalled + GOG game with stale _sbicon metadata
-    conn.execute(
-        "UPDATE game_sources SET is_installed = 0 WHERE game_id = ?1",
-        params![rom_game_id],
-    )
-    .unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_6_updates'",
-        [],
-    )
-    .unwrap();
-
-    let gog_bad = DiscoveredGame {
-        title: "Baldur's Gate".into(),
-        launcher_type: "gog".into(),
-        external_app_id: Some("1207658886".into()),
-        edition_label: None,
-        platform_label: "PC".into(),
-        emulator_id: None,
-        emulator_profile_id: None,
-        multi_disc_group_key: None,
-        rom_path: None,
-        install_dir: None,
-        executable_path: None,
-        launch_uri: Some("goggalaxy://openGameView/1207658886".into()),
-        install_uri: None,
-        launch_args: None,
-        is_installed: false,
-        install_size_bytes: None,
-        release_date: None,
-        controller_support: None,
-    };
-    let gog_bad_id = upsert_discovered_game(&conn, &gog_bad).unwrap().unwrap();
-    conn.execute(
-        "UPDATE games SET poster_path = '/nonexistent/bad.webp', metadata_json = ?2 WHERE id = ?1",
-        params![
-            gog_bad_id,
-            r#"{"steam_poster_url":"https://images.gog-statics.com/foo_sbicon.png"}"#
-        ],
-    )
-    .unwrap();
-
-    let gog_good = DiscoveredGame {
-        title: "Hollow Knight".into(),
-        external_app_id: Some("1308320804".into()),
-        launch_uri: Some("goggalaxy://openGameView/1308320804".into()),
-        ..gog_bad.clone()
-    };
-    let gog_good_id = upsert_discovered_game(&conn, &gog_good).unwrap().unwrap();
-    conn.execute(
-        "UPDATE games SET poster_path = '/nonexistent/good.webp', metadata_json = ?2 WHERE id = ?1",
-        params![
-            gog_good_id,
-            r#"{"steam_poster_url":"https://images.gog-statics.com/boxart.jpg"}"#
-        ],
-    )
-    .unwrap();
-
-    migrate_v0_6_updates(&conn).unwrap();
-    // Idempotent second call
-    migrate_v0_6_updates(&conn).unwrap();
-
-    let rom_sources_after = list_sources_for_game(&conn, &rom_game_id).unwrap();
-    assert!(rom_sources_after[0].is_installed);
-
-    let gog_bad_after = get_game(&conn, &gog_bad_id).unwrap().unwrap();
-    assert!(gog_bad_after.poster_path.is_none());
-
-    let gog_good_after = get_game(&conn, &gog_good_id).unwrap().unwrap();
-    assert_eq!(gog_good_after.poster_path.as_deref(), Some("/nonexistent/good.webp"));
-
-    let missing = list_store_game_ids_missing_poster(&conn, "gog").unwrap();
-    assert_eq!(missing, vec![gog_bad_id.clone()]);
-
-    let pending = take_pending_gog_poster_repair(&conn).unwrap();
-    assert_eq!(pending, vec![gog_bad_id]);
-    // Second call returns empty after clearing
-    assert!(take_pending_gog_poster_repair(&conn).unwrap().is_empty());
 }
 
 #[test]
@@ -1016,94 +720,6 @@ fn v070_assign_game_to_franchise_collection_respects_manual_override() {
 }
 
 #[test]
-fn v070_migrate_updates_idempotent() {
-    let conn = open_in_memory().unwrap();
-    // Fresh DB already ran migrate_v0_7_updates during open_in_memory:
-    let initial_cats = list_categories(&conn).unwrap();
-    assert_eq!(initial_cats.len(), 14);
-    assert!(initial_cats.iter().all(|c| c.is_smart_filter));
-
-    // Reset guard & simulate pre-v0.7 state
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_7_updates'",
-        [],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM categories WHERE name = 'Remasters'", [])
-        .unwrap();
-    let existing_remakes = list_categories(&conn)
-        .unwrap()
-        .into_iter()
-        .find(|c| c.name == "Remakes")
-        .unwrap();
-    let g = create_manual_game(
-        &conn,
-        &CreateManualGameRequest {
-            title: "Halo CE".into(),
-            executable_path: "/games/halo.exe".into(),
-            launch_args: None,
-            working_dir: None,
-            platform_label: Some("PC".into()),
-            series_id: None,
-            launcher_type: None,
-            external_app_id: None,
-        },
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE games SET franchise = NULL, metadata_json = ?2 WHERE id = ?1",
-        params![g.id, r#"{"franchise_name":"Halo"}"#],
-    )
-    .unwrap();
-
-    let custom_settings = serde_json::json!({
-        "generations": [
-            { "id": "gen-4", "name": "Generation 4", "start_date": "1988-10-29", "platforms": ["SNES"], "is_custom": false }
-        ]
-    });
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![custom_settings.to_string()],
-    )
-    .unwrap();
-
-    migrate_v0_7_updates(&conn).unwrap();
-    // Idempotent second call
-    migrate_v0_7_updates(&conn).unwrap();
-
-    // 1. Franchise backfilled from metadata_json
-    assert_eq!(
-        get_game(&conn, &g.id).unwrap().unwrap().franchise.as_deref(),
-        Some("Halo")
-    );
-
-    // 2. gen-4 updated with Neo Geo CD & SNK Neo Geo CD without overwriting start_date
-    let raw: String = conn
-        .query_row(
-            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let gen4 = &val["generations"][0];
-    assert_eq!(gen4["start_date"], "1988-10-29");
-    let plats: Vec<&str> = gen4["platforms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(plats, vec!["SNES", "Neo Geo CD", "SNK Neo Geo CD"]);
-
-    // 3. Seeded Smart Categories skipped existing Remakes (preserving ID) and re-added missing Remasters
-    let cats_after = list_categories(&conn).unwrap();
-    assert_eq!(cats_after.len(), 14);
-    let remakes_after = cats_after.iter().find(|c| c.name == "Remakes").unwrap();
-    assert_eq!(remakes_after.id, existing_remakes.id);
-}
-
-#[test]
 fn v080_make_sort_title_keeps_leading_articles() {
     assert_eq!(make_sort_title("The Witcher 3"), "The Witcher 3");
     assert_eq!(make_sort_title("  A Hat in Time  "), "A Hat in Time");
@@ -1262,69 +878,6 @@ fn v080_delete_unused_series_cleans_up_correctly() {
 }
 
 #[test]
-fn v080_migrate_updates_idempotent() {
-    let conn = open_in_memory().unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_8_updates'",
-        [],
-    )
-    .unwrap();
-
-    // Games: one with stripped leading article, one with custom manual sort_title
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, added_at) VALUES
-            ('g-art', 'The Witcher 3', 'Witcher 3', '2026-01-01T00:00:00Z'),
-            ('g-custom', 'The Elder Scrolls V', 'TES5 Custom', '2026-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-
-    // Series:
-    // - s-art: stripped article + needs Collection suffix
-    // - s-already: already ends with Collection
-    // - s-dup & s-dup-existing: conflict check skips renaming s-dup
-    // - s-sub: sub-collection must NOT get Collection suffix (but gets sort_title restored)
-    conn.execute(
-        "INSERT INTO series (id, parent_series_id, name, sort_title, is_manual_override) VALUES
-            ('s-art', NULL, 'The Witcher', 'Witcher', 0),
-            ('s-already', NULL, 'BioShock: The Collection', 'BioShock: The Collection', 0),
-            ('s-dup', NULL, 'Anno', 'Anno', 0),
-            ('s-dup-existing', NULL, 'Anno Collection', 'Anno Collection', 0),
-            ('s-sub', 's-art', 'A Sub Shelf', 'Sub Shelf', 0)",
-        [],
-    )
-    .unwrap();
-
-    migrate_v0_8_updates(&conn).unwrap();
-    // Idempotent second call
-    migrate_v0_8_updates(&conn).unwrap();
-
-    assert_eq!(
-        get_game(&conn, "g-art").unwrap().unwrap().sort_title,
-        "The Witcher 3"
-    );
-    assert_eq!(
-        get_game(&conn, "g-custom").unwrap().unwrap().sort_title,
-        "TES5 Custom"
-    );
-
-    let all = list_series(&conn).unwrap();
-    let s_art = all.iter().find(|s| s.id == "s-art").unwrap();
-    assert_eq!(s_art.name, "The Witcher Collection");
-    assert_eq!(s_art.sort_title, "The Witcher Collection");
-
-    let s_already = all.iter().find(|s| s.id == "s-already").unwrap();
-    assert_eq!(s_already.name, "BioShock: The Collection");
-
-    let s_dup = all.iter().find(|s| s.id == "s-dup").unwrap();
-    assert_eq!(s_dup.name, "Anno");
-
-    let s_sub = all.iter().find(|s| s.id == "s-sub").unwrap();
-    assert_eq!(s_sub.name, "A Sub Shelf");
-    assert_eq!(s_sub.sort_title, "A Sub Shelf");
-}
-
-#[test]
 fn re2_original_and_remake_stay_separate_single_and_batch() {
     let re2_gog = DiscoveredGame {
         title: "Resident Evil 2".into(),
@@ -1387,71 +940,6 @@ fn re2_original_and_remake_stay_separate_single_and_batch() {
     assert_eq!(created.len(), 2);
     assert_ne!(created[0], created[1]);
     assert_eq!(list_games(&conn_batch, true).unwrap().len(), 2);
-}
-
-#[test]
-fn migrate_split_cross_source_games_v1_splits_idempotently() {
-    let conn = open_in_memory().unwrap();
-    // Reset flag so we can test the migration on a pre-merged multi-source game
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_split_cross_source_games_v1'",
-        [],
-    )
-    .unwrap();
-
-    conn.execute(
-        "INSERT INTO games (
-            id, title, sort_title, description, release_date,
-            controller_support, completion_status, is_favorite, is_hidden,
-            poster_path, hero_path, logo_path, icon_path,
-            added_at, is_series_manual_override, is_generation_manual_override
-         ) VALUES (
-            'g-merged', 'Resident Evil 2', 'Resident Evil 2', 'Classic 1998 RE2', '1998-01-21',
-            'full', 'completed', 1, 0,
-            '/posters/re2_1998.png', '/heroes/re2_1998.png', '/logos/re2_1998.png', '/icons/re2_1998.png',
-            '2026-01-01T00:00:00Z', 0, 0
-         )",
-        [],
-    )
-    .unwrap();
-
-    conn.execute(
-        "INSERT INTO game_sources (
-            id, game_id, launcher_type, external_app_id, platform_label, is_installed, is_default
-         ) VALUES
-            ('src-gog', 'g-merged', 'gog', '1859238923', 'PC', 1, 1),
-            ('src-steam', 'g-merged', 'steam', '883710', 'PC', 1, 0)",
-        [],
-    )
-    .unwrap();
-
-    migrate_split_cross_source_games_v1(&conn).unwrap();
-    // Idempotent second call must not split further
-    migrate_split_cross_source_games_v1(&conn).unwrap();
-
-    let games = list_games(&conn, true).unwrap();
-    assert_eq!(games.len(), 2);
-
-    let orig = get_game(&conn, "g-merged").unwrap().unwrap();
-    assert_eq!(orig.poster_path.as_deref(), Some("/posters/re2_1998.png"));
-    assert_eq!(orig.release_date.as_deref(), Some("1998-01-21"));
-    let orig_sources = list_sources_for_game(&conn, "g-merged").unwrap();
-    assert_eq!(orig_sources.len(), 1);
-    assert_eq!(orig_sources[0].id, "src-gog");
-    assert!(orig_sources[0].is_default);
-
-    let split_src = get_game_source(&conn, "src-steam").unwrap().unwrap();
-    assert_ne!(split_src.game_id, "g-merged");
-    assert!(split_src.is_default);
-
-    let split_game = get_game(&conn, &split_src.game_id).unwrap().unwrap();
-    assert_eq!(split_game.title, "Resident Evil 2");
-    assert!(split_game.poster_path.is_none());
-    assert!(split_game.hero_path.is_none());
-    assert!(split_game.logo_path.is_none());
-    assert!(split_game.icon_path.is_none());
-    assert!(split_game.release_date.is_none());
-    assert!(split_game.description.is_none());
 }
 
 #[test]
@@ -1644,56 +1132,6 @@ fn migrates_v090_series_table_missing_custom_sub_order() {
 }
 
 #[test]
-fn migrate_v0_11_emulator_igdb_default_upgrades_and_is_idempotent() {
-    let conn = open_in_memory().unwrap();
-    // Reset the migration flag so we can test upgrading a legacy DB with launchbox primary.
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_11_emulator_igdb_default'",
-        [],
-    )
-    .unwrap();
-    let legacy_json = serde_json::json!({
-        "source_metadata_routes": {
-            "emulator": {
-                "primary": "launchbox",
-                "fallback": "igdb",
-                "artwork": "same"
-            },
-            "steam": {
-                "primary": "steam",
-                "fallback": "igdb",
-                "artwork": "same"
-            }
-        }
-    });
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![legacy_json.to_string()],
-    )
-    .unwrap();
-
-    migrate_v0_11_emulator_igdb_default(&conn).unwrap();
-    let settings = get_app_settings(&conn).unwrap();
-    assert_eq!(settings.source_metadata_routes["emulator"].primary, "igdb");
-    assert_eq!(
-        settings.source_metadata_routes["emulator"].fallback.as_deref(),
-        Some("launchbox")
-    );
-    assert_eq!(settings.source_metadata_routes["emulator"].artwork, "same");
-
-    // User explicitly switches back to launchbox after migration; re-running must be a no-op.
-    let mut custom = settings.clone();
-    if let Some(emu) = custom.source_metadata_routes.get_mut("emulator") {
-        emu.primary = "launchbox".to_string();
-        emu.fallback = Some("igdb".to_string());
-    }
-    save_app_settings(&conn, &custom).unwrap();
-    migrate_v0_11_emulator_igdb_default(&conn).unwrap();
-    let after = get_app_settings(&conn).unwrap();
-    assert_eq!(after.source_metadata_routes["emulator"].primary, "launchbox");
-}
-
-#[test]
 fn merge_and_split_games_roundtrip() {
     let conn = open_in_memory().unwrap();
     let now = now_iso();
@@ -1769,62 +1207,6 @@ fn merge_and_split_games_roundtrip() {
     assert_eq!(split_srcs.len(), 1);
     assert_eq!(split_srcs[0].id, "s2");
     assert!(split_srcs[0].is_default);
-}
-
-#[test]
-fn migrate_v0_11_repairs_corrupted_resident_evil_rom_title() {
-    let conn = open_in_memory().unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_11_repair_corrupted_rom_titles'",
-        [],
-    )
-    .unwrap();
-
-    let rom_path = "/roms/ps2/Resident Evil - Code Veronica X (USA).iso";
-    let corrupted = clean_rom_title_legacy("Resident Evil - Code Veronica X (USA)");
-    assert_eq!(corrupted, "Re t Evil - Code Veronica X");
-
-    let now = now_iso();
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, added_at) VALUES ('re-cvx', ?1, ?1, ?2)",
-        params![corrupted, now],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, rom_path, is_installed, is_default)
-         VALUES ('src-re', 're-cvx', 'emulator', 'Sony PlayStation 2', ?1, 1, 1)",
-        params![rom_path],
-    )
-    .unwrap();
-
-    // Second game whose title was manually renamed by user — must NOT be overwritten.
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, added_at) VALUES ('re-manual', 'My Custom RE Title', 'my custom re title', ?1)",
-        params![now],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, rom_path, is_installed, is_default)
-         VALUES ('src-manual', 're-manual', 'emulator', 'Sony PlayStation 2', '/roms/ps2/Resident Evil 4 (USA).iso', 1, 1)",
-        [],
-    )
-    .unwrap();
-
-    migrate_v0_11_repair_corrupted_rom_titles(&conn).unwrap();
-
-    let repaired = get_game(&conn, "re-cvx").unwrap().unwrap();
-    assert_eq!(repaired.title, "Resident Evil - Code Veronica X");
-    assert_eq!(repaired.sort_title, "Resident Evil - Code Veronica X");
-
-    let manual = get_game(&conn, "re-manual").unwrap().unwrap();
-    assert_eq!(manual.title, "My Custom RE Title");
-
-    // Idempotent second run must stay clean.
-    migrate_v0_11_repair_corrupted_rom_titles(&conn).unwrap();
-    assert_eq!(
-        get_game(&conn, "re-cvx").unwrap().unwrap().title,
-        "Resident Evil - Code Veronica X"
-    );
 }
 
 #[test]
@@ -1932,59 +1314,6 @@ fn migrates_v0_11_emulator_and_source_profile_columns() {
 }
 
 #[test]
-fn migrate_v0_12_cover_defaults_upgrades_defaults_and_preserves_custom() {
-    // Case 1: legacy defaults ("3:4", "cover") -> ("igdb", "auto")
-    let conn = Connection::open_in_memory().unwrap();
-    init_schema(&conn).unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_12_cover_defaults'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![r#"{"cover_aspect_ratio":"3:4","cover_fit_mode":"cover"}"#],
-    )
-    .unwrap();
-
-    migrate_v0_12_cover_defaults(&conn).unwrap();
-    let settings = get_app_settings(&conn).unwrap();
-    assert_eq!(settings.cover_aspect_ratio, "igdb");
-    assert_eq!(settings.cover_fit_mode, "auto");
-
-    // Second run must be a no-op even if user switches back to "3:4" / "cover".
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![r#"{"cover_aspect_ratio":"3:4","cover_fit_mode":"cover"}"#],
-    )
-    .unwrap();
-    migrate_v0_12_cover_defaults(&conn).unwrap();
-    let settings_after = get_app_settings(&conn).unwrap();
-    assert_eq!(settings_after.cover_aspect_ratio, "3:4");
-    assert_eq!(settings_after.cover_fit_mode, "cover");
-
-    // Case 2: explicit custom values ("2:3", "contain") are preserved.
-    let conn2 = Connection::open_in_memory().unwrap();
-    init_schema(&conn2).unwrap();
-    conn2
-        .execute(
-            "DELETE FROM app_settings WHERE key = 'migrated_v0_12_cover_defaults'",
-            [],
-        )
-        .unwrap();
-    conn2
-        .execute(
-            "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-            params![r#"{"cover_aspect_ratio":"2:3","cover_fit_mode":"contain"}"#],
-        )
-        .unwrap();
-    migrate_v0_12_cover_defaults(&conn2).unwrap();
-    let custom = get_app_settings(&conn2).unwrap();
-    assert_eq!(custom.cover_aspect_ratio, "2:3");
-    assert_eq!(custom.cover_fit_mode, "contain");
-}
-
-#[test]
 fn emulator_profile_and_source_profile_id_round_trip() {
     let conn = Connection::open_in_memory().unwrap();
     init_schema(&conn).unwrap();
@@ -2062,7 +1391,7 @@ fn emulator_profile_and_source_profile_id_round_trip() {
 }
 
 #[test]
-fn sanitize_title_and_migrate_v0_12_strip_trademarks() {
+fn sanitize_title_strips_trademarks_and_preserves_articles() {
     assert_eq!(sanitize_title("BioShock™"), "BioShock");
     assert_eq!(sanitize_title("BioShock® 2"), "BioShock 2");
     assert_eq!(sanitize_title("BioShock® : Infinite"), "BioShock: Infinite");
@@ -2075,61 +1404,6 @@ fn sanitize_title_and_migrate_v0_12_strip_trademarks() {
         make_sort_title("The Elder Scrolls® V: Skyrim™"),
         "The Elder Scrolls V: Skyrim"
     );
-
-    let conn = Connection::open_in_memory().unwrap();
-    init_schema(&conn).unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_12_strip_trademarks'",
-        [],
-    )
-    .unwrap();
-
-    let now = now_iso();
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, added_at) VALUES ('g1', 'BioShock™', 'BioShock™', ?1)",
-        params![now],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, added_at) VALUES ('g2', 'BioShock® 2', 'BioShock® 2', ?1)",
-        params![now],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, added_at) VALUES ('g3', 'The Elder Scrolls® V: Skyrim™', 'The Elder Scrolls® V: Skyrim™', ?1)",
-        params![now],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO series (id, name, sort_title) VALUES ('s1', 'BioShock® Collection', 'BioShock® Collection')",
-        [],
-    )
-    .unwrap();
-
-    migrate_v0_12_strip_trademarks(&conn).unwrap();
-
-    let g1 = get_game(&conn, "g1").unwrap().unwrap();
-    assert_eq!(g1.title, "BioShock");
-    assert_eq!(g1.sort_title, "BioShock");
-    let g2 = get_game(&conn, "g2").unwrap().unwrap();
-    assert_eq!(g2.title, "BioShock 2");
-    assert_eq!(g2.sort_title, "BioShock 2");
-    let g3 = get_game(&conn, "g3").unwrap().unwrap();
-    assert_eq!(g3.title, "The Elder Scrolls V: Skyrim");
-    assert_eq!(g3.sort_title, "The Elder Scrolls V: Skyrim");
-
-    let (s_name, s_sort): (String, String) = conn
-        .query_row(
-            "SELECT name, sort_title FROM series WHERE id = 's1'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(s_name, "BioShock Collection");
-    assert_eq!(s_sort, "BioShock Collection");
-
-    // Idempotent second run.
-    migrate_v0_12_strip_trademarks(&conn).unwrap();
 }
 
 #[test]
@@ -2542,7 +1816,7 @@ fn migrate_v0_14_updates_is_idempotent() {
     .unwrap();
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![r#"{"cover_aspect_ratio":"3:4","source_metadata_routes":{"steam":{"primary":"steam","fallback":"igdb","artwork":"same"},"gog":{"primary":"gog","fallback":"steam","artwork":"same","logo_artwork":""},"emulator":{"primary":"igdb","fallback":"launchbox","artwork":"same","logo_artwork":"launchbox"}}}"#],
+        params![r#"{"source_metadata_routes":{"steam":{"primary":"steam","fallback":"igdb","artwork":"same"},"gog":{"primary":"gog","fallback":"steam","artwork":"same","logo_artwork":""},"emulator":{"primary":"igdb","fallback":"launchbox","artwork":"same","logo_artwork":"launchbox"}}}"#],
     )
     .unwrap();
 
@@ -2554,7 +1828,6 @@ fn migrate_v0_14_updates_is_idempotent() {
     assert_eq!(status, "unplayed");
 
     let settings = get_app_settings(&conn).unwrap();
-    assert_eq!(settings.cover_aspect_ratio, "igdb");
     assert_eq!(
         settings.source_metadata_routes["steam"].logo_artwork.as_deref(),
         Some("steamgriddb")
@@ -2571,12 +1844,11 @@ fn migrate_v0_14_updates_is_idempotent() {
     // Second run must be a no-op because marker key is set.
     conn.execute(
         "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![r#"{"cover_aspect_ratio":"2:3","source_metadata_routes":{"steam":{"primary":"steam","fallback":"igdb","artwork":"same","logo_artwork":""}}}"#],
+        params![r#"{"source_metadata_routes":{"steam":{"primary":"steam","fallback":"igdb","artwork":"same","logo_artwork":""}}}"#],
     )
     .unwrap();
     migrate_v0_14_updates(&conn).unwrap();
     let settings_after = get_app_settings(&conn).unwrap();
-    assert_eq!(settings_after.cover_aspect_ratio, "2:3");
     assert_eq!(
         settings_after.source_metadata_routes["steam"].logo_artwork.as_deref(),
         Some("")
@@ -3309,34 +2581,6 @@ fn db04_init_schema_rebuilds_empty_fts_for_existing_games() {
 }
 
 #[test]
-fn db06_migrate_split_cross_source_skips_multi_disc_same_launcher() {
-    let conn = open_in_memory().unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_split_cross_source_games_v1'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
-         VALUES ('ff7', 'Final Fantasy VII', 'Final Fantasy VII', 'controller', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO game_sources (id, game_id, launcher_type, platform_label, edition_label, is_installed, is_default)
-         VALUES ('s1', 'ff7', 'emulator', 'PlayStation', 'Disc 1', 1, 1),
-                ('s2', 'ff7', 'emulator', 'PlayStation', 'Disc 2', 1, 0)",
-        [],
-    )
-    .unwrap();
-    migrate_split_cross_source_games_v1(&conn).unwrap();
-    let game_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM games", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(game_count, 1);
-}
-
-#[test]
 fn db08_update_series_rejects_self_parent_and_cycle() {
     let conn = open_in_memory().unwrap();
     let a = create_series(&conn, "Series A", None, None, None, false).unwrap();
@@ -3551,63 +2795,7 @@ fn db29_save_and_delete_emulator_clear_stale_profile_ids() {
 }
 
 #[test]
-fn delete_category_prunes_sidebar_layout_hidden_categories() {
-    let conn = Connection::open_in_memory().unwrap();
-    init_schema(&conn).unwrap();
-
-    conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter) VALUES ('cat-keep', 'Keep', 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter) VALUES ('cat-del', 'Delete Me', 0)",
-        [],
-    )
-    .unwrap();
-    let settings_json = serde_json::json!({
-        "sidebar_layout": {
-            "hidden_categories": ["cat-keep", "cat-del"],
-            "pinned_categories": ["cat-del", "cat-keep"],
-            "category_order": ["cat-keep", "cat-del"]
-        }
-    })
-    .to_string();
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![settings_json],
-    )
-    .unwrap();
-
-    delete_category(&conn, "cat-del").unwrap();
-
-    let err = delete_category(&conn, "cat-del").unwrap_err();
-    assert!(err.contains("Category not found: cat-del"));
-
-    let saved: String = conn
-        .query_row(
-            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let val: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(
-        val["sidebar_layout"]["hidden_categories"],
-        serde_json::json!(["cat-keep"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["pinned_categories"],
-        serde_json::json!(["cat-keep"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["category_order"],
-        serde_json::json!(["cat-keep"])
-    );
-}
-
-#[test]
-fn migrate_v0_14_4_updates_prunes_and_normalizes_idempotently() {
+fn migrate_v0_14_4_updates_normalizes_idempotently() {
     let conn = Connection::open_in_memory().unwrap();
     init_schema(&conn).unwrap();
 
@@ -3615,30 +2803,6 @@ fn migrate_v0_14_4_updates_prunes_and_normalizes_idempotently() {
     conn.execute(
         "DELETE FROM app_settings WHERE key = 'migrated_v0_14_4_updates'",
         [],
-    )
-    .unwrap();
-
-    conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter) VALUES ('cat-valid', 'Valid', 0)",
-        [],
-    )
-    .unwrap();
-    let settings_json = serde_json::json!({
-        "sidebar_layout": {
-            "hidden_categories": ["cat-valid", "cat-orphan-uuid"],
-            "categories_order": ["cat-valid", "cat-orphan-uuid"],
-            "pinned_categories": ["cat-valid", "cat-orphan-uuid"],
-            "category_order": ["cat-valid", "cat-orphan-uuid"],
-            "nav_order": ["home", "library", "collections"],
-            "hidden_nav": ["favorites"],
-            "sources_order": ["steam", "gog"],
-            "hidden_sources": ["epic"]
-        }
-    })
-    .to_string();
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![settings_json],
     )
     .unwrap();
 
@@ -3662,48 +2826,6 @@ fn migrate_v0_14_4_updates_prunes_and_normalizes_idempotently() {
     .unwrap();
 
     migrate_v0_14_4_updates(&conn).unwrap();
-
-    let saved: String = conn
-        .query_row(
-            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let val: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(
-        val["sidebar_layout"]["hidden_categories"],
-        serde_json::json!(["cat-valid"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["categories_order"],
-        serde_json::json!(["cat-valid"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["pinned_categories"],
-        serde_json::json!(["cat-valid"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["category_order"],
-        serde_json::json!(["cat-valid"])
-    );
-    // DB-01: Non-category arrays must survive intact.
-    assert_eq!(
-        val["sidebar_layout"]["nav_order"],
-        serde_json::json!(["home", "library", "collections"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["hidden_nav"],
-        serde_json::json!(["favorites"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["sources_order"],
-        serde_json::json!(["steam", "gog"])
-    );
-    assert_eq!(
-        val["sidebar_layout"]["hidden_sources"],
-        serde_json::json!(["epic"])
-    );
 
     let get_rd = |id: &str| -> String {
         conn.query_row(

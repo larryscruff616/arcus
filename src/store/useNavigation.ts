@@ -111,7 +111,6 @@ export function useNavigation({
   );
 
   const canGoBack = navState.index > 0;
-  const canGoForward = navState.index < navState.entries.length - 1;
 
   const goBack = useCallback(() => {
     const { entries, index } = navStateRef.current;
@@ -492,9 +491,7 @@ export function useNavigation({
     closeRemoveConfirm,
     hasOpenModal,
     canGoBack,
-    canGoForward,
     goBack,
-    goForward,
     libraryScrollTopRef,
     pendingLibraryScrollRestore,
     clearPendingLibraryScrollRestore,

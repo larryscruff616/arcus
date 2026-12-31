@@ -16,14 +16,6 @@ use tauri::{AppHandle, Manager};
 // Settings, Generations & Backup / Restore
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-pub fn get_app_settings() -> Result<AppSettings, String> {
-    let conn = open_default_db()?;
-    let mut settings = db::get_app_settings(&conn)?;
-    populate_credential_flags(&mut settings);
-    Ok(settings)
-}
-
 fn apply_windows_autostart(enabled: bool, start_minimized: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -61,36 +53,6 @@ fn apply_windows_autostart(enabled: bool, start_minimized: bool) -> Result<(), S
         let _ = (enabled, start_minimized);
         Ok(())
     }
-}
-
-#[tauri::command]
-pub fn save_app_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
-    let conn = open_default_db()?;
-    let prev = db::get_app_settings(&conn).ok();
-    let generations_changed = prev
-        .as_ref()
-        .map(|p| p.generations != settings.generations)
-        .unwrap_or(false);
-    let autostart_changed = prev
-        .as_ref()
-        .map(|p| {
-            p.start_with_windows != settings.start_with_windows
-                || p.start_minimized != settings.start_minimized
-        })
-        .unwrap_or(true);
-    if autostart_changed {
-        apply_windows_autostart(settings.start_with_windows, settings.start_minimized)?;
-    }
-    db::save_app_settings(&conn, &settings)?;
-    crate::set_cached_close_to_tray(settings.close_to_tray);
-    if generations_changed {
-        if let Ok(updated) = db::recompute_all_generations(&conn, &settings.generations) {
-            if updated > 0 {
-                emit_library_updated(&app);
-            }
-        }
-    }
-    Ok(())
 }
 
 #[tauri::command]

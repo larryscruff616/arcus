@@ -7,7 +7,7 @@ import type {
   StoreLauncherType,
 } from '../types/arcus';
 
-export const STORE_BANNER_IDS: Record<StoreLauncherType, string> = {
+const STORE_BANNER_IDS: Record<StoreLauncherType, string> = {
   gog: 'gog',
   steam: 'steam',
   epic: 'epic-games',
@@ -59,7 +59,7 @@ export function toAssetUrl(path: string | null | undefined): string | undefined 
  * (`.../artwork/full/...` or `...\artwork\full\...`).
  * Returns `undefined` if `path` is empty, a URL, or does not match that pattern.
  */
-export function deriveThumbPath(path: string | null | undefined): string | undefined {
+function deriveThumbPath(path: string | null | undefined): string | undefined {
   if (!path) return undefined;
   const trimmed = path.trim();
   if (!trimmed || isExternalOrAssetUrl(trimmed)) return undefined;
@@ -148,7 +148,7 @@ const SORTED_BANNER_SYNONYMS: Array<{ key: string; term: string; list: string[] 
 /**
  * Case-insensitive lookup for a platform's Banner Depot entry by id, name, or alias.
  */
-export function findBannerEntry(
+function findBannerEntry(
   manifest: BannerManifest | null,
   platformLabel: string | null | undefined
 ): PlatformBannerEntry | null {
@@ -223,7 +223,7 @@ export function getStorefrontBannerVariants(
 /**
  * Resolve the active banner URL (custom upload, selected variant, or EU default) for a platform label.
  */
-export function resolvePlatformBannerUrl(
+function resolvePlatformBannerUrl(
   manifest: BannerManifest | null,
   platformLabel: string | null | undefined,
   selectedMap: Record<string, string>,

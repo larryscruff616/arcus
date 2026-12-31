@@ -1,11 +1,4 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-  type RefObject,
-} from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 
 export type { CollectionPickerItem } from '../CollectionPicker';
@@ -22,17 +15,8 @@ export function FallbackImg({
   fallback: ReactNode;
 }) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  if (!src || failedSrc === src) {
-    return <>{fallback}</>;
-  }
-  return (
-    <img
-      src={src}
-      alt={alt}
-      className={className}
-      onError={() => setFailedSrc(src)}
-    />
-  );
+  if (!src || failedSrc === src) return <>{fallback}</>;
+  return <img src={src} alt={alt} className={className} onError={() => setFailedSrc(src)} />;
 }
 
 interface PortalDropdownProps {
@@ -53,7 +37,6 @@ export function PortalDropdown({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-
   const [coords, setCoords] = useState<{ left: number; top: number; width: number } | null>(null);
 
   useLayoutEffect(() => {
@@ -70,30 +53,14 @@ export function PortalDropdown({
       const gap = 6;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-
       const width = Math.min(Math.max(rect.width, 220), vw - pad * 2);
-      let left = rect.left;
-      if (left + width > vw - pad) left = vw - pad - width;
-      if (left < pad) left = pad;
-
-      const measuredHeight = popoverRef.current?.offsetHeight || 0;
-      const estimatedHeight = measuredHeight > 0 ? Math.min(measuredHeight, maxHeight) : maxHeight;
+      const left = Math.max(pad, Math.min(rect.left, vw - pad - width));
+      const measured = popoverRef.current?.offsetHeight || 0;
+      const est = measured > 0 ? Math.min(measured, maxHeight) : maxHeight;
       const spaceBelow = vh - rect.bottom - gap - pad;
       const spaceAbove = rect.top - gap - pad;
-
-      let top: number;
-      if (spaceBelow < estimatedHeight && spaceAbove > spaceBelow) {
-        top = rect.top - gap - estimatedHeight;
-      } else {
-        top = rect.bottom + gap;
-      }
-      if (top + estimatedHeight > vh - pad) {
-        top = Math.max(pad, vh - pad - estimatedHeight);
-      }
-      if (top < pad) {
-        top = pad;
-      }
-
+      const rawTop = spaceBelow < est && spaceAbove > spaceBelow ? rect.top - gap - est : rect.bottom + gap;
+      const top = Math.max(pad, Math.min(rawTop, vh - pad - est));
       setCoords({ left, top, width });
     };
 
@@ -111,23 +78,16 @@ export function PortalDropdown({
 
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (anchorRef.current?.contains(target)) return;
-      if (popoverRef.current?.contains(target)) return;
+      if (anchorRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
       onCloseRef.current();
     };
-
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onCloseRef.current();
-      }
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      onCloseRef.current();
     };
-
     const onScroll = (e: Event) => {
-      const target = e.target;
-      if (popoverRef.current && target instanceof Node && popoverRef.current.contains(target)) {
-        return;
-      }
+      if (popoverRef.current && e.target instanceof Node && popoverRef.current.contains(e.target)) return;
       onCloseRef.current();
     };
 

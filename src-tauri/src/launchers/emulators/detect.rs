@@ -19,9 +19,6 @@ pub(super) struct EmulatorDefinition {
     pub(super) id: String,
     name: String,
     #[serde(default)]
-    #[allow(dead_code)]
-    website: Option<String>,
-    #[serde(default)]
     pub(super) exe_patterns: Vec<String>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -41,8 +38,6 @@ struct PeVersionInfo {
     file_version: Option<String>,
     #[allow(dead_code)]
     product_name: Option<String>,
-    #[allow(dead_code)]
-    original_filename: Option<String>,
 }
 
 pub(super) fn parse_emulator_definitions(definitions_json: &str) -> Result<Vec<EmulatorDefinition>, String> {
@@ -380,7 +375,6 @@ fn read_pe_version_info(exe_path: &Path) -> PeVersionInfo {
     PeVersionInfo {
         file_version: clean("FileVersion"),
         product_name: clean("ProductName"),
-        original_filename: clean("OriginalFilename"),
     }
 }
 

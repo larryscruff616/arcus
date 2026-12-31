@@ -201,11 +201,6 @@ pub(super) async fn fetch_pcgw_controller_support_with_ids(
     Ok(None)
 }
 
-#[allow(dead_code)]
-async fn fetch_pcgw_controller_support(title: &str) -> Result<Option<String>, String> {
-    fetch_pcgw_controller_support_with_ids(title, None, None, None).await
-}
-
 pub(super) fn escape_cargo_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "''")
 }

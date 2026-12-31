@@ -17,177 +17,256 @@ import { CollectionPicker } from '../CollectionPicker';
 import { PortalDropdown, type CollectionPickerItem } from './PortalDropdown';
 
 export type TriLock = 'mixed' | 'locked' | 'unlocked';
+export type DropdownKey = 'franchise' | 'main' | 'sub';
+
+const INPUT_CLS =
+  'w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50';
+
+function TextField({
+  label,
+  value,
+  disabled,
+  type = 'text',
+  placeholder,
+  onChange,
+  onBlur,
+}: {
+  label: string;
+  value: string;
+  disabled?: boolean;
+  type?: 'text' | 'date';
+  placeholder?: string;
+  onChange: (val: string) => void;
+  onBlur?: () => void;
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-[11px] font-medium text-slate-400">{label}</span>
+      <input
+        type={type}
+        disabled={disabled}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+        className={INPUT_CLS}
+      />
+    </label>
+  );
+}
+
+function SelectField({
+  label,
+  value,
+  showMixed,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  showMixed: boolean;
+  onChange: (val: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-[11px] font-medium text-slate-400">{label}</span>
+      <select value={value} onChange={(e) => onChange(e.target.value)} className={INPUT_CLS}>
+        {showMixed && <option value="__mixed__">— Mixed —</option>}
+        {options.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function LockCheckbox({
+  inputRef,
+  lock,
+  title,
+  onChange,
+}: {
+  inputRef: RefObject<HTMLInputElement | null>;
+  lock: TriLock;
+  title: string;
+  onChange: (next: TriLock) => void;
+}) {
+  return (
+    <label
+      title={title}
+      className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-400 select-none hover:text-slate-200"
+    >
+      <input
+        ref={inputRef}
+        type="checkbox"
+        checked={lock === 'locked'}
+        onChange={(e) => onChange(e.target.checked ? 'locked' : 'unlocked')}
+        className="h-3.5 w-3.5 rounded-none accent-[#06C8C8]"
+      />
+      Lock
+    </label>
+  );
+}
+
+function PickerDropdownField({
+  triggerRef,
+  open,
+  disabled,
+  labelText,
+  muted,
+  onToggle,
+  onClose,
+  items,
+  placeholder,
+  selectedId,
+  showUnchanged,
+  unchangedActive,
+  onSelectUnchanged,
+  standaloneLabel,
+  standaloneActive,
+  onSelectStandalone,
+  onSelect,
+  onCreate,
+  emptyLabel,
+}: {
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  open: boolean;
+  disabled?: boolean;
+  labelText: string;
+  muted: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  items: CollectionPickerItem[];
+  placeholder: string;
+  selectedId: string | null;
+  showUnchanged?: boolean;
+  unchangedActive?: boolean;
+  onSelectUnchanged?: () => void;
+  standaloneLabel: string;
+  standaloneActive: boolean;
+  onSelectStandalone: () => void;
+  onSelect: (id: string) => void;
+  onCreate: (name: string) => void;
+  emptyLabel: string;
+}) {
+  return (
+    <div className="relative">
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={disabled}
+        onClick={onToggle}
+        className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
+      >
+        <span className={`truncate ${muted ? 'text-slate-400' : 'text-slate-100'}`}>
+          {labelText}
+        </span>
+        <ChevronDown
+          className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`}
+        />
+      </button>
+      <PortalDropdown anchorRef={triggerRef} open={open && !disabled} onClose={onClose}>
+        <CollectionPicker
+          items={items}
+          placeholder={placeholder}
+          selectedId={selectedId}
+          showUnchanged={showUnchanged}
+          unchangedLabel="Keep Unchanged (Mixed)"
+          unchangedActive={unchangedActive}
+          onSelectUnchanged={onSelectUnchanged}
+          showStandalone
+          standaloneLabel={standaloneLabel}
+          standaloneActive={standaloneActive}
+          onSelectStandalone={onSelectStandalone}
+          onSelect={onSelect}
+          onCreate={onCreate}
+          emptyLabel={emptyLabel}
+          autoFocusSearch
+          className="w-full"
+          listClassName="max-h-[min(320px,40vh)]"
+        />
+      </PortalDropdown>
+    </div>
+  );
+}
 
 interface DetailsTabProps {
   isBulk: boolean;
   singleGame: Game | undefined;
   onOpenMetaSearch: () => void;
-
+  isTouched: (key: string) => boolean;
+  markTouched: (key: string, on?: boolean) => void;
+  initials: { title: string; sortTitle: string; dev: string; pub: string };
+  bulkMixed: {
+    dev: boolean;
+    pub: boolean;
+    ctrl: boolean;
+    status: boolean;
+    gen: boolean;
+    edition: boolean;
+    extraGens: boolean;
+  };
   title: string;
-  initialTitle: string;
-  touchedTitle: boolean;
   setTitle: (val: string) => void;
-  setTouchedTitle: (val: boolean) => void;
-
   sortTitle: string;
-  initialSortTitle: string;
-  touchedSortTitle: boolean;
   setSortTitle: (val: string) => void;
-  setTouchedSortTitle: (val: boolean) => void;
-
   releaseDate: string;
   setReleaseDate: (val: string) => void;
-  setTouchedReleaseDate: (val: boolean) => void;
-
   developer: string;
-  initialDev: string;
-  devInitMixed: boolean;
-  touchedDev: boolean;
   setDeveloper: (val: string) => void;
-  setTouchedDev: (val: boolean) => void;
-
   publisher: string;
-  initialPub: string;
-  pubInitMixed: boolean;
-  touchedPub: boolean;
   setPublisher: (val: string) => void;
-  setTouchedPub: (val: boolean) => void;
-
   franchise: string;
+  setFranchise: (val: string) => void;
   franchiseLock: TriLock;
+  setFranchiseLock: (val: TriLock) => void;
   franchiseLockInit: TriLock;
   franchiseLockRef: RefObject<HTMLInputElement | null>;
   franchiseTriggerRef: RefObject<HTMLButtonElement | null>;
-  franchiseDropdownOpen: boolean;
-  setFranchiseDropdownOpen: (open: boolean) => void;
-  handleToggleFranchiseDropdown: () => void;
+  openDropdown: DropdownKey | null;
+  toggleDropdown: (key: DropdownKey) => void;
+  closeDropdowns: () => void;
   selectedFranchiseLabel: string;
   franchiseItems: CollectionPickerItem[];
-  setFranchise: (val: string) => void;
-  setTouchedFranchise: (val: boolean) => void;
-  setFranchiseLock: (val: TriLock) => void;
-  setTouchedFranchiseLock: (val: boolean) => void;
-  handleSelectFranchise: (name: string) => void;
-  handleCreateFranchise: (rawName: string) => void;
-
+  onSelectFranchise: (name: string) => void;
+  onCreateFranchise: (rawName: string) => void;
   controllerSupport: string;
-  ctrlInitMixed: boolean;
   setControllerSupport: (val: string) => void;
-  setTouchedCtrl: (val: boolean) => void;
-
   completionStatus: string;
-  statusInitMixed: boolean;
   setCompletionStatus: (val: string) => void;
-  setTouchedStatus: (val: boolean) => void;
-
   generationId: string;
-  genInitMixed: boolean;
+  setGenerationId: (val: string) => void;
   autoDetectedGenLabel: string;
   generations: GenerationRule[];
-  setGenerationId: (val: string) => void;
-  setTouchedGen: (val: boolean) => void;
-
   editionTag: string;
-  editionInitMixed: boolean;
   setEditionTag: (val: string) => void;
-  setTouchedEdition: (val: boolean) => void;
-
-  extraGensInitMixed: boolean;
   allowReplaceMixedExtraGens: boolean;
   setAllowReplaceMixedExtraGens: (val: boolean) => void;
-  setTouchedExtraGens: (val: boolean) => void;
   setExtraGenerationIds: (val: string[]) => void;
   visibleExtraGenIds: string[];
   availableExtraGenerations: GenerationRule[];
-  handleAddExtraGeneration: (genId: string) => void;
-  handleRemoveExtraGeneration: (genId: string) => void;
-
+  onAddExtraGeneration: (genId: string) => void;
+  onRemoveExtraGeneration: (genId: string) => void;
   description: string;
   setDescription: (val: string) => void;
 }
 
-export function DetailsTab({
-  isBulk,
-  singleGame,
-  onOpenMetaSearch,
-  title,
-  initialTitle,
-  touchedTitle,
-  setTitle,
-  setTouchedTitle,
-  sortTitle,
-  initialSortTitle,
-  touchedSortTitle,
-  setSortTitle,
-  setTouchedSortTitle,
-  releaseDate,
-  setReleaseDate,
-  setTouchedReleaseDate,
-  developer,
-  initialDev,
-  devInitMixed,
-  touchedDev,
-  setDeveloper,
-  setTouchedDev,
-  publisher,
-  initialPub,
-  pubInitMixed,
-  touchedPub,
-  setPublisher,
-  setTouchedPub,
-  franchise,
-  franchiseLock,
-  franchiseLockInit,
-  franchiseLockRef,
-  franchiseTriggerRef,
-  franchiseDropdownOpen,
-  setFranchiseDropdownOpen,
-  handleToggleFranchiseDropdown,
-  selectedFranchiseLabel,
-  franchiseItems,
-  setFranchise,
-  setTouchedFranchise,
-  setFranchiseLock,
-  setTouchedFranchiseLock,
-  handleSelectFranchise,
-  handleCreateFranchise,
-  controllerSupport,
-  ctrlInitMixed,
-  setControllerSupport,
-  setTouchedCtrl,
-  completionStatus,
-  statusInitMixed,
-  setCompletionStatus,
-  setTouchedStatus,
-  generationId,
-  genInitMixed,
-  autoDetectedGenLabel,
-  generations,
-  setGenerationId,
-  setTouchedGen,
-  editionTag,
-  editionInitMixed,
-  setEditionTag,
-  setTouchedEdition,
-  extraGensInitMixed,
-  allowReplaceMixedExtraGens,
-  setAllowReplaceMixedExtraGens,
-  setTouchedExtraGens,
-  setExtraGenerationIds,
-  visibleExtraGenIds,
-  availableExtraGenerations,
-  handleAddExtraGeneration,
-  handleRemoveExtraGeneration,
-  description,
-  setDescription,
-}: DetailsTabProps) {
+export function DetailsTab(p: DetailsTabProps) {
+  const { isBulk, isTouched, markTouched, initials, bulkMixed } = p;
+  const smartBlur = (val: string, initial: string, key: string, setter: (v: string) => void) => () => {
+    if (isTouched(key) && val.trim() !== initial.trim()) setter(toSmartTitleCase(val));
+  };
+
   return (
     <div className="space-y-3">
-      {!isBulk && singleGame && (
+      {!isBulk && p.singleGame && (
         <div className="flex justify-end">
           <button
             type="button"
-            onClick={onOpenMetaSearch}
+            onClick={p.onOpenMetaSearch}
             className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/50"
           >
             <Search className="h-3.5 w-3.5" />
@@ -196,325 +275,196 @@ export function DetailsTab({
         </div>
       )}
 
-      <label className="block">
-        <span className="mb-1 block text-[11px] font-medium text-slate-400">
-          Title
-        </span>
-        <input
+      <TextField
+        label="Title"
+        disabled={isBulk}
+        value={isBulk ? '' : p.title}
+        placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
+        onChange={(v) => {
+          p.setTitle(v);
+          markTouched('title');
+        }}
+        onBlur={isBulk ? undefined : smartBlur(p.title, initials.title, 'title', p.setTitle)}
+      />
+
+      <div className="grid grid-cols-2 gap-3">
+        <TextField
+          label="Sort Title"
           disabled={isBulk}
-          value={isBulk ? '' : title}
+          value={isBulk ? '' : p.sortTitle}
           placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-          onChange={(e) => {
-            setTitle(e.target.value);
-            setTouchedTitle(true);
+          onChange={(v) => {
+            p.setSortTitle(v);
+            markTouched('sortTitle');
           }}
-          onBlur={() => {
-            if (!isBulk && touchedTitle && title.trim() !== initialTitle.trim()) {
-              setTitle(toSmartTitleCase(title));
-            }
-          }}
-          className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+          onBlur={isBulk ? undefined : smartBlur(p.sortTitle, initials.sortTitle, 'sortTitle', p.setSortTitle)}
         />
-      </label>
-
-      <div className="grid grid-cols-2 gap-3">
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Sort Title
-          </span>
-          <input
-            disabled={isBulk}
-            value={isBulk ? '' : sortTitle}
-            placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-            onChange={(e) => {
-              setSortTitle(e.target.value);
-              setTouchedSortTitle(true);
-            }}
-            onBlur={() => {
-              if (
-                !isBulk &&
-                touchedSortTitle &&
-                sortTitle.trim() !== initialSortTitle.trim()
-              ) {
-                setSortTitle(toSmartTitleCase(sortTitle));
-              }
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
-          />
-        </label>
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Release Date
-          </span>
-          <input
-            type={isBulk ? 'text' : 'date'}
-            disabled={isBulk}
-            value={isBulk ? '' : releaseDate}
-            placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-            onChange={(e) => {
-              setReleaseDate(e.target.value);
-              setTouchedReleaseDate(true);
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
-          />
-        </label>
+        <TextField
+          label="Release Date"
+          type={isBulk ? 'text' : 'date'}
+          disabled={isBulk}
+          value={isBulk ? '' : p.releaseDate}
+          placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
+          onChange={(v) => {
+            p.setReleaseDate(v);
+            markTouched('releaseDate');
+          }}
+        />
       </div>
 
       <div className="grid grid-cols-2 gap-3">
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Developer
-          </span>
-          <input
-            value={developer}
-            placeholder={isBulk && devInitMixed ? '— Mixed —' : undefined}
-            onChange={(e) => {
-              setDeveloper(e.target.value);
-              setTouchedDev(true);
-            }}
-            onBlur={() => {
-              if (touchedDev && developer.trim() !== initialDev.trim()) {
-                setDeveloper(toSmartTitleCase(developer));
-              }
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-          />
-        </label>
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Publisher
-          </span>
-          <input
-            value={publisher}
-            placeholder={isBulk && pubInitMixed ? '— Mixed —' : undefined}
-            onChange={(e) => {
-              setPublisher(e.target.value);
-              setTouchedPub(true);
-            }}
-            onBlur={() => {
-              if (touchedPub && publisher.trim() !== initialPub.trim()) {
-                setPublisher(toSmartTitleCase(publisher));
-              }
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-          />
-        </label>
+        <TextField
+          label="Developer"
+          value={p.developer}
+          placeholder={isBulk && bulkMixed.dev ? '— Mixed —' : undefined}
+          onChange={(v) => {
+            p.setDeveloper(v);
+            markTouched('dev');
+          }}
+          onBlur={smartBlur(p.developer, initials.dev, 'dev', p.setDeveloper)}
+        />
+        <TextField
+          label="Publisher"
+          value={p.publisher}
+          placeholder={isBulk && bulkMixed.pub ? '— Mixed —' : undefined}
+          onChange={(v) => {
+            p.setPublisher(v);
+            markTouched('pub');
+          }}
+          onBlur={smartBlur(p.publisher, initials.pub, 'pub', p.setPublisher)}
+        />
       </div>
 
-      {/* Franchise picker + compact Lock checkbox (Issue #11) */}
       <div className="block">
         <div className="mb-1 flex items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-slate-400">
-            Franchise
-          </span>
-          <label
+          <span className="text-[11px] font-medium text-slate-400">Franchise</span>
+          <LockCheckbox
+            inputRef={p.franchiseLockRef}
+            lock={p.franchiseLock}
             title="Never override Franchise on metadata updates"
-            className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-400 select-none hover:text-slate-200"
-          >
-            <input
-              ref={franchiseLockRef}
-              type="checkbox"
-              checked={franchiseLock === 'locked'}
-              onChange={(e) => {
-                setFranchiseLock(e.target.checked ? 'locked' : 'unlocked');
-                setTouchedFranchiseLock(true);
-              }}
-              className="h-3.5 w-3.5 rounded-none accent-[#06C8C8]"
-            />
-            Lock
-          </label>
+            onChange={(next) => {
+              p.setFranchiseLock(next);
+              markTouched('franchiseLock');
+            }}
+          />
         </div>
-        <div className="relative">
-          <button
-            ref={franchiseTriggerRef}
-            type="button"
-            onClick={handleToggleFranchiseDropdown}
-            className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
-          >
-            <span
-              className={`truncate ${
-                !franchise || franchise === '__unchanged__'
-                  ? 'text-slate-400'
-                  : 'text-slate-100'
-              }`}
-            >
-              {selectedFranchiseLabel}
-            </span>
-            <ChevronDown
-              className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
-                franchiseDropdownOpen ? 'rotate-180' : ''
-              }`}
-            />
-          </button>
-
-          <PortalDropdown
-            anchorRef={franchiseTriggerRef}
-            open={franchiseDropdownOpen}
-            onClose={() => setFranchiseDropdownOpen(false)}
-          >
-            <CollectionPicker
-              items={franchiseItems}
-              placeholder="Search or create franchise..."
-              selectedId={
-                franchise && franchise !== '__unchanged__' ? franchise : null
-              }
-              showUnchanged={isBulk}
-              unchangedLabel="Keep Unchanged (Mixed)"
-              unchangedActive={franchise === '__unchanged__'}
-              onSelectUnchanged={() => {
-                setFranchise('__unchanged__');
-                setTouchedFranchise(false);
-                setFranchiseLock(franchiseLockInit);
-                setTouchedFranchiseLock(false);
-                setFranchiseDropdownOpen(false);
-              }}
-              showStandalone
-              standaloneLabel="None"
-              standaloneActive={franchise === ''}
-              onSelectStandalone={() => handleSelectFranchise('')}
-              onSelect={(id) => handleSelectFranchise(id)}
-              onCreate={handleCreateFranchise}
-              emptyLabel="No franchises yet"
-              autoFocusSearch
-              className="w-full"
-              listClassName="max-h-[min(320px,40vh)]"
-            />
-          </PortalDropdown>
-        </div>
+        <PickerDropdownField
+          triggerRef={p.franchiseTriggerRef}
+          open={p.openDropdown === 'franchise'}
+          labelText={p.selectedFranchiseLabel}
+          muted={!p.franchise || p.franchise === '__unchanged__'}
+          onToggle={() => p.toggleDropdown('franchise')}
+          onClose={p.closeDropdowns}
+          items={p.franchiseItems}
+          placeholder="Search or create franchise..."
+          selectedId={p.franchise && p.franchise !== '__unchanged__' ? p.franchise : null}
+          showUnchanged={isBulk}
+          unchangedActive={p.franchise === '__unchanged__'}
+          onSelectUnchanged={() => {
+            p.setFranchise('__unchanged__');
+            markTouched('franchise', false);
+            p.setFranchiseLock(p.franchiseLockInit);
+            markTouched('franchiseLock', false);
+            p.closeDropdowns();
+          }}
+          standaloneLabel="None"
+          standaloneActive={p.franchise === ''}
+          onSelectStandalone={() => p.onSelectFranchise('')}
+          onSelect={p.onSelectFranchise}
+          onCreate={p.onCreateFranchise}
+          emptyLabel="No franchises yet"
+        />
       </div>
 
       <div className="grid grid-cols-2 gap-3">
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Controller Support
-          </span>
-          <select
-            value={controllerSupport}
-            onChange={(e) => {
-              setControllerSupport(e.target.value);
-              setTouchedCtrl(true);
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-          >
-            {isBulk && ctrlInitMixed && (
-              <option value="__mixed__">— Mixed —</option>
-            )}
-            {(['controller', 'km_only'] as ControllerSupport[]).map((opt) => (
-              <option key={opt} value={opt}>
-                {CONTROLLER_LABELS[opt]}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Status
-          </span>
-          <select
-            value={completionStatus}
-            onChange={(e) => {
-              setCompletionStatus(e.target.value);
-              setTouchedStatus(true);
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-          >
-            {isBulk && statusInitMixed && (
-              <option value="__mixed__">— Mixed —</option>
-            )}
-            {(['unplayed', 'playing', 'completed'] as CompletionStatus[]).map((st) => (
-              <option key={st} value={st}>
-                {STATUS_LABELS[st]}
-              </option>
-            ))}
-          </select>
-        </label>
+        <SelectField
+          label="Controller Support"
+          value={p.controllerSupport}
+          showMixed={isBulk && bulkMixed.ctrl}
+          onChange={(v) => {
+            p.setControllerSupport(v);
+            markTouched('ctrl');
+          }}
+          options={(['controller', 'km_only'] as ControllerSupport[]).map((o) => ({
+            value: o,
+            label: CONTROLLER_LABELS[o],
+          }))}
+        />
+        <SelectField
+          label="Status"
+          value={p.completionStatus}
+          showMixed={isBulk && bulkMixed.status}
+          onChange={(v) => {
+            p.setCompletionStatus(v);
+            markTouched('status');
+          }}
+          options={(['unplayed', 'playing', 'completed'] as CompletionStatus[]).map((s) => ({
+            value: s,
+            label: STATUS_LABELS[s],
+          }))}
+        />
       </div>
 
       <div className="grid grid-cols-2 gap-3">
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Generation
-          </span>
-          <select
-            value={generationId}
-            onChange={(e) => {
-              setGenerationId(e.target.value);
-              setTouchedGen(true);
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-          >
-            {isBulk && genInitMixed && (
-              <option value="__mixed__">— Mixed —</option>
-            )}
-            <option value="">
-              {isBulk ? 'Auto (re-detect)' : `Auto (${autoDetectedGenLabel})`}
-            </option>
-            {generations.map((rule) => (
-              <option key={rule.id} value={rule.id}>
-                {rule.name}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Release Type
-          </span>
-          <select
-            value={editionTag}
-            onChange={(e) => {
-              setEditionTag(e.target.value);
-              setTouchedEdition(true);
-            }}
-            className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60"
-          >
-            {isBulk && editionInitMixed && (
-              <option value="__mixed__">— Mixed —</option>
-            )}
-            <option value="">None</option>
-            {(['remaster', 'remake'] as EditionTag[]).map((tag) => (
-              <option key={tag} value={tag}>
-                {EDITION_TAG_LABELS[tag]}
-              </option>
-            ))}
-          </select>
-        </label>
+        <SelectField
+          label="Generation"
+          value={p.generationId}
+          showMixed={isBulk && bulkMixed.gen}
+          onChange={(v) => {
+            p.setGenerationId(v);
+            markTouched('gen');
+          }}
+          options={[
+            { value: '', label: isBulk ? 'Auto (re-detect)' : `Auto (${p.autoDetectedGenLabel})` },
+            ...p.generations.map((r) => ({ value: r.id, label: r.name })),
+          ]}
+        />
+        <SelectField
+          label="Release Type"
+          value={p.editionTag}
+          showMixed={isBulk && bulkMixed.edition}
+          onChange={(v) => {
+            p.setEditionTag(v);
+            markTouched('edition');
+          }}
+          options={[
+            { value: '', label: 'None' },
+            ...(['remaster', 'remake'] as EditionTag[]).map((t) => ({
+              value: t,
+              label: EDITION_TAG_LABELS[t],
+            })),
+          ]}
+        />
       </div>
 
-      {/* Additional Generations (Issue #14) */}
       <div className="rounded-none border border-white/[0.06] bg-[#131722] px-3 py-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-slate-400">
-            Additional Generations
-          </span>
+          <span className="text-[11px] font-medium text-slate-400">Additional Generations</span>
           <select
             value=""
             disabled={
-              availableExtraGenerations.length === 0 ||
-              (isBulk && extraGensInitMixed && !allowReplaceMixedExtraGens)
+              p.availableExtraGenerations.length === 0 ||
+              (isBulk && bulkMixed.extraGens && !p.allowReplaceMixedExtraGens)
             }
             onChange={(e) => {
-              handleAddExtraGeneration(e.target.value);
+              p.onAddExtraGeneration(e.target.value);
               e.target.value = '';
             }}
             className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
           >
             <option value="">+ Add Generation</option>
-            {availableExtraGenerations.map((rule) => (
-              <option key={rule.id} value={rule.id}>
-                {rule.name}
+            {p.availableExtraGenerations.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
               </option>
             ))}
           </select>
         </div>
 
-        {visibleExtraGenIds.length > 0 && (
+        {p.visibleExtraGenIds.length > 0 && (
           <div className="mt-2 flex flex-wrap gap-1.5">
-            {visibleExtraGenIds.map((genId) => {
-              const rule = generations.find((r) => r.id === genId);
-              const label = rule?.name ?? genId;
+            {p.visibleExtraGenIds.map((genId) => {
+              const label = p.generations.find((r) => r.id === genId)?.name ?? genId;
               return (
                 <span
                   key={genId}
@@ -523,7 +473,7 @@ export function DetailsTab({
                   <span className="max-w-[180px] truncate">{label}</span>
                   <button
                     type="button"
-                    onClick={() => handleRemoveExtraGeneration(genId)}
+                    onClick={() => p.onRemoveExtraGeneration(genId)}
                     className="rounded-none p-0.5 hover:bg-[#06C8C8]/25 hover:text-white"
                     aria-label={`Remove ${label}`}
                   >
@@ -535,51 +485,41 @@ export function DetailsTab({
           </div>
         )}
 
-        {isBulk && extraGensInitMixed && !allowReplaceMixedExtraGens && (
+        {isBulk && bulkMixed.extraGens && (
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] text-slate-500">
-              Mixed across selected games — leave untouched to preserve existing values.
-            </p>
-            <button
-              type="button"
-              onClick={() => setAllowReplaceMixedExtraGens(true)}
-              className="shrink-0 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:border-[#06C8C8]/50 hover:text-[#2DD4BF]"
-            >
-              Replace all
-            </button>
-          </div>
-        )}
-        {isBulk && extraGensInitMixed && allowReplaceMixedExtraGens && (
-          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] text-amber-300/90">
-              Saving will replace additional generations on all selected games.
+            <p className={`text-[11px] ${p.allowReplaceMixedExtraGens ? 'text-amber-300/90' : 'text-slate-500'}`}>
+              {p.allowReplaceMixedExtraGens
+                ? 'Saving will replace additional generations on all selected games.'
+                : 'Mixed across selected games — leave untouched to preserve existing values.'}
             </p>
             <button
               type="button"
               onClick={() => {
-                setAllowReplaceMixedExtraGens(false);
-                setTouchedExtraGens(false);
-                setExtraGenerationIds([]);
+                if (p.allowReplaceMixedExtraGens) {
+                  p.setAllowReplaceMixedExtraGens(false);
+                  markTouched('extraGens', false);
+                  p.setExtraGenerationIds([]);
+                } else {
+                  p.setAllowReplaceMixedExtraGens(true);
+                }
               }}
-              className="shrink-0 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:text-white"
+              className="shrink-0 rounded-none border border-white/10 bg-[#1A202E] px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
             >
-              Keep mixed
+              {p.allowReplaceMixedExtraGens ? 'Keep mixed' : 'Replace all'}
             </button>
           </div>
         )}
       </div>
 
       <label className="block">
-        <span className="mb-1 block text-[11px] font-medium text-slate-400">
-          Synopsis
-        </span>
+        <span className="mb-1 block text-[11px] font-medium text-slate-400">Synopsis</span>
         <textarea
           rows={3}
           disabled={isBulk}
-          value={isBulk ? '' : description}
+          value={isBulk ? '' : p.description}
           placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-          onChange={(e) => setDescription(e.target.value)}
-          className="w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
+          onChange={(e) => p.setDescription(e.target.value)}
+          className={INPUT_CLS}
         />
       </label>
     </div>
@@ -592,61 +532,37 @@ interface CollectionTabProps {
   seriesLockInit: TriLock;
   collectionLockRef: RefObject<HTMLInputElement | null>;
   setCollectionLock: (val: TriLock) => void;
-  setTouchedSeriesLock: (val: boolean) => void;
-  setTouchedSeries: (val: boolean) => void;
+  markTouched: (key: string, on?: boolean) => void;
   setPendingAppliedSeriesId: (val: string | null) => void;
-
   mainSeriesId: string;
   setMainSeriesId: (val: string) => void;
   mainTriggerRef: RefObject<HTMLButtonElement | null>;
-  mainDropdownOpen: boolean;
-  setMainDropdownOpen: (open: boolean) => void;
-  handleToggleMainDropdown: () => void;
   selectedMainLabel: string;
   mainSeriesItems: CollectionPickerItem[];
-  handleCreateMainSeries: (name: string) => void;
-
+  onCreateMainSeries: (name: string) => void;
   subSeriesId: string;
   setSubSeriesId: (val: string) => void;
   canPickSub: boolean;
   subTriggerRef: RefObject<HTMLButtonElement | null>;
-  subDropdownOpen: boolean;
-  setSubDropdownOpen: (open: boolean) => void;
-  handleToggleSubDropdown: () => void;
   selectedSubLabel: string;
   subSeriesItems: CollectionPickerItem[];
-  handleCreateSubSeries: (name: string) => void;
+  onCreateSubSeries: (name: string) => void;
+  openDropdown: DropdownKey | null;
+  toggleDropdown: (key: DropdownKey) => void;
+  closeDropdowns: () => void;
 }
 
-export function CollectionTab({
-  isBulk,
-  collectionLock,
-  seriesLockInit,
-  collectionLockRef,
-  setCollectionLock,
-  setTouchedSeriesLock,
-  setTouchedSeries,
-  setPendingAppliedSeriesId,
-  mainSeriesId,
-  setMainSeriesId,
-  mainTriggerRef,
-  mainDropdownOpen,
-  setMainDropdownOpen,
-  handleToggleMainDropdown,
-  selectedMainLabel,
-  mainSeriesItems,
-  handleCreateMainSeries,
-  subSeriesId,
-  setSubSeriesId,
-  canPickSub,
-  subTriggerRef,
-  subDropdownOpen,
-  setSubDropdownOpen,
-  handleToggleSubDropdown,
-  selectedSubLabel,
-  subSeriesItems,
-  handleCreateSubSeries,
-}: CollectionTabProps) {
+export function CollectionTab(p: CollectionTabProps) {
+  const applySeriesChange = (nextMain: string | null, nextSub: string) => {
+    if (nextMain !== null) p.setMainSeriesId(nextMain);
+    p.setSubSeriesId(nextSub);
+    p.setPendingAppliedSeriesId(null);
+    p.markTouched('series');
+    p.setCollectionLock('locked');
+    p.markTouched('seriesLock');
+    p.closeDropdowns();
+  };
+
   return (
     <div className="space-y-3">
       <div className="rounded-none border border-white/[0.08] bg-[#131722] p-3">
@@ -655,172 +571,76 @@ export function CollectionTab({
             <Layers className="h-3.5 w-3.5 text-[#06C8C8]" />
             Collection Assignment
           </div>
-          <label
+          <LockCheckbox
+            inputRef={p.collectionLockRef}
+            lock={p.collectionLock}
             title="Lock collection (never override on metadata updates)"
-            className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-400 select-none hover:text-slate-200"
-          >
-            <input
-              ref={collectionLockRef}
-              type="checkbox"
-              checked={collectionLock === 'locked'}
-              onChange={(e) => {
-                setCollectionLock(e.target.checked ? 'locked' : 'unlocked');
-                setTouchedSeriesLock(true);
-              }}
-              className="h-3.5 w-3.5 rounded-none accent-[#06C8C8]"
-            />
-            Lock
-          </label>
+            onChange={(next) => {
+              p.setCollectionLock(next);
+              p.markTouched('seriesLock');
+            }}
+          />
         </div>
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {/* Main Collection custom obsidian dropdown */}
           <div className="block">
             <span className="mb-1 block text-[11px] font-medium text-slate-400">
               Main Collection
             </span>
-            <div className="relative">
-              <button
-                ref={mainTriggerRef}
-                type="button"
-                onClick={handleToggleMainDropdown}
-                className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60"
-              >
-                <span
-                  className={`truncate ${
-                    !mainSeriesId || mainSeriesId === '__unchanged__'
-                      ? 'text-slate-400'
-                      : 'text-slate-100'
-                  }`}
-                >
-                  {selectedMainLabel}
-                </span>
-                <ChevronDown
-                  className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
-                    mainDropdownOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-
-              <PortalDropdown
-                anchorRef={mainTriggerRef}
-                open={mainDropdownOpen}
-                onClose={() => setMainDropdownOpen(false)}
-              >
-                <CollectionPicker
-                  items={mainSeriesItems}
-                  placeholder="Search or create collection..."
-                  selectedId={
-                    mainSeriesId && mainSeriesId !== '__unchanged__'
-                      ? mainSeriesId
-                      : null
-                  }
-                  showUnchanged={isBulk}
-                  unchangedLabel="Keep Unchanged (Mixed)"
-                  unchangedActive={mainSeriesId === '__unchanged__'}
-                  onSelectUnchanged={() => {
-                    setMainSeriesId('__unchanged__');
-                    setSubSeriesId('');
-                    setPendingAppliedSeriesId(null);
-                    setTouchedSeries(false);
-                    setCollectionLock(seriesLockInit);
-                    setTouchedSeriesLock(false);
-                    setMainDropdownOpen(false);
-                  }}
-                  showStandalone
-                  standaloneLabel="None / Standalone"
-                  standaloneActive={mainSeriesId === ''}
-                  onSelectStandalone={() => {
-                    setMainSeriesId('');
-                    setSubSeriesId('');
-                    setPendingAppliedSeriesId(null);
-                    setTouchedSeries(true);
-                    setCollectionLock('locked');
-                    setTouchedSeriesLock(true);
-                    setMainDropdownOpen(false);
-                  }}
-                  onSelect={(id) => {
-                    setMainSeriesId(id);
-                    setSubSeriesId('');
-                    setPendingAppliedSeriesId(null);
-                    setTouchedSeries(true);
-                    setCollectionLock('locked');
-                    setTouchedSeriesLock(true);
-                    setMainDropdownOpen(false);
-                  }}
-                  onCreate={handleCreateMainSeries}
-                  emptyLabel="No collections yet"
-                  autoFocusSearch
-                  className="w-full"
-                  listClassName="max-h-[min(320px,40vh)]"
-                />
-              </PortalDropdown>
-            </div>
+            <PickerDropdownField
+              triggerRef={p.mainTriggerRef}
+              open={p.openDropdown === 'main'}
+              labelText={p.selectedMainLabel}
+              muted={!p.mainSeriesId || p.mainSeriesId === '__unchanged__'}
+              onToggle={() => p.toggleDropdown('main')}
+              onClose={p.closeDropdowns}
+              items={p.mainSeriesItems}
+              placeholder="Search or create collection..."
+              selectedId={p.mainSeriesId && p.mainSeriesId !== '__unchanged__' ? p.mainSeriesId : null}
+              showUnchanged={p.isBulk}
+              unchangedActive={p.mainSeriesId === '__unchanged__'}
+              onSelectUnchanged={() => {
+                p.setMainSeriesId('__unchanged__');
+                p.setSubSeriesId('');
+                p.setPendingAppliedSeriesId(null);
+                p.markTouched('series', false);
+                p.setCollectionLock(p.seriesLockInit);
+                p.markTouched('seriesLock', false);
+                p.closeDropdowns();
+              }}
+              standaloneLabel="None / Standalone"
+              standaloneActive={p.mainSeriesId === ''}
+              onSelectStandalone={() => applySeriesChange('', '')}
+              onSelect={(id) => applySeriesChange(id, '')}
+              onCreate={p.onCreateMainSeries}
+              emptyLabel="No collections yet"
+            />
           </div>
 
-          {/* Sub-Collection custom obsidian dropdown */}
           <div className="block">
             <span className="mb-1 block text-[11px] font-medium text-slate-400">
               Sub-Collection (Optional)
             </span>
-            <div className="relative">
-              <button
-                ref={subTriggerRef}
-                type="button"
-                disabled={!canPickSub}
-                onClick={handleToggleSubDropdown}
-                className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <span
-                  className={`truncate ${
-                    !subSeriesId ? 'text-slate-400' : 'text-slate-100'
-                  }`}
-                >
-                  {selectedSubLabel}
-                </span>
-                <ChevronDown
-                  className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${
-                    subDropdownOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-
-              <PortalDropdown
-                anchorRef={subTriggerRef}
-                open={subDropdownOpen && canPickSub}
-                onClose={() => setSubDropdownOpen(false)}
-              >
-                <CollectionPicker
-                  items={subSeriesItems}
-                  placeholder="Search or create sub-collection..."
-                  selectedId={subSeriesId || null}
-                  showStandalone
-                  standaloneLabel="None (place in Main Collection)"
-                  standaloneActive={!subSeriesId}
-                  onSelectStandalone={() => {
-                    setSubSeriesId('');
-                    setPendingAppliedSeriesId(null);
-                    setTouchedSeries(true);
-                    setCollectionLock('locked');
-                    setTouchedSeriesLock(true);
-                    setSubDropdownOpen(false);
-                  }}
-                  onSelect={(id) => {
-                    setSubSeriesId(id);
-                    setPendingAppliedSeriesId(null);
-                    setTouchedSeries(true);
-                    setCollectionLock('locked');
-                    setTouchedSeriesLock(true);
-                    setSubDropdownOpen(false);
-                  }}
-                  onCreate={handleCreateSubSeries}
-                  emptyLabel="No sub-collections yet"
-                  autoFocusSearch
-                  className="w-full"
-                  listClassName="max-h-[min(320px,40vh)]"
-                />
-              </PortalDropdown>
-            </div>
+            <PickerDropdownField
+              triggerRef={p.subTriggerRef}
+              open={p.openDropdown === 'sub'}
+              disabled={!p.canPickSub}
+              labelText={p.selectedSubLabel}
+              muted={!p.subSeriesId}
+              onToggle={() => {
+                if (p.canPickSub) p.toggleDropdown('sub');
+              }}
+              onClose={p.closeDropdowns}
+              items={p.subSeriesItems}
+              placeholder="Search or create sub-collection..."
+              selectedId={p.subSeriesId || null}
+              standaloneLabel="None (place in Main Collection)"
+              standaloneActive={!p.subSeriesId}
+              onSelectStandalone={() => applySeriesChange(null, '')}
+              onSelect={(id) => applySeriesChange(null, id)}
+              onCreate={p.onCreateSubSeries}
+              emptyLabel="No sub-collections yet"
+            />
           </div>
         </div>
       </div>

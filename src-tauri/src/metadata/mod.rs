@@ -11,7 +11,9 @@
 //! Cargo API controller-support fallback.
 
 use crate::credentials;
-use crate::models::{ArtworkCandidate, ArtworkCandidates, FetchedMetadata, MetadataSearchResult};
+use crate::models::{ArtworkCandidate, ArtworkCandidates, FetchedMetadata};
+#[cfg(test)]
+use crate::models::MetadataSearchResult;
 use chrono::Utc;
 #[cfg(test)]
 use chrono::{DateTime, Datelike};
@@ -384,12 +386,75 @@ pub fn is_title_match(query: &str, candidate: &str) -> bool {
     canonicalize_numerals_for_match(&a) == canonicalize_numerals_for_match(&b)
 }
 
-#[allow(dead_code)]
-fn title_similarity_score(query: &str, candidate: &str) -> f64 {
-    if is_title_match(query, candidate) {
-        1.0
+pub(super) fn get_igdb_credentials() -> Result<(String, String), String> {
+    let read_non_empty = |key: &str| {
+        credentials::get_secret(key)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    match (
+        read_non_empty("igdb_client_id"),
+        read_non_empty("igdb_client_secret"),
+    ) {
+        (Some(id), Some(secret)) => Ok((id, secret)),
+        _ => Err("IGDB Client ID / Secret not configured in Settings -> Metadata".to_string()),
+    }
+}
+
+pub(super) fn get_sgdb_api_key() -> Result<String, String> {
+    credentials::get_secret("steamgriddb_api_key")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "SteamGridDB API key not configured in Settings -> Metadata".to_string())
+}
+
+pub(super) async fn get_json_limited<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: Option<&str>,
+    label: &str,
+) -> Result<T, String> {
+    let resp = get_with_429_retry(client, url, bearer)
+        .await
+        .map_err(|e| format!("{label} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{label} returned HTTP {}", resp.status()));
+    }
+    crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
+        .await
+        .map_err(|e| format!("Failed to parse {label}: {e}"))
+}
+
+pub(super) fn json_id_string(v: &serde_json::Value) -> Option<String> {
+    v.as_str()
+        .map(String::from)
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+pub(super) fn push_artwork_candidate(
+    list: &mut Vec<ArtworkCandidate>,
+    url: String,
+    source: &str,
+    prepend: bool,
+) {
+    if list.iter().any(|c| c.url == url) {
+        return;
+    }
+    let candidate = ArtworkCandidate {
+        url,
+        thumb_url: None,
+        width: None,
+        height: None,
+        source: source.to_string(),
+    };
+    if prepend {
+        list.insert(0, candidate);
     } else {
-        0.0
+        list.push(candidate);
     }
 }
 
@@ -561,22 +626,17 @@ pub async fn fetch_game_metadata(
     for src in sources {
         match src.trim().to_ascii_lowercase().as_str() {
             "igdb" => {
-                if let (Ok(Some(client_id)), Ok(Some(client_secret))) = (
-                    credentials::get_secret("igdb_client_id"),
-                    credentials::get_secret("igdb_client_secret"),
-                ) {
-                    if !client_id.trim().is_empty() && !client_secret.trim().is_empty() {
-                        if let Ok(Some((igdb_meta, _))) = fetch_from_igdb_with_rule(
-                            client_id.trim(),
-                            client_secret.trim(),
-                            &cleaned,
-                            release_year,
-                            is_rom,
-                        )
-                        .await
-                        {
-                            merge_missing(&mut meta, igdb_meta, is_rom);
-                        }
+                if let Ok((client_id, client_secret)) = get_igdb_credentials() {
+                    if let Ok(Some((igdb_meta, _))) = fetch_from_igdb_with_rule(
+                        &client_id,
+                        &client_secret,
+                        &cleaned,
+                        release_year,
+                        is_rom,
+                    )
+                    .await
+                    {
+                        merge_missing(&mut meta, igdb_meta, is_rom);
                     }
                 }
             }
@@ -700,22 +760,17 @@ async fn query_single_metadata_source_with_art(
 ) -> Option<(FetchedMetadata, ArtworkCandidates)> {
     match source.trim().to_ascii_lowercase().as_str() {
         "igdb" => {
-            if let (Ok(Some(client_id)), Ok(Some(client_secret))) = (
-                credentials::get_secret("igdb_client_id"),
-                credentials::get_secret("igdb_client_secret"),
-            ) {
-                if !client_id.trim().is_empty() && !client_secret.trim().is_empty() {
-                    return fetch_from_igdb_with_rule(
-                        client_id.trim(),
-                        client_secret.trim(),
-                        cleaned_title,
-                        release_year,
-                        is_rom,
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                }
+            if let Ok((client_id, client_secret)) = get_igdb_credentials() {
+                return fetch_from_igdb_with_rule(
+                    &client_id,
+                    &client_secret,
+                    cleaned_title,
+                    release_year,
+                    is_rom,
+                )
+                .await
+                .ok()
+                .flatten();
             }
             None
         }
@@ -876,12 +931,9 @@ async fn fetch_artwork_by_source_with_ids(
         }
     }
     if source.trim().eq_ignore_ascii_case("steamgriddb") && !allow_steam_fallback_for_sgdb {
-        if let Ok(Some(api_key)) = credentials::get_secret("steamgriddb_api_key") {
-            let key = api_key.trim();
-            if !key.is_empty() {
-                return fetch_sgdb_with_key_and_year(key, cleaned_title, steam_app_id, release_year, is_rom)
-                    .await;
-            }
+        if let Ok(key) = get_sgdb_api_key() {
+            return fetch_sgdb_with_key_and_year(&key, cleaned_title, steam_app_id, release_year, is_rom)
+                .await;
         }
         return Ok(ArtworkCandidates::default());
     }
@@ -1273,35 +1325,28 @@ pub async fn fetch_artwork_by_source_with_year(
             fetch_steamgriddb_artwork_with_year(&cleaned, steam_app_id, release_year, is_rom).await
         }
         "igdb" => {
-            let client_id = credentials::get_secret("igdb_client_id")?
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "IGDB Client ID is not configured".to_string())?;
-            let client_secret = credentials::get_secret("igdb_client_secret")?
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "IGDB Client Secret is not configured".to_string())?;
-            match fetch_from_igdb_with_rule(
-                client_id.trim(),
-                client_secret.trim(),
+            let (client_id, client_secret) = get_igdb_credentials()?;
+            Ok(fetch_from_igdb_with_rule(
+                &client_id,
+                &client_secret,
                 &cleaned,
                 release_year,
                 is_rom,
             )
             .await?
-            {
-                Some((_, art)) => Ok(art),
-                None => Ok(ArtworkCandidates::default()),
-            }
+            .map(|(_, art)| art)
+            .unwrap_or_default())
         }
-        "launchbox" => {
-            match fetch_from_launchbox_with_year(&cleaned, release_year, is_rom).await? {
-                Some((_, art)) => Ok(art),
-                None => Ok(ArtworkCandidates::default()),
-            }
-        }
-        "gog" => match fetch_from_gog_with_year(&cleaned, release_year, is_rom).await? {
-            Some((_, art)) => Ok(art),
-            None => Ok(ArtworkCandidates::default()),
-        },
+        "launchbox" => Ok(
+            fetch_from_launchbox_with_year(&cleaned, release_year, is_rom)
+                .await?
+                .map(|(_, art)| art)
+                .unwrap_or_default(),
+        ),
+        "gog" => Ok(fetch_from_gog_with_year(&cleaned, release_year, is_rom)
+            .await?
+            .map(|(_, art)| art)
+            .unwrap_or_default()),
         "steam" | "steam_store" => {
             let app_id = if let Some(id) = steam_app_id.filter(|s| !s.trim().is_empty()) {
                 Some(id.trim().to_string())

@@ -328,10 +328,3 @@ pub(super) async fn fetch_from_launchbox_with_year(
     }
     Ok(best)
 }
-
-#[allow(dead_code)]
-async fn fetch_from_launchbox(
-    title: &str,
-) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
-    fetch_from_launchbox_with_year(title, None, false).await
-}

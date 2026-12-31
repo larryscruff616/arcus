@@ -7,10 +7,10 @@ import { ArrowUp, Cpu, Plus, RefreshCw } from 'lucide-react';
 import { useArcusCore, useArcusContextMenu } from '../store/ArcusStore';
 import type { Game, Series, VisibilityFilterMode } from '../types/arcus';
 import {
+  COVER_HEIGHT_MULTIPLIER,
   DEFAULT_GENERATIONS,
   compareNamesAZ,
   doesGameMatchLibraryFilters,
-  getCoverHeightMultiplier,
   hasActiveLibraryFilters,
   parseDDMMYYYYToIso,
   shouldShowCollectionsInView,
@@ -277,47 +277,42 @@ export function LibraryView() {
       return members;
     };
 
+    const handledGameIds = new Set<string>();
     if (shouldShowCollectionsInView(settings, effectiveFilters, categories)) {
       const minCollectionGames = Math.max(
         2,
         settings.collection_visibility?.min_games_for_collection ?? 2
       );
-      const topSeries = series.filter((s) => s.parent_series_id === null);
-      const handledGameIds = new Set<string>();
-
-      for (const s of topSeries) {
+      for (const s of series.filter((s) => s.parent_series_id === null)) {
         const allMembers = collectSeriesMembers(s.id, true);
-        const visiblePool = allMembers.filter(matchesVisibility);
-        const matching = visiblePool.filter(gameMatchesFilters);
+        const matching = allMembers.filter(matchesVisibility).filter(gameMatchesFilters);
         if (matching.length < minCollectionGames) continue;
         for (const m of allMembers) handledGameIds.add(m.id);
 
         const matchingSet = new Set(matching.map((g) => g.id));
-        const directMembers = collectSeriesMembers(s.id, false);
-        const visibleDirectPosters = directMembers
+        const visibleDirectPosters = collectSeriesMembers(s.id, false)
           .filter((g) => matchesVisibility(g) && matchingSet.has(g.id))
           .map((g) => g.poster_path)
           .filter(Boolean) as string[];
-        const matchingPosters = matching.map((g) => g.poster_path).filter(Boolean) as string[];
         const posters =
-          visibleDirectPosters.length > 0 ? visibleDirectPosters : matchingPosters;
+          visibleDirectPosters.length > 0
+            ? visibleDirectPosters
+            : (matching.map((g) => g.poster_path).filter(Boolean) as string[]);
 
         const releaseDates = matching
           .map((g) => parseReleaseTs(g.release_date))
           .filter((n): n is number => n !== null);
-        const newestRelease = releaseDates.length ? Math.max(...releaseDates) : null;
-        const oldestRelease = releaseDates.length ? Math.min(...releaseDates) : null;
-        const added = Math.max(0, ...matching.map((g) => ts(g.added_at)));
-        const maxLastPlayed = Math.max(0, ...matching.map((g) => ts(g.last_played_at)));
-
         items.push({
           kind: 'series',
           key: `series:${s.id}`,
           sortTitle: s.sort_title || s.name,
-          releaseTs:
-            effectiveFilters.sort_by === 'release_date_asc' ? oldestRelease : newestRelease,
-          addedTs: added,
-          lastPlayedTs: maxLastPlayed,
+          releaseTs: releaseDates.length
+            ? effectiveFilters.sort_by === 'release_date_asc'
+              ? Math.min(...releaseDates)
+              : Math.max(...releaseDates)
+            : null,
+          addedTs: Math.max(0, ...matching.map((g) => ts(g.added_at))),
+          lastPlayedTs: Math.max(0, ...matching.map((g) => ts(g.last_played_at))),
           series: s,
           matchingGames: matching,
           visibleMembers: matching,
@@ -326,35 +321,20 @@ export function LibraryView() {
           posters,
         });
       }
+    }
 
-      for (const g of games) {
-        if (handledGameIds.has(g.id)) continue;
-        if (!gameMatchesFilters(g)) continue;
-        items.push({
-          kind: 'game',
-          key: `game:${g.id}`,
-          sortTitle: g.sort_title || g.title,
-          releaseTs: parseReleaseTs(g.release_date),
-          addedTs: ts(g.added_at),
-          lastPlayedTs: ts(g.last_played_at),
-          game: g,
-          installed: isGameInstalled(g),
-        });
-      }
-    } else {
-      for (const g of games) {
-        if (!gameMatchesFilters(g)) continue;
-        items.push({
-          kind: 'game',
-          key: `game:${g.id}`,
-          sortTitle: g.sort_title || g.title,
-          releaseTs: parseReleaseTs(g.release_date),
-          addedTs: ts(g.added_at),
-          lastPlayedTs: ts(g.last_played_at),
-          game: g,
-          installed: isGameInstalled(g),
-        });
-      }
+    for (const g of games) {
+      if (handledGameIds.has(g.id) || !gameMatchesFilters(g)) continue;
+      items.push({
+        kind: 'game',
+        key: `game:${g.id}`,
+        sortTitle: g.sort_title || g.title,
+        releaseTs: parseReleaseTs(g.release_date),
+        addedTs: ts(g.added_at),
+        lastPlayedTs: ts(g.last_played_at),
+        game: g,
+        installed: isGameInstalled(g),
+      });
     }
 
     items.sort((a, b) => {
@@ -420,11 +400,10 @@ export function LibraryView() {
   const usableWidth = Math.max(240, containerWidth - horizontalPad);
   const cols = Math.max(2, Math.floor((usableWidth + gap) / (cardWidth + gap)));
   const exactCardWidth = (usableWidth - gap * (cols - 1)) / cols;
-  const aspectMultiplier = getCoverHeightMultiplier(settings.cover_aspect_ratio);
   const bannerExtra = settings.show_platform_banners ? exactCardWidth / 6 : 0;
   const collectionSubtitleExtra = settings.show_collection_game_count !== false ? 16 : 0;
   const rowHeight = Math.round(
-    exactCardWidth * aspectMultiplier + bannerExtra + 58 + collectionSubtitleExtra
+    exactCardWidth * COVER_HEIGHT_MULTIPLIER + bannerExtra + 58 + collectionSubtitleExtra
   );
 
   const rows = useMemo(() => {
@@ -709,9 +688,27 @@ export function LibraryView() {
     el.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleCardClick = (e: React.MouseEvent, item: GridItem) => {
+    e.stopPropagation();
+    setFocusedKey(item.key);
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      toggleSelectKey(item.key, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey, visibleKeys });
+    } else if (selectedKeys.length > 0) {
+      clearSelection();
+    } else if (item.kind === 'series') {
+      navigateSeriesHub(
+        item.series.id,
+        filters.category_id,
+        hasActiveLibraryFilters(effectiveFilters) ? { ...effectiveFilters } : null,
+        effectiveFilters.visibility_mode !== 'visible'
+      );
+    } else {
+      navigateGameDetail(item.game.id);
+    }
+  };
+
   return (
     <div className="relative flex min-h-0 flex-1 flex-col bg-[#0E1015]">
-      {/* Virtualized Grid + A–Z quick-jump strip (auto-hidden when sort_by !== 'title') */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
           ref={scrollParentRef}
@@ -739,9 +736,7 @@ export function LibraryView() {
             <div className="flex h-full flex-col items-center justify-center p-10 text-center">
               <div className="arcus-card max-w-md rounded-none p-8">
                 <h2 className="text-base font-bold text-slate-100">Failed to Load Library</h2>
-                <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                  {loadError}
-                </p>
+                <p className="mt-2 text-xs leading-relaxed text-slate-400">{loadError}</p>
                 <button
                   type="button"
                   onClick={() => void reloadLibrary()}
@@ -847,28 +842,7 @@ export function LibraryView() {
                             onEdit={() =>
                               setActiveModal({ type: 'edit_series', seriesId: item.series.id })
                             }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setFocusedKey(item.key);
-                              if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                                toggleSelectKey(item.key, {
-                                  ctrl: e.ctrlKey || e.metaKey,
-                                  shift: e.shiftKey,
-                                  visibleKeys,
-                                });
-                              } else if (selectedKeys.length > 0) {
-                                clearSelection();
-                              } else {
-                                navigateSeriesHub(
-                                  item.series.id,
-                                  filters.category_id,
-                                  hasActiveLibraryFilters(effectiveFilters)
-                                    ? { ...effectiveFilters }
-                                    : null,
-                                  effectiveFilters.visibility_mode !== 'visible'
-                                );
-                              }
-                            }}
+                            onClick={(e) => handleCardClick(e, item)}
                             onContextMenu={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
@@ -885,30 +859,14 @@ export function LibraryView() {
                           installed={item.installed}
                           selected={selected}
                           focused={focused}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setFocusedKey(item.key);
-                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
-                              toggleSelectKey(item.key, {
-                                ctrl: e.ctrlKey || e.metaKey,
-                                shift: e.shiftKey,
-                                visibleKeys,
-                              });
-                            } else if (selectedKeys.length > 0) {
-                              clearSelection();
-                            } else {
-                              navigateGameDetail(item.game.id);
-                            }
-                          }}
+                          onClick={(e) => handleCardClick(e, item)}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
                             openContextMenu(e.clientX, e.clientY, item.game.id);
                           }}
                           onPlay={() =>
-                            item.installed
-                              ? void launchGame(item.game.id)
-                              : void installGame(item.game.id)
+                            void (item.installed ? launchGame(item.game.id) : installGame(item.game.id))
                           }
                           onPlaySource={(sourceId) => void launchGame(item.game.id, sourceId)}
                           onInstallSource={(sourceId) => void installGame(item.game.id, sourceId)}

@@ -1,15 +1,91 @@
-import {
-  FolderOpen,
-  Image as ImageIcon,
-  Link2,
-  Search,
-  Trash2,
-  X,
-} from 'lucide-react';
+import type { ReactNode } from 'react';
+import { FolderOpen, Image as ImageIcon, Link2, Search, Trash2, X } from 'lucide-react';
 import { toAssetUrl } from '../../lib/artwork';
 import { FallbackImg } from './PortalDropdown';
 
 export type SupportedArtworkKind = 'poster' | 'hero' | 'logo';
+
+interface ArtworkSlotProps {
+  kind: SupportedArtworkKind;
+  label: string;
+  path: string | null;
+  disabled: boolean;
+  frameClass: string;
+  imgClass: string;
+  fallback: ReactNode;
+  compact?: boolean;
+  onSearch: () => void;
+  onUrl: () => void;
+  onLocal: () => void;
+  onClear: () => void;
+}
+
+const PROMPT_LABELS: Record<SupportedArtworkKind, string> = {
+  poster: 'cover art',
+  hero: 'background image',
+  logo: 'clear logo',
+};
+
+function ArtworkSlot({
+  label,
+  path,
+  disabled,
+  frameClass,
+  imgClass,
+  fallback,
+  compact = false,
+  onSearch,
+  onUrl,
+  onLocal,
+  onClear,
+}: ArtworkSlotProps) {
+  const pad = compact ? 'gap-1 px-2.5' : 'gap-1.5 px-3';
+  const baseBtn = `flex items-center ${pad} rounded-none border py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50`;
+  return (
+    <div className={compact ? 'space-y-2' : 'space-y-2.5'}>
+      <span className="block text-[11px] font-medium text-slate-400">{label}</span>
+      <div className={`overflow-hidden rounded-none border border-white/10 bg-[#0E1015] ${frameClass}`}>
+        <FallbackImg src={path ? toAssetUrl(path) : null} alt={`${label} preview`} className={imgClass} fallback={fallback} />
+      </div>
+      <div className={`flex flex-wrap ${compact ? 'gap-1.5' : 'gap-2'}`}>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onSearch}
+          className={`${baseBtn} border-[#06C8C8]/35 bg-[#06C8C8]/10 font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60`}
+        >
+          <Search className="h-3 w-3" /> Search
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onUrl}
+          className={`${baseBtn} border-white/10 bg-[#1A202E] text-slate-200 hover:border-[#06C8C8]/50`}
+        >
+          <Link2 className="h-3 w-3" /> From URL
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={onLocal}
+          className={`${baseBtn} border-white/10 bg-[#1A202E] text-slate-200 hover:border-[#06C8C8]/50`}
+        >
+          <FolderOpen className="h-3 w-3" /> Local File
+        </button>
+        {path && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onClear}
+            className={`${baseBtn} border-rose-500/25 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20`}
+          >
+            <Trash2 className="h-3 w-3" /> Clear
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 
 interface MediaTabProps {
   saving: boolean;
@@ -48,9 +124,18 @@ export function MediaTab({
   logoPath,
   setLogoPath,
 }: MediaTabProps) {
+  const disabled = saving || downloadingUrl;
+  const slotProps = (kind: SupportedArtworkKind, onClear: () => void) => ({
+    kind,
+    disabled,
+    onSearch: () => setMediaSearchKind(kind),
+    onUrl: () => openUrlPrompt(kind),
+    onLocal: () => void handleLocalFile(kind),
+    onClear,
+  });
+
   return (
     <div className="space-y-3">
-      {/* Inline URL input prompt */}
       {urlPromptKind && (
         <div className="flex items-center gap-2 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/10 p-2.5">
           <Link2 className="h-4 w-4 shrink-0 text-[#2DD4BF]" />
@@ -59,19 +144,12 @@ export function MediaTab({
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
-                void handleApplyUrl();
-              }
+              if (e.key !== 'Enter') return;
+              e.preventDefault();
+              e.stopPropagation();
+              void handleApplyUrl();
             }}
-            placeholder={`Paste HTTPS image URL for ${
-              urlPromptKind === 'poster'
-                ? 'cover art'
-                : urlPromptKind === 'hero'
-                ? 'background image'
-                : 'clear logo'
-            }...`}
+            placeholder={`Paste HTTPS image URL for ${PROMPT_LABELS[urlPromptKind]}...`}
             className="flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
           />
           <button
@@ -98,170 +176,41 @@ export function MediaTab({
       )}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-[220px_1fr]">
-        {/* Left column: Cover Art */}
-        <div className="space-y-3">
-          <div className="space-y-2">
-            <span className="block text-[11px] font-medium text-slate-400">
-              Cover Art
-            </span>
-            <div className="aspect-[264/374] overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-              <FallbackImg
-                src={posterPath ? toAssetUrl(posterPath) : null}
-                alt="Cover art preview"
-                className="h-full w-full object-contain"
-                fallback={
-                  <div className="flex h-full items-center justify-center text-slate-600">
-                    <ImageIcon className="h-6 w-6" />
-                  </div>
-                }
-              />
+        <ArtworkSlot
+          {...slotProps('poster', () => setPosterPath(null))}
+          label="Cover Art"
+          path={posterPath}
+          compact
+          frameClass="aspect-[264/374]"
+          imgClass="h-full w-full object-contain"
+          fallback={
+            <div className="flex h-full items-center justify-center text-slate-600">
+              <ImageIcon className="h-6 w-6" />
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => setMediaSearchKind('poster')}
-                className="flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Search className="h-3 w-3" /> Search
-              </button>
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => openUrlPrompt('poster')}
-                className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Link2 className="h-3 w-3" /> From URL
-              </button>
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => void handleLocalFile('poster')}
-                className="flex items-center gap-1 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <FolderOpen className="h-3 w-3" /> Local File
-              </button>
-              {posterPath && (
-                <button
-                  type="button"
-                  disabled={saving || downloadingUrl}
-                  onClick={() => setPosterPath(null)}
-                  className="flex items-center gap-1 rounded-none border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <Trash2 className="h-3 w-3" /> Clear
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+          }
+        />
 
-        {/* Right column: Background Image (16:9) + Clear Logo */}
         <div className="space-y-5">
-          <div className="space-y-2.5">
-            <span className="block text-[11px] font-medium text-slate-400">
-              Background Image (16:9)
-            </span>
-            <div className="aspect-video overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-              <FallbackImg
-                src={heroPath ? toAssetUrl(heroPath) : null}
-                alt="Background image preview"
-                className="h-full w-full object-cover"
-                fallback={
-                  <div className="flex h-full items-center justify-center text-xs text-slate-600">
-                    No background image set
-                  </div>
-                }
-              />
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => setMediaSearchKind('hero')}
-                className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Search className="h-3 w-3" /> Search
-              </button>
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => openUrlPrompt('hero')}
-                className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Link2 className="h-3 w-3" /> From URL
-              </button>
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => void handleLocalFile('hero')}
-                className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <FolderOpen className="h-3 w-3" /> Local File
-              </button>
-              {heroPath && (
-                <button
-                  type="button"
-                  disabled={saving || downloadingUrl}
-                  onClick={() => setHeroPath(null)}
-                  className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <Trash2 className="h-3 w-3" /> Clear
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="space-y-2.5">
-            <span className="block text-[11px] font-medium text-slate-400">
-              Clear Logo
-            </span>
-            <div className="flex h-20 items-center justify-center overflow-hidden rounded-none border border-white/10 bg-[#0E1015] px-4">
-              <FallbackImg
-                src={logoPath ? toAssetUrl(logoPath) : null}
-                alt="Clear logo preview"
-                className="max-h-12 w-auto object-contain"
-                fallback={
-                  <span className="text-xs text-slate-600">No clear logo set</span>
-                }
-              />
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => setMediaSearchKind('logo')}
-                className="flex items-center gap-1.5 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-3 py-1.5 text-[11px] font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Search className="h-3 w-3" /> Search
-              </button>
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => openUrlPrompt('logo')}
-                className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Link2 className="h-3 w-3" /> From URL
-              </button>
-              <button
-                type="button"
-                disabled={saving || downloadingUrl}
-                onClick={() => void handleLocalFile('logo')}
-                className="flex items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-3 py-1.5 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <FolderOpen className="h-3 w-3" /> Local File
-              </button>
-              {logoPath && (
-                <button
-                  type="button"
-                  disabled={saving || downloadingUrl}
-                  onClick={() => setLogoPath(null)}
-                  className="flex items-center gap-1.5 rounded-none border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <Trash2 className="h-3 w-3" /> Clear
-                </button>
-              )}
-            </div>
-          </div>
+          <ArtworkSlot
+            {...slotProps('hero', () => setHeroPath(null))}
+            label="Background Image (16:9)"
+            path={heroPath}
+            frameClass="aspect-video"
+            imgClass="h-full w-full object-cover"
+            fallback={
+              <div className="flex h-full items-center justify-center text-xs text-slate-600">
+                No background image set
+              </div>
+            }
+          />
+          <ArtworkSlot
+            {...slotProps('logo', () => setLogoPath(null))}
+            label="Clear Logo"
+            path={logoPath}
+            frameClass="flex h-20 items-center justify-center px-4"
+            imgClass="max-h-12 w-auto object-contain"
+            fallback={<span className="text-xs text-slate-600">No clear logo set</span>}
+          />
         </div>
       </div>
     </div>

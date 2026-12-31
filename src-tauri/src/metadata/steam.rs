@@ -101,11 +101,6 @@ pub(super) async fn search_steam_app_id_with_year(
     Ok(found)
 }
 
-#[allow(dead_code)]
-async fn search_steam_app_id(title: &str) -> Result<Option<String>, String> {
-    search_steam_app_id_with_year(title, None, false).await
-}
-
 pub(super) async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>, String> {
     let client = http_client()?;
     let mut attempt = 0u8;

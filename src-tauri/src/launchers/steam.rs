@@ -867,27 +867,13 @@ async fn fetch_owned_games_with_token(
 const MAX_STEAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 async fn read_response_text_limited(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
     context: &str,
 ) -> Result<String, String> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            return Err(format!("{context} exceeded {max_bytes} byte limit"));
-        }
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
+    crate::artwork::read_response_text_limited(resp, max_bytes)
         .await
-        .map_err(|e| format!("{context}: {}", e.without_url()))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("{context} exceeded {max_bytes} byte limit"));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    String::from_utf8(buf).map_err(|e| format!("{context}: invalid UTF-8: {e}"))
+        .map_err(|e| format!("{context}: {e}"))
 }
 
 async fn fetch_owned_games_with_cookie(

@@ -4,7 +4,6 @@ import type {
   CollectionVisibilitySettings,
   CompletionStatus,
   ControllerSupport,
-  CoverAspectRatio,
   CoverFitMode,
   EditionTag,
   Game,
@@ -13,9 +12,7 @@ import type {
   LibraryFilterState,
   MetadataRoutingKey,
   MetadataSourceConfig,
-  MetadataSourceId,
   Series,
-  SidebarLayoutSettings,
   SmartCategoryRules,
   SourceMetadataRoute,
   StoreLauncherType,
@@ -457,37 +454,6 @@ export const EDITION_TAG_LABELS: Record<EditionTag, string> = {
   remake: 'Remake',
 };
 
-export const METADATA_SOURCE_META: Record<
-  MetadataSourceId,
-  { name: string; requiresKey: boolean; description: string }
-> = {
-  steam: {
-    name: 'Steam',
-    requiresKey: false,
-    description: 'Keyless — ready out of the box (metadata, controller support & official CDN art)',
-  },
-  igdb: {
-    name: 'IGDB',
-    requiresKey: true,
-    description: 'Requires Twitch Client ID & Client Secret (franchise series, metadata & artwork)',
-  },
-  launchbox: {
-    name: 'LaunchBox',
-    requiresKey: false,
-    description: 'Keyless — ready out of the box (retro & PC box art, fanart & clear logos)',
-  },
-  gog: {
-    name: 'GOG',
-    requiresKey: false,
-    description: 'Keyless — ready out of the box (catalog metadata, covers & backgrounds)',
-  },
-  steamgriddb: {
-    name: 'SteamGridDB',
-    requiresKey: true,
-    description: 'Requires SteamGridDB API Key (community 2:3 grids, heroes & transparent logos)',
-  },
-};
-
 export const DEFAULT_METADATA_SOURCES: MetadataSourceConfig[] = [
   { id: 'igdb', enabled: true },
   { id: 'gog', enabled: true },
@@ -519,17 +485,6 @@ export const DEFAULT_COLLECTION_VISIBILITY: CollectionVisibilitySettings = {
   show_in_search: true,
   min_games_for_collection: 2,
   category_overrides: {},
-};
-
-export const DEFAULT_SIDEBAR_LAYOUT: SidebarLayoutSettings = {
-  nav_order: ['home', 'collections', 'favorites'],
-  hidden_nav: [],
-  categories_order: [],
-  hidden_categories: [],
-  show_categories_section: true,
-  sources_order: ['gog', 'steam', 'epic', 'ea', 'xbox', 'ubisoft', 'emulator'],
-  hidden_sources: [],
-  show_sources_section: true,
 };
 
 export const DEFAULT_GENERATIONS: GenerationRule[] = [
@@ -958,7 +913,7 @@ export function hasActiveLibraryFilters(filters: LibraryFilterState): boolean {
   );
 }
 
-export interface LibraryFilterMatchContext {
+interface LibraryFilterMatchContext {
   isGameInstalled: (g: Game) => boolean;
   activeCategoryGameIds: Set<string> | null;
   availableGenerations: GenerationRule[];
@@ -1184,48 +1139,12 @@ export function shouldShowCollectionsInView(
   return true;
 }
 
-export function getCoverAspectClass(ratio: CoverAspectRatio): string {
-  switch (ratio) {
-    case 'igdb':
-      return 'aspect-[264/374]';
-    case '2:3':
-      return 'aspect-[2/3]';
-    case '1:1':
-      return 'aspect-square';
-    case '3:4':
-      return 'aspect-[3/4]';
-  }
-}
-
-export function getCoverNumericRatio(ratio: CoverAspectRatio): number {
-  switch (ratio) {
-    case 'igdb':
-      return 264 / 374;
-    case '2:3':
-      return 2 / 3;
-    case '1:1':
-      return 1;
-    case '3:4':
-      return 3 / 4;
-  }
-}
-
-export function getCoverHeightMultiplier(ratio: CoverAspectRatio): number {
-  switch (ratio) {
-    case 'igdb':
-      return 374 / 264;
-    case '2:3':
-      return 1.5;
-    case '1:1':
-      return 1.0;
-    case '3:4':
-      return 4 / 3;
-  }
-}
+export const COVER_ASPECT_CLASS = 'aspect-[264/374]';
+export const COVER_NUMERIC_RATIO = 264 / 374;
+export const COVER_HEIGHT_MULTIPLIER = 374 / 264;
 
 export function resolveSmartCoverFitClass(
   mode: CoverFitMode,
-  boxRatio: CoverAspectRatio,
   naturalWidth: number,
   naturalHeight: number
 ): 'object-cover' | 'object-contain' | 'object-fill' {
@@ -1234,7 +1153,6 @@ export function resolveSmartCoverFitClass(
   if (mode === 'cover') return 'object-cover';
   if (naturalWidth <= 0 || naturalHeight <= 0) return 'object-cover';
   const imgRatio = naturalWidth / naturalHeight;
-  const target = getCoverNumericRatio(boxRatio);
-  const relDiff = Math.abs(imgRatio - target) / target;
+  const relDiff = Math.abs(imgRatio - COVER_NUMERIC_RATIO) / COVER_NUMERIC_RATIO;
   return relDiff <= 0.16 ? 'object-fill' : 'object-cover';
 }
