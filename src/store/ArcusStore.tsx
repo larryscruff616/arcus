@@ -212,9 +212,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     closeRemoveConfirm,
     hasOpenModal,
     canGoBack,
-    canGoForward,
     goBack,
-    goForward,
     libraryScrollTopRef,
     pendingLibraryScrollRestore,
     clearPendingLibraryScrollRestore,
@@ -632,11 +630,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [games, series]
   );
 
-  const getGameCategoryIds = useCallback(
-    (gameId: string) => categoryItems.filter((ci) => ci.game_id === gameId).map((ci) => ci.category_id),
-    [categoryItems]
-  );
-
   const getCategoryGames = useCallback(
     (categoryId: string, includeHidden = false): Game[] => {
       const cat = categories.find((c) => c.id === categoryId);
@@ -762,158 +755,184 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
 
   // ── Real IPC Mutations ─────────────────────────────────────────────
-  const addManualGame = useCallback(
-    async (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => {
-      try {
-        await arcusApi.createManualGame(input);
-        await refreshLibrary();
-        pushToast(`Added "${input.title}" to library`, 'success');
-      } catch (err) {
-        pushToast(`Failed to add game: ${errMessage(err)}`, 'error');
-        throw err;
+  const runLibraryMutation = useCallback(
+    async <T, F = T>(
+      fn: () => Promise<T>,
+      opts: {
+        errorPrefix: string;
+        successToast?: (res: T) => string | { message: string; tone?: ToastMessage['tone'] } | null;
+        rethrow?: boolean;
+        fallback?: F;
       }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const updateGame = useCallback(
-    async (updated: Game, categoryIds?: string[]) => {
+    ): Promise<T | F> => {
       try {
-        await arcusApi.updateGame(normalizeGame(updated));
-        if (categoryIds !== undefined) {
-          await arcusApi.setGameCategories(updated.id, categoryIds);
+        const res = await fn();
+        await refreshLibrary();
+        const toast = opts.successToast?.(res);
+        if (toast) {
+          if (typeof toast === 'string') pushToast(toast, 'success');
+          else pushToast(toast.message, toast.tone ?? 'success');
         }
-        await refreshLibrary();
-        pushToast(`Saved "${updated.title}"`, 'success');
+        return res;
       } catch (err) {
-        pushToast(`Failed to save game: ${errMessage(err)}`, 'error');
-        throw err;
+        pushToast(`${opts.errorPrefix}: ${errMessage(err)}`, 'error');
+        if (opts.rethrow) throw err;
+        return opts.fallback as F;
       }
     },
     [refreshLibrary, pushToast]
   );
 
-  const bulkUpdateGames = useCallback(
-    async (req: BulkUpdateGamesRequest): Promise<boolean> => {
-      try {
-        await arcusApi.bulkUpdateGames(req);
-        await refreshLibrary();
-        pushToast(`Updated ${req.game_ids.length} game${req.game_ids.length === 1 ? '' : 's'}`, 'success');
-        return true;
-      } catch (err) {
-        pushToast(`Bulk update failed: ${errMessage(err)}`, 'error');
-        return false;
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const mergeGames = useCallback(
+  const runOptimisticMutation = useCallback(
     async (
-      primaryGameId: string,
-      secondaryGameIds: string[],
-      sourceLabels?: Record<string, string>
-    ): Promise<boolean> => {
-      try {
-        await arcusApi.mergeGames(primaryGameId, secondaryGameIds, sourceLabels);
-        clearSelection();
-        if (
-          activeViewRef.current === 'game_detail' &&
-          selectedGameIdRef.current &&
-          secondaryGameIds.includes(selectedGameIdRef.current)
-        ) {
-          navigateGameDetail(primaryGameId);
-        }
-        await refreshLibrary();
-        return true;
-      } catch (err) {
-        pushToast(`Failed to merge games: ${errMessage(err)}`, 'error');
-        return false;
-      }
-    },
-    [activeViewRef, clearSelection, navigateGameDetail, refreshLibrary, pushToast, selectedGameIdRef]
-  );
-
-  const splitGameSource = useCallback(
-    async (sourceId: string): Promise<string | null> => {
-      try {
-        const newGameId = await arcusApi.splitGameSource(sourceId);
-        await refreshLibrary();
-        return newGameId;
-      } catch (err) {
-        pushToast(`Failed to split game source: ${errMessage(err)}`, 'error');
-        return null;
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const bulkUpdateMetadata = useCallback(
-    async (targetKind: 'store' | 'platform', targetValue: string, overwriteArtwork: boolean) => {
-      try {
-        await arcusApi.bulkUpdateMetadata(targetKind, targetValue, overwriteArtwork);
-        await refreshLibrary();
-        pushToast(
-          `Metadata update complete for ${targetValue}`,
-          'success'
-        );
-      } catch (err) {
-        pushToast(`Metadata update failed: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const bulkUpdateSelectedMetadata = useCallback(
-    async (request: BulkSelectedMetadataRequest): Promise<StoreSyncStatus | null> => {
-      try {
-        const status = await arcusApi.bulkUpdateSelectedMetadata(request);
-        await refreshLibrary();
-        if (status.phase === 'cancelled') {
-          pushToast('Bulk metadata update cancelled', 'info');
-        } else if (status.phase === 'error') {
-          pushToast(
-            `Bulk metadata update failed: ${status.error_message ?? 'Unknown error'}`,
-            'error'
-          );
-        } else {
-          pushToast(
-            `Updated metadata for ${status.game_count} game${status.game_count === 1 ? '' : 's'}`,
-            'success'
-          );
-        }
-        return status;
-      } catch (err) {
-        pushToast(`Bulk metadata update failed: ${errMessage(err)}`, 'error');
-        return null;
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
-
-  const setGameStatus = useCallback(
-    async (gameId: string, status: CompletionStatus) => {
-      const target = gamesRef.current.find((g) => g.id === gameId);
-      if (!target) return;
-      mutationVersionRef.current += 1;
-      setGames((prev) =>
-        prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g))
-      );
+      fn: () => Promise<void>,
+      errorPrefix: string,
+      alwaysRefresh = false
+    ) => {
       let mutationError: unknown = null;
       inFlightMutationsRef.current += 1;
       try {
-        await arcusApi.setGamesCompletionStatus([gameId], status);
+        await fn();
       } catch (err) {
         mutationError = err;
       } finally {
         inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
       }
       if (mutationError !== null) {
-        await refreshLibrary();
-        pushToast(`Failed to update status: ${errMessage(mutationError)}`, 'error');
+        if (!alwaysRefresh) await refreshLibrary();
+        pushToast(`${errorPrefix}: ${errMessage(mutationError)}`, 'error');
       }
+      if (alwaysRefresh) await refreshLibrary();
     },
     [refreshLibrary, pushToast]
+  );
+
+  const addManualGame = useCallback(
+    (input: { title: string; executablePath: string; launchArgs: string; platform: string }) =>
+      runLibraryMutation(() => arcusApi.createManualGame(input), {
+        successToast: () => `Added "${input.title}" to library`,
+        errorPrefix: 'Failed to add game',
+        rethrow: true,
+      }).then(() => undefined),
+    [runLibraryMutation]
+  );
+
+  const updateGame = useCallback(
+    (updated: Game, categoryIds?: string[]) =>
+      runLibraryMutation(
+        async () => {
+          await arcusApi.updateGame(normalizeGame(updated));
+          if (categoryIds !== undefined) {
+            await arcusApi.setGameCategories(updated.id, categoryIds);
+          }
+        },
+        {
+          successToast: () => `Saved "${updated.title}"`,
+          errorPrefix: 'Failed to save game',
+          rethrow: true,
+        }
+      ),
+    [runLibraryMutation]
+  );
+
+  const bulkUpdateGames = useCallback(
+    (req: BulkUpdateGamesRequest): Promise<boolean> =>
+      runLibraryMutation(
+        async () => {
+          await arcusApi.bulkUpdateGames(req);
+          return true;
+        },
+        {
+          successToast: () => `Updated ${req.game_ids.length} game${req.game_ids.length === 1 ? '' : 's'}`,
+          errorPrefix: 'Bulk update failed',
+          fallback: false,
+        }
+      ),
+    [runLibraryMutation]
+  );
+
+  const mergeGames = useCallback(
+    (
+      primaryGameId: string,
+      secondaryGameIds: string[],
+      sourceLabels?: Record<string, string>
+    ): Promise<boolean> =>
+      runLibraryMutation(
+        async () => {
+          await arcusApi.mergeGames(primaryGameId, secondaryGameIds, sourceLabels);
+          clearSelection();
+          if (
+            activeViewRef.current === 'game_detail' &&
+            selectedGameIdRef.current &&
+            secondaryGameIds.includes(selectedGameIdRef.current)
+          ) {
+            navigateGameDetail(primaryGameId);
+          }
+          return true;
+        },
+        { errorPrefix: 'Failed to merge games', fallback: false }
+      ),
+    [activeViewRef, clearSelection, navigateGameDetail, runLibraryMutation, selectedGameIdRef]
+  );
+
+  const splitGameSource = useCallback(
+    (sourceId: string): Promise<string | null> =>
+      runLibraryMutation(() => arcusApi.splitGameSource(sourceId), {
+        errorPrefix: 'Failed to split game source',
+        fallback: null,
+      }),
+    [runLibraryMutation]
+  );
+
+  const bulkUpdateMetadata = useCallback(
+    (targetKind: 'store' | 'platform', targetValue: string, overwriteArtwork: boolean) =>
+      runLibraryMutation(
+        () => arcusApi.bulkUpdateMetadata(targetKind, targetValue, overwriteArtwork),
+        {
+          successToast: () => `Metadata update complete for ${targetValue}`,
+          errorPrefix: 'Metadata update failed',
+        }
+      ).then(() => undefined),
+    [runLibraryMutation]
+  );
+
+  const bulkUpdateSelectedMetadata = useCallback(
+    (request: BulkSelectedMetadataRequest): Promise<StoreSyncStatus | null> =>
+      runLibraryMutation(() => arcusApi.bulkUpdateSelectedMetadata(request), {
+        errorPrefix: 'Bulk metadata update failed',
+        fallback: null,
+        successToast: (status) => {
+          if (status.phase === 'cancelled') {
+            return { message: 'Bulk metadata update cancelled', tone: 'info' };
+          }
+          if (status.phase === 'error') {
+            return {
+              message: `Bulk metadata update failed: ${status.error_message ?? 'Unknown error'}`,
+              tone: 'error',
+            };
+          }
+          return {
+            message: `Updated metadata for ${status.game_count} game${status.game_count === 1 ? '' : 's'}`,
+            tone: 'success',
+          };
+        },
+      }),
+    [runLibraryMutation]
+  );
+
+  const setGameStatus = useCallback(
+    async (gameId: string, status: CompletionStatus) => {
+      if (!gamesRef.current.find((g) => g.id === gameId)) return;
+      mutationVersionRef.current += 1;
+      setGames((prev) =>
+        prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g))
+      );
+      await runOptimisticMutation(
+        () => arcusApi.setGamesCompletionStatus([gameId], status),
+        'Failed to update status'
+      );
+    },
+    [runOptimisticMutation]
   );
 
   const toggleHideGame = useCallback(
@@ -929,21 +948,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         `${hidden ? 'Hidden' : 'Unhidden'} ${gameIds.length} game${gameIds.length === 1 ? '' : 's'}`,
         'info'
       );
-      let mutationError: unknown = null;
-      inFlightMutationsRef.current += 1;
-      try {
-        await arcusApi.setGamesHidden(gameIds, hidden);
-      } catch (err) {
-        mutationError = err;
-      } finally {
-        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
-      }
-      if (mutationError !== null) {
-        await refreshLibrary();
-        pushToast(`Failed to update visibility: ${errMessage(mutationError)}`, 'error');
-      }
+      await runOptimisticMutation(
+        () => arcusApi.setGamesHidden(gameIds, hidden),
+        'Failed to update visibility'
+      );
     },
-    [refreshLibrary, clearSelection, pushToast]
+    [runOptimisticMutation, clearSelection, pushToast]
   );
 
   const hideSeries = useCallback(
@@ -1021,9 +1031,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         'warning'
       );
 
-      let mutationError: unknown = null;
-      inFlightMutationsRef.current += 1;
-      try {
+      await runOptimisticMutation(async () => {
         if (shouldBlacklist) {
           if (entries.length > 0) {
             const added = await arcusApi.blacklistGamesBatch(entries);
@@ -1037,61 +1045,42 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         } else {
           await arcusApi.removeGamesBatch(gameIds);
         }
-      } catch (err) {
-        mutationError = err;
-      } finally {
-        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
-      }
-      if (mutationError !== null) {
-        await refreshLibrary();
-        pushToast(`Failed to remove game(s): ${errMessage(mutationError)}`, 'error');
-      }
+      }, 'Failed to remove game(s)');
     },
-    [clearSelection, navigateLibraryRef, pushToast, refreshLibrary, selectedGameIdRef, setRemoveConfirm]
+    [clearSelection, navigateLibraryRef, pushToast, runOptimisticMutation, selectedGameIdRef, setRemoveConfirm]
   );
 
   const restoreBlacklistedItem = useCallback(
-    async (itemId: string) => {
-      try {
-        await arcusApi.removeBlacklistedItem(itemId);
-        await refreshLibrary();
-        pushToast('Removed from blacklist — will reappear on next sync', 'success');
-      } catch (err) {
-        pushToast(`Failed to restore item: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, pushToast]
+    (itemId: string) =>
+      runLibraryMutation(() => arcusApi.removeBlacklistedItem(itemId), {
+        successToast: () => 'Removed from blacklist — will reappear on next sync',
+        errorPrefix: 'Failed to restore item',
+      }),
+    [runLibraryMutation]
   );
 
-  const clearBlacklist = useCallback(async () => {
-    try {
-      const removed = await arcusApi.clearBlacklist();
-      await refreshLibrary();
-      pushToast(
-        removed > 0
-          ? `Cleared ${removed} blacklisted item${removed === 1 ? '' : 's'}`
-          : 'Blacklist is already empty',
-        'success'
-      );
-    } catch (err) {
-      pushToast(`Failed to clear blacklist: ${errMessage(err)}`, 'error');
-    }
-  }, [refreshLibrary, pushToast]);
+  const clearBlacklist = useCallback(
+    () =>
+      runLibraryMutation(() => arcusApi.clearBlacklist(), {
+        successToast: (removed) =>
+          removed > 0
+            ? `Cleared ${removed} blacklisted item${removed === 1 ? '' : 's'}`
+            : 'Blacklist is already empty',
+        errorPrefix: 'Failed to clear blacklist',
+      }).then(() => undefined),
+    [runLibraryMutation]
+  );
 
-  const recomputeGenerations = useCallback(async () => {
-    try {
-      const updated = await arcusApi.recomputeGenerations();
-      await refreshLibrary();
-      pushToast(
-        `Recomputed generations (${updated} game${updated === 1 ? '' : 's'} updated)`,
-        'success'
-      );
-      return updated;
-    } catch (err) {
-      pushToast(`Failed to recompute generations: ${errMessage(err)}`, 'error');
-      return 0;
-    }
-  }, [refreshLibrary, pushToast]);
+  const recomputeGenerations = useCallback(
+    () =>
+      runLibraryMutation(() => arcusApi.recomputeGenerations(), {
+        successToast: (updated) =>
+          `Recomputed generations (${updated} game${updated === 1 ? '' : 's'} updated)`,
+        errorPrefix: 'Failed to recompute generations',
+        fallback: 0,
+      }),
+    [runLibraryMutation]
+  );
 
   const createSeries = useCallback(
     async (name: string, parentSeriesId: string | null = null): Promise<Series | null> => {
@@ -1128,21 +1117,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           .sort((a, b) => compareNamesAZ(a.name, b.name))
       );
       pushToast(`Updated "${nextSeries.name}"`, 'success');
-      let mutationError: unknown = null;
-      inFlightMutationsRef.current += 1;
-      try {
-        await arcusApi.updateSeries(nextSeries);
-      } catch (err) {
-        mutationError = err;
-      } finally {
-        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
-      }
-      if (mutationError !== null) {
-        await refreshLibrary();
-        pushToast(`Failed to update collection: ${errMessage(mutationError)}`, 'error');
-      }
+      await runOptimisticMutation(
+        () => arcusApi.updateSeries(nextSeries),
+        'Failed to update collection'
+      );
     },
-    [refreshLibrary, pushToast]
+    [runOptimisticMutation, pushToast]
   );
 
   const deleteSeries = useCallback(
@@ -1166,52 +1146,40 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         navigateSeriesListRef.current();
       }
       pushToast('Deleted collection', 'info');
-      let mutationError: unknown = null;
-      inFlightMutationsRef.current += 1;
-      try {
-        await arcusApi.deleteSeries(seriesId);
-      } catch (err) {
-        mutationError = err;
-      } finally {
-        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
-      }
-      if (mutationError !== null) {
-        await refreshLibrary();
-        pushToast(`Failed to delete collection: ${errMessage(mutationError)}`, 'error');
-      }
+      await runOptimisticMutation(
+        () => arcusApi.deleteSeries(seriesId),
+        'Failed to delete collection'
+      );
     },
-    [navigateSeriesListRef, pushToast, refreshLibrary, selectedSeriesIdRef]
+    [navigateSeriesListRef, pushToast, runOptimisticMutation, selectedSeriesIdRef]
   );
 
-  const deleteUnusedSeries = useCallback(async (): Promise<number> => {
-    try {
-      const removed = await arcusApi.deleteUnusedSeries();
-      await refreshLibrary();
-      pushToast(
-        removed > 0
-          ? `Removed ${removed} unused collection${removed === 1 ? '' : 's'}`
-          : 'No unused collections to remove',
-        removed > 0 ? 'success' : 'info'
-      );
-      return removed;
-    } catch (err) {
-      pushToast(`Failed to remove unused collections: ${errMessage(err)}`, 'error');
-      return 0;
-    }
-  }, [refreshLibrary, pushToast]);
+  const deleteUnusedSeries = useCallback(
+    (): Promise<number> =>
+      runLibraryMutation(() => arcusApi.deleteUnusedSeries(), {
+        successToast: (removed) =>
+          removed > 0
+            ? {
+                message: `Removed ${removed} unused collection${removed === 1 ? '' : 's'}`,
+                tone: 'success',
+              }
+            : { message: 'No unused collections to remove', tone: 'info' },
+        errorPrefix: 'Failed to remove unused collections',
+        fallback: 0,
+      }),
+    [runLibraryMutation]
+  );
 
   const unmergeSubSeries = useCallback(
-    async (seriesId: string) => {
+    (seriesId: string) => {
       const target = seriesRef.current.find((s) => s.id === seriesId);
-      try {
-        await arcusApi.unmergeSubSeries(seriesId);
-        await refreshLibrary();
-        pushToast(`Unmerged "${target?.name ?? 'Sub-Collection'}" to top-level Collection`, 'success');
-      } catch (err) {
-        pushToast(`Failed to unmerge sub-collection: ${errMessage(err)}`, 'error');
-      }
+      return runLibraryMutation(() => arcusApi.unmergeSubSeries(seriesId), {
+        successToast: () =>
+          `Unmerged "${target?.name ?? 'Sub-Collection'}" to top-level Collection`,
+        errorPrefix: 'Failed to unmerge sub-collection',
+      });
     },
-    [refreshLibrary, pushToast]
+    [runLibraryMutation]
   );
 
   const moveGamesToSeries = useCallback(
@@ -1231,21 +1199,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       );
       clearSelection();
       pushToast(`Moved ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} to ${dest}`, 'success');
-      let mutationError: unknown = null;
-      inFlightMutationsRef.current += 1;
-      try {
-        await arcusApi.moveGamesToSeriesBatch(gameIds, targetSeriesId, true);
-      } catch (err) {
-        mutationError = err;
-      } finally {
-        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
-      }
-      if (mutationError !== null) {
-        await refreshLibrary();
-        pushToast(`Failed to move game(s): ${errMessage(mutationError)}`, 'error');
-      }
+      await runOptimisticMutation(
+        () => arcusApi.moveGamesToSeriesBatch(gameIds, targetSeriesId, true),
+        'Failed to move game(s)'
+      );
     },
-    [refreshLibrary, clearSelection, pushToast]
+    [runOptimisticMutation, clearSelection, pushToast]
   );
 
   const reorderGameInSeries = useCallback(
@@ -1268,18 +1227,18 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       const reordered = [...members];
       const [moved] = reordered.splice(fromIdx, 1);
       reordered.splice(toIdx, 0, moved);
-      try {
-        const targetSeries = seriesRef.current.find((s) => s.id === seriesId);
-        if (targetSeries && targetSeries.sort_mode !== 'custom') {
-          await updateSeries({ ...targetSeries, sort_mode: 'custom' });
-        }
-        await arcusApi.reorderGamesInSeries(reordered);
-        await refreshLibrary();
-      } catch (err) {
-        pushToast(`Failed to reorder: ${errMessage(err)}`, 'error');
-      }
+      await runLibraryMutation(
+        async () => {
+          const targetSeries = seriesRef.current.find((s) => s.id === seriesId);
+          if (targetSeries && targetSeries.sort_mode !== 'custom') {
+            await updateSeries({ ...targetSeries, sort_mode: 'custom' });
+          }
+          await arcusApi.reorderGamesInSeries(reordered);
+        },
+        { errorPrefix: 'Failed to reorder' }
+      );
     },
-    [updateSeries, refreshLibrary, pushToast]
+    [updateSeries, runLibraryMutation]
   );
 
   const reorderSubSeries = useCallback(
@@ -1300,21 +1259,13 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           return s;
         })
       );
-      let mutationError: unknown = null;
-      inFlightMutationsRef.current += 1;
-      try {
-        await arcusApi.reorderSubSeries(orderedSubIds);
-      } catch (err) {
-        mutationError = err;
-      } finally {
-        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
-      }
-      if (mutationError !== null) {
-        pushToast(`Failed to reorder sub-collections: ${errMessage(mutationError)}`, 'error');
-      }
-      await refreshLibrary();
+      await runOptimisticMutation(
+        () => arcusApi.reorderSubSeries(orderedSubIds),
+        'Failed to reorder sub-collections',
+        true
+      );
     },
-    [refreshLibrary, pushToast]
+    [runOptimisticMutation]
   );
 
   const toggleStoreEnabled = useCallback(
@@ -1339,16 +1290,12 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const disconnectStore = useCallback(
-    async (store: StoreLauncherType) => {
-      try {
-        await arcusApi.disconnectStore(store);
-        await refreshLibrary();
-        pushToast(`Signed out of ${LAUNCHER_LABELS[store]}`, 'info');
-      } catch (err) {
-        pushToast(`Failed to disconnect ${LAUNCHER_LABELS[store]}: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, pushToast]
+    (store: StoreLauncherType) =>
+      runLibraryMutation(() => arcusApi.disconnectStore(store), {
+        successToast: () => ({ message: `Signed out of ${LAUNCHER_LABELS[store]}`, tone: 'info' }),
+        errorPrefix: `Failed to disconnect ${LAUNCHER_LABELS[store]}`,
+      }),
+    [runLibraryMutation]
   );
 
   const triggerSync = useCallback(
@@ -1538,45 +1485,32 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   );
 
   const saveEmulator = useCallback(
-    async (emu: Emulator) => {
-      try {
-        await arcusApi.saveEmulator(emu);
-        await refreshLibrary();
-        pushToast(`Saved emulator "${emu.name}"`, 'success');
-      } catch (err) {
-        pushToast(`Failed to save emulator: ${errMessage(err)}`, 'error');
-        throw err;
-      }
-    },
-    [refreshLibrary, pushToast]
+    (emu: Emulator) =>
+      runLibraryMutation(() => arcusApi.saveEmulator(emu), {
+        successToast: () => `Saved emulator "${emu.name}"`,
+        errorPrefix: 'Failed to save emulator',
+        rethrow: true,
+      }).then(() => undefined),
+    [runLibraryMutation]
   );
 
   const deleteEmulator = useCallback(
-    async (emuId: string) => {
-      try {
-        await arcusApi.deleteEmulator(emuId);
-        await refreshLibrary();
-        pushToast('Removed emulator profile', 'info');
-      } catch (err) {
-        pushToast(`Failed to delete emulator: ${errMessage(err)}`, 'error');
-      }
-    },
-    [refreshLibrary, pushToast]
+    (emuId: string) =>
+      runLibraryMutation(() => arcusApi.deleteEmulator(emuId), {
+        successToast: () => ({ message: 'Removed emulator profile', tone: 'info' }),
+        errorPrefix: 'Failed to delete emulator',
+      }),
+    [runLibraryMutation]
   );
 
   const scanEmulatorRoms = useCallback(
-    async (emuId: string) => {
-      try {
-        const count = await arcusApi.scanEmulatorRoms(emuId);
-        await refreshLibrary();
-        pushToast(`Found ${count} ROM${count === 1 ? '' : 's'}`, 'success');
-        return count;
-      } catch (err) {
-        pushToast(`ROM scan failed: ${errMessage(err)}`, 'error');
-        return 0;
-      }
-    },
-    [refreshLibrary, pushToast]
+    (emuId: string) =>
+      runLibraryMutation(() => arcusApi.scanEmulatorRoms(emuId), {
+        successToast: (count) => `Found ${count} ROM${count === 1 ? '' : 's'}`,
+        errorPrefix: 'ROM scan failed',
+        fallback: 0,
+      }),
+    [runLibraryMutation]
   );
 
   const syncValue = useMemo<SyncContextValue>(
@@ -1609,7 +1543,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       bannerManifest,
       selectedPlatformBanners: settings.selected_platform_banners,
       customPlatformBanners: settings.custom_platform_banners ?? EMPTY_BANNER_MAP,
-      coverAspectRatio: settings.cover_aspect_ratio,
       coverFitMode: settings.cover_fit_mode,
       dimUninstalledGames: settings.dim_uninstalled_games,
       showCollectionStackEdge: settings.show_collection_stack_edge !== false,
@@ -1620,7 +1553,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       bannerManifest,
       settings.selected_platform_banners,
       settings.custom_platform_banners,
-      settings.cover_aspect_ratio,
       settings.cover_fit_mode,
       settings.dim_uninstalled_games,
       settings.show_collection_stack_edge,
@@ -1667,9 +1599,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       devMode,
       toggleDevMode,
       canGoBack,
-      canGoForward,
       goBack,
-      goForward,
       libraryScrollTopRef,
       pendingLibraryScrollRestore,
       clearPendingLibraryScrollRestore,
@@ -1714,7 +1644,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       installAppUpdate,
       getSeriesMembers,
       getSubSeries,
-      getGameCategoryIds,
       getCategoryGames,
       isGameInstalled,
       addManualGame,
@@ -1774,9 +1703,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       devMode,
       toggleDevMode,
       canGoBack,
-      canGoForward,
       goBack,
-      goForward,
       pendingLibraryScrollRestore,
       clearPendingLibraryScrollRestore,
       pendingViewScrollRestore,
@@ -1817,7 +1744,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       installAppUpdate,
       getSeriesMembers,
       getSubSeries,
-      getGameCategoryIds,
       getCategoryGames,
       isGameInstalled,
       addManualGame,

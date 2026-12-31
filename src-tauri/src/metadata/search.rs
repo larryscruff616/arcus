@@ -16,13 +16,13 @@ use super::wikidata::fetch_wikidata_series;
 use super::{
     clean_game_title, escape_igdb_query, extract_year_from_str,
     fetch_artwork_by_source_with_year, fetch_game_metadata_with_route_and_art,
-    get_with_429_retry, http_client, is_ascii_digits, is_title_match, normalize_exact_title,
-    normalize_non_empty, normalize_release_date_iso, parse_gog_features_controller_support,
-    percent_encode, pick_best_by_year_rule, query_single_metadata_source, simplify_search_query,
-    steam_cdn_candidates, strip_trademark_symbols, MAX_METADATA_BODY_BYTES,
+    get_igdb_credentials, get_json_limited, get_sgdb_api_key, get_with_429_retry, http_client,
+    is_ascii_digits, is_title_match, json_id_string, normalize_exact_title, normalize_non_empty,
+    normalize_release_date_iso, parse_gog_features_controller_support, percent_encode,
+    pick_best_by_year_rule, push_artwork_candidate, query_single_metadata_source,
+    simplify_search_query, steam_cdn_candidates, strip_trademark_symbols, MAX_METADATA_BODY_BYTES,
 };
-use crate::credentials;
-use crate::models::{ArtworkCandidate, ArtworkCandidates, FetchedMetadata, MetadataSearchResult};
+use crate::models::{ArtworkCandidates, FetchedMetadata, MetadataSearchResult};
 use chrono::{DateTime, Datelike, Utc};
 
 // ---------------------------------------------------------------------------
@@ -106,6 +106,86 @@ pub async fn search_metadata_by_source(
     Ok(results)
 }
 
+fn unix_ts_to_date_year(ts: i64) -> (Option<String>, Option<i32>) {
+    DateTime::<Utc>::from_timestamp(ts, 0)
+        .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
+        .unwrap_or((None, None))
+}
+
+async fn fetch_sgdb_first_asset(
+    client: &reqwest::Client,
+    key: &str,
+    url: &str,
+    portrait_only: bool,
+) -> Option<(String, Option<String>)> {
+    let resp = get_with_429_retry(client, url, Some(key)).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
+        resp,
+        MAX_METADATA_BODY_BYTES,
+    )
+    .await
+    .ok()?;
+    let item = body.data?.into_iter().find(|a| {
+        if !portrait_only {
+            return true;
+        }
+        matches!((a.width, a.height), (Some(w), Some(h)) if w > 0 && h > 0 && h > w)
+    })?;
+    let thumb = item.thumb.or_else(|| Some(item.url.clone()));
+    Some((item.url, thumb))
+}
+
+fn empty_meta(source: &str) -> FetchedMetadata {
+    FetchedMetadata {
+        source: source.to_string(),
+        ..Default::default()
+    }
+}
+
+fn maybe_art(art: ArtworkCandidates, need_artwork: bool) -> ArtworkCandidates {
+    if need_artwork {
+        art
+    } else {
+        ArtworkCandidates::default()
+    }
+}
+
+fn apply_meta_to_search_result(enriched: &mut MetadataSearchResult, meta: FetchedMetadata) {
+    if enriched.description.is_none() {
+        enriched.description = meta.description;
+    }
+    if enriched.release_date.is_none() {
+        enriched.release_date = meta.release_date;
+    }
+    if enriched.release_year.is_none() {
+        enriched.release_year = meta.release_year;
+    }
+    if enriched.developer.is_none() {
+        enriched.developer = meta.developer;
+    }
+    if enriched.publisher.is_none() {
+        enriched.publisher = meta.publisher;
+    }
+    if enriched.controller_support.is_none() {
+        enriched.controller_support = meta.controller_support;
+    }
+    if enriched.franchise_name.is_none() {
+        enriched.franchise_name = meta.franchise_name;
+    }
+    if enriched.cover_url.is_none() {
+        enriched.cover_url = meta.steam_poster_url;
+    }
+    if enriched.hero_url.is_none() {
+        enriched.hero_url = meta.steam_hero_url;
+    }
+    if enriched.logo_url.is_none() {
+        enriched.logo_url = meta.steam_logo_url;
+    }
+}
+
 async fn search_metadata_by_source_once(
     trimmed: &str,
     rank_query: &str,
@@ -117,19 +197,7 @@ async fn search_metadata_by_source_once(
 
     match source.trim().to_ascii_lowercase().as_str() {
         "igdb" => {
-            let client_id = credentials::get_secret("igdb_client_id")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let client_secret = credentials::get_secret("igdb_client_secret")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let (Some(client_id), Some(client_secret)) = (client_id, client_secret) else {
-                return Err(
-                    "IGDB Client ID / Secret not configured in Settings -> Metadata".to_string(),
-                );
-            };
+            let (client_id, client_secret) = get_igdb_credentials()?;
             let client = http_client()?;
             let escaped = escape_igdb_query(trimmed);
             let body = format!(
@@ -137,8 +205,8 @@ async fn search_metadata_by_source_once(
             );
             let games = post_igdb_games_with_retry(
                 &client,
-                client_id.trim(),
-                client_secret.trim(),
+                &client_id,
+                &client_secret,
                 &body,
                 "search",
             )
@@ -153,8 +221,7 @@ async fn search_metadata_by_source_once(
                     }
                     let (release_date, release_year) = g
                         .first_release_date
-                        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-                        .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
+                        .map(unix_ts_to_date_year)
                         .unwrap_or((None, None));
                     let franchise_options = collect_igdb_franchise_options(&g);
                     let (franchise_name, external_franchise_id) = extract_igdb_franchise(&g);
@@ -237,35 +304,22 @@ async fn search_metadata_by_source_once(
             let url = format!(
                 "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=48&productType=in:game,pack"
             );
-            let resp = get_with_429_retry(&client, &url, None)
-                .await
-                .map_err(|e| format!("GOG catalog search failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("GOG catalog returned HTTP {}", resp.status()));
-            }
             let val: serde_json::Value =
-                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
+                get_json_limited(&client, &url, None, "GOG catalog search").await?;
             let products = val
                 .get("products")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut is_variant_ids: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+            let mut is_variant_ids = std::collections::HashSet::new();
             let mut results: Vec<MetadataSearchResult> = products
                 .into_iter()
-                .map(|p| {
+                .filter_map(|p| {
                     let external_id = p
                         .get("id")
-                        .and_then(|v| {
-                            v.as_str()
-                                .map(String::from)
-                                .or_else(|| v.as_u64().map(|n| n.to_string()))
-                        })
-                        .unwrap_or_default();
-                    if !external_id.is_empty()
-                        && p.get("productType").and_then(|v| v.as_str()) != Some("game")
-                    {
+                        .and_then(json_id_string)
+                        .filter(|s| !s.is_empty())?;
+                    if p.get("productType").and_then(|v| v.as_str()) != Some("game") {
                         is_variant_ids.insert(external_id.clone());
                     }
                     let title = p
@@ -291,19 +345,13 @@ async fn search_metadata_by_source_once(
                         .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
                         .map(normalize_gog_img);
                     let developer = normalize_non_empty(
-                        p.get("developers")
-                            .and_then(|v| v.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_str()),
+                        p.pointer("/developers/0").and_then(|v| v.as_str()),
                     );
                     let publisher = normalize_non_empty(
-                        p.get("publishers")
-                            .and_then(|v| v.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_str()),
+                        p.pointer("/publishers/0").and_then(|v| v.as_str()),
                     );
 
-                    MetadataSearchResult {
+                    Some(MetadataSearchResult {
                         source: "gog".to_string(),
                         external_id,
                         title,
@@ -321,9 +369,8 @@ async fn search_metadata_by_source_once(
                         logo_url: None,
                         icon_url: None,
                         franchise_options: Vec::new(),
-                    }
+                    })
                 })
-                .filter(|r| !r.external_id.is_empty())
                 .collect();
             rank_search_results(rank_query, &mut results, &is_variant_ids);
             Ok(results)
@@ -334,14 +381,8 @@ async fn search_metadata_by_source_once(
             let url = format!(
                 "https://store.steampowered.com/api/storesearch/?term={encoded}&l=english&cc=US"
             );
-            let resp = get_with_429_retry(&client, &url, None)
-                .await
-                .map_err(|e| format!("Steam store search failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("Steam storesearch returned HTTP {}", resp.status()));
-            }
             let val: serde_json::Value =
-                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
+                get_json_limited(&client, &url, None, "Steam storesearch").await?;
             let items = val
                 .get("items")
                 .and_then(|v| v.as_array())
@@ -472,29 +513,16 @@ async fn search_metadata_by_source_once(
             Ok(ranked)
         }
         "steamgriddb" => {
-            let api_key = credentials::get_secret("steamgriddb_api_key")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    "SteamGridDB API key not configured in Settings -> Metadata".to_string()
-                })?;
+            let api_key = get_sgdb_api_key()?;
             let client = http_client()?;
             let encoded = percent_encode(&trimmed.replace('/', " "));
-            let resp = get_with_429_retry(
+            let body: SgdbSearchResponse = get_json_limited(
                 &client,
                 &format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"),
-                Some(api_key.trim()),
+                Some(&api_key),
+                "SteamGridDB search",
             )
-            .await
-            .map_err(|e| format!("SteamGridDB search failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("SteamGridDB returned HTTP {}", resp.status()));
-            }
-            let body: SgdbSearchResponse =
-                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
-                    .await
-                    .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
+            .await?;
             let games: Vec<SgdbGame> = body.data.unwrap_or_default().into_iter().take(30).collect();
 
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
@@ -502,7 +530,7 @@ async fn search_metadata_by_source_once(
             for (idx, g) in games.into_iter().enumerate() {
                 let permit_sem = std::sync::Arc::clone(&sem);
                 let client_clone = client.clone();
-                let key = api_key.trim().to_string();
+                let key = api_key.clone();
                 join_set.spawn(async move {
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return None;
@@ -520,31 +548,18 @@ async fn search_metadata_by_source_once(
                         ),
                     ];
                     for url in preview_urls {
-                        if let Ok(gr) = get_with_429_retry(&client_clone, &url, Some(&key)).await {
-                            if gr.status().is_success() {
-                                if let Ok(assets) = crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
-                                    gr,
-                                    MAX_METADATA_BODY_BYTES,
-                                )
-                                .await
-                                {
-                                    if let Some(first) =
-                                        assets.data.and_then(|d| d.into_iter().next())
-                                    {
-                                        cover_thumb_url =
-                                            first.thumb.or_else(|| Some(first.url.clone()));
-                                        cover_url = Some(first.url);
-                                        break;
-                                    }
-                                }
-                            }
+                        if let Some((u, t)) =
+                            fetch_sgdb_first_asset(&client_clone, &key, &url, false).await
+                        {
+                            cover_url = Some(u);
+                            cover_thumb_url = t;
+                            break;
                         }
                     }
                     let (release_date, release_year) = g
                         .release_date
                         .filter(|&ts| ts != 0)
-                        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-                        .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
+                        .map(unix_ts_to_date_year)
                         .unwrap_or((None, None));
                     Some((
                         idx,
@@ -590,38 +605,13 @@ async fn search_metadata_by_source_once(
 /// Fetches full details and media URLs for a selected search result before applying it.
 pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> MetadataSearchResult {
     let mut enriched = result.clone();
-    match result.source.trim().to_ascii_lowercase().as_str() {
+    let source_key = result.source.trim().to_ascii_lowercase();
+    match source_key.as_str() {
         "steam" => {
             let sid = result.external_id.trim();
             if is_ascii_digits(sid) {
                 if let Ok(Some(meta)) = fetch_steam_appdetails(sid).await {
-                    if enriched.description.is_none() {
-                        enriched.description = meta.description;
-                    }
-                    if enriched.release_date.is_none() {
-                        enriched.release_date = meta.release_date;
-                    }
-                    if enriched.release_year.is_none() {
-                        enriched.release_year = meta.release_year;
-                    }
-                    if enriched.developer.is_none() {
-                        enriched.developer = meta.developer;
-                    }
-                    if enriched.publisher.is_none() {
-                        enriched.publisher = meta.publisher;
-                    }
-                    if enriched.controller_support.is_none() {
-                        enriched.controller_support = meta.controller_support;
-                    }
-                    if enriched.cover_url.is_none() {
-                        enriched.cover_url = meta.steam_poster_url;
-                    }
-                    if enriched.hero_url.is_none() {
-                        enriched.hero_url = meta.steam_hero_url;
-                    }
-                    if enriched.logo_url.is_none() {
-                        enriched.logo_url = meta.steam_logo_url;
-                    }
+                    apply_meta_to_search_result(&mut enriched, meta);
                 }
             }
         }
@@ -629,40 +619,18 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
             let pid = result.external_id.trim();
             if is_ascii_digits(pid) {
                 if let Ok(Some((meta, art))) = fetch_gog_product_details(pid).await {
-                    if enriched.description.is_none() {
-                        enriched.description = meta.description;
+                    let poster = art.posters.first().map(|c| c.url.clone());
+                    let hero = art.heroes.first().map(|c| c.url.clone());
+                    let logo = art.logos.first().map(|c| c.url.clone());
+                    apply_meta_to_search_result(&mut enriched, meta);
+                    if let Some(p) = poster {
+                        enriched.cover_url = Some(p);
                     }
-                    if enriched.release_date.is_none() {
-                        enriched.release_date = meta.release_date;
-                    }
-                    if enriched.release_year.is_none() {
-                        enriched.release_year = meta.release_year;
-                    }
-                    if enriched.developer.is_none() {
-                        enriched.developer = meta.developer;
-                    }
-                    if enriched.publisher.is_none() {
-                        enriched.publisher = meta.publisher;
-                    }
-                    if enriched.controller_support.is_none() {
-                        enriched.controller_support = meta.controller_support;
-                    }
-                    if enriched.franchise_name.is_none() {
-                        enriched.franchise_name = meta.franchise_name;
-                    }
-                    if let Some(p) = art.posters.first() {
-                        enriched.cover_url = Some(p.url.clone());
-                    } else if enriched.cover_url.is_none() {
-                        enriched.cover_url = meta.steam_poster_url;
-                    }
-                    if let Some(h) = art.heroes.first() {
-                        enriched.hero_url = Some(h.url.clone());
-                    } else if enriched.hero_url.is_none() {
-                        enriched.hero_url = meta.steam_hero_url;
+                    if let Some(h) = hero {
+                        enriched.hero_url = Some(h);
                     }
                     if enriched.logo_url.is_none() {
-                        enriched.logo_url =
-                            art.logos.first().map(|c| c.url.clone()).or(meta.steam_logo_url);
+                        enriched.logo_url = logo;
                     }
                     enriched.icon_url = None;
                 }
@@ -671,108 +639,79 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
         "steamgriddb" => {
             let gid = result.external_id.trim();
             if is_ascii_digits(gid) {
-                if let Ok(Some(api_key)) = credentials::get_secret("steamgriddb_api_key") {
-                    let key = api_key.trim();
-                    if !key.is_empty() {
-                        if let Ok(client) = http_client() {
-                            let fetch_first = |endpoint: String| {
-                                let client = client.clone();
-                                let key = key.to_string();
-                                async move {
-                                    let r = get_with_429_retry(&client, &endpoint, Some(&key))
-                                        .await
-                                        .ok()?;
-                                    if !r.status().is_success() {
-                                        return None;
-                                    }
-                                    crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
-                                        r,
-                                        MAX_METADATA_BODY_BYTES,
-                                    )
-                                    .await
-                                    .ok()
-                                    .and_then(|b| b.data)
-                                    .and_then(|d| d.into_iter().next())
-                                    .map(|a| a.url)
-                                }
-                            };
-                            let fetch_first_portrait = |endpoint: String| {
-                                let client = client.clone();
-                                let key = key.to_string();
-                                async move {
-                                    let r = get_with_429_retry(&client, &endpoint, Some(&key))
-                                        .await
-                                        .ok()?;
-                                    if !r.status().is_success() {
-                                        return None;
-                                    }
-                                    crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
-                                        r,
-                                        MAX_METADATA_BODY_BYTES,
-                                    )
-                                    .await
-                                    .ok()
-                                    .and_then(|b| b.data)
-                                    .and_then(|d| {
-                                        d.into_iter().find(|a| match (a.width, a.height) {
-                                            (Some(w), Some(h)) if w > 0 && h > 0 => h > w,
-                                            _ => false,
-                                        })
-                                    })
-                                    .map(|a| a.url)
-                                }
-                            };
-                            let need_cover = enriched.cover_url.is_none();
-                            let need_hero = enriched.hero_url.is_none();
-                            let need_logo = enriched.logo_url.is_none();
-                            let fetch_cover = async {
-                                if !need_cover {
-                                    return None;
-                                }
-                                let primary = fetch_first(format!(
-                                    "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,342x482,660x930&types=static&humor=false&epilepsy=false&limit=1"
-                                ))
-                                .await;
-                                if primary.is_some() {
-                                    primary
-                                } else {
-                                    fetch_first_portrait(format!(
-                                        "https://www.steamgriddb.com/api/v2/grids/game/{gid}?types=static&humor=false&epilepsy=false"
-                                    ))
-                                    .await
-                                }
-                            };
-                            let fetch_hero = async {
-                                if !need_hero {
-                                    return None;
-                                }
-                                fetch_first(format!(
-                                    "https://www.steamgriddb.com/api/v2/heroes/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
-                                ))
-                                .await
-                            };
-                            let fetch_logo = async {
-                                if !need_logo {
-                                    return None;
-                                }
-                                fetch_first(format!(
-                                    "https://www.steamgriddb.com/api/v2/logos/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
-                                ))
-                                .await
-                            };
-                            let (cover, hero, logo) = tokio::join!(fetch_cover, fetch_hero, fetch_logo);
-                            if enriched.cover_url.is_none() {
-                                enriched.cover_url = cover;
-                            }
-                            if enriched.hero_url.is_none() {
-                                enriched.hero_url = hero;
-                            }
-                            if enriched.logo_url.is_none() {
-                                enriched.logo_url = logo;
-                            }
-                            enriched.icon_url = None;
+                if let (Ok(key), Ok(client)) = (get_sgdb_api_key(), http_client()) {
+                    let need_cover = enriched.cover_url.is_none();
+                    let need_hero = enriched.hero_url.is_none();
+                    let need_logo = enriched.logo_url.is_none();
+                    let fetch_cover = async {
+                        if !need_cover {
+                            return None;
                         }
+                        let primary = fetch_sgdb_first_asset(
+                            &client,
+                            &key,
+                            &format!(
+                                "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,342x482,660x930&types=static&humor=false&epilepsy=false&limit=1"
+                            ),
+                            false,
+                        )
+                        .await;
+                        if primary.is_some() {
+                            primary.map(|(u, _)| u)
+                        } else {
+                            fetch_sgdb_first_asset(
+                                &client,
+                                &key,
+                                &format!(
+                                    "https://www.steamgriddb.com/api/v2/grids/game/{gid}?types=static&humor=false&epilepsy=false"
+                                ),
+                                true,
+                            )
+                            .await
+                            .map(|(u, _)| u)
+                        }
+                    };
+                    let fetch_hero = async {
+                        if !need_hero {
+                            return None;
+                        }
+                        fetch_sgdb_first_asset(
+                            &client,
+                            &key,
+                            &format!(
+                                "https://www.steamgriddb.com/api/v2/heroes/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
+                            ),
+                            false,
+                        )
+                        .await
+                        .map(|(u, _)| u)
+                    };
+                    let fetch_logo = async {
+                        if !need_logo {
+                            return None;
+                        }
+                        fetch_sgdb_first_asset(
+                            &client,
+                            &key,
+                            &format!(
+                                "https://www.steamgriddb.com/api/v2/logos/game/{gid}?types=static&humor=false&epilepsy=false&limit=1"
+                            ),
+                            false,
+                        )
+                        .await
+                        .map(|(u, _)| u)
+                    };
+                    let (cover, hero, logo) = tokio::join!(fetch_cover, fetch_hero, fetch_logo);
+                    if enriched.cover_url.is_none() {
+                        enriched.cover_url = cover;
                     }
+                    if enriched.hero_url.is_none() {
+                        enriched.hero_url = hero;
+                    }
+                    if enriched.logo_url.is_none() {
+                        enriched.logo_url = logo;
+                    }
+                    enriched.icon_url = None;
                 }
             }
         }
@@ -782,16 +721,8 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
     let cleaned = clean_game_title(&enriched.title);
 
     if enriched.controller_support.as_deref() != Some("controller") && !cleaned.is_empty() {
-        let steam_id = if result.source.trim().eq_ignore_ascii_case("steam") {
-            Some(result.external_id.trim())
-        } else {
-            None
-        };
-        let gog_id = if result.source.trim().eq_ignore_ascii_case("gog") {
-            Some(result.external_id.trim())
-        } else {
-            None
-        };
+        let steam_id = (source_key == "steam").then_some(result.external_id.trim());
+        let gog_id = (source_key == "gog").then_some(result.external_id.trim());
         if let Ok(Some(support)) =
             fetch_pcgw_controller_support_with_ids(&cleaned, enriched.release_year, steam_id, gog_id)
                 .await
@@ -801,7 +732,7 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
     }
 
     if enriched.franchise_name.is_none() && !cleaned.is_empty() {
-        if result.source.trim().to_ascii_lowercase() != "igdb" {
+        if source_key != "igdb" {
             if let Some(igdb_meta) = query_single_metadata_source(
                 "igdb",
                 &cleaned,
@@ -861,18 +792,12 @@ pub async fn fetch_selected_source_metadata(
     need_franchise: bool,
     need_artwork: bool,
 ) -> Result<(FetchedMetadata, ArtworkCandidates), String> {
+    let source_key = source.trim().to_ascii_lowercase();
     let cleaned = clean_game_title(title);
     if cleaned.trim().is_empty() {
-        return Ok((
-            FetchedMetadata {
-                source: source.trim().to_ascii_lowercase(),
-                ..Default::default()
-            },
-            ArtworkCandidates::default(),
-        ));
+        return Ok((empty_meta(&source_key), ArtworkCandidates::default()));
     }
 
-    let source_key = source.trim().to_ascii_lowercase();
     let (mut meta, art) = match source_key.as_str() {
         "default" => {
             // META-25: fetch_game_metadata_with_route_and_art already runs Wikidata fallback.
@@ -885,14 +810,7 @@ pub async fn fetch_selected_source_metadata(
                 route,
             )
             .await?;
-            return Ok((
-                meta,
-                if need_artwork {
-                    art
-                } else {
-                    ArtworkCandidates::default()
-                },
-            ));
+            return Ok((meta, maybe_art(art, need_artwork)));
         }
         "gog" => {
             let details = if let Some(pid) = gog_product_id.map(str::trim).filter(|s| !s.is_empty())
@@ -902,21 +820,8 @@ pub async fn fetch_selected_source_metadata(
                 fetch_from_gog_with_year(&cleaned, release_year, is_rom).await?
             };
             match details {
-                Some((meta, art)) => (
-                    meta,
-                    if need_artwork {
-                        art
-                    } else {
-                        ArtworkCandidates::default()
-                    },
-                ),
-                None => (
-                    FetchedMetadata {
-                        source: "gog".to_string(),
-                        ..Default::default()
-                    },
-                    ArtworkCandidates::default(),
-                ),
+                Some((meta, art)) => (meta, maybe_art(art, need_artwork)),
+                None => (empty_meta("gog"), ArtworkCandidates::default()),
             }
         }
         "steam" | "steam_store" => {
@@ -955,35 +860,17 @@ pub async fn fetch_selected_source_metadata(
                         let mut art = steam_cdn_candidates(meta.external_id.as_deref());
                         if art.posters.is_empty() {
                             if let Some(ref url) = meta.steam_poster_url {
-                                art.posters.push(ArtworkCandidate {
-                                    url: url.clone(),
-                                    thumb_url: None,
-                                    width: None,
-                                    height: None,
-                                    source: "steam".to_string(),
-                                });
+                                push_artwork_candidate(&mut art.posters, url.clone(), "steam", false);
                             }
                         }
                         if art.heroes.is_empty() {
                             if let Some(ref url) = meta.steam_hero_url {
-                                art.heroes.push(ArtworkCandidate {
-                                    url: url.clone(),
-                                    thumb_url: None,
-                                    width: None,
-                                    height: None,
-                                    source: "steam".to_string(),
-                                });
+                                push_artwork_candidate(&mut art.heroes, url.clone(), "steam", false);
                             }
                         }
                         if art.logos.is_empty() {
                             if let Some(ref url) = meta.steam_logo_url {
-                                art.logos.push(ArtworkCandidate {
-                                    url: url.clone(),
-                                    thumb_url: None,
-                                    width: None,
-                                    height: None,
-                                    source: "steam".to_string(),
-                                });
+                                push_artwork_candidate(&mut art.logos, url.clone(), "steam", false);
                             }
                         }
                         art
@@ -992,68 +879,27 @@ pub async fn fetch_selected_source_metadata(
                     };
                     (meta, art)
                 }
-                None => (
-                    FetchedMetadata {
-                        source: "steam".to_string(),
-                        ..Default::default()
-                    },
-                    ArtworkCandidates::default(),
-                ),
+                None => (empty_meta("steam"), ArtworkCandidates::default()),
             }
         }
         "igdb" => {
-            let client_id = credentials::get_secret("igdb_client_id")?
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    "IGDB Client ID / Secret not configured in Settings -> Metadata".to_string()
-                })?;
-            let client_secret = credentials::get_secret("igdb_client_secret")?
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    "IGDB Client ID / Secret not configured in Settings -> Metadata".to_string()
-                })?;
+            let (client_id, client_secret) = get_igdb_credentials()?;
             match fetch_from_igdb_with_rule(
-                client_id.trim(),
-                client_secret.trim(),
+                &client_id,
+                &client_secret,
                 &cleaned,
                 release_year,
                 is_rom,
             )
             .await?
             {
-                Some((meta, art)) => (
-                    meta,
-                    if need_artwork {
-                        art
-                    } else {
-                        ArtworkCandidates::default()
-                    },
-                ),
-                None => (
-                    FetchedMetadata {
-                        source: "igdb".to_string(),
-                        ..Default::default()
-                    },
-                    ArtworkCandidates::default(),
-                ),
+                Some((meta, art)) => (meta, maybe_art(art, need_artwork)),
+                None => (empty_meta("igdb"), ArtworkCandidates::default()),
             }
         }
         "launchbox" => match fetch_from_launchbox_with_year(&cleaned, release_year, is_rom).await? {
-            Some((meta, art)) => (
-                meta,
-                if need_artwork {
-                    art
-                } else {
-                    ArtworkCandidates::default()
-                },
-            ),
-            None => (
-                FetchedMetadata {
-                    source: "launchbox".to_string(),
-                    ..Default::default()
-                },
-                ArtworkCandidates::default(),
-            ),
+            Some((meta, art)) => (meta, maybe_art(art, need_artwork)),
+            None => (empty_meta("launchbox"), ArtworkCandidates::default()),
         },
         "steamgriddb" => {
             let art = if need_artwork {
@@ -1068,13 +914,7 @@ pub async fn fetch_selected_source_metadata(
             } else {
                 ArtworkCandidates::default()
             };
-            (
-                FetchedMetadata {
-                    source: "steamgriddb".to_string(),
-                    ..Default::default()
-                },
-                art,
-            )
+            (empty_meta("steamgriddb"), art)
         }
         other => return Err(format!("Unsupported metadata source '{other}'")),
     };
@@ -1086,22 +926,10 @@ pub async fn fetch_selected_source_metadata(
         } else if meta.controller_support.as_deref() != Some("controller") {
             let effective_steam_id = steam_app_id
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    if meta.source == "steam" {
-                        meta.external_id.as_deref()
-                    } else {
-                        None
-                    }
-                });
+                .or_else(|| (meta.source == "steam").then_some(meta.external_id.as_deref()).flatten());
             let effective_gog_id = gog_product_id
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    if meta.source == "gog" {
-                        meta.external_id.as_deref()
-                    } else {
-                        None
-                    }
-                });
+                .or_else(|| (meta.source == "gog").then_some(meta.external_id.as_deref()).flatten());
             if let Ok(Some(support)) = fetch_pcgw_controller_support_with_ids(
                 &cleaned,
                 meta.release_year.or(release_year),

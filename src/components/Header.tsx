@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   AlertTriangle,
@@ -52,7 +53,15 @@ type FilterSubmenuKey =
   | 'source'
   | 'metadata';
 
-const SORT_OPTIONS: { value: LibrarySortField; label: string }[] = [
+type MenuKey = 'filters' | 'sort' | 'add' | 'sync';
+
+interface OptionItem<T extends string> {
+  value: T;
+  label: string;
+  icon?: ReactNode;
+}
+
+const SORT_OPTIONS: OptionItem<LibrarySortField>[] = [
   { value: 'title', label: 'Title (A–Z)' },
   { value: 'release_date_desc', label: 'Release Date (Newest)' },
   { value: 'release_date_asc', label: 'Release Date (Oldest)' },
@@ -60,58 +69,85 @@ const SORT_OPTIONS: { value: LibrarySortField; label: string }[] = [
   { value: 'recently_played', label: 'Recently Played' },
 ];
 
-const VISIBILITY_OPTIONS: { value: VisibilityFilterMode; label: string }[] = [
+const VISIBILITY_OPTIONS: OptionItem<VisibilityFilterMode>[] = [
   { value: 'visible', label: 'Visible' },
   { value: 'hidden', label: 'Hidden' },
   { value: 'both', label: 'Both' },
 ];
 
-const RELEASE_TYPE_OPTIONS: { value: EditionTag; label: string }[] = [
+const RELEASE_TYPE_OPTIONS: OptionItem<EditionTag>[] = [
   { value: 'remaster', label: 'Remaster' },
   { value: 'remake', label: 'Remake' },
 ];
 
-const CONTROLLER_OPTIONS: { value: ControllerFilterMode; label: string }[] = [
+const CONTROLLER_OPTIONS: OptionItem<ControllerFilterMode>[] = [
   { value: 'both', label: 'Both' },
   { value: 'controller', label: 'Controller Support' },
   { value: 'km_only', label: 'Keyboard & Mouse' },
 ];
 
-const COMPLETION_OPTIONS: { value: CompletionStatus; label: string }[] = [
+const COMPLETION_OPTIONS: OptionItem<CompletionStatus>[] = [
   { value: 'unplayed', label: 'Unplayed' },
   { value: 'playing', label: 'Playing' },
   { value: 'completed', label: 'Completed' },
 ];
 
-const METADATA_OPTIONS: { value: MetadataDevFilter; label: string }[] = [
+const METADATA_OPTIONS: OptionItem<MetadataDevFilter>[] = [
   { value: 'all', label: 'All' },
   { value: 'missing_cover', label: 'Missing Cover' },
   { value: 'missing_metadata', label: 'Missing Metadata' },
 ];
 
-const ALL_SOURCE_TYPES: LauncherType[] = [
-  ...STORE_LAUNCHERS,
-  'emulator',
-  'custom',
-];
+const ALL_SOURCE_TYPES: LauncherType[] = [...STORE_LAUNCHERS, 'emulator', 'custom'];
+
+const SYNC_PHASE_LABELS: Record<string, string> = {
+  scanning_installed: 'Scanning installed',
+  syncing_owned: 'Syncing owned games',
+  fetching_metadata: 'Fetching metadata',
+  complete: 'Complete',
+  cancelling: 'Cancelling…',
+  cancelled: 'Cancelled',
+  error: 'Error',
+};
+
+const MENU_ITEM_CLS = (selected: boolean) =>
+  `flex w-full items-center justify-between gap-2 rounded-none px-3 py-1.5 text-left text-xs transition-colors ${
+    selected
+      ? 'bg-[#06C8C8]/18 font-semibold text-[#2DD4BF]'
+      : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
+  }`;
+
+const TOOLBAR_TRIGGER_CLS = (disabled: boolean, active: boolean) =>
+  `flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-none border px-2.5 text-xs font-medium transition-colors ${
+    disabled
+      ? 'cursor-not-allowed border-white/10 bg-[#161B26] text-slate-500 opacity-50'
+      : active
+      ? 'border-[#06C8C8]/60 bg-[#06C8C8]/12 text-[#2DD4BF]'
+      : 'border-white/10 bg-[#161B26] text-slate-200 hover:border-white/20 hover:text-white'
+  }`;
+
+const WIN_CTRL_BTN_CLS =
+  'flex h-full w-10 items-center justify-center rounded-none text-slate-400 transition-colors hover:bg-white/[0.08] hover:text-white';
+
+const DEV_TOOL_BTN_CLS =
+  'flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-none border border-amber-400/30 bg-[#161B26] px-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/15';
 
 function toggleMultiValue<T>(list: T[], value: T, ctrlKey: boolean): T[] {
   if (ctrlKey) {
-    return list.includes(value)
-      ? list.filter((item) => item !== value)
-      : [...list, value];
+    return list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
   }
-  if (list.length === 1 && list[0] === value) {
-    return [];
-  }
-  return [value];
+  return list.length === 1 && list[0] === value ? [] : [value];
 }
 
-function FilterFlyoutPanel({ children }: { children: React.ReactNode }) {
+function summarizeMulti(values: string[], labelFor: (v: string) => string = (v) => v): string {
+  if (values.length === 0) return 'All';
+  const first = labelFor(values[0]);
+  return values.length === 1 ? first : `${first} +${values.length - 1}`;
+}
+
+function FilterFlyoutPanel({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [flipLeft, setFlipLeft] = useState(false);
-  const [topOffset, setTopOffset] = useState(0);
-  const [maxHeight, setMaxHeight] = useState(320);
+  const [layout, setLayout] = useState({ flipLeft: false, topOffset: 0, maxHeight: 320 });
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -122,32 +158,122 @@ function FilterFlyoutPanel({ children }: { children: React.ReactNode }) {
     const vh = window.innerHeight;
     const parentRect = parent.getBoundingClientRect();
     const elWidth = el.offsetWidth || 224;
-    const shouldFlip = parentRect.right + 1 + elWidth > vw - margin && parentRect.left - 1 - elWidth >= margin;
-    setFlipLeft(shouldFlip);
-
-    const nextMaxHeight = Math.max(120, Math.min(320, vh - margin * 2));
-    setMaxHeight(nextMaxHeight);
-
-    const naturalHeight = Math.min(el.scrollHeight, nextMaxHeight);
-    const overflowBottom = parentRect.top + naturalHeight - (vh - margin);
-    if (overflowBottom > 0) {
-      const clampedTop = Math.max(-parentRect.top + margin, -overflowBottom);
-      setTopOffset(clampedTop);
-    } else {
-      setTopOffset(0);
-    }
+    const flipLeft = parentRect.right + 1 + elWidth > vw - margin && parentRect.left - 1 - elWidth >= margin;
+    const maxHeight = Math.max(120, Math.min(320, vh - margin * 2));
+    const overflowBottom = parentRect.top + Math.min(el.scrollHeight, maxHeight) - (vh - margin);
+    const topOffset = overflowBottom > 0 ? Math.max(-parentRect.top + margin, -overflowBottom) : 0;
+    setLayout({ flipLeft, topOffset, maxHeight });
   }, []);
 
   return (
     <div
       ref={ref}
-      style={{ top: `${topOffset}px`, maxHeight: `${maxHeight}px` }}
+      style={{ top: `${layout.topOffset}px`, maxHeight: `${layout.maxHeight}px` }}
       className={`absolute ${
-        flipLeft ? 'right-full mr-px' : 'left-full ml-px'
+        layout.flipLeft ? 'right-full mr-px' : 'left-full ml-px'
       } z-50 w-56 overflow-y-auto rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl`}
     >
       {children}
     </div>
+  );
+}
+
+function FilterOptionList<T extends string>({
+  options,
+  selectedValues,
+  onSelect,
+  allOption,
+  multiSelect = false,
+  emptyMessage,
+}: {
+  options: OptionItem<T>[];
+  selectedValues: T[];
+  onSelect: (value: T, ctrlKey: boolean) => void;
+  allOption?: { label: string; onClear: () => void };
+  multiSelect?: boolean;
+  emptyMessage?: string;
+}) {
+  return (
+    <FilterFlyoutPanel>
+      {allOption && (
+        <>
+          <button
+            type="button"
+            onClick={allOption.onClear}
+            className={MENU_ITEM_CLS(selectedValues.length === 0)}
+          >
+            <span>{allOption.label}</span>
+            {selectedValues.length === 0 && (
+              <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />
+            )}
+          </button>
+          {options.length > 0 && <div className="my-1 h-px bg-white/[0.06]" />}
+        </>
+      )}
+      {options.map((opt) => {
+        const selected = selectedValues.includes(opt.value);
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            title={multiSelect ? 'Click to select, Ctrl+Click for multi-select' : undefined}
+            onClick={(e) => onSelect(opt.value, e.ctrlKey || e.metaKey)}
+            className={MENU_ITEM_CLS(selected)}
+          >
+            {opt.icon ? (
+              <span className="flex items-center gap-2 truncate">
+                {opt.icon}
+                <span className="truncate">{opt.label}</span>
+              </span>
+            ) : (
+              <span className="truncate">{opt.label}</span>
+            )}
+            {selected && <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />}
+          </button>
+        );
+      })}
+      {options.length === 0 && emptyMessage && (
+        <div className="px-3 py-1.5 text-[11px] text-slate-500">{emptyMessage}</div>
+      )}
+    </FilterFlyoutPanel>
+  );
+}
+
+function SyncSourceRow({
+  store,
+  label,
+  subtitle,
+  isRunning,
+  disabled,
+  iconClassName,
+  onClick,
+}: {
+  store: LauncherType;
+  label: string;
+  subtitle: string;
+  isRunning: boolean;
+  disabled: boolean;
+  iconClassName?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      <div className="flex min-w-0 items-center gap-2.5">
+        <StoreIcon store={store} className={iconClassName ?? 'h-3.5 w-3.5 shrink-0 text-slate-400'} />
+        <div className="min-w-0">
+          <p className="truncate text-xs font-medium text-slate-200">{label}</p>
+          <p className="truncate text-[10px] text-slate-500">{subtitle}</p>
+        </div>
+      </div>
+      <RefreshCw
+        className={`h-3 w-3 shrink-0 text-slate-500 ${isRunning ? 'animate-spin text-[#06C8C8]' : ''}`}
+      />
+    </button>
   );
 }
 
@@ -176,12 +302,9 @@ export function Header() {
   const { syncStatus, triggerSync, cancelSync } = useArcusSync();
   const { pushToast } = useArcusToasts();
 
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const [activeSubmenu, setActiveSubmenu] = useState<FilterSubmenuKey | null>(null);
-  const [sortOpen, setSortOpen] = useState(false);
-  const [addOpen, setAddOpen] = useState(false);
   const [addBusy, setAddBusy] = useState(false);
-  const [syncOpen, setSyncOpen] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
   const [activeResultIndex, setActiveResultIndex] = useState(-1);
   const [failedSearchThumbs, setFailedSearchThumbs] = useState<Set<string>>(() => new Set());
@@ -199,31 +322,38 @@ export function Header() {
   settingsModalOpenRef.current = settingsModalOpen;
 
   const closeAllMenus = useCallback(() => {
-    setFiltersOpen(false);
+    setOpenMenu(null);
     setActiveSubmenu(null);
-    setSortOpen(false);
-    setAddOpen(false);
-    setSyncOpen(false);
     setSearchFocused(false);
     setActiveResultIndex(-1);
   }, []);
 
+  const toggleMenu = (key: MenuKey) => {
+    setOpenMenu((prev) => {
+      const next = prev === key ? null : key;
+      if (next !== 'filters') setActiveSubmenu(null);
+      return next;
+    });
+  };
+
   useEffect(() => {
     const onClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (filtersRef.current && !filtersRef.current.contains(target)) {
-        setFiltersOpen(false);
-        setActiveSubmenu(null);
-      }
-      if (sortRef.current && !sortRef.current.contains(target)) {
-        setSortOpen(false);
-      }
-      if (addRef.current && !addRef.current.contains(target)) {
-        setAddOpen(false);
-      }
-      if (syncRef.current && !syncRef.current.contains(target)) {
-        setSyncOpen(false);
-      }
+      const menuRefs: Record<MenuKey, React.RefObject<HTMLDivElement | null>> = {
+        filters: filtersRef,
+        sort: sortRef,
+        add: addRef,
+        sync: syncRef,
+      };
+      setOpenMenu((curr) => {
+        if (!curr) return null;
+        const ref = menuRefs[curr].current;
+        if (ref && !ref.contains(target)) {
+          if (curr === 'filters') setActiveSubmenu(null);
+          return null;
+        }
+        return curr;
+      });
       if (searchRef.current && !searchRef.current.contains(target)) {
         setSearchFocused(false);
       }
@@ -234,7 +364,7 @@ export function Header() {
 
   // Participate in App.tsx Esc back-stack
   const anyMenuOpenRef = useRef(false);
-  anyMenuOpenRef.current = filtersOpen || sortOpen || addOpen || syncOpen || searchFocused;
+  anyMenuOpenRef.current = openMenu !== null || searchFocused;
 
   useEffect(() => {
     const onCloseHeaderMenus = (e: Event) => {
@@ -252,21 +382,20 @@ export function Header() {
     const win = getCurrentWindow();
     let unlisten: (() => void) | undefined;
     let cancelled = false;
-    void win.isMaximized().then((max) => {
-      if (!cancelled) setIsMaximized(max);
-    }).catch(() => {});
-    void win
-      .onResized(() => {
-        void win.isMaximized().then((max) => {
+    const syncMax = () => {
+      void win
+        .isMaximized()
+        .then((max) => {
           if (!cancelled) setIsMaximized(max);
-        }).catch(() => {});
-      })
+        })
+        .catch(() => {});
+    };
+    syncMax();
+    void win
+      .onResized(syncMax)
       .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
@@ -275,145 +404,204 @@ export function Header() {
     };
   }, []);
 
-  const handleMinimize = () => {
-    if (!isTauriRuntime()) return;
-    void getCurrentWindow().minimize();
-  };
-
   const handleToggleMaximize = () => {
-    if (!isTauriRuntime()) return;
-    void getCurrentWindow().toggleMaximize();
+    if (isTauriRuntime()) void getCurrentWindow().toggleMaximize();
   };
 
-  const handleClose = () => {
-    if (!isTauriRuntime()) return;
-    void getCurrentWindow().close();
-  };
-
-  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    const target = e.target as HTMLElement;
-    if (target.closest('button, input, select, a, [data-no-drag]')) return;
-    handleToggleMaximize();
-  };
-
-  const handleImportShortcut = async () => {
+  const runAddAction = async (
+    label: string,
+    action: () => Promise<Awaited<ReturnType<typeof arcusApi.parseShortcuts>> | null>,
+    emptyMessage: string,
+    emptyLevel: 'warning' | 'info'
+  ) => {
     if (addBusyRef.current) return;
-    setAddOpen(false);
+    setOpenMenu(null);
     addBusyRef.current = true;
     setAddBusy(true);
     try {
-      const picked = await arcusApi.pickFiles('Select Shortcut(s) or Executable(s)', [
-        'lnk',
-        'url',
-        'exe',
-      ]);
-      if (picked.length === 0) return;
-      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
-      const items = await arcusApi.parseShortcuts(picked);
+      const items = await action();
+      if (items === null) return;
       if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
       if (items.length > 0) {
         setActiveModal({ type: 'shortcut_import', items });
       } else {
-        pushToast('No importable shortcuts or executables found.', 'warning');
+        pushToast(emptyMessage, emptyLevel);
       }
     } catch (err) {
-      pushToast(`Failed to import shortcut: ${String(err)}`, 'error');
+      pushToast(`Failed to ${label}: ${String(err)}`, 'error');
     } finally {
       addBusyRef.current = false;
       setAddBusy(false);
     }
   };
 
-  const handleScanCustomFolder = async () => {
-    if (addBusyRef.current) return;
-    setAddOpen(false);
-    addBusyRef.current = true;
-    setAddBusy(true);
-    try {
-      const folder = await arcusApi.pickFolder('Select Folder to Scan for PC Games');
-      if (!folder) return;
-      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
-      const items = await arcusApi.scanCustomGamesFolder(folder);
-      if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
-      if (items.length > 0) {
-        setActiveModal({ type: 'shortcut_import', items });
-      } else {
-        pushToast('No game executables found in that folder.', 'info');
-      }
-    } catch (err) {
-      pushToast(`Failed to scan folder: ${String(err)}`, 'error');
-    } finally {
-      addBusyRef.current = false;
-      setAddBusy(false);
-    }
-  };
+  const handleImportShortcut = () =>
+    runAddAction(
+      'import shortcut',
+      async () => {
+        const picked = await arcusApi.pickFiles('Select Shortcut(s) or Executable(s)', ['lnk', 'url', 'exe']);
+        if (picked.length === 0) return null;
+        if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return null;
+        return arcusApi.parseShortcuts(picked);
+      },
+      'No importable shortcuts or executables found.',
+      'warning'
+    );
+
+  const handleScanCustomFolder = () =>
+    runAddAction(
+      'scan folder',
+      async () => {
+        const folder = await arcusApi.pickFolder('Select Folder to Scan for PC Games');
+        if (!folder) return null;
+        if (activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return null;
+        return arcusApi.scanCustomGamesFolder(folder);
+      },
+      'No game executables found in that folder.',
+      'info'
+    );
 
   // Derived filter options
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
     for (const g of games) {
       for (const s of g.sources ?? []) {
-        if (s.platform_label && s.platform_label.trim()) {
-          set.add(s.platform_label.trim());
-        }
+        const lbl = s.platform_label?.trim();
+        if (lbl) set.add(lbl);
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [games]);
 
   const availableGenerations = useMemo(() => {
-    const source =
-      settings.generations && settings.generations.length > 0
-        ? settings.generations
-        : DEFAULT_GENERATIONS;
+    const source = settings.generations?.length ? settings.generations : DEFAULT_GENERATIONS;
     return [...source].sort((a, b) => a.start_date.localeCompare(b.start_date));
   }, [settings.generations]);
 
   const availableSources = useMemo(() => {
     const present = new Set<LauncherType>();
     for (const g of games) {
-      for (const s of g.sources ?? []) {
-        present.add(s.launcher_type);
-      }
+      for (const s of g.sources ?? []) present.add(s.launcher_type);
     }
-    const ordered: LauncherType[] = [];
-    for (const src of ALL_SOURCE_TYPES) {
-      if (present.has(src) || STORE_LAUNCHERS.includes(src as typeof STORE_LAUNCHERS[number]) || src === 'emulator') {
-        ordered.push(src);
-      }
-    }
-    return ordered;
+    return ALL_SOURCE_TYPES.filter(
+      (src) =>
+        present.has(src) ||
+        STORE_LAUNCHERS.includes(src as (typeof STORE_LAUNCHERS)[number]) ||
+        src === 'emulator'
+    );
   }, [games]);
 
   const visibilityMode: VisibilityFilterMode =
     filters.visibility_mode ?? (filters.show_hidden ? 'both' : 'visible');
   const metadataFilter: MetadataDevFilter = filters.metadata_filter ?? 'all';
 
-  const activeFilterCount = useMemo(() => {
-    let count = 0;
-    if (visibilityMode !== 'visible') count += 1;
-    if (filters.platforms.length > 0) count += 1;
-    if (filters.generation_ids.length > 0) count += 1;
-    if (filters.edition_tags.length > 0) count += 1;
-    if (filters.controller_mode !== 'both') count += 1;
-    if (filters.completion_statuses.length > 0) count += 1;
-    if (filters.sources.length > 0) count += 1;
-    if (devMode && metadataFilter !== 'all') count += 1;
-    return count;
-  }, [
-    devMode,
-    filters.completion_statuses.length,
-    filters.controller_mode,
-    filters.edition_tags.length,
-    filters.generation_ids.length,
-    filters.platforms.length,
-    filters.sources.length,
-    metadataFilter,
-    visibilityMode,
-  ]);
+  const filterConfigs: {
+    key: FilterSubmenuKey;
+    label: string;
+    summary: string;
+    active: boolean;
+    options: OptionItem<string>[];
+    selectedValues: string[];
+    multiSelect?: boolean;
+    allOption?: { label: string; onClear: () => void };
+    emptyMessage?: string;
+    onSelect: (value: string, ctrlKey: boolean) => void;
+  }[] = [
+    {
+      key: 'visibility',
+      label: 'Visibility',
+      summary: VISIBILITY_OPTIONS.find((o) => o.value === visibilityMode)?.label ?? 'Visible',
+      active: visibilityMode !== 'visible',
+      options: VISIBILITY_OPTIONS,
+      selectedValues: [visibilityMode],
+      onSelect: (value) => updateFilters({ visibility_mode: value as VisibilityFilterMode }),
+    },
+    {
+      key: 'platform',
+      label: 'Platform',
+      summary: summarizeMulti(filters.platforms),
+      active: filters.platforms.length > 0,
+      options: availablePlatforms.map((plat) => ({ value: plat, label: plat })),
+      selectedValues: filters.platforms,
+      multiSelect: true,
+      allOption: { label: 'All Platforms', onClear: () => updateFilters({ platforms: [] }) },
+      emptyMessage: 'No platforms found',
+      onSelect: (plat, ctrl) => updateFilters({ platforms: toggleMultiValue(filters.platforms, plat, ctrl) }),
+    },
+    {
+      key: 'generation',
+      label: 'Generation',
+      summary: summarizeMulti(filters.generation_ids, (id) => availableGenerations.find((g) => g.id === id)?.name ?? id),
+      active: filters.generation_ids.length > 0,
+      options: availableGenerations.map((gen) => ({ value: gen.id, label: gen.name })),
+      selectedValues: filters.generation_ids,
+      multiSelect: true,
+      allOption: { label: 'All Generations', onClear: () => updateFilters({ generation_ids: [] }) },
+      onSelect: (id, ctrl) => updateFilters({ generation_ids: toggleMultiValue(filters.generation_ids, id, ctrl) }),
+    },
+    {
+      key: 'release_type',
+      label: 'Release Type',
+      summary: filters.edition_tags.length === 0 ? 'All' : filters.edition_tags.map((t) => RELEASE_TYPE_OPTIONS.find((o) => o.value === t)?.label ?? t).join(', '),
+      active: filters.edition_tags.length > 0,
+      options: RELEASE_TYPE_OPTIONS,
+      selectedValues: filters.edition_tags,
+      multiSelect: true,
+      allOption: { label: 'All', onClear: () => updateFilters({ edition_tags: [] }) },
+      onSelect: (tag, ctrl) => updateFilters({ edition_tags: toggleMultiValue(filters.edition_tags, tag as EditionTag, ctrl) }),
+    },
+    {
+      key: 'controller',
+      label: 'Controller',
+      summary: CONTROLLER_OPTIONS.find((o) => o.value === filters.controller_mode)?.label ?? 'Both',
+      active: filters.controller_mode !== 'both',
+      options: CONTROLLER_OPTIONS,
+      selectedValues: [filters.controller_mode],
+      onSelect: (value) => updateFilters({ controller_mode: value as ControllerFilterMode }),
+    },
+    {
+      key: 'completion',
+      label: 'Completion',
+      summary: summarizeMulti(filters.completion_statuses, (v) => COMPLETION_OPTIONS.find((o) => o.value === v)?.label ?? v),
+      active: filters.completion_statuses.length > 0,
+      options: COMPLETION_OPTIONS,
+      selectedValues: filters.completion_statuses,
+      multiSelect: true,
+      allOption: { label: 'All', onClear: () => updateFilters({ completion_statuses: [] }) },
+      onSelect: (status, ctrl) => updateFilters({ completion_statuses: toggleMultiValue(filters.completion_statuses, status as CompletionStatus, ctrl) }),
+    },
+    {
+      key: 'source',
+      label: 'Source',
+      summary: summarizeMulti(filters.sources, (s) => LAUNCHER_LABELS[s as LauncherType] ?? s),
+      active: filters.sources.length > 0,
+      options: availableSources.map((src) => ({
+        value: src,
+        label: LAUNCHER_LABELS[src] ?? src,
+        icon: <StoreIcon store={src} className="h-3.5 w-3.5 shrink-0 text-slate-400" />,
+      })),
+      selectedValues: filters.sources,
+      multiSelect: true,
+      allOption: { label: 'All Sources', onClear: () => updateFilters({ sources: [] }) },
+      onSelect: (src, ctrl) => updateFilters({ sources: toggleMultiValue(filters.sources, src as LauncherType, ctrl) }),
+    },
+    ...(devMode
+      ? [
+          {
+            key: 'metadata' as const,
+            label: 'Metadata',
+            summary: METADATA_OPTIONS.find((o) => o.value === metadataFilter)?.label ?? 'All',
+            active: metadataFilter !== 'all',
+            options: METADATA_OPTIONS,
+            selectedValues: [metadataFilter],
+            onSelect: (value: string) => updateFilters({ metadata_filter: value as MetadataDevFilter }),
+          },
+        ]
+      : []),
+  ];
 
-  const currentSortLabel =
-    SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
+  const activeFilterCount = filterConfigs.reduce((n, row) => n + (row.active ? 1 : 0), 0);
+  const currentSortLabel = SORT_OPTIONS.find((o) => o.value === filters.sort_by)?.label ?? 'Title (A–Z)';
 
   const searchResults = useMemo(() => {
     const q = foldDiacritics(filters.search_query.trim());
@@ -454,11 +642,9 @@ export function Header() {
         if (!foldDiacritics(s.name).includes(q)) return false;
         if (visibilityMode === 'both') return true;
         const members = collectSeriesGames(s.id);
-        if (visibilityMode === 'visible') {
-          const allHidden = members.length > 0 && members.every((g) => g.is_hidden);
-          return !allHidden;
-        }
-        return members.some((g) => g.is_hidden);
+        return visibilityMode === 'visible'
+          ? !(members.length > 0 && members.every((g) => g.is_hidden))
+          : members.some((g) => g.is_hidden);
       })
       .slice(0, 4);
     const matchedGames = games
@@ -489,11 +675,10 @@ export function Header() {
   const showSearchDropdown =
     searchFocused &&
     filters.search_query.trim().length > 0 &&
-    (searchResults.matchedSeries.length > 0 || searchResults.matchedGames.length > 0);
+    flatSearchResults.length > 0;
 
   const emulatorRomCount = useMemo(
-    () =>
-      games.filter((g) => (g.sources ?? []).some((s) => s.launcher_type === 'emulator')).length,
+    () => games.filter((g) => (g.sources ?? []).some((s) => s.launcher_type === 'emulator')).length,
     [games]
   );
 
@@ -509,416 +694,27 @@ export function Header() {
     const store = activeStoreStatus?.store ?? syncStatus.active_store;
     if (!store || store === 'all') return 'Syncing Library';
     if (store === 'emulator') return 'Scanning ROMs';
-    const label = (LAUNCHER_LABELS as Record<string, string>)[store] ?? store;
-    return `Syncing ${label}`;
+    return `Syncing ${(LAUNCHER_LABELS as Record<string, string>)[store] ?? store}`;
   })();
 
-  const activePhaseLabel = (() => {
-    switch (activeStoreStatus?.phase) {
-      case 'scanning_installed':
-        return 'Scanning installed';
-      case 'syncing_owned':
-        return 'Syncing owned games';
-      case 'fetching_metadata':
-        return 'Fetching metadata';
-      case 'complete':
-        return 'Complete';
-      case 'cancelling':
-        return 'Cancelling…';
-      case 'cancelled':
-        return 'Cancelled';
-      case 'error':
-        return 'Error';
-      default:
-        return 'Working';
-    }
-  })();
-
+  const activePhaseLabel = SYNC_PHASE_LABELS[activeStoreStatus?.phase ?? ''] ?? 'Working';
   const syncCurrent = activeStoreStatus?.progress_current ?? 0;
   const syncTotal = activeStoreStatus?.progress_total ?? 0;
-  const syncPercent =
-    syncTotal > 0 ? Math.min(100, Math.round((syncCurrent / syncTotal) * 100)) : null;
+  const syncPercent = syncTotal > 0 ? Math.min(100, Math.round((syncCurrent / syncTotal) * 100)) : null;
 
   const isCollectionsActive = activeView === 'series' || activeView === 'series_hub';
   const isLibraryActive = !isCollectionsActive;
 
-  const visibilitySummary =
-    VISIBILITY_OPTIONS.find((o) => o.value === visibilityMode)?.label ?? 'Visible';
-  const platformSummary =
-    filters.platforms.length === 0
-      ? 'All'
-      : filters.platforms.length === 1
-      ? filters.platforms[0]
-      : `${filters.platforms[0]} +${filters.platforms.length - 1}`;
-  const generationSummary =
-    filters.generation_ids.length === 0
-      ? 'All'
-      : (() => {
-          const first =
-            availableGenerations.find((g) => g.id === filters.generation_ids[0])?.name ??
-            filters.generation_ids[0];
-          return filters.generation_ids.length === 1
-            ? first
-            : `${first} +${filters.generation_ids.length - 1}`;
-        })();
-  const releaseTypeSummary =
-    filters.edition_tags.length === 0
-      ? 'All'
-      : filters.edition_tags
-          .map((t) => RELEASE_TYPE_OPTIONS.find((o) => o.value === t)?.label ?? t)
-          .join(', ');
-  const controllerSummary =
-    CONTROLLER_OPTIONS.find((o) => o.value === filters.controller_mode)?.label ?? 'Both';
-  const completionSummary =
-    filters.completion_statuses.length === 0
-      ? 'All'
-      : filters.completion_statuses.length === 1
-      ? COMPLETION_OPTIONS.find((o) => o.value === filters.completion_statuses[0])?.label ??
-        filters.completion_statuses[0]
-      : `${
-          COMPLETION_OPTIONS.find((o) => o.value === filters.completion_statuses[0])?.label ??
-          filters.completion_statuses[0]
-        } +${filters.completion_statuses.length - 1}`;
-  const sourceSummary =
-    filters.sources.length === 0
-      ? 'All'
-      : filters.sources.length === 1
-      ? LAUNCHER_LABELS[filters.sources[0]] ?? filters.sources[0]
-      : `${LAUNCHER_LABELS[filters.sources[0]] ?? filters.sources[0]} +${
-          filters.sources.length - 1
-        }`;
-  const metadataSummary =
-    METADATA_OPTIONS.find((o) => o.value === metadataFilter)?.label ?? 'All';
-
-  const filterRows: {
-    key: FilterSubmenuKey;
-    label: string;
-    summary: string;
-    active: boolean;
-  }[] = [
-    {
-      key: 'visibility',
-      label: 'Visibility',
-      summary: visibilitySummary,
-      active: visibilityMode !== 'visible',
-    },
-    {
-      key: 'platform',
-      label: 'Platform',
-      summary: platformSummary,
-      active: filters.platforms.length > 0,
-    },
-    {
-      key: 'generation',
-      label: 'Generation',
-      summary: generationSummary,
-      active: filters.generation_ids.length > 0,
-    },
-    {
-      key: 'release_type',
-      label: 'Release Type',
-      summary: releaseTypeSummary,
-      active: filters.edition_tags.length > 0,
-    },
-    {
-      key: 'controller',
-      label: 'Controller',
-      summary: controllerSummary,
-      active: filters.controller_mode !== 'both',
-    },
-    {
-      key: 'completion',
-      label: 'Completion',
-      summary: completionSummary,
-      active: filters.completion_statuses.length > 0,
-    },
-    {
-      key: 'source',
-      label: 'Source',
-      summary: sourceSummary,
-      active: filters.sources.length > 0,
-    },
-    ...(devMode
-      ? [
-          {
-            key: 'metadata' as const,
-            label: 'Metadata',
-            summary: metadataSummary,
-            active: metadataFilter !== 'all',
-          },
-        ]
-      : []),
-  ];
-
-  const renderFilterFlyout = (key: FilterSubmenuKey) => {
-    const itemCls = (selected: boolean) =>
-      `flex w-full items-center justify-between gap-2 rounded-none px-3 py-1.5 text-left text-xs transition-colors ${
-        selected
-          ? 'bg-[#06C8C8]/18 font-semibold text-[#2DD4BF]'
-          : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
-      }`;
-
-    if (key === 'visibility') {
-      return (
-        <FilterFlyoutPanel key={key}>
-          {VISIBILITY_OPTIONS.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => updateFilters({ visibility_mode: opt.value })}
-              className={itemCls(visibilityMode === opt.value)}
-            >
-              <span>{opt.label}</span>
-              {visibilityMode === opt.value && (
-                <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-              )}
-            </button>
-          ))}
-        </FilterFlyoutPanel>
-      );
+  const selectSearchResult = (kind: 'series' | 'game', id: string) => {
+    if (kind === 'series') {
+      navigateSeriesHub(id, undefined, undefined, visibilityMode !== 'visible');
+    } else {
+      navigateGameDetail(id);
     }
-
-    if (key === 'platform') {
-      return (
-        <FilterFlyoutPanel key={key}>
-          <button
-            type="button"
-            onClick={() => updateFilters({ platforms: [] })}
-            className={itemCls(filters.platforms.length === 0)}
-          >
-            <span>All Platforms</span>
-            {filters.platforms.length === 0 && (
-              <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-            )}
-          </button>
-          {availablePlatforms.length > 0 && <div className="my-1 h-px bg-white/[0.06]" />}
-          {availablePlatforms.map((plat) => {
-            const selected = filters.platforms.includes(plat);
-            return (
-              <button
-                key={plat}
-                type="button"
-                title="Click to select, Ctrl+Click for multi-select"
-                onClick={(e) =>
-                  updateFilters({
-                    platforms: toggleMultiValue(filters.platforms, plat, e.ctrlKey || e.metaKey),
-                  })
-                }
-                className={itemCls(selected)}
-              >
-                <span className="truncate">{plat}</span>
-                {selected && <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />}
-              </button>
-            );
-          })}
-          {availablePlatforms.length === 0 && (
-            <div className="px-3 py-1.5 text-[11px] text-slate-500">No platforms found</div>
-          )}
-        </FilterFlyoutPanel>
-      );
-    }
-
-    if (key === 'generation') {
-      return (
-        <FilterFlyoutPanel key={key}>
-          <button
-            type="button"
-            onClick={() => updateFilters({ generation_ids: [] })}
-            className={itemCls(filters.generation_ids.length === 0)}
-          >
-            <span>All Generations</span>
-            {filters.generation_ids.length === 0 && (
-              <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-            )}
-          </button>
-          {availableGenerations.length > 0 && <div className="my-1 h-px bg-white/[0.06]" />}
-          {availableGenerations.map((gen) => {
-            const selected = filters.generation_ids.includes(gen.id);
-            return (
-              <button
-                key={gen.id}
-                type="button"
-                title="Click to select, Ctrl+Click for multi-select"
-                onClick={(e) =>
-                  updateFilters({
-                    generation_ids: toggleMultiValue(
-                      filters.generation_ids,
-                      gen.id,
-                      e.ctrlKey || e.metaKey
-                    ),
-                  })
-                }
-                className={itemCls(selected)}
-              >
-                <span className="truncate">{gen.name}</span>
-                {selected && <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />}
-              </button>
-            );
-          })}
-        </FilterFlyoutPanel>
-      );
-    }
-
-    if (key === 'release_type') {
-      return (
-        <FilterFlyoutPanel key={key}>
-          <button
-            type="button"
-            onClick={() => updateFilters({ edition_tags: [] })}
-            className={itemCls(filters.edition_tags.length === 0)}
-          >
-            <span>All</span>
-            {filters.edition_tags.length === 0 && (
-              <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-            )}
-          </button>
-          <div className="my-1 h-px bg-white/[0.06]" />
-          {RELEASE_TYPE_OPTIONS.map((opt) => {
-            const selected = filters.edition_tags.includes(opt.value);
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                title="Click to select, Ctrl+Click for multi-select"
-                onClick={(e) =>
-                  updateFilters({
-                    edition_tags: toggleMultiValue(
-                      filters.edition_tags,
-                      opt.value,
-                      e.ctrlKey || e.metaKey
-                    ),
-                  })
-                }
-                className={itemCls(selected)}
-              >
-                <span>{opt.label}</span>
-                {selected && <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />}
-              </button>
-            );
-          })}
-        </FilterFlyoutPanel>
-      );
-    }
-
-    if (key === 'controller') {
-      return (
-        <FilterFlyoutPanel key={key}>
-          {CONTROLLER_OPTIONS.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => updateFilters({ controller_mode: opt.value })}
-              className={itemCls(filters.controller_mode === opt.value)}
-            >
-              <span>{opt.label}</span>
-              {filters.controller_mode === opt.value && (
-                <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-              )}
-            </button>
-          ))}
-        </FilterFlyoutPanel>
-      );
-    }
-
-    if (key === 'completion') {
-      return (
-        <FilterFlyoutPanel key={key}>
-          <button
-            type="button"
-            onClick={() => updateFilters({ completion_statuses: [] })}
-            className={itemCls(filters.completion_statuses.length === 0)}
-          >
-            <span>All</span>
-            {filters.completion_statuses.length === 0 && (
-              <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-            )}
-          </button>
-          <div className="my-1 h-px bg-white/[0.06]" />
-          {COMPLETION_OPTIONS.map((opt) => {
-            const selected = filters.completion_statuses.includes(opt.value);
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                title="Click to select, Ctrl+Click for multi-select"
-                onClick={(e) =>
-                  updateFilters({
-                    completion_statuses: toggleMultiValue(
-                      filters.completion_statuses,
-                      opt.value,
-                      e.ctrlKey || e.metaKey
-                    ),
-                  })
-                }
-                className={itemCls(selected)}
-              >
-                <span>{opt.label}</span>
-                {selected && <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />}
-              </button>
-            );
-          })}
-        </FilterFlyoutPanel>
-      );
-    }
-
-    if (key === 'source') {
-      return (
-        <FilterFlyoutPanel key={key}>
-          <button
-            type="button"
-            onClick={() => updateFilters({ sources: [] })}
-            className={itemCls(filters.sources.length === 0)}
-          >
-            <span>All Sources</span>
-            {filters.sources.length === 0 && (
-              <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-            )}
-          </button>
-          <div className="my-1 h-px bg-white/[0.06]" />
-          {availableSources.map((src) => {
-            const selected = filters.sources.includes(src);
-            return (
-              <button
-                key={src}
-                type="button"
-                title="Click to select, Ctrl+Click for multi-select"
-                onClick={(e) =>
-                  updateFilters({
-                    sources: toggleMultiValue(filters.sources, src, e.ctrlKey || e.metaKey),
-                  })
-                }
-                className={itemCls(selected)}
-              >
-                <span className="flex items-center gap-2 truncate">
-                  <StoreIcon store={src} className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                  <span className="truncate">{LAUNCHER_LABELS[src] ?? src}</span>
-                </span>
-                {selected && <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />}
-              </button>
-            );
-          })}
-        </FilterFlyoutPanel>
-      );
-    }
-
-    return (
-      <FilterFlyoutPanel key={key}>
-        {METADATA_OPTIONS.map((opt) => (
-          <button
-            key={opt.value}
-            type="button"
-            onClick={() => updateFilters({ metadata_filter: opt.value })}
-            className={itemCls(metadataFilter === opt.value)}
-          >
-            <span>{opt.label}</span>
-            {metadataFilter === opt.value && (
-              <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />
-            )}
-          </button>
-        ))}
-      </FilterFlyoutPanel>
-    );
+    setSearchFocused(false);
+    setActiveResultIndex(-1);
   };
+
 
   return (
     <>
@@ -926,23 +722,23 @@ export function Header() {
         {/* Strip 1: Titlebar drag strip + native sharp window controls */}
         <div
           data-tauri-drag-region
-          onDoubleClick={handleHeaderDoubleClick}
+          onDoubleClick={(e) => {
+            if ((e.target as HTMLElement).closest('button, input, select, a, [data-no-drag]')) return;
+            handleToggleMaximize();
+          }}
           className="flex h-7 shrink-0 items-center justify-between border-b border-white/[0.05] bg-[#0B0D12] pl-3 pr-0"
         >
-          <span
-            data-tauri-drag-region
-            className="text-[11px] font-medium tracking-wide text-slate-400"
-          >
+          <span data-tauri-drag-region className="text-[11px] font-medium tracking-wide text-slate-400">
             Arcus
           </span>
 
           <div className="flex h-full items-center">
             <button
               type="button"
-              onClick={handleMinimize}
+              onClick={() => isTauriRuntime() && void getCurrentWindow().minimize()}
               title="Minimize"
               aria-label="Minimize window"
-              className="flex h-full w-10 items-center justify-center rounded-none text-slate-400 transition-colors hover:bg-white/[0.08] hover:text-white"
+              className={WIN_CTRL_BTN_CLS}
             >
               <Minus className="h-3 w-3" />
             </button>
@@ -951,17 +747,13 @@ export function Header() {
               onClick={handleToggleMaximize}
               title={isMaximized ? 'Restore' : 'Maximize'}
               aria-label={isMaximized ? 'Restore window' : 'Maximize window'}
-              className="flex h-full w-10 items-center justify-center rounded-none text-slate-400 transition-colors hover:bg-white/[0.08] hover:text-white"
+              className={WIN_CTRL_BTN_CLS}
             >
-              {isMaximized ? (
-                <Copy className="h-2.5 w-2.5 rotate-90" />
-              ) : (
-                <Square className="h-2.5 w-2.5" />
-              )}
+              {isMaximized ? <Copy className="h-2.5 w-2.5 rotate-90" /> : <Square className="h-2.5 w-2.5" />}
             </button>
             <button
               type="button"
-              onClick={handleClose}
+              onClick={() => isTauriRuntime() && void getCurrentWindow().close()}
               title="Close"
               aria-label="Close window"
               className="flex h-full w-10 items-center justify-center rounded-none text-slate-400 transition-colors hover:bg-rose-600 hover:text-white"
@@ -977,9 +769,7 @@ export function Header() {
           <div className="flex min-w-0 flex-nowrap items-center gap-2">
             <button
               type="button"
-              onClick={() =>
-                navigateLibrary({ resetSource: true, resetCategory: true, favoritesOnly: false })
-              }
+              onClick={() => navigateLibrary({ resetSource: true, resetCategory: true, favoritesOnly: false })}
               title="Arcus Library"
               aria-label="Arcus Library"
               className="flex shrink-0 items-center justify-center rounded-none p-1 transition-opacity hover:opacity-85"
@@ -987,30 +777,27 @@ export function Header() {
               <ArcusLogo className="h-5 w-5 shrink-0" />
             </button>
 
-            {/* Segmented switcher: Library | Collections */}
             <div className="flex shrink-0 items-center rounded-none border border-white/10 bg-[#0B0D12]">
-              <button
-                type="button"
-                onClick={() => navigateLibrary()}
-                className={`h-7 whitespace-nowrap rounded-none px-2.5 text-xs font-semibold transition-colors ${
-                  isLibraryActive
-                    ? 'bg-[#06C8C8] text-[#081214]'
-                    : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
-                }`}
-              >
-                Library
-              </button>
-              <button
-                type="button"
-                onClick={() => navigateSeriesList()}
-                className={`h-7 whitespace-nowrap rounded-none border-l border-white/10 px-2.5 text-xs font-semibold transition-colors ${
-                  isCollectionsActive
-                    ? 'bg-[#06C8C8] text-[#081214]'
-                    : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
-                }`}
-              >
-                Collections
-              </button>
+              {([
+                { label: 'Library', active: isLibraryActive, onClick: () => navigateLibrary(), border: '' },
+                {
+                  label: 'Collections',
+                  active: isCollectionsActive,
+                  onClick: () => navigateSeriesList(),
+                  border: 'border-l border-white/10',
+                },
+              ] as const).map((tab) => (
+                <button
+                  key={tab.label}
+                  type="button"
+                  onClick={tab.onClick}
+                  className={`h-7 whitespace-nowrap rounded-none ${tab.border} px-2.5 text-xs font-semibold transition-colors ${
+                    tab.active ? 'bg-[#06C8C8] text-[#081214]' : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
             <div className="h-4 w-px shrink-0 bg-white/10" />
@@ -1021,23 +808,8 @@ export function Header() {
                 type="button"
                 disabled={isCollectionsActive}
                 title={isCollectionsActive ? 'Filters apply to Library view' : undefined}
-                onClick={() => {
-                  setFiltersOpen((prev) => {
-                    const next = !prev;
-                    if (!next) setActiveSubmenu(null);
-                    return next;
-                  });
-                  setSortOpen(false);
-                  setAddOpen(false);
-                  setSyncOpen(false);
-                }}
-                className={`flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-none border px-2.5 text-xs font-medium transition-colors ${
-                  isCollectionsActive
-                    ? 'cursor-not-allowed border-white/10 bg-[#161B26] text-slate-500 opacity-50'
-                    : filtersOpen || activeFilterCount > 0
-                    ? 'border-[#06C8C8]/60 bg-[#06C8C8]/12 text-[#2DD4BF]'
-                    : 'border-white/10 bg-[#161B26] text-slate-200 hover:border-white/20 hover:text-white'
-                }`}
+                onClick={() => toggleMenu('filters')}
+                className={TOOLBAR_TRIGGER_CLS(isCollectionsActive, openMenu === 'filters' || activeFilterCount > 0)}
               >
                 <Filter className="h-3.5 w-3.5 shrink-0" />
                 <span>{activeFilterCount > 0 ? `Filters (${activeFilterCount})` : 'Filters'}</span>
@@ -1059,9 +831,9 @@ export function Header() {
                 </button>
               )}
 
-              {filtersOpen && !isCollectionsActive && (
+              {openMenu === 'filters' && !isCollectionsActive && (
                 <div className="absolute top-full left-0 z-40 mt-1 w-60 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
-                  {filterRows.map((row) => {
+                  {filterConfigs.map((row) => {
                     const isSubOpen = activeSubmenu === row.key;
                     return (
                       <div
@@ -1071,31 +843,32 @@ export function Header() {
                       >
                         <button
                           type="button"
-                          onClick={(e) => {
-                            if (e.detail === 0) {
-                              setActiveSubmenu((curr) => (curr === row.key ? null : row.key));
-                            } else {
-                              setActiveSubmenu(row.key);
-                            }
-                          }}
+                          onClick={(e) =>
+                            setActiveSubmenu((curr) => (e.detail === 0 && curr === row.key ? null : row.key))
+                          }
                           className={`flex w-full items-center justify-between gap-2 rounded-none px-3 py-1.5 text-left text-xs transition-colors ${
-                            isSubOpen
-                              ? 'bg-white/[0.08] text-white'
-                              : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
+                            isSubOpen ? 'bg-white/[0.08] text-white' : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
                           }`}
                         >
                           <span className="flex min-w-0 items-center gap-2">
                             <span className="font-medium">{row.label}</span>
-                            {row.active && (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />
-                            )}
+                            {row.active && <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />}
                           </span>
                           <span className="flex min-w-0 items-center gap-1 text-[11px] text-slate-400">
                             <span className="max-w-[92px] truncate">{row.summary}</span>
                             <ChevronRight className="h-3 w-3 shrink-0" />
                           </span>
                         </button>
-                        {isSubOpen && renderFilterFlyout(row.key)}
+                        {isSubOpen && (
+                          <FilterOptionList
+                            options={row.options}
+                            selectedValues={row.selectedValues}
+                            multiSelect={row.multiSelect}
+                            allOption={row.allOption}
+                            emptyMessage={row.emptyMessage}
+                            onSelect={row.onSelect}
+                          />
+                        )}
                       </div>
                     );
                   })}
@@ -1109,20 +882,8 @@ export function Header() {
                 type="button"
                 disabled={isCollectionsActive}
                 title={isCollectionsActive ? 'Sort applies to Library view' : undefined}
-                onClick={() => {
-                  setSortOpen((prev) => !prev);
-                  setFiltersOpen(false);
-                  setActiveSubmenu(null);
-                  setAddOpen(false);
-                  setSyncOpen(false);
-                }}
-                className={`flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-none border px-2.5 text-xs font-medium transition-colors ${
-                  isCollectionsActive
-                    ? 'cursor-not-allowed border-white/10 bg-[#161B26] text-slate-500 opacity-50'
-                    : sortOpen
-                    ? 'border-[#06C8C8]/60 bg-[#06C8C8]/12 text-[#2DD4BF]'
-                    : 'border-white/10 bg-[#161B26] text-slate-200 hover:border-white/20 hover:text-white'
-                }`}
+                onClick={() => toggleMenu('sort')}
+                className={TOOLBAR_TRIGGER_CLS(isCollectionsActive, openMenu === 'sort')}
               >
                 <ArrowUpDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 <span className="hidden xl:inline">{currentSortLabel}</span>
@@ -1130,7 +891,7 @@ export function Header() {
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
 
-              {sortOpen && !isCollectionsActive && (
+              {openMenu === 'sort' && !isCollectionsActive && (
                 <div className="absolute top-full left-0 z-40 mt-1 w-52 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
                   {SORT_OPTIONS.map((opt) => {
                     const active = filters.sort_by === opt.value;
@@ -1140,13 +901,9 @@ export function Header() {
                         type="button"
                         onClick={() => {
                           updateFilters({ sort_by: opt.value });
-                          setSortOpen(false);
+                          setOpenMenu(null);
                         }}
-                        className={`flex w-full items-center justify-between rounded-none px-3 py-1.5 text-left text-xs transition-colors ${
-                          active
-                            ? 'bg-[#06C8C8]/18 font-semibold text-[#2DD4BF]'
-                            : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
-                        }`}
+                        className={MENU_ITEM_CLS(active)}
                       >
                         <span>{opt.label}</span>
                         {active && <span className="h-1.5 w-1.5 rounded-none bg-[#06C8C8]" />}
@@ -1158,10 +915,7 @@ export function Header() {
             </div>
 
             {/* Cover Zoom Slider */}
-            <div
-              className="flex shrink-0 items-center gap-1.5 px-1"
-              title="Cover zoom (Ctrl + Wheel)"
-            >
+            <div className="flex shrink-0 items-center gap-1.5 px-1" title="Cover zoom (Ctrl + Wheel)">
               <input
                 type="range"
                 min={76}
@@ -1186,7 +940,7 @@ export function Header() {
                   onClick={() => setActiveModal({ type: 'missing_files' })}
                   title="Missing Files"
                   aria-label="Missing Files"
-                  className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-none border border-amber-400/30 bg-[#161B26] px-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/15"
+                  className={DEV_TOOL_BTN_CLS}
                 >
                   <AlertTriangle className="h-3 w-3 shrink-0" />
                   <span className="hidden xl:inline">Missing Files</span>
@@ -1196,7 +950,7 @@ export function Header() {
                   onClick={() => setActiveModal({ type: 'duplicate_finder' })}
                   title="Duplicates"
                   aria-label="Duplicates"
-                  className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-none border border-amber-400/30 bg-[#161B26] px-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/15"
+                  className={DEV_TOOL_BTN_CLS}
                 >
                   <CopyCheck className="h-3 w-3 shrink-0" />
                   <span className="hidden xl:inline">Duplicates</span>
@@ -1231,32 +985,21 @@ export function Header() {
                   }}
                   onKeyDown={(e) => {
                     if (!showSearchDropdown || flatSearchResults.length === 0) return;
-                    if (e.key === 'ArrowDown') {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                       e.preventDefault();
+                      const delta = e.key === 'ArrowDown' ? 1 : -1;
                       setActiveResultIndex((prev) =>
-                        prev < flatSearchResults.length - 1 ? prev + 1 : 0
-                      );
-                    } else if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setActiveResultIndex((prev) =>
-                        prev > 0 ? prev - 1 : flatSearchResults.length - 1
+                        prev === -1
+                          ? delta === 1
+                            ? 0
+                            : flatSearchResults.length - 1
+                          : (prev + delta + flatSearchResults.length) % flatSearchResults.length
                       );
                     } else if (e.key === 'Enter' && activeResultIndex >= 0) {
                       const chosen = flatSearchResults[activeResultIndex];
                       if (!chosen) return;
                       e.preventDefault();
-                      if (chosen.kind === 'series') {
-                        navigateSeriesHub(
-                          chosen.id,
-                          undefined,
-                          undefined,
-                          visibilityMode !== 'visible'
-                        );
-                      } else {
-                        navigateGameDetail(chosen.id);
-                      }
-                      setSearchFocused(false);
-                      setActiveResultIndex(-1);
+                      selectSearchResult(chosen.kind, chosen.id);
                     }
                   }}
                   placeholder="Search..."
@@ -1295,16 +1038,7 @@ export function Header() {
                             aria-selected={isActive}
                             type="button"
                             onMouseEnter={() => setActiveResultIndex(idx)}
-                            onClick={() => {
-                              navigateSeriesHub(
-                                s.id,
-                                undefined,
-                                undefined,
-                                visibilityMode !== 'visible'
-                              );
-                              setSearchFocused(false);
-                              setActiveResultIndex(-1);
-                            }}
+                            onClick={() => selectSearchResult('series', s.id)}
                             className={`flex w-full items-center gap-2 rounded-none px-2 py-1.5 text-left text-xs text-slate-200 transition-colors ${
                               isActive ? 'bg-white/[0.1] text-white' : 'hover:bg-white/[0.06]'
                             }`}
@@ -1330,11 +1064,12 @@ export function Header() {
                         const flatIdx = searchResults.matchedSeries.length + gIdx;
                         const isActive = activeResultIndex === flatIdx;
                         const defaultSrc = g.sources?.find((s) => s.is_default) ?? g.sources?.[0];
-                        const year = extractYear(g.release_date);
-                        const plat = defaultSrc?.platform_label?.trim() ?? '';
-                        const subtitle = [year, plat].filter(Boolean).join(' • ') || '—';
+                        const subtitle =
+                          [extractYear(g.release_date), defaultSrc?.platform_label?.trim()]
+                            .filter(Boolean)
+                            .join(' • ') || '—';
                         const posterPath = g.poster_path;
-                        const thumbFailed = posterPath ? failedSearchThumbs.has(posterPath) : true;
+                        const showThumb = Boolean(posterPath && !failedSearchThumbs.has(posterPath));
                         return (
                           <button
                             key={g.id}
@@ -1343,27 +1078,20 @@ export function Header() {
                             aria-selected={isActive}
                             type="button"
                             onMouseEnter={() => setActiveResultIndex(flatIdx)}
-                            onClick={() => {
-                              navigateGameDetail(g.id);
-                              setSearchFocused(false);
-                              setActiveResultIndex(-1);
-                            }}
+                            onClick={() => selectSearchResult('game', g.id)}
                             className={`flex w-full items-center gap-2 rounded-none px-2 py-1 text-left text-xs text-slate-200 transition-colors ${
                               isActive ? 'bg-white/[0.1] text-white' : 'hover:bg-white/[0.06]'
                             }`}
                           >
                             <div className="h-7 w-5 shrink-0 overflow-hidden rounded-none bg-[#0B0D12]">
-                              {posterPath && !thumbFailed && (
+                              {showThumb && posterPath && (
                                 <img
                                   src={toAssetUrl(posterPath)}
                                   alt=""
                                   onError={() =>
-                                    setFailedSearchThumbs((prev) => {
-                                      if (prev.has(posterPath)) return prev;
-                                      const next = new Set(prev);
-                                      next.add(posterPath);
-                                      return next;
-                                    })
+                                    setFailedSearchThumbs((prev) =>
+                                      prev.has(posterPath) ? prev : new Set(prev).add(posterPath)
+                                    )
                                   }
                                   className="h-full w-full object-cover"
                                 />
@@ -1391,56 +1119,51 @@ export function Header() {
             <div ref={addRef} className="relative shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  setAddOpen((prev) => !prev);
-                  setFiltersOpen(false);
-                  setActiveSubmenu(null);
-                  setSortOpen(false);
-                  setSyncOpen(false);
-                }}
+                onClick={() => toggleMenu('add')}
                 title="Add game"
                 aria-label="Add game menu"
-                className={`flex h-7 items-center gap-1 whitespace-nowrap rounded-none border px-2 text-xs font-medium transition-colors ${
-                  addOpen
-                    ? 'border-[#06C8C8]/60 bg-[#06C8C8]/12 text-[#2DD4BF]'
-                    : 'border-white/10 bg-[#161B26] text-slate-200 hover:border-white/20 hover:text-white'
-                }`}
+                className={`${TOOLBAR_TRIGGER_CLS(false, openMenu === 'add')} px-2`}
               >
                 <Plus className="h-3.5 w-3.5 shrink-0" />
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
 
-              {addOpen && (
+              {openMenu === 'add' && (
                 <div className="absolute top-full right-0 z-40 mt-1 w-56 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddOpen(false);
-                      setActiveModal({ type: 'add_manual_game' });
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white"
-                  >
-                    <Plus className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
-                    <span>Add Manual Game</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={addBusy}
-                    onClick={() => void handleImportShortcut()}
-                    className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <Link2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                    <span>Import Shortcut(s)</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={addBusy}
-                    onClick={() => void handleScanCustomFolder()}
-                    className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <FolderSearch className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                    <span>Scan Folder for PC Games</span>
-                  </button>
+                  {[
+                    {
+                      label: 'Add Manual Game',
+                      icon: <Plus className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />,
+                      disabled: false,
+                      onClick: () => {
+                        setOpenMenu(null);
+                        setActiveModal({ type: 'add_manual_game' });
+                      },
+                    },
+                    {
+                      label: 'Import Shortcut(s)',
+                      icon: <Link2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />,
+                      disabled: addBusy,
+                      onClick: () => void handleImportShortcut(),
+                    },
+                    {
+                      label: 'Scan Folder for PC Games',
+                      icon: <FolderSearch className="h-3.5 w-3.5 shrink-0 text-slate-400" />,
+                      disabled: addBusy,
+                      onClick: () => void handleScanCustomFolder(),
+                    },
+                  ].map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      disabled={item.disabled}
+                      onClick={item.onClick}
+                      className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {item.icon}
+                      <span>{item.label}</span>
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
@@ -1449,37 +1172,27 @@ export function Header() {
             <div ref={syncRef} className="relative shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  setSyncOpen((prev) => !prev);
-                  setFiltersOpen(false);
-                  setActiveSubmenu(null);
-                  setSortOpen(false);
-                  setAddOpen(false);
-                }}
+                onClick={() => toggleMenu('sync')}
                 className="flex h-7 items-center gap-1.5 whitespace-nowrap rounded-none bg-[#06C8C8] px-2.5 text-xs font-semibold text-[#081214] transition-colors hover:bg-[#1ADADA]"
               >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 shrink-0 ${syncStatus.is_syncing ? 'animate-spin' : ''}`}
-                />
+                <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${syncStatus.is_syncing ? 'animate-spin' : ''}`} />
                 <span>{syncStatus.is_syncing ? 'Syncing...' : 'Sync'}</span>
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
 
-              {syncOpen && (
+              {openMenu === 'sync' && (
                 <div className="absolute top-full right-0 z-40 mt-1 w-72 overflow-hidden rounded-none border border-white/10 bg-[#161B26] p-1 shadow-2xl">
                   <button
                     type="button"
                     disabled={syncStatus.is_syncing}
                     onClick={() => {
                       void triggerSync('all');
-                      setSyncOpen(false);
+                      setOpenMenu(null);
                     }}
                     className="flex w-full items-center justify-between rounded-none bg-[#06C8C8]/12 px-3 py-2 text-left text-xs font-semibold text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className="flex items-center gap-2">
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${syncStatus.is_syncing ? 'animate-spin' : ''}`}
-                      />
+                      <RefreshCw className={`h-3.5 w-3.5 ${syncStatus.is_syncing ? 'animate-spin' : ''}`} />
                       All Sources
                     </span>
                   </button>
@@ -1489,7 +1202,7 @@ export function Header() {
                       type="button"
                       onClick={() => {
                         void cancelSync();
-                        setSyncOpen(false);
+                        setOpenMenu(null);
                       }}
                       className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/12 px-3 py-1.5 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 hover:text-rose-200"
                     >
@@ -1503,68 +1216,38 @@ export function Header() {
                   <div className="space-y-0.5">
                     {STORE_LAUNCHERS.map((store) => {
                       const cfg = settings.stores[store];
-                      const st = syncStatus.stores[store];
+                      const subtitle = cfg?.connected
+                        ? `${cfg.last_game_count ?? 0} games • ${formatRelativeDate(cfg.last_synced_at)}`
+                        : cfg?.enabled
+                        ? 'Enabled • local scan'
+                        : 'Not connected';
                       return (
-                        <button
+                        <SyncSourceRow
                           key={store}
-                          type="button"
+                          store={store}
+                          label={LAUNCHER_LABELS[store]}
+                          subtitle={subtitle}
+                          isRunning={Boolean(syncStatus.stores[store]?.is_running)}
                           disabled={syncStatus.is_syncing}
                           onClick={() => {
                             void triggerSync(store);
-                            setSyncOpen(false);
+                            setOpenMenu(null);
                           }}
-                          className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <StoreIcon store={store} className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                            <div className="min-w-0">
-                              <p className="truncate text-xs font-medium text-slate-200">
-                                {LAUNCHER_LABELS[store]}
-                              </p>
-                              <p className="truncate text-[10px] text-slate-500">
-                                {cfg?.connected
-                                  ? `${cfg.last_game_count ?? 0} games • ${formatRelativeDate(cfg.last_synced_at)}`
-                                  : cfg?.enabled
-                                  ? 'Enabled • local scan'
-                                  : 'Not connected'}
-                              </p>
-                            </div>
-                          </div>
-                          <RefreshCw
-                            className={`h-3 w-3 shrink-0 text-slate-500 ${
-                              st?.is_running ? 'animate-spin text-[#06C8C8]' : ''
-                            }`}
-                          />
-                        </button>
+                        />
                       );
                     })}
-                    <button
-                      type="button"
+                    <SyncSourceRow
+                      store="emulator"
+                      label="Emulator ROMs"
+                      subtitle={`${emulatorRomCount} ROM${emulatorRomCount === 1 ? '' : 's'} • ${formatRelativeDate(syncStatus.stores.emulator?.last_synced_at)}`}
+                      isRunning={Boolean(syncStatus.stores.emulator?.is_running)}
                       disabled={syncStatus.is_syncing}
+                      iconClassName="h-3.5 w-3.5 shrink-0 text-[#06C8C8]"
                       onClick={() => {
                         void triggerSync('emulator');
-                        setSyncOpen(false);
+                        setOpenMenu(null);
                       }}
-                      className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <StoreIcon store="emulator" className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
-                        <div className="min-w-0">
-                          <p className="truncate text-xs font-medium text-slate-200">
-                            Emulator ROMs
-                          </p>
-                          <p className="truncate text-[10px] text-slate-500">
-                            {emulatorRomCount} ROM{emulatorRomCount === 1 ? '' : 's'} •{' '}
-                            {formatRelativeDate(syncStatus.stores.emulator?.last_synced_at)}
-                          </p>
-                        </div>
-                      </div>
-                      <RefreshCw
-                        className={`h-3 w-3 shrink-0 text-slate-500 ${
-                          syncStatus.stores.emulator?.is_running ? 'animate-spin text-[#06C8C8]' : ''
-                        }`}
-                      />
-                    </button>
+                    />
                   </div>
                 </div>
               )}
@@ -1597,9 +1280,7 @@ export function Header() {
           <span className="shrink-0 font-semibold text-[#2DD4BF]">{activeSyncTitle}</span>
           <span className="shrink-0 text-slate-400">• {activePhaseLabel}</span>
           {activeStoreStatus?.detail_message && (
-            <span className="min-w-0 truncate text-slate-300">
-              {activeStoreStatus.detail_message}
-            </span>
+            <span className="min-w-0 truncate text-slate-300">{activeStoreStatus.detail_message}</span>
           )}
           <div className="flex-1" />
           {syncTotal > 0 && (

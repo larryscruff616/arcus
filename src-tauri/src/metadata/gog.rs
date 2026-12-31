@@ -144,6 +144,78 @@ pub(super) fn extract_gog_game_store_url(product_card_url: &str) -> Option<Strin
     Some(format!("https://www.gog.com/en/{}", rest.join("/")))
 }
 
+fn push_gog_art(list: &mut Vec<ArtworkCandidate>, raw: Option<&str>, prepend: bool) {
+    if let Some(s) = raw.filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s)) {
+        super::push_artwork_candidate(list, normalize_gog_img(s), "gog", prepend);
+    }
+}
+
+fn json_first_str(val: &serde_json::Value, ptr: &str) -> Option<String> {
+    normalize_non_empty(val.pointer(ptr).and_then(|v| v.as_str()))
+}
+
+fn extract_gog_series(product: &serde_json::Value) -> Option<String> {
+    product.get("series").and_then(|s| {
+        s.as_str()
+            .or_else(|| s.get("name").and_then(|n| n.as_str()))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    })
+}
+
+async fn fetch_gog_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
+    let resp = get_gog_with_429_retry(client, url).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
+        .await
+        .ok()
+}
+
+async fn fetch_gog_text(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = get_gog_with_429_retry(client, url).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    crate::artwork::read_response_text_limited(resp, MAX_METADATA_BODY_BYTES)
+        .await
+        .ok()
+}
+
+fn build_gog_fetched_metadata(
+    external_id: Option<String>,
+    title: Option<String>,
+    franchise_name: Option<String>,
+    release_date: Option<String>,
+    description: Option<String>,
+    developer: Option<String>,
+    publisher: Option<String>,
+    controller_support: Option<String>,
+    art: &ArtworkCandidates,
+) -> FetchedMetadata {
+    let release_year = release_date.as_deref().and_then(extract_year_from_str);
+    FetchedMetadata {
+        title,
+        franchise_name,
+        external_franchise_id: None,
+        release_date,
+        release_year,
+        description,
+        developer,
+        publisher,
+        controller_support,
+        is_non_numbered_mainline: false,
+        source: "gog".to_string(),
+        external_id,
+        steam_poster_url: art.posters.first().map(|c| c.url.clone()),
+        steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
+        steam_logo_url: art.logos.first().map(|c| c.url.clone()),
+        icon_url: None,
+    }
+}
+
 pub(super) async fn fetch_gog_product_details(
     product_id: &str,
 ) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
@@ -177,206 +249,107 @@ pub(super) async fn fetch_gog_product_details(
     let mut franchise_name: Option<String> = None;
 
     let mut art = ArtworkCandidates::default();
-    if let Some(bg) = dv
-        .pointer("/images/background")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-    {
-        art.heroes.push(ArtworkCandidate {
-            url: normalize_gog_img(bg),
-            thumb_url: None,
-            width: None,
-            height: None,
-            source: "gog".to_string(),
-        });
-    }
+    push_gog_art(
+        &mut art.heroes,
+        dv.pointer("/images/background").and_then(|v| v.as_str()),
+        false,
+    );
     // Do NOT put v1 images/logo2x or images/logo into art.logos (opaque rectangular box).
 
     // 4. Query GOG v2 games endpoint for official high-res vertical cover, hero, logo, icon, dev/pub.
     let v2_url = format!("https://api.gog.com/v2/games/{product_id}");
-    if let Ok(vr) = get_gog_with_429_retry(&client, &v2_url).await {
-        if vr.status().is_success() {
-            if let Ok(vv) = crate::artwork::read_response_json_limited::<serde_json::Value>(
-                vr,
-                MAX_METADATA_BODY_BYTES,
-            )
-            .await
-            {
-                if let Some(box_art) = vv
-                    .pointer("/_links/boxArtImage/href")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                {
-                    let url = normalize_gog_img(box_art);
-                    if !art.posters.iter().any(|c| c.url == url) {
-                        art.posters.push(ArtworkCandidate {
-                            url,
-                            thumb_url: None,
-                            width: None,
-                            height: None,
-                            source: "gog".to_string(),
-                        });
-                    }
-                }
-                if let Some(bg) = vv
-                    .pointer("/_links/backgroundImage/href")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                {
-                    let url = normalize_gog_img(bg);
-                    if !art.heroes.iter().any(|c| c.url == url) {
-                        art.heroes.insert(
-                            0,
-                            ArtworkCandidate {
-                                url,
-                                thumb_url: None,
-                                width: None,
-                                height: None,
-                                source: "gog".to_string(),
-                            },
-                        );
-                    }
-                }
-                if let Some(logo) = vv
-                    .pointer("/_links/logo/href")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                {
-                    let url = normalize_gog_img(logo);
-                    if !art.logos.iter().any(|c| c.url == url) {
-                        art.logos.insert(
-                            0,
-                            ArtworkCandidate {
-                                url,
-                                thumb_url: None,
-                                width: None,
-                                height: None,
-                                source: "gog".to_string(),
-                            },
-                        );
-                    }
-                }
-                if developer.is_none() {
-                    developer = normalize_non_empty(
-                        vv.pointer("/_embedded/developers/0/name")
-                            .and_then(|v| v.as_str()),
-                    );
-                }
-                if publisher.is_none() {
-                    publisher = normalize_non_empty(
-                        vv.pointer("/_embedded/publishers/0/name")
-                            .and_then(|v| v.as_str()),
-                    );
-                }
-                if controller_support.is_none() {
-                    controller_support = parse_gog_features_controller_support(&vv);
-                }
-                if release_date.is_none() {
-                    release_date = vv
-                        .pointer("/_embedded/product/globalReleaseDate")
-                        .or_else(|| vv.get("globalReleaseDate"))
-                        .or_else(|| vv.get("releaseDate"))
-                        .and_then(|v| v.as_str())
-                        .and_then(normalize_release_date_iso);
-                }
-                if franchise_name.is_none() {
-                    franchise_name = vv
-                        .pointer("/_embedded/series/name")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
-                }
-            }
+    if let Some(vv) = fetch_gog_json(&client, &v2_url).await {
+        push_gog_art(
+            &mut art.posters,
+            vv.pointer("/_links/boxArtImage/href").and_then(|v| v.as_str()),
+            false,
+        );
+        push_gog_art(
+            &mut art.heroes,
+            vv.pointer("/_links/backgroundImage/href").and_then(|v| v.as_str()),
+            true,
+        );
+        push_gog_art(
+            &mut art.logos,
+            vv.pointer("/_links/logo/href").and_then(|v| v.as_str()),
+            true,
+        );
+        if developer.is_none() {
+            developer = json_first_str(&vv, "/_embedded/developers/0/name");
+        }
+        if publisher.is_none() {
+            publisher = json_first_str(&vv, "/_embedded/publishers/0/name");
+        }
+        if controller_support.is_none() {
+            controller_support = parse_gog_features_controller_support(&vv);
+        }
+        if release_date.is_none() {
+            release_date = vv
+                .pointer("/_embedded/product/globalReleaseDate")
+                .or_else(|| vv.get("globalReleaseDate"))
+                .or_else(|| vv.get("releaseDate"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_release_date_iso);
+        }
+        if franchise_name.is_none() {
+            franchise_name = json_first_str(&vv, "/_embedded/series/name");
         }
     }
 
     // 5. Scrape GOG store page productcardData for vertical boxArtImage, cropped hero, and missing fields.
-    if let Some(product_card_url) = dv.pointer("/links/product_card").and_then(|v| v.as_str()) {
-        if let Some(store_url) = extract_gog_game_store_url(product_card_url) {
-            if let Ok(sr) = get_gog_with_429_retry(&client, &store_url).await {
-                if sr.status().is_success() {
-                    if let Ok(html) =
-                        crate::artwork::read_response_text_limited(sr, MAX_METADATA_BODY_BYTES)
-                            .await
-                    {
-                        if let Some(card) = parse_gog_productcard_data(&html) {
-                            if let Some(box_art) = card
-                                .get("boxArtImage")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                            {
-                                let url = normalize_gog_img(box_art);
-                                if !art.posters.iter().any(|c| c.url == url) {
-                                    art.posters.insert(
-                                        0,
-                                        ArtworkCandidate {
-                                            url,
-                                            thumb_url: None,
-                                            width: None,
-                                            height: None,
-                                            source: "gog".to_string(),
-                                        },
-                                    );
-                                }
-                            }
-                            if let Some(bg_raw) = card
-                                .get("galaxyBackgroundImage")
-                                .or_else(|| card.get("backgroundImage"))
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                            {
-                                let mut bg_url = normalize_gog_img(bg_raw);
-                                // META-08: Only append _bg_crop_1920x655.jpg to unformatted hash filenames.
-                                if bg_url.ends_with(".jpg") {
-                                    let filename = bg_url.rsplit('/').next().unwrap_or("");
-                                    let stem = filename.strip_suffix(".jpg").unwrap_or("");
-                                    if !stem.is_empty() && !stem.contains('_') {
-                                        bg_url = format!(
-                                            "{}_bg_crop_1920x655.jpg",
-                                            &bg_url[..bg_url.len() - 4]
-                                        );
-                                    }
-                                }
-                                if !art.heroes.iter().any(|c| c.url == bg_url) {
-                                    art.heroes.insert(
-                                        0,
-                                        ArtworkCandidate {
-                                            url: bg_url,
-                                            thumb_url: None,
-                                            width: None,
-                                            height: None,
-                                            source: "gog".to_string(),
-                                        },
-                                    );
-                                }
-                            }
-                            if developer.is_none() {
-                                developer = normalize_non_empty(
-                                    card.pointer("/developers/0/name")
-                                        .or_else(|| card.pointer("/developers/0"))
-                                        .and_then(|v| v.as_str()),
-                                );
-                            }
-                            if publisher.is_none() {
-                                publisher = normalize_non_empty(
-                                    card.pointer("/publishers/0/name")
-                                        .or_else(|| card.pointer("/publishers/0"))
-                                        .and_then(|v| v.as_str()),
-                                );
-                            }
-                            if release_date.is_none() {
-                                release_date = card
-                                    .get("globalReleaseDate")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(normalize_release_date_iso);
-                            }
-                            if controller_support.is_none() {
-                                controller_support = parse_gog_features_controller_support(&card);
-                            }
-                        }
+    if let Some(store_url) = dv
+        .pointer("/links/product_card")
+        .and_then(|v| v.as_str())
+        .and_then(extract_gog_game_store_url)
+    {
+        if let Some(card) = fetch_gog_text(&client, &store_url)
+            .await
+            .and_then(|html| parse_gog_productcard_data(&html))
+        {
+            push_gog_art(
+                &mut art.posters,
+                card.get("boxArtImage").and_then(|v| v.as_str()),
+                true,
+            );
+            if let Some(bg_raw) = card
+                .get("galaxyBackgroundImage")
+                .or_else(|| card.get("backgroundImage"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
+            {
+                let mut bg_url = normalize_gog_img(bg_raw);
+                // META-08: Only append _bg_crop_1920x655.jpg to unformatted hash filenames.
+                if bg_url.ends_with(".jpg") {
+                    let filename = bg_url.rsplit('/').next().unwrap_or("");
+                    let stem = filename.strip_suffix(".jpg").unwrap_or("");
+                    if !stem.is_empty() && !stem.contains('_') {
+                        bg_url = format!("{}_bg_crop_1920x655.jpg", &bg_url[..bg_url.len() - 4]);
                     }
                 }
+                super::push_artwork_candidate(&mut art.heroes, bg_url, "gog", true);
+            }
+            if developer.is_none() {
+                developer = normalize_non_empty(
+                    card.pointer("/developers/0/name")
+                        .or_else(|| card.pointer("/developers/0"))
+                        .and_then(|v| v.as_str()),
+                );
+            }
+            if publisher.is_none() {
+                publisher = normalize_non_empty(
+                    card.pointer("/publishers/0/name")
+                        .or_else(|| card.pointer("/publishers/0"))
+                        .and_then(|v| v.as_str()),
+                );
+            }
+            if release_date.is_none() {
+                release_date = card
+                    .get("globalReleaseDate")
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_release_date_iso);
+            }
+            if controller_support.is_none() {
+                controller_support = parse_gog_features_controller_support(&card);
             }
         }
     }
@@ -403,12 +376,10 @@ pub(super) async fn fetch_gog_product_details(
                                 // META-21: Prefer exact_id match in a first pass.
                                 arr.iter()
                                     .find(|p| {
-                                        let pid = p.get("id").and_then(|v| {
-                                            v.as_str()
-                                                .map(String::from)
-                                                .or_else(|| v.as_u64().map(|n| n.to_string()))
-                                        });
-                                        pid.as_deref() == Some(product_id)
+                                        p.get("id")
+                                            .and_then(super::json_id_string)
+                                            .as_deref()
+                                            == Some(product_id)
                                     })
                                     .cloned()
                                     .or_else(|| {
@@ -416,51 +387,24 @@ pub(super) async fn fetch_gog_product_details(
                                     })
                             })
                         {
-                            if let Some(cover) = prod
-                                .get("coverVertical")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                            {
-                                let url = normalize_gog_img(cover);
-                                if !art.posters.iter().any(|c| c.url == url) {
-                                    art.posters.insert(
-                                        0,
-                                        ArtworkCandidate {
-                                            url,
-                                            thumb_url: None,
-                                            width: None,
-                                            height: None,
-                                            source: "gog".to_string(),
-                                        },
-                                    );
-                                }
-                            }
+                            push_gog_art(
+                                &mut art.posters,
+                                prod.get("coverVertical").and_then(|v| v.as_str()),
+                                true,
+                            );
                             // META-21: Only insert coverHorizontal if art.heroes is empty.
                             if art.heroes.is_empty() {
-                                if let Some(hero) = prod
-                                    .get("coverHorizontal")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                                {
-                                    let url = normalize_gog_img(hero);
-                                    art.heroes.push(ArtworkCandidate {
-                                        url,
-                                        thumb_url: None,
-                                        width: None,
-                                        height: None,
-                                        source: "gog".to_string(),
-                                    });
-                                }
+                                push_gog_art(
+                                    &mut art.heroes,
+                                    prod.get("coverHorizontal").and_then(|v| v.as_str()),
+                                    false,
+                                );
                             }
                             if developer.is_none() {
-                                developer = normalize_non_empty(
-                                    prod.pointer("/developers/0").and_then(|v| v.as_str()),
-                                );
+                                developer = json_first_str(&prod, "/developers/0");
                             }
                             if publisher.is_none() {
-                                publisher = normalize_non_empty(
-                                    prod.pointer("/publishers/0").and_then(|v| v.as_str()),
-                                );
+                                publisher = json_first_str(&prod, "/publishers/0");
                             }
                             if release_date.is_none() {
                                 release_date = prod
@@ -478,27 +422,17 @@ pub(super) async fn fetch_gog_product_details(
         }
     }
 
-    let release_year = release_date.as_deref().and_then(extract_year_from_str);
-
-    let meta = FetchedMetadata {
+    let meta = build_gog_fetched_metadata(
+        Some(product_id.to_string()),
         title,
         franchise_name,
-        external_franchise_id: None,
         release_date,
-        release_year,
         description,
         developer,
         publisher,
         controller_support,
-        is_non_numbered_mainline: false,
-        source: "gog".to_string(),
-        external_id: Some(product_id.to_string()),
-        steam_poster_url: art.posters.first().map(|c| c.url.clone()),
-        steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
-        steam_logo_url: art.logos.first().map(|c| c.url.clone()),
-        icon_url: None,
-    };
-
+        &art,
+    );
     Ok(Some((meta, art)))
 }
 
@@ -587,37 +521,22 @@ pub(super) async fn fetch_from_gog_with_year(
         return Ok(None);
     };
 
-    let product_id = product
-        .get("id")
-        .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
-
+    let product_id = product.get("id").and_then(super::json_id_string);
     let catalog_title = normalize_non_empty(product.get("title").and_then(|v| v.as_str()));
     let catalog_release_date = product
         .get("releaseDate")
         .and_then(|v| v.as_str())
         .and_then(normalize_release_date_iso);
     let catalog_controller_support = parse_gog_features_controller_support(product);
-    let catalog_developer = normalize_non_empty(
-        product
-            .get("developers")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str()),
-    );
-    let catalog_publisher = normalize_non_empty(
-        product
-            .get("publishers")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str()),
-    );
-    let catalog_franchise_name = product.get("series").and_then(|s| {
-        s.as_str()
-            .or_else(|| s.get("name").and_then(|n| n.as_str()))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(String::from)
-    });
+    let catalog_developer = json_first_str(product, "/developers/0");
+    let catalog_publisher = json_first_str(product, "/publishers/0");
+    let catalog_franchise_name = extract_gog_series(product);
+
+    let cover_raw = product
+        .get("coverVertical")
+        .or_else(|| product.get("boxArtImage"))
+        .and_then(|v| v.as_str());
+    let hero_raw = product.get("coverHorizontal").and_then(|v| v.as_str());
 
     if let Some(ref pid) = product_id {
         if let Ok(Some((mut meta, mut art))) = fetch_gog_product_details(pid).await {
@@ -644,35 +563,14 @@ pub(super) async fn fetch_from_gog_with_year(
                 meta.franchise_name = catalog_franchise_name;
             }
             if art.posters.is_empty() {
-                if let Some(cover) = product
-                    .get("coverVertical")
-                    .or_else(|| product.get("boxArtImage"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                {
-                    art.posters.push(ArtworkCandidate {
-                        url: normalize_gog_img(cover),
-                        thumb_url: None,
-                        width: None,
-                        height: None,
-                        source: "gog".to_string(),
-                    });
+                push_gog_art(&mut art.posters, cover_raw, false);
+                if meta.steam_poster_url.is_none() {
                     meta.steam_poster_url = art.posters.first().map(|c| c.url.clone());
                 }
             }
             if art.heroes.is_empty() {
-                if let Some(hero) = product
-                    .get("coverHorizontal")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-                {
-                    art.heroes.push(ArtworkCandidate {
-                        url: normalize_gog_img(hero),
-                        thumb_url: None,
-                        width: None,
-                        height: None,
-                        source: "gog".to_string(),
-                    });
+                push_gog_art(&mut art.heroes, hero_raw, false);
+                if meta.steam_hero_url.is_none() {
                     meta.steam_hero_url = art.heroes.first().map(|c| c.url.clone());
                 }
             }
@@ -680,88 +578,27 @@ pub(super) async fn fetch_from_gog_with_year(
         }
     }
 
-    let description = None;
-    let release_date = catalog_release_date;
-    let controller_support = catalog_controller_support;
     let mut art = ArtworkCandidates::default();
-
-    let release_year = release_date.as_deref().and_then(extract_year_from_str);
-
-    if let Some(cover) = product
-        .get("coverVertical")
-        .or_else(|| product.get("boxArtImage"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-    {
-        art.posters.push(ArtworkCandidate {
-            url: normalize_gog_img(cover),
-            thumb_url: None,
-            width: None,
-            height: None,
-            source: "gog".to_string(),
-        });
-    }
-    if let Some(hero) = product
-        .get("coverHorizontal")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && !is_rejected_gog_icon_url(s))
-    {
-        art.heroes.push(ArtworkCandidate {
-            url: normalize_gog_img(hero),
-            thumb_url: None,
-            width: None,
-            height: None,
-            source: "gog".to_string(),
-        });
-    }
+    push_gog_art(&mut art.posters, cover_raw, false);
+    push_gog_art(&mut art.heroes, hero_raw, false);
     if let Some(screenshots) = product.get("screenshots").and_then(|v| v.as_array()) {
         for s in screenshots.iter().take(4) {
             if let Some(url) = s.as_str().filter(|s| !s.is_empty()) {
-                let normalized = normalize_gog_img(url);
-                art.heroes.push(ArtworkCandidate {
-                    url: normalized,
-                    thumb_url: None,
-                    width: None,
-                    height: None,
-                    source: "gog".to_string(),
-                });
+                super::push_artwork_candidate(&mut art.heroes, normalize_gog_img(url), "gog", false);
             }
         }
     }
 
-    let franchise_name = product.get("series").and_then(|s| {
-        s.as_str()
-            .or_else(|| s.get("name").and_then(|n| n.as_str()))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(String::from)
-    });
-
-    let meta = FetchedMetadata {
-        title: catalog_title,
-        franchise_name,
-        external_franchise_id: None,
-        release_date,
-        release_year,
-        description,
-        developer: catalog_developer,
-        publisher: catalog_publisher,
-        controller_support,
-        is_non_numbered_mainline: false,
-        source: "gog".to_string(),
-        external_id: product_id,
-        steam_poster_url: art.posters.first().map(|c| c.url.clone()),
-        steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
-        steam_logo_url: art.logos.first().map(|c| c.url.clone()),
-        icon_url: None,
-    };
-
+    let meta = build_gog_fetched_metadata(
+        product_id,
+        catalog_title,
+        catalog_franchise_name,
+        catalog_release_date,
+        None,
+        catalog_developer,
+        catalog_publisher,
+        catalog_controller_support,
+        &art,
+    );
     Ok(Some((meta, art)))
-}
-
-#[allow(dead_code)]
-async fn fetch_from_gog(
-    title: &str,
-) -> Result<Option<(FetchedMetadata, ArtworkCandidates)>, String> {
-    fetch_from_gog_with_year(title, None, false).await
 }

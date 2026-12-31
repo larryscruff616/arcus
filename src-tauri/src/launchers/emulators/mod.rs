@@ -1,11 +1,10 @@
 //! Emulator auto-detection, ROM folder scanning (with `.bin`/`.cue` exclusion
-//! and multi-disc grouping), ROM launching, and GitHub Releases update checks.
+//! and multi-disc grouping), and ROM launching.
 
 mod detect;
 mod retroarch;
 mod roms;
 mod sfo;
-mod updates;
 
 pub use detect::detect_emulators;
 pub use retroarch::{list_retroarch_cores, resolve_emulator_launch_template};
@@ -15,7 +14,6 @@ pub use roms::{
     infer_platform_from_rom_path, peek_zip_entry_extensions, simple_glob_match,
 };
 pub use sfo::{parse_param_sfo, ParamSfoInfo};
-pub use updates::check_emulator_update;
 
 use crate::launchers::split_args;
 use crate::models::{DiscoveredGame, Emulator, GameSource};

@@ -7,16 +7,11 @@ use super::{
 use crate::artwork;
 use crate::db;
 use crate::models::{
-    compute_game_generation, BlacklistGameEntry, BlacklistedItem, BulkUpdateGamesRequest, Category,
+    compute_game_generation, BlacklistGameEntry, BlacklistedItem, BulkUpdateGamesRequest,
     CreateManualGameRequest, Game, GameSource, GameSourcePatch, LibraryPayload, Series,
 };
 use std::collections::HashMap;
 use tauri::AppHandle;
-
-#[tauri::command]
-pub fn health_check() -> &'static str {
-    "ok"
-}
 
 // ---------------------------------------------------------------------------
 // Native File & Folder Dialogs (rfd)
@@ -94,21 +89,9 @@ pub fn load_library(app: AppHandle) -> Result<LibraryPayload, String> {
     Ok(payload)
 }
 
-#[tauri::command]
-pub fn search_games(query: String) -> Result<Vec<Game>, String> {
-    let conn = open_default_db()?;
-    db::search_games_fts(&conn, &query)
-}
-
 // ---------------------------------------------------------------------------
 // Games CRUD, Free Movement & Bulk Edit
 // ---------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn get_game(game_id: String) -> Result<Option<Game>, String> {
-    let conn = open_default_db()?;
-    db::get_game(&conn, &game_id)
-}
 
 #[tauri::command]
 pub fn create_manual_game(request: CreateManualGameRequest) -> Result<Game, String> {
@@ -201,15 +184,6 @@ pub fn bulk_update_games(request: BulkUpdateGamesRequest) -> Result<(), String> 
     Ok(())
 }
 
-/// Safe removal: deletes the DB entry ONLY and never touches files on disk.
-#[tauri::command]
-pub fn remove_game(app: AppHandle, game_id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::delete_game_from_db(&conn, &game_id)?;
-    schedule_shell_refresh(app);
-    Ok(())
-}
-
 /// Safe batch removal: deletes multiple DB entries in a single transaction.
 #[tauri::command]
 pub fn remove_games_batch(app: AppHandle, game_ids: Vec<String>) -> Result<(), String> {
@@ -217,23 +191,6 @@ pub fn remove_games_batch(app: AppHandle, game_ids: Vec<String>) -> Result<(), S
     db::delete_games_batch(&conn, &game_ids)?;
     schedule_shell_refresh(app);
     Ok(())
-}
-
-#[tauri::command]
-pub fn move_game_to_series(
-    game_id: String,
-    series_id: Option<String>,
-    position: Option<i32>,
-    lock_manual_override: Option<bool>,
-) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::move_game_to_series(
-        &conn,
-        &game_id,
-        series_id.as_deref(),
-        position,
-        lock_manual_override.unwrap_or(true),
-    )
 }
 
 #[tauri::command]
@@ -286,21 +243,9 @@ pub fn set_games_completion_status(game_ids: Vec<String>, status: String) -> Res
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn set_default_game_source(game_id: String, source_id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::set_default_game_source(&conn, &game_id, &source_id)
-}
-
-#[tauri::command]
 pub fn unlink_game_source(source_id: String) -> Result<(), String> {
     let conn = open_default_db()?;
     db::unlink_game_source(&conn, &source_id)
-}
-
-#[tauri::command]
-pub fn update_game_source(source: GameSource) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::update_game_source(&conn, &source)
 }
 
 #[tauri::command]
@@ -392,91 +337,14 @@ pub fn delete_unused_series(app: AppHandle) -> Result<usize, String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_categories() -> Result<Vec<Category>, String> {
-    let conn = open_default_db()?;
-    db::list_categories(&conn)
-}
-
-#[tauri::command]
-pub fn create_category(
-    name: String,
-    is_smart_filter: bool,
-    filter_rules_json: Option<String>,
-    pin_to_home: bool,
-) -> Result<Category, String> {
-    let conn = open_default_db()?;
-    db::create_category(
-        &conn,
-        &name,
-        is_smart_filter,
-        filter_rules_json.as_deref(),
-        pin_to_home,
-    )
-}
-
-#[tauri::command]
-pub fn update_category(category: Category) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::update_category(&conn, &category)
-}
-
-#[tauri::command]
-pub fn delete_category(category_id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::delete_category(&conn, &category_id)
-}
-
-#[tauri::command]
-pub fn add_games_to_category(category_id: String, game_ids: Vec<String>) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::add_games_to_category(&conn, &category_id, &game_ids)
-}
-
-#[tauri::command]
-pub fn remove_game_from_category(category_id: String, game_id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::remove_game_from_category(&conn, &category_id, &game_id)
-}
-
-#[tauri::command]
 pub fn set_game_categories(game_id: String, category_ids: Vec<String>) -> Result<(), String> {
     let conn = open_default_db()?;
     db::set_game_categories(&conn, &game_id, &category_ids)
 }
 
-
 // ---------------------------------------------------------------------------
 // Blacklist (NEVER deletes files on disk!)
 // ---------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn list_blacklisted_items() -> Result<Vec<BlacklistedItem>, String> {
-    let conn = open_default_db()?;
-    db::list_blacklisted_items(&conn)
-}
-
-#[tauri::command]
-pub fn blacklist_game(
-    app: AppHandle,
-    game_id: String,
-    source_type: String,
-    identifier: String,
-    title: String,
-) -> Result<BlacklistedItem, String> {
-    let conn = open_default_db()?;
-    let entry = BlacklistGameEntry {
-        game_id,
-        source_type,
-        identifier,
-        title,
-    };
-    let mut created = db::blacklist_games_batch(&conn, &[entry])?;
-    let item = created
-        .pop()
-        .ok_or_else(|| "Failed to create blacklist entry".to_string())?;
-    schedule_shell_refresh(app);
-    Ok(item)
-}
 
 #[tauri::command]
 pub fn blacklist_games_batch(

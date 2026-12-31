@@ -33,6 +33,29 @@ export interface CollectionPickerProps {
   listClassName?: string;
 }
 
+function SpecialOptionRow({
+  label,
+  active,
+  onClick,
+}: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
+        active ? 'bg-[#06C8C8]/12 text-[#2DD4BF]' : 'text-slate-300 hover:bg-white/6'
+      }`}
+    >
+      <span className="truncate">{label}</span>
+      {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
+    </button>
+  );
+}
+
 export function CollectionPicker({
   items,
   placeholder,
@@ -74,23 +97,22 @@ export function CollectionPicker({
 
   const filteredItems = useMemo(() => {
     if (!normalizedQuery) return items;
-    return items.filter((item) => {
-      if (item.label.toLowerCase().includes(normalizedQuery)) return true;
-      if (item.parentLabel && item.parentLabel.toLowerCase().includes(normalizedQuery)) return true;
-      return false;
-    });
+    return items.filter(
+      (item) =>
+        item.label.toLowerCase().includes(normalizedQuery) ||
+        Boolean(item.parentLabel?.toLowerCase().includes(normalizedQuery))
+    );
   }, [items, normalizedQuery]);
 
   const canCreate = Boolean(onCreate && trimmed && !exactMatch && !creating);
 
   const isSelected = (id: string): boolean => {
     if (selectedIds) return selectedIds.includes(id);
-    if (selectedId !== undefined && selectedId !== null) return selectedId === id;
-    return false;
+    return selectedId !== undefined && selectedId !== null && selectedId === id;
   };
 
   const handleCreate = async () => {
-    if (!onCreate || !trimmed || exactMatch || creating) return;
+    if (!canCreate || !onCreate) return;
     setCreating(true);
     try {
       await onCreate(formattedCreateName);
@@ -101,16 +123,13 @@ export function CollectionPicker({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (exactMatch) {
-        if (!exactMatch.disabled) {
-          onSelect(exactMatch.id);
-        }
-      } else if (canCreate) {
-        void handleCreate();
-      }
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (exactMatch) {
+      if (!exactMatch.disabled) onSelect(exactMatch.id);
+    } else if (canCreate) {
+      void handleCreate();
     }
   };
 
@@ -120,7 +139,6 @@ export function CollectionPicker({
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
-      {/* Top live search-or-create bar */}
       <div className="mb-1 flex items-center gap-1 border-b border-white/8 px-0.5 pb-1.5">
         <div className="relative flex min-w-0 flex-1 items-center">
           <Search className="pointer-events-none absolute left-2 h-3 w-3 text-slate-500" />
@@ -148,50 +166,23 @@ export function CollectionPicker({
             }
             className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-35"
           >
-            {creating ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Plus className="h-3.5 w-3.5" />
-            )}
+            {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
           </button>
         )}
       </div>
+
       {trimmed && exactMatch && (
         <div className="mb-1 truncate px-1.5 text-[10px] text-slate-400">
           Matches existing &ldquo;{exactMatch.label}&rdquo; below
         </div>
       )}
 
-      {/* Scrollable option list */}
       <div className={`overflow-y-auto ${listClassName}`}>
         {showUnchanged && onSelectUnchanged && (
-          <button
-            type="button"
-            onClick={onSelectUnchanged}
-            className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
-              unchangedActive
-                ? 'bg-[#06C8C8]/12 text-[#2DD4BF]'
-                : 'text-slate-300 hover:bg-white/6'
-            }`}
-          >
-            <span className="truncate">{unchangedLabel}</span>
-            {unchangedActive && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
-          </button>
+          <SpecialOptionRow label={unchangedLabel} active={unchangedActive} onClick={onSelectUnchanged} />
         )}
-
         {showStandalone && onSelectStandalone && (
-          <button
-            type="button"
-            onClick={onSelectStandalone}
-            className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
-              standaloneActive
-                ? 'bg-[#06C8C8]/12 text-[#2DD4BF]'
-                : 'text-slate-300 hover:bg-white/6'
-            }`}
-          >
-            <span className="truncate">{standaloneLabel}</span>
-            {standaloneActive && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
-          </button>
+          <SpecialOptionRow label={standaloneLabel} active={standaloneActive} onClick={onSelectStandalone} />
         )}
 
         {filteredItems.length === 0 ? (
@@ -234,17 +225,14 @@ export function CollectionPicker({
                       {active && !disabled && <Check className="h-3 w-3 stroke-[3]" />}
                     </span>
                   )}
-                  <span className="truncate">
-                    {item.isSub ? `↳ ${item.label}` : item.label}
-                  </span>
+                  <span className="truncate">{item.isSub ? `↳ ${item.label}` : item.label}</span>
                 </span>
                 {item.badge ? (
                   <span className="shrink-0 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]/80">
                     {item.badge}
                   </span>
                 ) : (
-                  !multiSelect &&
-                  active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
+                  !multiSelect && active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
                 )}
               </button>
             );

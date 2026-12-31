@@ -307,12 +307,3 @@ pub(super) async fn fetch_sgdb_with_key_and_year(
 
     fetch_sgdb_assets_for_game_id(&client, api_key, &game_id.to_string()).await
 }
-
-#[allow(dead_code)]
-async fn fetch_sgdb_with_key(
-    api_key: &str,
-    title: &str,
-    steam_app_id: Option<&str>,
-) -> Result<ArtworkCandidates, String> {
-    fetch_sgdb_with_key_and_year(api_key, title, steam_app_id, None, false).await
-}

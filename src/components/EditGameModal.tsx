@@ -1,14 +1,5 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
-import {
-  Lock,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Lock, Trash2 } from 'lucide-react';
 import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
 import { arcusApi } from '../lib/api';
 import type {
@@ -24,7 +15,8 @@ import {
   stripTrademarkSymbols,
   toSmartTitleCase,
 } from '../lib/format';
-import { MediaSearchModal, MetadataSearchModal } from './MetadataSearchModal';
+import { MetadataSearchModal, MediaSearchModal } from './MetadataSearchModal';
+import { ModalShell } from './ui/ModalShell';
 import type { CollectionPickerItem } from './edit-game/PortalDropdown';
 import {
   findRootSeriesId,
@@ -34,12 +26,32 @@ import {
 import {
   CollectionTab,
   DetailsTab,
+  type DropdownKey,
   type TriLock,
 } from './edit-game/DetailsTab';
 import { MediaTab, type SupportedArtworkKind } from './edit-game/MediaTab';
 import { SourcesTab } from './edit-game/SourcesTab';
 
 type ModalTab = 'general' | 'collection' | 'artwork' | 'sources';
+
+const TABS: { id: ModalTab; label: string; singleOnly: boolean }[] = [
+  { id: 'general', label: 'General', singleOnly: false },
+  { id: 'collection', label: 'Collection', singleOnly: false },
+  { id: 'artwork', label: 'Metadata', singleOnly: true },
+  { id: 'sources', label: 'Sources', singleOnly: true },
+];
+
+const formatIfEdited = (raw: string, initial: string, touched: boolean): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return !touched || trimmed === initial.trim() ? trimmed : toSmartTitleCase(trimmed);
+};
+
+const cleanTitleValue = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return stripTrademarkSymbols(trimmed).replace(/\s+:/g, ':').trim() || trimmed;
+};
 
 interface EditGameModalProps {
   gameId?: string;
@@ -70,174 +82,129 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
       const set = new Set(gameIds);
       return games.filter((g) => set.has(g.id));
     }
-    if (resolvedSingleId) {
-      const single = games.find((g) => g.id === resolvedSingleId);
-      return single ? [single] : [];
-    }
-    return [];
+    const single = resolvedSingleId ? games.find((g) => g.id === resolvedSingleId) : undefined;
+    return single ? [single] : [];
   }, [isBulk, gameIds, resolvedSingleId, games]);
 
   useEffect(() => {
-    if (targetGames.length === 0) {
-      onClose();
-    }
+    if (targetGames.length === 0) onClose();
   }, [targetGames.length, onClose]);
 
   const singleGame = !isBulk ? targetGames[0] : undefined;
+
+  const bulkInit = useMemo(() => {
+    const sharedStr = (get: (g: Game) => string | null | undefined) => {
+      if (targetGames.length === 0) return { mixed: false, value: '' };
+      const first = get(targetGames[0]) ?? '';
+      const allSame = targetGames.every((g) => (get(g) ?? '') === first);
+      return { mixed: !allSame, value: allSame ? first : '' };
+    };
+    const sharedLock = (get: (g: Game) => boolean | undefined): TriLock => {
+      if (targetGames.length === 0) return 'unlocked';
+      const first = Boolean(get(targetGames[0]));
+      return targetGames.every((g) => Boolean(get(g)) === first)
+        ? first ? 'locked' : 'unlocked'
+        : 'mixed';
+    };
+    const normIds = (ids: string[] | undefined) =>
+      Array.from(new Set((ids ?? []).filter(Boolean))).sort();
+    const firstExtras = targetGames[0] ? normIds(targetGames[0].extra_generation_ids) : [];
+    const extrasSame =
+      targetGames.length === 0 ||
+      targetGames.every((g) => normIds(g.extra_generation_ids).join('|') === firstExtras.join('|'));
+
+    return {
+      dev: sharedStr((g) => g.developer),
+      pub: sharedStr((g) => g.publisher),
+      ctrl: sharedStr((g) => g.controller_support),
+      status: sharedStr((g) => g.completion_status),
+      gen: sharedStr((g) => g.generation_id),
+      edition: sharedStr((g) => g.edition_tag),
+      franchise: sharedStr((g) => g.franchise),
+      franchiseLock: sharedLock((g) => g.is_franchise_locked),
+      seriesLock: sharedLock((g) => g.is_series_manual_override),
+      extraGens: { mixed: !extrasSame, values: extrasSame ? firstExtras : [] },
+    };
+  }, [targetGames]);
 
   const [tab, setTab] = useState<ModalTab>('general');
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
 
-  // Shared value helpers for bulk mode
-  const sharedString = (getter: (g: (typeof targetGames)[number]) => string | null | undefined) => {
-    if (targetGames.length === 0) return { mixed: false, value: '' };
-    const first = getter(targetGames[0]) ?? '';
-    const allSame = targetGames.every((g) => (getter(g) ?? '') === first);
-    return { mixed: !allSame, value: allSame ? first : '' };
-  };
+  const [initials, setInitials] = useState({
+    title: singleGame?.title ?? '',
+    sortTitle: singleGame?.sort_title ?? '',
+    dev: isBulk ? bulkInit.dev.value : singleGame?.developer ?? '',
+    pub: isBulk ? bulkInit.pub.value : singleGame?.publisher ?? '',
+  });
 
-  const sharedLock = (getter: (g: (typeof targetGames)[number]) => boolean | undefined): TriLock => {
-    if (targetGames.length === 0) return 'unlocked';
-    const first = Boolean(getter(targetGames[0]));
-    const allSame = targetGames.every((g) => Boolean(getter(g)) === first);
-    if (!allSame) return 'mixed';
-    return first ? 'locked' : 'unlocked';
-  };
-
-  const devInit = useMemo(() => sharedString((g) => g.developer), [targetGames]);
-  const pubInit = useMemo(() => sharedString((g) => g.publisher), [targetGames]);
-  const ctrlInit = useMemo(() => sharedString((g) => g.controller_support), [targetGames]);
-  const statusInit = useMemo(() => sharedString((g) => g.completion_status), [targetGames]);
-  const genInit = useMemo(() => sharedString((g) => g.generation_id), [targetGames]);
-  const editionInit = useMemo(() => sharedString((g) => g.edition_tag), [targetGames]);
-  const franchiseInit = useMemo(() => sharedString((g) => g.franchise), [targetGames]);
-  const franchiseLockInit = useMemo(
-    () => sharedLock((g) => g.is_franchise_locked),
-    [targetGames]
-  );
-  const seriesLockInit = useMemo(
-    () => sharedLock((g) => g.is_series_manual_override),
-    [targetGames]
-  );
-  const extraGensInit = useMemo(() => {
-    if (targetGames.length === 0) return { mixed: false, values: [] as string[] };
-    const normalize = (ids: string[] | undefined) =>
-      Array.from(new Set((ids ?? []).filter(Boolean))).sort();
-    const first = normalize(targetGames[0].extra_generation_ids);
-    const firstKey = first.join('|');
-    const allSame = targetGames.every((g) => normalize(g.extra_generation_ids).join('|') === firstKey);
-    return { mixed: !allSame, values: allSame ? first : [] };
-  }, [targetGames]);
-
-  // Initial values for dirty/smart-title-case checks (Issue #21)
-  const [initialTitle, setInitialTitle] = useState(singleGame?.title ?? '');
-  const [initialSortTitle, setInitialSortTitle] = useState(singleGame?.sort_title ?? '');
-  const [initialDev, setInitialDev] = useState(isBulk ? devInit.value : singleGame?.developer ?? '');
-  const [initialPub, setInitialPub] = useState(isBulk ? pubInit.value : singleGame?.publisher ?? '');
-
-  // Single-game fields
   const [title, setTitle] = useState(singleGame?.title ?? '');
   const [sortTitle, setSortTitle] = useState(singleGame?.sort_title ?? '');
-  const [releaseDate, setReleaseDate] = useState(() =>
-    normalizeDateInputValue(singleGame?.release_date)
-  );
-  const [touchedReleaseDate, setTouchedReleaseDate] = useState(false);
+  const [releaseDate, setReleaseDate] = useState(() => normalizeDateInputValue(singleGame?.release_date));
   const [description, setDescription] = useState(singleGame?.description ?? '');
   const [posterPath, setPosterPath] = useState<string | null>(singleGame?.poster_path ?? null);
   const [heroPath, setHeroPath] = useState<string | null>(singleGame?.hero_path ?? null);
   const [logoPath, setLogoPath] = useState<string | null>(singleGame?.logo_path ?? null);
 
-  // Shared/Bulk fields
-  const [developer, setDeveloper] = useState(isBulk ? devInit.value : singleGame?.developer ?? '');
-  const [publisher, setPublisher] = useState(isBulk ? pubInit.value : singleGame?.publisher ?? '');
-  const [controllerSupport, setControllerSupport] = useState<string>(
-    isBulk ? (ctrlInit.mixed ? '__mixed__' : ctrlInit.value) : singleGame?.controller_support ?? 'km_only'
+  const [developer, setDeveloper] = useState(isBulk ? bulkInit.dev.value : singleGame?.developer ?? '');
+  const [publisher, setPublisher] = useState(isBulk ? bulkInit.pub.value : singleGame?.publisher ?? '');
+  const [controllerSupport, setControllerSupport] = useState(
+    isBulk ? (bulkInit.ctrl.mixed ? '__mixed__' : bulkInit.ctrl.value) : singleGame?.controller_support ?? 'km_only'
   );
-  const [completionStatus, setCompletionStatus] = useState<string>(
-    isBulk ? (statusInit.mixed ? '__mixed__' : statusInit.value) : singleGame?.completion_status ?? 'unplayed'
+  const [completionStatus, setCompletionStatus] = useState(
+    isBulk ? (bulkInit.status.mixed ? '__mixed__' : bulkInit.status.value) : singleGame?.completion_status ?? 'unplayed'
   );
-  const [editionTag, setEditionTag] = useState<string>(
-    isBulk ? (editionInit.mixed ? '__mixed__' : editionInit.value) : singleGame?.edition_tag ?? ''
+  const [editionTag, setEditionTag] = useState(
+    isBulk ? (bulkInit.edition.mixed ? '__mixed__' : bulkInit.edition.value) : singleGame?.edition_tag ?? ''
   );
-  const [generationId, setGenerationId] = useState<string>(
+  const [generationId, setGenerationId] = useState(
     isBulk
-      ? genInit.mixed
-        ? '__mixed__'
-        : genInit.value
-      : singleGame?.is_generation_manual_override
-      ? singleGame.generation_id ?? ''
-      : ''
+      ? bulkInit.gen.mixed ? '__mixed__' : bulkInit.gen.value
+      : singleGame?.is_generation_manual_override ? singleGame.generation_id ?? '' : ''
   );
   const [extraGenerationIds, setExtraGenerationIds] = useState<string[]>(
-    isBulk
-      ? extraGensInit.values
-      : Array.from(new Set((singleGame?.extra_generation_ids ?? []).filter(Boolean)))
+    isBulk ? bulkInit.extraGens.values : Array.from(new Set((singleGame?.extra_generation_ids ?? []).filter(Boolean)))
   );
-  const [franchise, setFranchise] = useState<string>(
-    isBulk
-      ? franchiseInit.mixed
-        ? '__unchanged__'
-        : franchiseInit.value
-      : singleGame?.franchise ?? ''
+  const [franchise, setFranchise] = useState(
+    isBulk ? (bulkInit.franchise.mixed ? '__unchanged__' : bulkInit.franchise.value) : singleGame?.franchise ?? ''
   );
   const [franchiseLock, setFranchiseLock] = useState<TriLock>(
-    isBulk ? franchiseLockInit : singleGame?.is_franchise_locked ? 'locked' : 'unlocked'
+    isBulk ? bulkInit.franchiseLock : singleGame?.is_franchise_locked ? 'locked' : 'unlocked'
   );
   const [createdFranchises, setCreatedFranchises] = useState<string[]>([]);
 
-  // Track which fields were touched so untouched fields are never overwritten
-  const [touchedTitle, setTouchedTitle] = useState(false);
-  const [touchedSortTitle, setTouchedSortTitle] = useState(false);
-  const [touchedDev, setTouchedDev] = useState(false);
-  const [touchedPub, setTouchedPub] = useState(false);
-  const [touchedCtrl, setTouchedCtrl] = useState(false);
-  const [touchedStatus, setTouchedStatus] = useState(false);
-  const [touchedEdition, setTouchedEdition] = useState(false);
-  const [touchedGen, setTouchedGen] = useState(false);
-  const [touchedExtraGens, setTouchedExtraGens] = useState(false);
-  const [touchedFranchise, setTouchedFranchise] = useState(false);
-  const [touchedFranchiseLock, setTouchedFranchiseLock] = useState(false);
-  const [touchedSeries, setTouchedSeries] = useState(false);
-  const [touchedSeriesLock, setTouchedSeriesLock] = useState(false);
+  const [touched, setTouched] = useState<Set<string>>(() => new Set());
+  const isTouched = (key: string) => touched.has(key);
+  const markTouched = (key: string, on = true) =>
+    setTouched((prev) => {
+      if (prev.has(key) === on) return prev;
+      const next = new Set(prev);
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    });
 
-  // Collection state
   const seriesById = useMemo(() => new Map(series.map((s) => [s.id, s])), [series]);
-  const currentSeriesObj = singleGame?.series_id
-    ? seriesById.get(singleGame.series_id) ?? null
-    : null;
-  const initialRootId = currentSeriesObj
-    ? findRootSeriesId(currentSeriesObj.id, seriesById)
-    : '';
-  const initialMainId = currentSeriesObj ? initialRootId : '';
-  const initialSubId =
-    currentSeriesObj && currentSeriesObj.id !== initialRootId
-      ? currentSeriesObj.id
-      : '';
-
-  const [mainSeriesId, setMainSeriesId] = useState(isBulk ? '__unchanged__' : initialMainId);
-  const [subSeriesId, setSubSeriesId] = useState(isBulk ? '' : initialSubId);
+  const currentSeriesObj = singleGame?.series_id ? seriesById.get(singleGame.series_id) ?? null : null;
+  const initialRootId = currentSeriesObj ? findRootSeriesId(currentSeriesObj.id, seriesById) : '';
+  const [mainSeriesId, setMainSeriesId] = useState(isBulk ? '__unchanged__' : initialRootId);
+  const [subSeriesId, setSubSeriesId] = useState(
+    isBulk ? '' : currentSeriesObj && currentSeriesObj.id !== initialRootId ? currentSeriesObj.id : ''
+  );
   const [collectionLock, setCollectionLock] = useState<TriLock>(
-    isBulk ? seriesLockInit : singleGame?.is_series_manual_override ? 'locked' : 'unlocked'
+    isBulk ? bulkInit.seriesLock : singleGame?.is_series_manual_override ? 'locked' : 'unlocked'
   );
 
-  // Indeterminate checkbox refs for bulk tri-state locks
   const franchiseLockRef = useRef<HTMLInputElement | null>(null);
   const collectionLockRef = useRef<HTMLInputElement | null>(null);
-
-  // Obsidian picker dropdown popover state (Franchise, Main Collection, Sub-Collection)
-  const [franchiseDropdownOpen, setFranchiseDropdownOpen] = useState(false);
   const franchiseTriggerRef = useRef<HTMLButtonElement | null>(null);
-
-  const [mainDropdownOpen, setMainDropdownOpen] = useState(false);
   const mainTriggerRef = useRef<HTMLButtonElement | null>(null);
-
-  const [subDropdownOpen, setSubDropdownOpen] = useState(false);
   const subTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [openDropdown, setOpenDropdown] = useState<DropdownKey | null>(null);
+  const toggleDropdown = (key: DropdownKey) => setOpenDropdown((cur) => (cur === key ? null : key));
+  const closeDropdowns = () => setOpenDropdown(null);
 
   const handleSaveRef = useRef<() => Promise<void>>(async () => {});
-
-  // Metadata & media search modals and inline URL prompt
   const [showMetaSearch, setShowMetaSearch] = useState(false);
   const [mediaSearchKind, setMediaSearchKind] = useState<SupportedArtworkKind | null>(null);
   const [urlPromptKind, setUrlPromptKind] = useState<SupportedArtworkKind | null>(null);
@@ -249,13 +216,9 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   const [splittingSourceId, setSplittingSourceId] = useState<string | null>(null);
   const splittingSourceIdRef = useRef<string | null>(null);
   const dirtySourceLabelIdsRef = useRef<Set<string>>(new Set());
-  const [sourceLabelDrafts, setSourceLabelDrafts] = useState<Record<string, string>>(() => {
-    const init: Record<string, string> = {};
-    for (const src of singleGame?.sources ?? []) {
-      init[src.id] = src.edition_label ?? '';
-    }
-    return init;
-  });
+  const [sourceLabelDrafts, setSourceLabelDrafts] = useState<Record<string, string>>(() =>
+    Object.fromEntries((singleGame?.sources ?? []).map((s) => [s.id, s.edition_label ?? '']))
+  );
   const sourceLabelDraftsRef = useRef(sourceLabelDrafts);
   sourceLabelDraftsRef.current = sourceLabelDrafts;
 
@@ -265,15 +228,14 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     for (const id of Array.from(dirty)) {
       if (!activeIds.has(id)) dirty.delete(id);
     }
-    setSourceLabelDrafts((prev) => {
-      const next: Record<string, string> = {};
-      for (const src of singleGame?.sources ?? []) {
-        next[src.id] = dirty.has(src.id)
-          ? prev[src.id] ?? src.edition_label ?? ''
-          : src.edition_label ?? '';
-      }
-      return next;
-    });
+    setSourceLabelDrafts((prev) =>
+      Object.fromEntries(
+        (singleGame?.sources ?? []).map((s) => [
+          s.id,
+          dirty.has(s.id) ? prev[s.id] ?? s.edition_label ?? '' : s.edition_label ?? '',
+        ])
+      )
+    );
   }, [singleGame?.sources]);
 
   useEffect(() => {
@@ -287,15 +249,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
   }, [pendingAppliedSeriesId, seriesById]);
 
   useEffect(() => {
-    if (franchiseLockRef.current) {
-      franchiseLockRef.current.indeterminate = franchiseLock === 'mixed';
-    }
+    if (franchiseLockRef.current) franchiseLockRef.current.indeterminate = franchiseLock === 'mixed';
   }, [franchiseLock, tab]);
 
   useEffect(() => {
-    if (collectionLockRef.current) {
-      collectionLockRef.current.indeterminate = collectionLock === 'mixed';
-    }
+    if (collectionLockRef.current) collectionLockRef.current.indeterminate = collectionLock === 'mixed';
   }, [collectionLock, tab]);
 
   const autoDetectedGenId = useMemo(() => {
@@ -303,31 +261,27 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     return computeGameGeneration(
       {
         ...singleGame,
-        release_date: touchedReleaseDate
-          ? releaseDate.trim() || null
-          : singleGame.release_date ?? null,
+        release_date: isTouched('releaseDate') ? releaseDate.trim() || null : singleGame.release_date ?? null,
         generation_id: null,
         is_generation_manual_override: false,
       },
       settings.generations
     );
-  }, [singleGame, releaseDate, touchedReleaseDate, settings.generations]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [singleGame, releaseDate, touched, settings.generations]);
 
-  const autoDetectedGenLabel = useMemo(() => {
-    if (!autoDetectedGenId) return 'None';
-    return settings.generations.find((r) => r.id === autoDetectedGenId)?.name ?? autoDetectedGenId;
-  }, [autoDetectedGenId, settings.generations]);
+  const autoDetectedGenLabel = autoDetectedGenId
+    ? settings.generations.find((r) => r.id === autoDetectedGenId)?.name ?? autoDetectedGenId
+    : 'None';
 
-  const effectivePrimaryGenId = useMemo(() => {
-    if (isBulk) {
-      return generationId && generationId !== '__mixed__' ? generationId : '';
-    }
-    return generationId !== '' ? generationId : autoDetectedGenId ?? '';
-  }, [isBulk, generationId, autoDetectedGenId]);
+  const effectivePrimaryGenId = isBulk
+    ? generationId && generationId !== '__mixed__' ? generationId : ''
+    : generationId !== '' ? generationId : autoDetectedGenId ?? '';
 
-  const visibleExtraGenIds = useMemo(() => {
-    return extraGenerationIds.filter((id) => id && id !== effectivePrimaryGenId);
-  }, [extraGenerationIds, effectivePrimaryGenId]);
+  const visibleExtraGenIds = useMemo(
+    () => extraGenerationIds.filter((id) => id && id !== effectivePrimaryGenId),
+    [extraGenerationIds, effectivePrimaryGenId]
+  );
 
   const availableExtraGenerations = useMemo(() => {
     const taken = new Set(visibleExtraGenIds);
@@ -337,189 +291,64 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
 
   const franchiseItems = useMemo<CollectionPickerItem[]>(() => {
     const byLower = new Map<string, string>();
-    const addCandidate = (raw: string | null | undefined) => {
-      const trimmed = raw?.trim();
-      if (!trimmed) return;
-      const key = trimmed.toLowerCase();
-      if (!byLower.has(key)) {
-        byLower.set(key, trimmed);
-      }
+    const add = (raw: string | null | undefined) => {
+      const t = raw?.trim();
+      if (t && !byLower.has(t.toLowerCase())) byLower.set(t.toLowerCase(), t);
     };
-    for (const g of games) addCandidate(g.franchise);
-    for (const s of series) {
-      if (s.parent_series_id === null) addCandidate(s.name);
-    }
-    for (const name of createdFranchises) addCandidate(name);
-    if (franchise && franchise !== '__unchanged__') addCandidate(franchise);
-
-    return Array.from(byLower.values())
-      .sort((a, b) => compareNamesAZ(a, b))
-      .map((name) => ({ id: name, label: name }));
+    games.forEach((g) => add(g.franchise));
+    series.forEach((s) => { if (s.parent_series_id === null) add(s.name); });
+    createdFranchises.forEach(add);
+    if (franchise && franchise !== '__unchanged__') add(franchise);
+    return Array.from(byLower.values()).sort(compareNamesAZ).map((name) => ({ id: name, label: name }));
   }, [games, series, createdFranchises, franchise]);
 
-  const mainSeriesItems = useMemo<CollectionPickerItem[]>(() => {
-    return series
-      .filter((s) => s.parent_series_id === null)
-      .sort((a, b) => compareNamesAZ(a.name, b.name))
-      .map((s) => ({ id: s.id, label: s.name }));
-  }, [series]);
+  const mainSeriesItems = useMemo<CollectionPickerItem[]>(
+    () => series.filter((s) => s.parent_series_id === null).sort((a, b) => compareNamesAZ(a.name, b.name)).map((s) => ({ id: s.id, label: s.name })),
+    [series]
+  );
 
   const subSeriesItems = useMemo<CollectionPickerItem[]>(
     () => getDescendantSubSeriesItems(series, mainSeriesId),
     [series, mainSeriesId]
   );
 
-  const selectedFranchiseLabel = useMemo(() => {
-    if (franchise === '__unchanged__') return 'Keep Unchanged (Mixed)';
-    if (!franchise) return 'None';
-    return franchise;
-  }, [franchise]);
-
-  const selectedMainLabel = useMemo(() => {
-    if (mainSeriesId === '__unchanged__') return 'Keep Unchanged (Mixed)';
-    if (!mainSeriesId) return 'None / Standalone';
-    return series.find((s) => s.id === mainSeriesId)?.name ?? 'None / Standalone';
-  }, [mainSeriesId, series]);
-
-  const selectedSubLabel = useMemo(() => {
-    if (!subSeriesId) return 'None (place in Main Collection)';
-    return series.find((s) => s.id === subSeriesId)?.name ?? 'None (place in Main Collection)';
-  }, [subSeriesId, series]);
+  const selectedFranchiseLabel =
+    franchise === '__unchanged__' ? 'Keep Unchanged (Mixed)' : franchise || 'None';
+  const selectedMainLabel =
+    mainSeriesId === '__unchanged__'
+      ? 'Keep Unchanged (Mixed)'
+      : (mainSeriesId && series.find((s) => s.id === mainSeriesId)?.name) || 'None / Standalone';
+  const selectedSubLabel =
+    (subSeriesId && series.find((s) => s.id === subSeriesId)?.name) || 'None (place in Main Collection)';
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (showMetaSearch || mediaSearchKind) return;
-      if (saving || downloadingUrl) {
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      if (urlPromptKind) {
-        e.preventDefault();
-        e.stopPropagation();
-        setUrlPromptKind(null);
-        setUrlInput('');
-        return;
-      }
-      if (franchiseDropdownOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        setFranchiseDropdownOpen(false);
-        return;
-      }
-      if (mainDropdownOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        setMainDropdownOpen(false);
-        return;
-      }
-      if (subDropdownOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        setSubDropdownOpen(false);
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [
-    onClose,
-    saving,
-    downloadingUrl,
-    franchiseDropdownOpen,
-    mainDropdownOpen,
-    subDropdownOpen,
-    showMetaSearch,
-    mediaSearchKind,
-    urlPromptKind,
-  ]);
-
-  useEffect(() => {
-    const anyDropdownOpen =
-      franchiseDropdownOpen || mainDropdownOpen || subDropdownOpen;
-    if (
-      saving ||
-      downloadingUrl ||
-      showMetaSearch ||
-      mediaSearchKind ||
-      urlPromptKind ||
-      anyDropdownOpen
-    )
+    if (saving || downloadingUrl || showMetaSearch || mediaSearchKind || urlPromptKind || openDropdown) {
       return;
-
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Enter' || e.shiftKey || e.defaultPrevented) return;
-      const active = document.activeElement;
-      if (
-        active instanceof HTMLTextAreaElement ||
-        active instanceof HTMLButtonElement ||
-        active instanceof HTMLSelectElement
-      ) {
+      const el = document.activeElement;
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLButtonElement || el instanceof HTMLSelectElement) {
         return;
       }
       e.preventDefault();
       void handleSaveRef.current();
     };
-
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    saving,
-    downloadingUrl,
-    showMetaSearch,
-    mediaSearchKind,
-    urlPromptKind,
-    franchiseDropdownOpen,
-    mainDropdownOpen,
-    subDropdownOpen,
-  ]);
+  }, [saving, downloadingUrl, showMetaSearch, mediaSearchKind, urlPromptKind, openDropdown]);
 
   if (targetGames.length === 0) return null;
 
   const canPickSub = Boolean(mainSeriesId && mainSeriesId !== '__unchanged__');
+  const busy = saving || downloadingUrl;
 
-  const formatIfEdited = (raw: string, initial: string, touched: boolean): string => {
-    const trimmed = raw.trim();
-    if (!trimmed) return '';
-    if (!touched || trimmed === initial.trim()) return trimmed;
-    return toSmartTitleCase(trimmed);
-  };
-
-  const handleToggleFranchiseDropdown = () => {
-    if (!franchiseDropdownOpen) {
-      setMainDropdownOpen(false);
-      setSubDropdownOpen(false);
-    }
-    setFranchiseDropdownOpen((open) => !open);
-  };
-
-  const handleToggleMainDropdown = () => {
-    if (!mainDropdownOpen) {
-      setFranchiseDropdownOpen(false);
-      setSubDropdownOpen(false);
-    }
-    setMainDropdownOpen((open) => !open);
-  };
-
-  const handleToggleSubDropdown = () => {
-    if (!canPickSub) return;
-    if (!subDropdownOpen) {
-      setFranchiseDropdownOpen(false);
-      setMainDropdownOpen(false);
-    }
-    setSubDropdownOpen((open) => !open);
-  };
-
-  const handleSelectFranchise = (name: string) => {
+  const selectFranchise = (name: string) => {
     setFranchise(name);
-    setTouchedFranchise(true);
+    markTouched('franchise');
     setFranchiseLock('locked');
-    setTouchedFranchiseLock(true);
-    setFranchiseDropdownOpen(false);
+    markTouched('franchiseLock');
+    closeDropdowns();
   };
 
   const handleCreateFranchise = (rawName: string) => {
@@ -528,48 +357,23 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     setCreatedFranchises((prev) =>
       prev.some((f) => f.toLowerCase() === formatted.toLowerCase()) ? prev : [...prev, formatted]
     );
-    setFranchise(formatted);
-    setTouchedFranchise(true);
-    setFranchiseLock('locked');
-    setTouchedFranchiseLock(true);
-    setFranchiseDropdownOpen(false);
+    selectFranchise(formatted);
   };
 
-  const handleAddExtraGeneration = (genId: string) => {
-    if (!genId) return;
-    setTouchedExtraGens(true);
-    setExtraGenerationIds((prev) => (prev.includes(genId) ? prev : [...prev, genId]));
-  };
-
-  const handleRemoveExtraGeneration = (genId: string) => {
-    setTouchedExtraGens(true);
-    setExtraGenerationIds((prev) => prev.filter((id) => id !== genId));
-  };
-
-  const handleCreateMainSeries = async (name: string) => {
-    const created = await createSeries(name, null);
-    if (created) {
+  const handleCreateSeries = async (name: string, parentId: string | null) => {
+    const created = await createSeries(name, parentId);
+    if (!created) return;
+    if (parentId === null) {
       setMainSeriesId(created.id);
       setSubSeriesId('');
-      setPendingAppliedSeriesId(null);
-      setTouchedSeries(true);
-      setCollectionLock('locked');
-      setTouchedSeriesLock(true);
-      setMainDropdownOpen(false);
-    }
-  };
-
-  const handleCreateSubSeries = async (name: string) => {
-    if (!canPickSub) return;
-    const created = await createSeries(name, mainSeriesId);
-    if (created) {
+    } else {
       setSubSeriesId(created.id);
-      setPendingAppliedSeriesId(null);
-      setTouchedSeries(true);
-      setCollectionLock('locked');
-      setTouchedSeriesLock(true);
-      setSubDropdownOpen(false);
     }
+    setPendingAppliedSeriesId(null);
+    markTouched('series');
+    setCollectionLock('locked');
+    markTouched('seriesLock');
+    closeDropdowns();
   };
 
   const handleSave = async () => {
@@ -578,55 +382,34 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     setSaving(true);
     try {
       if (isBulk) {
-        const req: BulkUpdateGamesRequest = {
-          game_ids: targetGames.map((g) => g.id),
-        };
-        if (touchedDev) req.developer = formatIfEdited(developer, initialDev, touchedDev);
-        if (touchedPub) req.publisher = formatIfEdited(publisher, initialPub, touchedPub);
-        if (touchedCtrl && controllerSupport !== '__mixed__') {
-          req.controller_support = controllerSupport as ControllerSupport;
-        }
-        if (touchedStatus && completionStatus !== '__mixed__') {
-          req.completion_status = completionStatus as CompletionStatus;
-        }
-        if (touchedEdition && editionTag !== '__mixed__') {
-          req.edition_tag = editionTag ? (editionTag as EditionTag) : null;
-        }
-        if (touchedGen && generationId !== '__mixed__') {
+        const req: BulkUpdateGamesRequest = { game_ids: targetGames.map((g) => g.id) };
+        if (isTouched('dev')) req.developer = formatIfEdited(developer, initials.dev, true);
+        if (isTouched('pub')) req.publisher = formatIfEdited(publisher, initials.pub, true);
+        if (isTouched('ctrl') && controllerSupport !== '__mixed__') req.controller_support = controllerSupport as ControllerSupport;
+        if (isTouched('status') && completionStatus !== '__mixed__') req.completion_status = completionStatus as CompletionStatus;
+        if (isTouched('edition') && editionTag !== '__mixed__') req.edition_tag = editionTag ? (editionTag as EditionTag) : null;
+        if (isTouched('gen') && generationId !== '__mixed__') {
           req.generation_id = generationId || null;
           req.lock_generation = Boolean(generationId);
         }
-        if (touchedExtraGens && (!extraGensInit.mixed || allowReplaceMixedExtraGens)) {
+        if (isTouched('extraGens') && (!bulkInit.extraGens.mixed || allowReplaceMixedExtraGens)) {
           const primaryForExclude =
-            touchedGen && generationId !== '__mixed__' && generationId
+            isTouched('gen') && generationId !== '__mixed__' && generationId
               ? generationId
-              : !genInit.mixed && genInit.value
-              ? genInit.value
-              : null;
-          req.extra_generation_ids = Array.from(
-            new Set(extraGenerationIds.filter((id) => id && id !== primaryForExclude))
-          );
+              : !bulkInit.gen.mixed && bulkInit.gen.value ? bulkInit.gen.value : null;
+          req.extra_generation_ids = Array.from(new Set(extraGenerationIds.filter((id) => id && id !== primaryForExclude)));
         }
-        if (touchedFranchise && franchise !== '__unchanged__') {
+        if (isTouched('franchise') && franchise !== '__unchanged__') {
           req.franchise = franchise.trim() ? toSmartTitleCase(franchise) : null;
         }
-        if (
-          (touchedFranchiseLock || (touchedFranchise && franchise !== '__unchanged__')) &&
-          franchiseLock !== 'mixed'
-        ) {
+        if ((isTouched('franchiseLock') || (isTouched('franchise') && franchise !== '__unchanged__')) && franchiseLock !== 'mixed') {
           req.lock_franchise = franchiseLock === 'locked';
         }
-        if (touchedSeries && mainSeriesId !== '__unchanged__') {
-          req.series_id = subSeriesId || mainSeriesId || null;
-        }
-        if (
-          (touchedSeriesLock || (touchedSeries && mainSeriesId !== '__unchanged__')) &&
-          collectionLock !== 'mixed'
-        ) {
+        if (isTouched('series') && mainSeriesId !== '__unchanged__') req.series_id = subSeriesId || mainSeriesId || null;
+        if ((isTouched('seriesLock') || (isTouched('series') && mainSeriesId !== '__unchanged__')) && collectionLock !== 'mixed') {
           req.lock_series = collectionLock === 'locked';
         }
-        const ok = await bulkUpdateGames(req);
-        if (!ok) {
+        if (!(await bulkUpdateGames(req))) {
           setSaving(false);
           savingRef.current = false;
           return;
@@ -641,39 +424,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         savingRef.current = false;
         return;
       }
-      const finalSeriesId = subSeriesId || mainSeriesId || null;
+
       const isManualGen = generationId !== '';
       const finalGenId = isManualGen ? generationId : autoDetectedGenId;
-      const cleanTitleValue = (raw: string): string => {
-        const trimmed = raw.trim();
-        if (!trimmed) return '';
-        const cleaned = stripTrademarkSymbols(trimmed).replace(/\s+:/g, ':').trim();
-        return cleaned || trimmed;
-      };
-      const finalTitle = cleanTitleValue(
-        formatIfEdited(title, initialTitle, touchedTitle) || singleGame.title
-      );
-      const finalSortTitle =
-        cleanTitleValue(formatIfEdited(sortTitle, initialSortTitle, touchedSortTitle)) ||
-        finalTitle;
-      const finalDev = formatIfEdited(developer, initialDev, touchedDev) || null;
-      const finalPub = formatIfEdited(publisher, initialPub, touchedPub) || null;
-      const finalFranchise = touchedFranchise
-        ? franchise.trim()
-          ? toSmartTitleCase(franchise)
-          : null
-        : singleGame.franchise ?? null;
-      const finalFranchiseLocked =
-        touchedFranchise || touchedFranchiseLock
-          ? franchiseLock === 'locked'
-          : Boolean(singleGame.is_franchise_locked);
-      const finalSeriesLocked =
-        touchedSeries || touchedSeriesLock
-          ? collectionLock === 'locked'
-          : Boolean(singleGame.is_series_manual_override);
-      const finalExtraGenIds = Array.from(
-        new Set(extraGenerationIds.filter((id) => id && id !== finalGenId))
-      );
+      const finalTitle = cleanTitleValue(formatIfEdited(title, initials.title, isTouched('title')) || singleGame.title);
+      const finalSortTitle = cleanTitleValue(formatIfEdited(sortTitle, initials.sortTitle, isTouched('sortTitle'))) || finalTitle;
 
       let patchedAnySource = false;
       const dirtyIds = Array.from(dirtySourceLabelIdsRef.current);
@@ -682,14 +437,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           if (!dirtyIds.includes(src.id)) continue;
           const raw = sourceLabelDraftsRef.current[src.id] ?? '';
           const nextLabel = raw.trim() || null;
-          const curLabel = src.edition_label?.trim() || null;
-          if (nextLabel !== curLabel) {
+          if (nextLabel !== (src.edition_label?.trim() || null)) {
             await arcusApi.patchGameSource(src.id, { edition_label: nextLabel });
             patchedAnySource = true;
           }
-          if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) {
-            dirtySourceLabelIdsRef.current.delete(src.id);
-          }
+          if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) dirtySourceLabelIdsRef.current.delete(src.id);
         }
       } catch (err) {
         pushToast(`Failed to update play menu label: ${String(err)}`, 'error');
@@ -697,36 +449,30 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
         savingRef.current = false;
         return;
       }
-      if (patchedAnySource) {
-        await refreshLibrary();
-      }
+      if (patchedAnySource) await refreshLibrary();
 
-      await updateGame(
-        {
-          ...singleGame,
-          title: finalTitle,
-          sort_title: finalSortTitle,
-          release_date: touchedReleaseDate
-            ? releaseDate.trim() || null
-            : singleGame.release_date ?? null,
-          developer: finalDev,
-          publisher: finalPub,
-          description: description.trim() || null,
-          controller_support: controllerSupport as ControllerSupport,
-          completion_status: completionStatus as CompletionStatus,
-          edition_tag: editionTag ? (editionTag as EditionTag) : null,
-          generation_id: finalGenId,
-          is_generation_manual_override: isManualGen,
-          extra_generation_ids: finalExtraGenIds,
-          franchise: finalFranchise,
-          is_franchise_locked: finalFranchiseLocked,
-          series_id: finalSeriesId,
-          is_series_manual_override: finalSeriesLocked,
-          poster_path: posterPath,
-          hero_path: heroPath,
-          logo_path: logoPath,
-        }
-      );
+      await updateGame({
+        ...singleGame,
+        title: finalTitle,
+        sort_title: finalSortTitle,
+        release_date: isTouched('releaseDate') ? releaseDate.trim() || null : singleGame.release_date ?? null,
+        developer: formatIfEdited(developer, initials.dev, isTouched('dev')) || null,
+        publisher: formatIfEdited(publisher, initials.pub, isTouched('pub')) || null,
+        description: description.trim() || null,
+        controller_support: controllerSupport as ControllerSupport,
+        completion_status: completionStatus as CompletionStatus,
+        edition_tag: editionTag ? (editionTag as EditionTag) : null,
+        generation_id: finalGenId,
+        is_generation_manual_override: isManualGen,
+        extra_generation_ids: Array.from(new Set(extraGenerationIds.filter((id) => id && id !== finalGenId))),
+        franchise: isTouched('franchise') ? (franchise.trim() ? toSmartTitleCase(franchise) : null) : singleGame.franchise ?? null,
+        is_franchise_locked: isTouched('franchise') || isTouched('franchiseLock') ? franchiseLock === 'locked' : Boolean(singleGame.is_franchise_locked),
+        series_id: subSeriesId || mainSeriesId || null,
+        is_series_manual_override: isTouched('series') || isTouched('seriesLock') ? collectionLock === 'locked' : Boolean(singleGame.is_series_manual_override),
+        poster_path: posterPath,
+        hero_path: heroPath,
+        logo_path: logoPath,
+      });
       onClose();
     } catch {
       setSaving(false);
@@ -741,24 +487,10 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (kind === 'logo') setLogoPath(fullPath);
   };
 
-  const openUrlPrompt = (kind: SupportedArtworkKind) => {
-    if (urlPromptKind !== kind) {
-      setUrlInput('');
-    }
-    setUrlPromptKind(kind);
-  };
-
   const handleLocalFile = async (kind: SupportedArtworkKind) => {
     if (!singleGame) return;
     try {
-      const file = await arcusApi.pickFile(`Select ${kind} image`, [
-        'png',
-        'jpg',
-        'jpeg',
-        'webp',
-        'gif',
-        'ico',
-      ]);
+      const file = await arcusApi.pickFile(`Select ${kind} image`, ['png', 'jpg', 'jpeg', 'webp', 'gif', 'ico']);
       if (!file) return;
       const paths = await arcusApi.importArtworkLocal(singleGame.id, kind, file);
       applyArtworkPath(kind, paths.full_path);
@@ -772,11 +504,7 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     if (!singleGame || !urlPromptKind || !urlInput.trim() || downloadingUrl) return;
     setDownloadingUrl(true);
     try {
-      const paths = await arcusApi.importArtworkUrl(
-        singleGame.id,
-        urlPromptKind,
-        urlInput.trim()
-      );
+      const paths = await arcusApi.importArtworkUrl(singleGame.id, urlPromptKind, urlInput.trim());
       applyArtworkPath(urlPromptKind, paths.full_path);
       pushToast(`Selected ${urlPromptKind} from URL — save changes to apply`, 'info');
       setUrlPromptKind(null);
@@ -788,80 +516,95 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
     }
   };
 
-  const primaryLauncher =
-    (singleGame?.sources?.find((s) => s.is_default) ?? singleGame?.sources?.[0])
-      ?.launcher_type ?? 'custom';
-  const initialMetaSource =
-    settings.source_metadata_routes[primaryLauncher]?.primary ?? 'igdb';
-  const steamAppId =
-    singleGame?.sources?.find((s) => s.launcher_type === 'steam')?.external_app_id ?? null;
+  const primaryLauncher = (singleGame?.sources?.find((s) => s.is_default) ?? singleGame?.sources?.[0])?.launcher_type ?? 'custom';
+  const initialMetaSource = settings.source_metadata_routes[primaryLauncher]?.primary ?? 'igdb';
+  const steamAppId = singleGame?.sources?.find((s) => s.launcher_type === 'steam')?.external_app_id ?? null;
 
   return (
     <>
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onContextMenu={(e) => e.preventDefault()}
-      onWheel={(e) => e.stopPropagation()}
-    >
-      <div
-        className="arcus-animate-in flex h-[min(720px,88vh)] w-[min(920px,92vw)] flex-col overflow-hidden rounded-none border border-white/12 bg-[#161B26] shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-2.5">
-          <div className="flex items-center gap-2 truncate">
-            <h2
-              title={
-                isBulk ? `Edit ${targetGames.length} Games` : `Edit Game — ${singleGame?.title}`
-              }
-              className="truncate text-[13px] font-semibold text-slate-100"
-            >
+      <ModalShell
+        onClose={onClose}
+        maxWidthClass="max-w-[min(920px,92vw)]"
+        heightClass="h-[min(720px,88vh)]"
+        maxHeightClass=""
+        bodyClassName="flex min-h-0 flex-1 overflow-hidden"
+        footerClassName="justify-between"
+        canClose={!busy}
+        disableEscape={Boolean(showMetaSearch || mediaSearchKind)}
+        onEscape={() => {
+          if (urlPromptKind) {
+            setUrlPromptKind(null);
+            setUrlInput('');
+          } else {
+            onClose();
+          }
+        }}
+        title={
+          <span className="flex items-center gap-2 truncate">
+            <span className="truncate">
               {isBulk ? `Edit ${targetGames.length} Games` : `Edit Game — ${singleGame?.title}`}
-            </h2>
+            </span>
             {isBulk && (
-              <span className="rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+              <span className="shrink-0 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
                 Bulk Mode
               </span>
             )}
-          </div>
-          <button
-            type="button"
-            disabled={saving || downloadingUrl}
-            onClick={onClose}
-            className="rounded-none p-1 text-slate-400 hover:bg-white/6 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
-            aria-label="Close"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Body */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Left Tab Rail */}
-          <nav className="w-44 shrink-0 space-y-0.5 border-r border-white/[0.06] bg-[#131722] p-2">
-            {(
-              [
-                { id: 'general', label: 'General', disabled: false },
-                { id: 'collection', label: 'Collection', disabled: false },
-                { id: 'artwork', label: 'Metadata', disabled: isBulk },
-                { id: 'sources', label: 'Sources', disabled: isBulk },
-              ] as { id: ModalTab; label: string; disabled: boolean }[]
-            ).map((item) => (
+          </span>
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                onClose();
+                requestRemoveGames(targetGames.map((g) => g.id));
+              }}
+              className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Remove
+            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onClose}
+                className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSave()}
+                className="rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {saving ? 'Saving...' : isBulk ? `Apply to ${targetGames.length} Games` : 'Save Changes'}
+              </button>
+            </div>
+          </>
+        }
+      >
+        <nav className="w-44 shrink-0 space-y-0.5 border-r border-white/[0.06] bg-[#131722] p-2">
+          {TABS.map((item) => {
+            const disabled = (item.singleOnly && isBulk) || busy;
+            return (
               <button
                 key={item.id}
                 type="button"
-                disabled={item.disabled || saving || downloadingUrl}
+                disabled={disabled}
                 onClick={() => {
-                  if (item.disabled || saving || downloadingUrl) return;
+                  if (disabled) return;
                   if (item.id !== tab) {
                     setUrlPromptKind(null);
                     setUrlInput('');
                   }
                   setTab(item.id);
                 }}
-                title={item.disabled ? 'Unavailable in multi-game edit' : undefined}
+                title={item.singleOnly && isBulk ? 'Unavailable in multi-game edit' : undefined}
                 className={`relative flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
-                  item.disabled || saving || downloadingUrl
+                  disabled
                     ? 'cursor-not-allowed text-slate-600'
                     : tab === item.id
                     ? 'bg-[#06C8C8]/14 text-[#2DD4BF]'
@@ -869,319 +612,252 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
                 }`}
               >
                 <span className="flex items-center gap-2">
-                  {tab === item.id && !item.disabled && (
+                  {tab === item.id && !(item.singleOnly && isBulk) && (
                     <span className="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-none bg-[#06C8C8]" />
                   )}
                   <span className="truncate">{item.label}</span>
                 </span>
-                {item.disabled && <Lock className="h-3 w-3 shrink-0 opacity-60" />}
+                {item.singleOnly && isBulk && <Lock className="h-3 w-3 shrink-0 opacity-60" />}
               </button>
-            ))}
+            );
+          })}
+          {isBulk && (
+            <p className="mt-2.5 px-2 text-[10px] leading-relaxed text-slate-500">
+              Metadata &amp; Sources are locked during multi-game edit so individual posters and paths are never overwritten.
+            </p>
+          )}
+        </nav>
 
-            {isBulk && (
-              <p className="mt-2.5 px-2 text-[10px] leading-relaxed text-slate-500">
-                Metadata & Sources are locked during multi-game edit so individual posters and paths are never overwritten.
-              </p>
-            )}
-          </nav>
+        <div aria-busy={saving} className={`flex-1 overflow-y-auto p-4 ${saving ? 'pointer-events-none opacity-75' : ''}`}>
+          {tab === 'general' && (
+            <DetailsTab
+              isBulk={isBulk}
+              singleGame={singleGame}
+              onOpenMetaSearch={() => setShowMetaSearch(true)}
+              isTouched={isTouched}
+              markTouched={markTouched}
+              initials={initials}
+              bulkMixed={{
+                dev: bulkInit.dev.mixed,
+                pub: bulkInit.pub.mixed,
+                ctrl: bulkInit.ctrl.mixed,
+                status: bulkInit.status.mixed,
+                gen: bulkInit.gen.mixed,
+                edition: bulkInit.edition.mixed,
+                extraGens: bulkInit.extraGens.mixed,
+              }}
+              title={title}
+              setTitle={setTitle}
+              sortTitle={sortTitle}
+              setSortTitle={setSortTitle}
+              releaseDate={releaseDate}
+              setReleaseDate={setReleaseDate}
+              developer={developer}
+              setDeveloper={setDeveloper}
+              publisher={publisher}
+              setPublisher={setPublisher}
+              franchise={franchise}
+              setFranchise={setFranchise}
+              franchiseLock={franchiseLock}
+              setFranchiseLock={setFranchiseLock}
+              franchiseLockInit={bulkInit.franchiseLock}
+              franchiseLockRef={franchiseLockRef}
+              franchiseTriggerRef={franchiseTriggerRef}
+              openDropdown={openDropdown}
+              toggleDropdown={toggleDropdown}
+              closeDropdowns={closeDropdowns}
+              selectedFranchiseLabel={selectedFranchiseLabel}
+              franchiseItems={franchiseItems}
+              onSelectFranchise={selectFranchise}
+              onCreateFranchise={handleCreateFranchise}
+              controllerSupport={controllerSupport}
+              setControllerSupport={setControllerSupport}
+              completionStatus={completionStatus}
+              setCompletionStatus={setCompletionStatus}
+              generationId={generationId}
+              setGenerationId={setGenerationId}
+              autoDetectedGenLabel={autoDetectedGenLabel}
+              generations={settings.generations}
+              editionTag={editionTag}
+              setEditionTag={setEditionTag}
+              allowReplaceMixedExtraGens={allowReplaceMixedExtraGens}
+              setAllowReplaceMixedExtraGens={setAllowReplaceMixedExtraGens}
+              setExtraGenerationIds={setExtraGenerationIds}
+              visibleExtraGenIds={visibleExtraGenIds}
+              availableExtraGenerations={availableExtraGenerations}
+              onAddExtraGeneration={(genId) => {
+                if (!genId) return;
+                markTouched('extraGens');
+                setExtraGenerationIds((prev) => (prev.includes(genId) ? prev : [...prev, genId]));
+              }}
+              onRemoveExtraGeneration={(genId) => {
+                markTouched('extraGens');
+                setExtraGenerationIds((prev) => prev.filter((id) => id !== genId));
+              }}
+              description={description}
+              setDescription={setDescription}
+            />
+          )}
 
-          {/* Right Form Content (independently scrollable) */}
-          <div
-            aria-busy={saving}
-            className={`flex-1 overflow-y-auto p-4 ${saving ? 'pointer-events-none opacity-75' : ''}`}
-          >
-            {tab === 'general' && (
-              <DetailsTab
-                isBulk={isBulk}
-                singleGame={singleGame}
-                onOpenMetaSearch={() => setShowMetaSearch(true)}
-                title={title}
-                initialTitle={initialTitle}
-                touchedTitle={touchedTitle}
-                setTitle={setTitle}
-                setTouchedTitle={setTouchedTitle}
-                sortTitle={sortTitle}
-                initialSortTitle={initialSortTitle}
-                touchedSortTitle={touchedSortTitle}
-                setSortTitle={setSortTitle}
-                setTouchedSortTitle={setTouchedSortTitle}
-                releaseDate={releaseDate}
-                setReleaseDate={setReleaseDate}
-                setTouchedReleaseDate={setTouchedReleaseDate}
-                developer={developer}
-                initialDev={initialDev}
-                devInitMixed={devInit.mixed}
-                touchedDev={touchedDev}
-                setDeveloper={setDeveloper}
-                setTouchedDev={setTouchedDev}
-                publisher={publisher}
-                initialPub={initialPub}
-                pubInitMixed={pubInit.mixed}
-                touchedPub={touchedPub}
-                setPublisher={setPublisher}
-                setTouchedPub={setTouchedPub}
-                franchise={franchise}
-                franchiseLock={franchiseLock}
-                franchiseLockInit={franchiseLockInit}
-                franchiseLockRef={franchiseLockRef}
-                franchiseTriggerRef={franchiseTriggerRef}
-                franchiseDropdownOpen={franchiseDropdownOpen}
-                setFranchiseDropdownOpen={setFranchiseDropdownOpen}
-                handleToggleFranchiseDropdown={handleToggleFranchiseDropdown}
-                selectedFranchiseLabel={selectedFranchiseLabel}
-                franchiseItems={franchiseItems}
-                setFranchise={setFranchise}
-                setTouchedFranchise={setTouchedFranchise}
-                setFranchiseLock={setFranchiseLock}
-                setTouchedFranchiseLock={setTouchedFranchiseLock}
-                handleSelectFranchise={handleSelectFranchise}
-                handleCreateFranchise={handleCreateFranchise}
-                controllerSupport={controllerSupport}
-                ctrlInitMixed={ctrlInit.mixed}
-                setControllerSupport={setControllerSupport}
-                setTouchedCtrl={setTouchedCtrl}
-                completionStatus={completionStatus}
-                statusInitMixed={statusInit.mixed}
-                setCompletionStatus={setCompletionStatus}
-                setTouchedStatus={setTouchedStatus}
-                generationId={generationId}
-                genInitMixed={genInit.mixed}
-                autoDetectedGenLabel={autoDetectedGenLabel}
-                generations={settings.generations}
-                setGenerationId={setGenerationId}
-                setTouchedGen={setTouchedGen}
-                editionTag={editionTag}
-                editionInitMixed={editionInit.mixed}
-                setEditionTag={setEditionTag}
-                setTouchedEdition={setTouchedEdition}
-                extraGensInitMixed={extraGensInit.mixed}
-                allowReplaceMixedExtraGens={allowReplaceMixedExtraGens}
-                setAllowReplaceMixedExtraGens={setAllowReplaceMixedExtraGens}
-                setTouchedExtraGens={setTouchedExtraGens}
-                setExtraGenerationIds={setExtraGenerationIds}
-                visibleExtraGenIds={visibleExtraGenIds}
-                availableExtraGenerations={availableExtraGenerations}
-                handleAddExtraGeneration={handleAddExtraGeneration}
-                handleRemoveExtraGeneration={handleRemoveExtraGeneration}
-                description={description}
-                setDescription={setDescription}
-              />
-            )}
+          {tab === 'collection' && (
+            <CollectionTab
+              isBulk={isBulk}
+              collectionLock={collectionLock}
+              seriesLockInit={bulkInit.seriesLock}
+              collectionLockRef={collectionLockRef}
+              setCollectionLock={setCollectionLock}
+              markTouched={markTouched}
+              setPendingAppliedSeriesId={setPendingAppliedSeriesId}
+              mainSeriesId={mainSeriesId}
+              setMainSeriesId={setMainSeriesId}
+              mainTriggerRef={mainTriggerRef}
+              selectedMainLabel={selectedMainLabel}
+              mainSeriesItems={mainSeriesItems}
+              onCreateMainSeries={(name) => void handleCreateSeries(name, null)}
+              subSeriesId={subSeriesId}
+              setSubSeriesId={setSubSeriesId}
+              canPickSub={canPickSub}
+              subTriggerRef={subTriggerRef}
+              selectedSubLabel={selectedSubLabel}
+              subSeriesItems={subSeriesItems}
+              onCreateSubSeries={(name) => {
+                if (canPickSub) void handleCreateSeries(name, mainSeriesId);
+              }}
+              openDropdown={openDropdown}
+              toggleDropdown={toggleDropdown}
+              closeDropdowns={closeDropdowns}
+            />
+          )}
 
-            {tab === 'collection' && (
-              <CollectionTab
-                isBulk={isBulk}
-                collectionLock={collectionLock}
-                seriesLockInit={seriesLockInit}
-                collectionLockRef={collectionLockRef}
-                setCollectionLock={setCollectionLock}
-                setTouchedSeriesLock={setTouchedSeriesLock}
-                setTouchedSeries={setTouchedSeries}
-                setPendingAppliedSeriesId={setPendingAppliedSeriesId}
-                mainSeriesId={mainSeriesId}
-                setMainSeriesId={setMainSeriesId}
-                mainTriggerRef={mainTriggerRef}
-                mainDropdownOpen={mainDropdownOpen}
-                setMainDropdownOpen={setMainDropdownOpen}
-                handleToggleMainDropdown={handleToggleMainDropdown}
-                selectedMainLabel={selectedMainLabel}
-                mainSeriesItems={mainSeriesItems}
-                handleCreateMainSeries={handleCreateMainSeries}
-                subSeriesId={subSeriesId}
-                setSubSeriesId={setSubSeriesId}
-                canPickSub={canPickSub}
-                subTriggerRef={subTriggerRef}
-                subDropdownOpen={subDropdownOpen}
-                setSubDropdownOpen={setSubDropdownOpen}
-                handleToggleSubDropdown={handleToggleSubDropdown}
-                selectedSubLabel={selectedSubLabel}
-                subSeriesItems={subSeriesItems}
-                handleCreateSubSeries={handleCreateSubSeries}
-              />
-            )}
+          {tab === 'artwork' && !isBulk && singleGame && (
+            <MediaTab
+              saving={saving}
+              downloadingUrl={downloadingUrl}
+              urlPromptKind={urlPromptKind}
+              urlInput={urlInput}
+              setUrlInput={setUrlInput}
+              setUrlPromptKind={setUrlPromptKind}
+              openUrlPrompt={(kind) => {
+                if (urlPromptKind !== kind) setUrlInput('');
+                setUrlPromptKind(kind);
+              }}
+              handleApplyUrl={handleApplyUrl}
+              handleLocalFile={handleLocalFile}
+              setMediaSearchKind={setMediaSearchKind}
+              posterPath={posterPath}
+              setPosterPath={setPosterPath}
+              heroPath={heroPath}
+              setHeroPath={setHeroPath}
+              logoPath={logoPath}
+              setLogoPath={setLogoPath}
+            />
+          )}
 
-            {tab === 'artwork' && !isBulk && singleGame && (
-              <MediaTab
-                saving={saving}
-                downloadingUrl={downloadingUrl}
-                urlPromptKind={urlPromptKind}
-                urlInput={urlInput}
-                setUrlInput={setUrlInput}
-                setUrlPromptKind={setUrlPromptKind}
-                openUrlPrompt={openUrlPrompt}
-                handleApplyUrl={handleApplyUrl}
-                handleLocalFile={handleLocalFile}
-                setMediaSearchKind={setMediaSearchKind}
-                posterPath={posterPath}
-                setPosterPath={setPosterPath}
-                heroPath={heroPath}
-                setHeroPath={setHeroPath}
-                logoPath={logoPath}
-                setLogoPath={setLogoPath}
-              />
-            )}
-
-            {tab === 'sources' && !isBulk && singleGame && (
-              <SourcesTab
-                singleGame={singleGame}
-                emulators={emulators}
-                updatingSourceIds={updatingSourceIds}
-                setUpdatingSourceIds={setUpdatingSourceIds}
-                splittingSourceId={splittingSourceId}
-                setSplittingSourceId={setSplittingSourceId}
-                splittingSourceIdRef={splittingSourceIdRef}
-                dirtySourceLabelIdsRef={dirtySourceLabelIdsRef}
-                sourceLabelDrafts={sourceLabelDrafts}
-                setSourceLabelDrafts={setSourceLabelDrafts}
-                sourceLabelDraftsRef={sourceLabelDraftsRef}
-                splitGameSource={splitGameSource}
-                refreshLibrary={refreshLibrary}
-                pushToast={pushToast}
-              />
-            )}
-          </div>
+          {tab === 'sources' && !isBulk && singleGame && (
+            <SourcesTab
+              singleGame={singleGame}
+              emulators={emulators}
+              updatingSourceIds={updatingSourceIds}
+              setUpdatingSourceIds={setUpdatingSourceIds}
+              splittingSourceId={splittingSourceId}
+              setSplittingSourceId={setSplittingSourceId}
+              splittingSourceIdRef={splittingSourceIdRef}
+              dirtySourceLabelIdsRef={dirtySourceLabelIdsRef}
+              sourceLabelDrafts={sourceLabelDrafts}
+              setSourceLabelDrafts={setSourceLabelDrafts}
+              sourceLabelDraftsRef={sourceLabelDraftsRef}
+              splitGameSource={splitGameSource}
+              refreshLibrary={refreshLibrary}
+              pushToast={pushToast}
+            />
+          )}
         </div>
+      </ModalShell>
 
-        {/* Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-white/[0.07] bg-[#131722]/70 px-4 py-2.5">
-          <button
-            type="button"
-            disabled={saving || downloadingUrl}
-            onClick={() => {
-              onClose();
-              requestRemoveGames(targetGames.map((g) => g.id));
-            }}
-            className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[12px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Remove
-          </button>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={saving || downloadingUrl}
-              onClick={onClose}
-              className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={saving || downloadingUrl}
-              onClick={() => void handleSave()}
-              className="rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] shadow-[0_0_14px_rgba(6,200,200,0.3)] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {saving
-                ? 'Saving...'
-                : isBulk
-                ? `Apply to ${targetGames.length} Games`
-                : 'Save Changes'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    {showMetaSearch && singleGame && (
-      <MetadataSearchModal
-        gameId={singleGame.id}
-        initialTitle={title.trim() || singleGame.title}
-        initialSource={initialMetaSource}
-        onApplied={(updated: Game, appliedFields: string[]) => {
-          const applied = new Set(appliedFields);
-          if (applied.has('title')) {
-            setTitle(updated.title);
-            setInitialTitle(updated.title);
-            setTouchedTitle(false);
-          }
-          if (applied.has('sort_title')) {
-            setSortTitle(updated.sort_title);
-            setInitialSortTitle(updated.sort_title);
-            setTouchedSortTitle(false);
-          }
-          if (applied.has('release_date')) {
-            setReleaseDate(normalizeDateInputValue(updated.release_date));
-            setTouchedReleaseDate(false);
-          }
-          if (applied.has('developer')) {
-            setDeveloper(updated.developer ?? '');
-            setInitialDev(updated.developer ?? '');
-            setTouchedDev(false);
-          }
-          if (applied.has('publisher')) {
-            setPublisher(updated.publisher ?? '');
-            setInitialPub(updated.publisher ?? '');
-            setTouchedPub(false);
-          }
-          if (applied.has('description')) {
-            setDescription(updated.description ?? '');
-          }
-          if (applied.has('controller_support')) {
-            setControllerSupport(updated.controller_support);
-          }
-          if (applied.has('franchise')) {
-            setFranchise(updated.franchise ?? '');
-            setFranchiseLock(updated.is_franchise_locked ? 'locked' : 'unlocked');
-            setTouchedFranchise(false);
-            setTouchedFranchiseLock(false);
-          }
-          if (applied.has('series_id')) {
-            if (updated.series_id) {
-              const nextSeriesObj = seriesById.get(updated.series_id);
-              if (nextSeriesObj) {
-                const rootId = findRootSeriesId(nextSeriesObj.id, seriesById);
-                setMainSeriesId(rootId);
-                setSubSeriesId(nextSeriesObj.id !== rootId ? nextSeriesObj.id : '');
-                setPendingAppliedSeriesId(null);
-              } else {
-                setMainSeriesId(updated.series_id);
-                setSubSeriesId('');
-                setPendingAppliedSeriesId(updated.series_id);
-              }
-            } else {
-              setMainSeriesId('');
-              setSubSeriesId('');
-              setPendingAppliedSeriesId(null);
+      {showMetaSearch && singleGame && (
+        <MetadataSearchModal
+          gameId={singleGame.id}
+          initialTitle={title.trim() || singleGame.title}
+          initialSource={initialMetaSource}
+          onApplied={(updated: Game, appliedFields: string[]) => {
+            const has = (f: string) => appliedFields.includes(f);
+            if (has('title')) {
+              setTitle(updated.title);
+              setInitials((prev) => ({ ...prev, title: updated.title }));
+              markTouched('title', false);
             }
-            setCollectionLock(updated.is_series_manual_override ? 'locked' : 'unlocked');
-            setTouchedSeries(false);
-            setTouchedSeriesLock(false);
-          }
-          if (
-            (applied.has('generation_id') || applied.has('release_date')) &&
-            !updated.is_generation_manual_override
-          ) {
-            setGenerationId('');
-            setTouchedGen(false);
-          }
-          if (applied.has('edition_tag')) {
-            setEditionTag(updated.edition_tag ?? '');
-          }
-          if (applied.has('poster')) {
-            setPosterPath(updated.poster_path);
-          }
-          if (applied.has('hero')) {
-            setHeroPath(updated.hero_path);
-          }
-          if (applied.has('logo')) {
-            setLogoPath(updated.logo_path);
-          }
-        }}
-        onClose={() => setShowMetaSearch(false)}
-      />
-    )}
+            if (has('sort_title')) {
+              setSortTitle(updated.sort_title);
+              setInitials((prev) => ({ ...prev, sortTitle: updated.sort_title }));
+              markTouched('sortTitle', false);
+            }
+            if (has('release_date')) {
+              setReleaseDate(normalizeDateInputValue(updated.release_date));
+              markTouched('releaseDate', false);
+            }
+            if (has('developer')) {
+              setDeveloper(updated.developer ?? '');
+              setInitials((prev) => ({ ...prev, dev: updated.developer ?? '' }));
+              markTouched('dev', false);
+            }
+            if (has('publisher')) {
+              setPublisher(updated.publisher ?? '');
+              setInitials((prev) => ({ ...prev, pub: updated.publisher ?? '' }));
+              markTouched('pub', false);
+            }
+            if (has('description')) setDescription(updated.description ?? '');
+            if (has('controller_support')) setControllerSupport(updated.controller_support);
+            if (has('franchise')) {
+              setFranchise(updated.franchise ?? '');
+              setFranchiseLock(updated.is_franchise_locked ? 'locked' : 'unlocked');
+              markTouched('franchise', false);
+              markTouched('franchiseLock', false);
+            }
+            if (has('series_id')) {
+              if (updated.series_id) {
+                const nextObj = seriesById.get(updated.series_id);
+                if (nextObj) {
+                  const rootId = findRootSeriesId(nextObj.id, seriesById);
+                  setMainSeriesId(rootId);
+                  setSubSeriesId(nextObj.id !== rootId ? nextObj.id : '');
+                  setPendingAppliedSeriesId(null);
+                } else {
+                  setMainSeriesId(updated.series_id);
+                  setSubSeriesId('');
+                  setPendingAppliedSeriesId(updated.series_id);
+                }
+              } else {
+                setMainSeriesId('');
+                setSubSeriesId('');
+                setPendingAppliedSeriesId(null);
+              }
+              setCollectionLock(updated.is_series_manual_override ? 'locked' : 'unlocked');
+              markTouched('series', false);
+              markTouched('seriesLock', false);
+            }
+            if ((has('generation_id') || has('release_date')) && !updated.is_generation_manual_override) {
+              setGenerationId('');
+              markTouched('gen', false);
+            }
+            if (has('edition_tag')) setEditionTag(updated.edition_tag ?? '');
+            if (has('poster')) setPosterPath(updated.poster_path);
+            if (has('hero')) setHeroPath(updated.hero_path);
+            if (has('logo')) setLogoPath(updated.logo_path);
+          }}
+          onClose={() => setShowMetaSearch(false)}
+        />
+      )}
 
-    {mediaSearchKind && singleGame && (
-      <MediaSearchModal
-        gameId={singleGame.id}
-        gameTitle={title.trim() || singleGame.title}
-        steamAppId={steamAppId}
-        kind={mediaSearchKind}
-        onSelected={(paths) => applyArtworkPath(mediaSearchKind, paths.full_path)}
-        onClose={() => setMediaSearchKind(null)}
-      />
-    )}
+      {mediaSearchKind && singleGame && (
+        <MediaSearchModal
+          gameId={singleGame.id}
+          gameTitle={title.trim() || singleGame.title}
+          steamAppId={steamAppId}
+          kind={mediaSearchKind}
+          onSelected={(paths) => applyArtworkPath(mediaSearchKind, paths.full_path)}
+          onClose={() => setMediaSearchKind(null)}
+        />
+      )}
     </>
   );
 }

@@ -1,7 +1,6 @@
 use crate::models::{Category, CategoryItem};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
-use super::{has_table, prune_sidebar_layout_categories};
 
 pub fn get_category_member_posters(
     conn: &Connection,
@@ -179,9 +178,6 @@ pub fn delete_category(conn: &Connection, category_id: &str) -> Result<(), Strin
             .map_err(|e| e.to_string())?;
         if affected == 0 {
             return Err(format!("Category not found: {}", category_id));
-        }
-        if has_table(conn, "app_settings") {
-            prune_sidebar_layout_categories(conn, |id| id != category_id)?;
         }
         Ok(())
     })();

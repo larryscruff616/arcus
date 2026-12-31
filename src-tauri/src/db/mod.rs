@@ -30,7 +30,7 @@ mod backup;
 mod tests;
 
 pub use schema::init_schema;
-pub use migrations::{list_store_game_ids_missing_poster, peek_pending_gog_poster_repair, clear_pending_gog_poster_repair, take_pending_gog_poster_repair};
+pub use migrations::list_store_game_ids_missing_poster;
 pub use library::{load_library_payload, search_games_fts, get_sync_status};
 pub use games::{list_games, get_game, create_manual_game, update_game, bulk_update_games, delete_game_from_db, delete_games_batch, blacklist_games_batch, move_game_to_series, move_games_to_series_batch, reorder_games_in_series, reorder_sub_series, set_games_hidden, set_games_completion_status, upsert_discovered_game, upsert_discovered_games_batch, record_game_launched, list_recently_played_games, recompute_all_generations, reconcile_store_installed_state, merge_games, assign_game_to_franchise_collection};
 pub use sources::{list_all_sources, list_sources_for_game, get_game_source, set_default_game_source, unlink_game_source, update_game_source, patch_game_source, split_game_source, update_source_install_state, list_missing_file_sources};
@@ -40,9 +40,7 @@ pub use emulators::{list_emulators, get_emulator, list_emulator_platforms, save_
 pub use settings::{list_blacklisted_items, add_blacklisted_item, remove_blacklisted_item, is_blacklisted, clear_blacklist, count_games_per_launcher, load_generation_rules, get_app_settings, save_app_settings, patch_app_settings, save_store_sync_status, reset_stale_sync_states};
 pub use backup::{backup_database, restore_database, list_auto_backups, run_daily_auto_backup};
 
-use migrations::{has_column, has_table, migrate_emulator_platform_columns, migrate_game_columns, migrate_game_source_columns, migrate_series_columns, migrate_split_cross_source_games_v1, migrate_v0_11_emulator_igdb_default, migrate_v0_11_repair_corrupted_rom_titles, migrate_v0_12_cover_defaults, migrate_v0_12_strip_trademarks, migrate_v0_13_emulator_args, migrate_v0_13_repair_multi_platform_rom_labels, migrate_v0_14_1_updates, migrate_v0_14_4_updates, migrate_v0_14_updates, migrate_v0_3_store_reset, migrate_v0_4_cleanup, migrate_v0_5_updates, migrate_v0_6_updates, migrate_v0_7_updates, migrate_v0_8_updates, normalize_completion_status, prune_sidebar_layout_categories};
-#[cfg(test)]
-use migrations::clean_rom_title_legacy;
+use migrations::{has_column, has_table, migrate_emulator_platform_columns, migrate_game_columns, migrate_game_source_columns, migrate_series_columns, migrate_v0_13_emulator_args, migrate_v0_13_repair_multi_platform_rom_labels, migrate_v0_14_1_updates, migrate_v0_14_4_updates, migrate_v0_14_updates, normalize_completion_status};
 use games::is_primary_or_sole_source;
 #[cfg(test)]
 use games::normalize_external_app_id_for_lookup;

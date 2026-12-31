@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
-use super::{create_series, ensure_collection_suffix, is_blacklisted, list_all_sources, list_sources_for_game, load_generation_rules, make_sort_title, map_game_row, normalize_blacklist_key, normalize_completion_status, normalize_edition_tag, normalize_optional_trimmed, now_iso, sanitize_title, serialize_extra_generation_ids, set_game_categories_inner};
+use super::{create_series, ensure_collection_suffix, list_all_sources, list_sources_for_game, load_generation_rules, make_sort_title, map_game_row, normalize_blacklist_key, normalize_completion_status, normalize_edition_tag, normalize_optional_trimmed, now_iso, sanitize_title, serialize_extra_generation_ids, set_game_categories_inner};
 
 pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, String> {
     let sql = if include_hidden {
@@ -852,216 +852,13 @@ fn find_existing_multi_disc_game(
 /// Skips blacklisted items and matches exact `(launcher_type, external_app_id)` or `rom_path`,
 /// plus multi-disc emulator ROM sets sharing `multi_disc_group_key`.
 pub fn upsert_discovered_game(conn: &Connection, discovered: &DiscoveredGame) -> Result<Option<String>, String> {
-    let blacklist_type = if discovered.launcher_type == "emulator" {
-        "rom"
-    } else {
-        discovered.launcher_type.as_str()
-    };
-    let clean_ext_id = discovered
-        .external_app_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let identifier = clean_ext_id
-        .or(discovered.rom_path.as_deref())
-        .unwrap_or(discovered.title.as_str());
-
-    if is_blacklisted(conn, blacklist_type, identifier)? {
-        return Ok(None);
-    }
-
-    // 1. Check exact existing source match
-    let existing_source_game: Option<(String, String, String)> = if let Some(ext_id) = clean_ext_id {
-        if matches!(discovered.launcher_type.as_str(), "emulator" | "xbox") {
-            let norm = normalize_external_app_id_for_lookup(&discovered.launcher_type, ext_id)
-                .unwrap_or_default();
-            conn.query_row(
-                "SELECT id, game_id, platform_label FROM game_sources
-                 WHERE launcher_type = ?1
-                   AND LOWER(REPLACE(COALESCE(external_app_id, ''), '/', '\\')) = ?2
-                 LIMIT 1",
-                params![discovered.launcher_type, norm],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-        } else {
-            conn.query_row(
-                "SELECT id, game_id, platform_label FROM game_sources WHERE launcher_type = ?1 AND external_app_id = ?2 LIMIT 1",
-                params![discovered.launcher_type, ext_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-        }
-    } else if let Some(rom) = &discovered.rom_path {
-        conn.query_row(
-            "SELECT id, game_id, platform_label FROM game_sources
-             WHERE launcher_type = 'emulator' AND LOWER(REPLACE(COALESCE(rom_path, ''), '/', '\\')) = LOWER(REPLACE(?1, '/', '\\'))
-             LIMIT 1",
-            params![rom],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-    } else {
-        None
-    };
-
-    let effective_installed = discovered.is_installed || discovered.launcher_type == "emulator";
-
-    if let Some((source_id, game_id, existing_platform)) = existing_source_game {
-        let is_emulator = discovered.launcher_type == "emulator";
-        let platform_changed = is_emulator && existing_platform != discovered.platform_label;
-        let next_platform = if platform_changed {
-            discovered.platform_label.as_str()
-        } else {
-            existing_platform.as_str()
-        };
-        conn.execute(
-            "UPDATE game_sources SET
-                is_installed = ?2,
-                install_dir = COALESCE(?3, install_dir),
-                executable_path = COALESCE(?4, executable_path),
-                launch_uri = COALESCE(?5, launch_uri),
-                install_uri = COALESCE(?6, install_uri),
-                install_size_bytes = COALESCE(?7, install_size_bytes),
-                emulator_id = COALESCE(?8, emulator_id),
-                emulator_profile_id = COALESCE(?9, emulator_profile_id),
-                launch_args = COALESCE(?10, launch_args),
-                edition_label = COALESCE(edition_label, ?11),
-                platform_label = ?12
-             WHERE id = ?1",
-            params![
-                source_id,
-                if effective_installed { 1 } else { 0 },
-                discovered.install_dir,
-                discovered.executable_path,
-                discovered.launch_uri,
-                discovered.install_uri,
-                discovered.install_size_bytes,
-                discovered.emulator_id,
-                discovered.emulator_profile_id,
-                discovered.launch_args,
-                discovered.edition_label,
-                next_platform,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-
-        if is_primary_or_sole_source(conn, &game_id, &source_id)? {
-            let generation_rules = load_generation_rules(conn);
-            let computed_gen = compute_game_generation(
-                is_emulator,
-                &discovered.platform_label,
-                discovered.release_date.as_deref(),
-                &generation_rules,
-            );
-            if platform_changed {
-                conn.execute(
-                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
-                    params![game_id, computed_gen],
-                )
-                .map_err(|e| e.to_string())?;
-            } else if let Some(gen_id) = computed_gen {
-                conn.execute(
-                    "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND generation_id IS NULL AND is_generation_manual_override = 0",
-                    params![game_id, gen_id],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
-        return Ok(Some(game_id));
-    }
-
-    let clean_title = sanitize_title(&discovered.title);
-
-    // 2. For multi-disc emulator ROMs, attach to existing game if found.
-    let existing_multi_game_id = if discovered.launcher_type == "emulator"
-        && discovered.multi_disc_group_key.is_some()
-    {
-        find_existing_multi_disc_game(conn, discovered, &clean_title)?
-    } else {
-        None
-    };
-
-    let is_new_game = existing_multi_game_id.is_none();
-    let game_id = existing_multi_game_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    if is_new_game {
-        let sort_title = make_sort_title(&clean_title);
-        let controller = if discovered.launcher_type == "emulator" {
-            normalize_controller_support(discovered.controller_support.as_deref().or(Some("controller")))
-        } else {
-            normalize_controller_support(discovered.controller_support.as_deref())
-        };
-        let generation_rules = load_generation_rules(conn);
-        let is_rom = discovered.launcher_type == "emulator";
-        let gen_id = compute_game_generation(
-            is_rom,
-            &discovered.platform_label,
-            discovered.release_date.as_deref(),
-            &generation_rules,
-        );
-        conn.execute(
-            "INSERT INTO games (
-                id, title, sort_title, release_date, controller_support,
-                completion_status, is_favorite, is_hidden, added_at,
-                is_series_manual_override, last_played_at, generation_id, is_generation_manual_override
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'unplayed', 0, 0, ?6, 0, NULL, ?7, 0)",
-            params![
-                game_id,
-                clean_title,
-                sort_title,
-                discovered.release_date,
-                controller,
-                now_iso(),
-                gen_id,
-            ],
-        )
-        .map_err(|e| format!("Failed to insert discovered game: {}", e))?;
-    }
-
-    let effective_edition_label = if !is_new_game && discovered.edition_label.is_none() {
-        discovered
-            .rom_path
-            .as_deref()
-            .and_then(|rp| Path::new(rp).file_stem().and_then(|s| s.to_str()))
-            .and_then(crate::launchers::emulators::extract_disc_label)
-    } else {
-        discovered.edition_label.clone()
-    };
-
-    let source_id = Uuid::new_v4().to_string();
-    conn.execute(
-        "INSERT INTO game_sources (
-            id, game_id, launcher_type, external_app_id, edition_label, platform_label,
-            emulator_id, emulator_profile_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-            launch_args, is_installed, is_default, install_size_bytes
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        params![
-            source_id,
-            game_id,
-            discovered.launcher_type,
-            discovered.external_app_id,
-            effective_edition_label,
-            discovered.platform_label,
-            discovered.emulator_id,
-            discovered.emulator_profile_id,
-            discovered.rom_path,
-            discovered.install_dir,
-            discovered.executable_path,
-            discovered.launch_uri,
-            discovered.install_uri,
-            discovered.launch_args,
-            if effective_installed { 1 } else { 0 },
-            if is_new_game { 1 } else { 0 },
-            discovered.install_size_bytes,
-        ],
-    )
-    .map_err(|e| format!("Failed to insert game source: {}", e))?;
-
-    Ok(Some(game_id))
+    let generation_rules = load_generation_rules(conn);
+    let (_, _, resolved_ids) = upsert_discovered_games_inner(
+        conn,
+        std::slice::from_ref(discovered),
+        &generation_rules,
+    )?;
+    Ok(resolved_ids.into_iter().next().flatten())
 }
 
 /// Fast O(N) transactional batch upsert for store/emulator sync.
@@ -1080,9 +877,27 @@ pub fn upsert_discovered_games_batch(
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| format!("Failed to start batch upsert transaction: {}", e))?;
 
-    let tx = conn;
-    let result = (|| -> Result<(i32, Vec<String>), String> {
+    let result = upsert_discovered_games_inner(conn, discovered, generation_rules)
+        .map(|(count, created_ids, _)| (count, created_ids));
 
+    match result {
+        Ok(val) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Failed to commit batch upsert transaction: {}", e))?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+fn upsert_discovered_games_inner(
+    tx: &Connection,
+    discovered: &[DiscoveredGame],
+    generation_rules: &[GenerationRule],
+) -> Result<(i32, Vec<String>, Vec<Option<String>>), String> {
     // Load blacklist once into a HashSet
     let mut blacklist: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
@@ -1103,6 +918,7 @@ pub fn upsert_discovered_games_batch(
         std::collections::HashMap::new();
     let mut upserted_count = 0i32;
     let mut created_ids = Vec::new();
+    let mut resolved_ids = Vec::with_capacity(discovered.len());
     let now = now_iso();
 
     for d in discovered {
@@ -1121,6 +937,7 @@ pub fn upsert_discovered_games_batch(
             .unwrap_or(d.title.as_str());
 
         if blacklist.contains(&normalize_blacklist_key(blacklist_type, identifier)) {
+            resolved_ids.push(None);
             continue;
         }
 
@@ -1231,6 +1048,7 @@ pub fn upsert_discovered_games_batch(
             }
 
             upserted_count += 1;
+            resolved_ids.push(Some(game_id));
             continue;
         }
 
@@ -1335,22 +1153,10 @@ pub fn upsert_discovered_games_batch(
         .map_err(|e| format!("Failed to insert game source: {}", e))?;
 
         upserted_count += 1;
+        resolved_ids.push(Some(game_id));
     }
 
-    Ok((upserted_count, created_ids))
-    })();
-
-    match result {
-        Ok(val) => {
-            conn.execute_batch("COMMIT")
-                .map_err(|e| format!("Failed to commit batch upsert transaction: {}", e))?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
-        }
-    }
+    Ok((upserted_count, created_ids, resolved_ids))
 }
 
 /// Records the current UTC timestamp as `last_played_at` for a launched game

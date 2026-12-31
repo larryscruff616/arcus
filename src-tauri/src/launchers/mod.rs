@@ -14,7 +14,7 @@ pub mod xbox;
 pub use custom::{parse_shortcut_files, scan_custom_games_folder, ParsedShortcutItem};
 
 use crate::models::{
-    DetectedEmulator, DiscoveredGame, Emulator, EmulatorUpdateInfo, GameSource, RetroArchCoreInfo,
+    DetectedEmulator, DiscoveredGame, Emulator, GameSource, RetroArchCoreInfo,
 };
 
 /// Scans a storefront for installed games and optionally fetches the user's
@@ -226,14 +226,6 @@ pub fn uninstall_source(source: &GameSource) -> Result<(), String> {
         },
         _ => Err("Uninstall is only supported for storefront games.".to_string()),
     }
-}
-
-/// Checks GitHub Releases API for a newer version of an emulator.
-pub async fn check_emulator_update(
-    update_repo: &str,
-    installed_version: Option<&str>,
-) -> Result<EmulatorUpdateInfo, String> {
-    emulators::check_emulator_update(update_repo, installed_version).await
 }
 
 const ALLOWED_LAUNCHER_SCHEMES: &[&str] = &[
@@ -465,6 +457,17 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Strips `<!-- ... -->` XML comments so commented-out tags are ignored by regex parsers.
+pub(crate) fn strip_xml_comments(xml: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static COMMENT_RE: OnceLock<Regex> = OnceLock::new();
+    COMMENT_RE
+        .get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap())
+        .replace_all(xml, "")
+        .into_owned()
 }
 
 /// Decodes XML/HTML named entities (`&lt;`, `&gt;`, `&quot;`, `&apos;`, `&amp;`)

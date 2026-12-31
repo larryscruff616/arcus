@@ -10,7 +10,7 @@ use crate::db;
 use crate::launchers;
 use crate::models::{
     default_source_metadata_routes, DetectedEmulator, Emulator, EmulatorPresetDatabase,
-    EmulatorUpdateInfo, RetroArchCoreInfo, StoreSyncStatus,
+    RetroArchCoreInfo, StoreSyncStatus,
 };
 use chrono::Utc;
 use std::collections::HashSet;
@@ -21,12 +21,6 @@ use tauri::AppHandle;
 // ---------------------------------------------------------------------------
 // Emulators CRUD, Playnite Presets, Auto-Detect & ROM Scanning
 // ---------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn list_emulators() -> Result<Vec<Emulator>, String> {
-    let conn = open_default_db()?;
-    db::list_emulators(&conn)
-}
 
 #[tauri::command]
 pub fn save_emulator(emulator: Emulator) -> Result<Emulator, String> {
@@ -286,14 +280,6 @@ pub async fn scan_emulator_roms(app: AppHandle, emulator_id: String) -> Result<i
     }
 
     Ok(imported)
-}
-
-#[tauri::command]
-pub async fn check_emulator_update(
-    update_repo: String,
-    installed_version: Option<String>,
-) -> Result<EmulatorUpdateInfo, String> {
-    launchers::check_emulator_update(&update_repo, installed_version.as_deref()).await
 }
 
 #[tauri::command]

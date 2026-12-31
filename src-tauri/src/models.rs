@@ -714,61 +714,6 @@ pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> 
     routes
 }
 
-fn default_nav_order() -> Vec<String> {
-    vec![
-        "home".to_string(),
-        "collections".to_string(),
-        "favorites".to_string(),
-    ]
-}
-
-fn default_sources_order() -> Vec<String> {
-    vec![
-        "gog".to_string(),
-        "steam".to_string(),
-        "epic".to_string(),
-        "ea".to_string(),
-        "xbox".to_string(),
-        "ubisoft".to_string(),
-        "emulator".to_string(),
-    ]
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SidebarLayoutSettings {
-    #[serde(default = "default_nav_order")]
-    pub nav_order: Vec<String>,
-    #[serde(default)]
-    pub hidden_nav: Vec<String>,
-    #[serde(default)]
-    pub categories_order: Vec<String>,
-    #[serde(default)]
-    pub hidden_categories: Vec<String>,
-    #[serde(default = "default_true")]
-    pub show_categories_section: bool,
-    #[serde(default = "default_sources_order")]
-    pub sources_order: Vec<String>,
-    #[serde(default)]
-    pub hidden_sources: Vec<String>,
-    #[serde(default = "default_true")]
-    pub show_sources_section: bool,
-}
-
-impl Default for SidebarLayoutSettings {
-    fn default() -> Self {
-        Self {
-            nav_order: default_nav_order(),
-            hidden_nav: Vec::new(),
-            categories_order: Vec::new(),
-            hidden_categories: Vec::new(),
-            show_categories_section: true,
-            sources_order: default_sources_order(),
-            hidden_sources: Vec::new(),
-            show_sources_section: true,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUpdateInfo {
     pub current_version: String,
@@ -793,10 +738,6 @@ fn default_on_game_launch() -> String {
 
 fn default_poster_zoom() -> i32 {
     165
-}
-
-fn default_cover_aspect_ratio() -> String {
-    "igdb".to_string()
 }
 
 fn default_cover_fit_mode() -> String {
@@ -865,8 +806,6 @@ pub struct AppSettings {
     pub gog_launch_via_galaxy: bool,
     #[serde(default = "default_true")]
     pub skip_game_launchers: bool,
-    #[serde(default = "default_cover_aspect_ratio")]
-    pub cover_aspect_ratio: String, // "igdb" | "3:4" | "2:3" | "1:1"
     #[serde(default = "default_cover_fit_mode")]
     pub cover_fit_mode: String, // "auto" | "cover" | "contain" | "fill"
     #[serde(default = "default_true")]
@@ -891,8 +830,6 @@ pub struct AppSettings {
     pub source_metadata_routes: HashMap<String, SourceMetadataRoute>,
     #[serde(default = "default_generations")]
     pub generations: Vec<GenerationRule>,
-    #[serde(default)]
-    pub sidebar_layout: SidebarLayoutSettings,
     #[serde(default)]
     pub collection_visibility: CollectionVisibilitySettings,
     #[serde(default = "default_true")]
@@ -926,7 +863,6 @@ impl Default for AppSettings {
             on_game_launch: default_on_game_launch(),
             gog_launch_via_galaxy: false,
             skip_game_launchers: true,
-            cover_aspect_ratio: default_cover_aspect_ratio(),
             cover_fit_mode: default_cover_fit_mode(),
             dim_uninstalled_games: true,
             show_platform_banners: true,
@@ -939,7 +875,6 @@ impl Default for AppSettings {
             metadata_sources: default_metadata_sources(),
             source_metadata_routes: default_source_metadata_routes(),
             generations: default_generations(),
-            sidebar_layout: SidebarLayoutSettings::default(),
             collection_visibility: CollectionVisibilitySettings::default(),
             show_collection_stack_edge: true,
             show_collection_game_count: true,
@@ -1080,16 +1015,6 @@ pub struct DetectedEmulator {
     pub file_extensions: Vec<String>,
     pub installed_version: Option<String>,
     pub update_repo: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmulatorUpdateInfo {
-    pub update_repo: String,
-    pub installed_version: Option<String>,
-    pub latest_version: Option<String>,
-    pub update_available: bool,
-    pub download_url: Option<String>,
-    pub release_notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1347,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn default_routes_and_sidebar_layout() {
+    fn default_source_metadata_routes_check() {
         let routes = default_source_metadata_routes();
         assert_eq!(routes["gog"].primary, "gog");
         assert_eq!(routes["gog"].fallback.as_deref(), Some("steam"));
@@ -1359,12 +1284,6 @@ mod tests {
             assert_eq!(routes[k].primary, "steam");
             assert_eq!(routes[k].fallback.as_deref(), Some("launchbox"));
         }
-
-        let layout = SidebarLayoutSettings::default();
-        assert_eq!(layout.nav_order, vec!["home", "collections", "favorites"]);
-        assert_eq!(layout.sources_order, vec!["gog", "steam", "epic", "ea", "xbox", "ubisoft", "emulator"]);
-        assert!(layout.show_categories_section);
-        assert!(layout.show_sources_section);
     }
 
     #[test]

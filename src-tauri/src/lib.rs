@@ -985,11 +985,6 @@ pub fn run() {
                 }
             }
 
-            let repair_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                commands::run_pending_gog_poster_repair(repair_handle).await;
-            });
-
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1017,35 +1012,22 @@ pub fn run() {
                 }
             }
         })
-        // FE-11: Reserved/internal commands kept registered with zero current TS callers:
-        //   Diagnostics/lifecycle: `health_check`, `get_sync_status`
-        //   Library/category API:  `search_games`, `get_game`, `set_default_game_source`,
-        //                          `remove_game_from_category`
-        //   Media/artwork API:     `generate_category_collage`, `fetch_artwork_candidates`
-        //   Credentials API:       `delete_credential`, `has_credential`
         .invoke_handler(tauri::generate_handler![
-            commands::health_check,
             commands::ack_shutdown_flush,
             commands::pick_file,
             commands::pick_files,
             commands::pick_folder,
             commands::load_library,
-            commands::search_games,
-            commands::get_game,
             commands::create_manual_game,
             commands::update_game,
             commands::bulk_update_games,
-            commands::remove_game,
             commands::remove_games_batch,
-            commands::move_game_to_series,
             commands::move_games_to_series_batch,
             commands::reorder_games_in_series,
             commands::reorder_sub_series,
             commands::set_games_hidden,
             commands::set_games_completion_status,
-            commands::set_default_game_source,
             commands::unlink_game_source,
-            commands::update_game_source,
             commands::patch_game_source,
             commands::merge_games,
             commands::split_game_source,
@@ -1064,26 +1046,16 @@ pub fn run() {
             commands::unmerge_sub_series,
             commands::delete_series,
             commands::delete_unused_series,
-            commands::list_categories,
-            commands::create_category,
-            commands::update_category,
-            commands::delete_category,
-            commands::add_games_to_category,
-            commands::remove_game_from_category,
             commands::set_game_categories,
             commands::open_store_login,
             commands::disconnect_store,
-            commands::save_store_connection,
-            commands::list_emulators,
             commands::save_emulator,
             commands::delete_emulator,
             commands::list_emulator_presets,
             commands::refresh_emulator_definitions,
             commands::detect_emulators,
             commands::scan_emulator_roms,
-            commands::check_emulator_update,
             commands::list_retroarch_cores,
-            commands::get_sync_status,
             commands::sync_store,
             commands::sync_all_stores,
             commands::cancel_sync,
@@ -1092,8 +1064,6 @@ pub fn run() {
             commands::import_artwork_local,
             commands::import_artwork_url,
             commands::generate_series_collage,
-            commands::generate_category_collage,
-            commands::fetch_artwork_candidates,
             commands::fetch_artwork_by_source,
             commands::load_banner_manifest,
             commands::check_banner_updates,
@@ -1104,17 +1074,11 @@ pub fn run() {
             commands::enrich_metadata_search_result,
             commands::apply_metadata_search_result,
             commands::save_credential,
-            commands::delete_credential,
-            commands::has_credential,
             commands::test_igdb_connection,
             commands::test_steamgriddb_connection,
-            commands::list_blacklisted_items,
-            commands::blacklist_game,
             commands::blacklist_games_batch,
             commands::remove_blacklisted_item,
             commands::clear_blacklist,
-            commands::get_app_settings,
-            commands::save_app_settings,
             commands::patch_app_settings,
             commands::recompute_generations,
             commands::check_app_update,

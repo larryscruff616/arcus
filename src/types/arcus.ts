@@ -48,8 +48,6 @@ export type LibraryViewMode = 'series_merged' | 'flat';
 
 export type OnGameLaunchBehavior = 'minimize_to_tray' | 'minimize' | 'stay_open';
 
-export type CoverAspectRatio = 'igdb' | '3:4' | '2:3' | '1:1';
-
 export type CoverFitMode = 'auto' | 'cover' | 'contain' | 'fill';
 
 export type LibrarySortField =
@@ -90,17 +88,6 @@ export interface GenerationRule {
   start_date: string; // YYYY-MM-DD
   platforms: string[];
   is_custom: boolean;
-}
-
-export interface SidebarLayoutSettings {
-  nav_order: string[];
-  hidden_nav: string[];
-  categories_order: string[];
-  hidden_categories: string[];
-  show_categories_section: boolean;
-  sources_order: string[];
-  hidden_sources: string[];
-  show_sources_section: boolean;
 }
 
 export interface CollectionVisibilitySettings {
@@ -284,15 +271,6 @@ export interface DetectedEmulator {
   update_repo: string | null;
 }
 
-export interface EmulatorUpdateInfo {
-  update_repo: string;
-  installed_version: string | null;
-  latest_version: string | null;
-  update_available: boolean;
-  download_url: string | null;
-  release_notes: string | null;
-}
-
 export interface Category {
   id: string;
   name: string;
@@ -337,7 +315,6 @@ export interface AppSettings {
   on_game_launch: OnGameLaunchBehavior;
   gog_launch_via_galaxy: boolean;
   skip_game_launchers: boolean;
-  cover_aspect_ratio: CoverAspectRatio;
   cover_fit_mode: CoverFitMode;
   dim_uninstalled_games: boolean;
   show_platform_banners: boolean;
@@ -349,7 +326,6 @@ export interface AppSettings {
   metadata_sources: MetadataSourceConfig[];
   source_metadata_routes: Record<MetadataRoutingKey, SourceMetadataRoute>;
   generations: GenerationRule[];
-  sidebar_layout: SidebarLayoutSettings;
   collection_visibility?: CollectionVisibilitySettings;
   show_collection_stack_edge?: boolean;
   show_collection_game_count?: boolean;
