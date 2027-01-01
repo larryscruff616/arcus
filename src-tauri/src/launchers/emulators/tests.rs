@@ -424,13 +424,14 @@ fn list_retroarch_cores_detects_known_and_custom_cores() {
     assert!(!cores[2].installed);
 
     // Both curated and custom cores must launch in fullscreen (-f) with {EmulatorDir}-resolved core paths.
+    let sep = if cfg!(windows) { '\\' } else { '/' };
     assert_eq!(
         mgba.default_args,
-        r#"-f -L "{EmulatorDir}/cores/mgba_libretro.dll" "{rom_path}""#
+        format!(r#"-f -L "{{EmulatorDir}}{sep}cores{sep}mgba_libretro.dll" "{{rom_path}}""#)
     );
     assert_eq!(
         custom.default_args,
-        r#"-f -L "{EmulatorDir}/cores/custom_test_libretro.so" "{rom_path}""#
+        format!(r#"-f -L "{{EmulatorDir}}{sep}cores{sep}custom_test_libretro.so" "{{rom_path}}""#)
     );
 }
 
