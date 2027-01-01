@@ -31,7 +31,7 @@ export function GeneralTab() {
           <span className="flex flex-wrap items-center gap-2">
             <span>Arcus Updates</span>
             <span className="rounded-none border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-slate-300 tabular-nums">
-              v{appUpdate?.current_version ?? '0.14.5'}
+              v{appUpdate?.current_version ?? '0.14.6'}
             </span>
             {appUpdate?.update_available ? (
               <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">

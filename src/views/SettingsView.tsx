@@ -51,7 +51,7 @@ export function SettingsView() {
     return registerBeforeExitFlush(() => flushAutoSaveRef.current());
   }, [registerBeforeExitFlush]);
 
-  const version = appUpdate?.current_version ?? '0.14.5';
+  const version = appUpdate?.current_version ?? '0.14.6';
 
   return (
     <ModalShell
