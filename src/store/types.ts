@@ -6,8 +6,6 @@ import type {
   BlacklistedItem,
   BulkSelectedMetadataRequest,
   BulkUpdateGamesRequest,
-  Category,
-  CategoryItem,
   CompletionStatus,
   ControllerFilterMode,
   CoverFitMode,
@@ -61,8 +59,7 @@ export type ActiveModal =
 
 export type ContextMenuState =
   | { kind: 'game'; x: number; y: number; gameId: string }
-  | { kind: 'series'; x: number; y: number; seriesId: string }
-  | { kind: 'category'; x: number; y: number; categoryId: string };
+  | { kind: 'series'; x: number; y: number; seriesId: string };
 
 export interface ToastMessage {
   id: string;
@@ -80,7 +77,6 @@ export interface NavEntry {
   view: ActiveView;
   selectedGameId: string | null;
   selectedSeriesId: string | null;
-  seriesHubCategoryId?: string | null;
   seriesHubFilters?: LibraryFilterState | null;
   seriesHubShowHidden?: boolean;
   activeSettingsTab: SettingsTab;
@@ -110,8 +106,6 @@ export interface PersistedLibraryFiltersPayload {
 export interface StartupCacheSnapshot {
   games: Game[];
   series: Series[];
-  categories: Category[];
-  category_items: CategoryItem[];
   settings: AppSettings;
   bannerManifest: BannerManifest | null;
 }
@@ -164,7 +158,6 @@ export interface ArcusCoreContextValue {
   activeView: ActiveView;
   selectedGameId: string | null;
   selectedSeriesId: string | null;
-  seriesHubCategoryId: string | null;
   seriesHubFilters: LibraryFilterState | null;
   seriesHubShowHidden: boolean;
   setSeriesHubShowHidden: (show: boolean) => void;
@@ -187,23 +180,20 @@ export interface ArcusCoreContextValue {
   pendingViewScrollRestore: PendingViewScrollRestore | null;
   clearPendingViewScrollRestore: () => void;
 
-  navigateLibrary: (opts?: { resetSource?: boolean; resetCategory?: boolean; favoritesOnly?: boolean }) => void;
+  navigateLibrary: (opts?: { resetSource?: boolean }) => void;
   navigateSeriesList: () => void;
   navigateSeriesHub: (
     seriesId: string,
-    categoryId?: string | null,
     filterSnapshot?: LibraryFilterState | null,
     showHidden?: boolean
   ) => void;
-  clearSeriesHubCategory: () => void;
+  clearSeriesHubFilters: () => void;
   navigateGameDetail: (gameId: string) => void;
   navigateSettings: (tab?: SettingsTab) => void;
 
   // Data (100% SQLite-backed)
   games: Game[];
   series: Series[];
-  categories: Category[];
-  categoryItems: CategoryItem[];
   emulators: Emulator[];
   blacklist: BlacklistedItem[];
   settings: AppSettings;
@@ -240,12 +230,11 @@ export interface ArcusCoreContextValue {
   // Derived helpers
   getSeriesMembers: (seriesId: string, includeSubSeries?: boolean) => Game[];
   getSubSeries: (parentId: string) => Series[];
-  getCategoryGames: (categoryId: string, includeHidden?: boolean) => Game[];
   isGameInstalled: (game: Game) => boolean;
 
   // Real IPC Mutations
   addManualGame: (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => Promise<void>;
-  updateGame: (game: Game, categoryIds?: string[]) => Promise<void>;
+  updateGame: (game: Game) => Promise<void>;
   bulkUpdateGames: (req: BulkUpdateGamesRequest) => Promise<boolean>;
   mergeGames: (
     primaryGameId: string,

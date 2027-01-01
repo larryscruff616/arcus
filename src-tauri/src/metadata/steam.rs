@@ -1,8 +1,8 @@
 use super::{
     extract_year_from_str, get_with_429_retry, http_client, is_title_match, normalize_non_empty,
-    normalize_release_date_iso, parse_retry_after_capped, parse_steam_controller_support,
-    percent_encode, pick_best_by_year_rule, simplify_search_query, strip_html_tags,
-    MAX_METADATA_BODY_BYTES,
+    normalize_release_date_iso, parse_steam_controller_support, percent_encode,
+    pick_best_by_year_rule, send_with_429_retry, simplified_fallback_query, steam_cdn_url,
+    strip_html_tags, MAX_METADATA_BODY_BYTES,
 };
 use crate::models::FetchedMetadata;
 
@@ -93,8 +93,7 @@ pub(super) async fn search_steam_app_id_with_year(
 
     let mut found = run_query(title).await?;
     if found.is_none() {
-        let simplified = simplify_search_query(title);
-        if !simplified.is_empty() && !simplified.eq_ignore_ascii_case(title.trim()) {
+        if let Some(simplified) = simplified_fallback_query(title) {
             found = run_query(&simplified).await?;
         }
     }
@@ -103,23 +102,16 @@ pub(super) async fn search_steam_app_id_with_year(
 
 pub(super) async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<FetchedMetadata>, String> {
     let client = http_client()?;
-    let mut attempt = 0u8;
-    let resp = loop {
-        let r = client
-            .get("https://store.steampowered.com/api/appdetails")
-            .query(&[("appids", app_id), ("l", "english")])
-            .send()
-            .await
-            .map_err(|e| format!("Steam appdetails failed: {e}"))?;
-
-        if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
-            let delay = parse_retry_after_capped(r.headers(), 2500);
-            attempt += 1;
-            tokio::time::sleep(delay).await;
-            continue;
-        }
-        break r;
-    };
+    let resp = send_with_429_retry(
+        || {
+            client
+                .get("https://store.steampowered.com/api/appdetails")
+                .query(&[("appids", app_id), ("l", "english")])
+        },
+        &[2500, 2500],
+    )
+    .await
+    .map_err(|e| format!("Steam appdetails failed: {e}"))?;
 
     if !resp.status().is_success() {
         return Ok(None);
@@ -143,27 +135,15 @@ pub(super) async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<Fetche
 
     // META-13: Normalize Steam release_date to strict ISO YYYY-MM-DD (None for "Coming soon"/unparseable).
     let release_date = data
-        .get("release_date")
-        .and_then(|r| r.get("date"))
+        .pointer("/release_date/date")
         .and_then(|d| d.as_str())
         .and_then(normalize_release_date_iso);
     let release_year = release_date.as_deref().and_then(extract_year_from_str);
     let description = data
         .get("short_description")
         .and_then(|v| v.as_str())
-        .map(|s| s.replace("%CDN_HOST_MEDIA_SSL%", "steamcdn-a.akamaihd.net"))
-        .map(|s| strip_html_tags(&s))
+        .map(|s| strip_html_tags(&s.replace("%CDN_HOST_MEDIA_SSL%", "steamcdn-a.akamaihd.net")))
         .filter(|s| !s.is_empty());
-
-    let poster_candidate = format!(
-        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900_2x.jpg"
-    );
-    let hero_candidate = format!(
-        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
-    );
-    let logo_candidate = format!(
-        "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/logo.png"
-    );
 
     let verify_url = |url: String| {
         let client = client.clone();
@@ -175,17 +155,13 @@ pub(super) async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<Fetche
                 .await
                 .map(|r| r.status().is_success())
                 .unwrap_or(false);
-            if ok {
-                Some(url)
-            } else {
-                None
-            }
+            ok.then_some(url)
         }
     };
     let (steam_poster_url, steam_hero_url, steam_logo_url) = tokio::join!(
-        verify_url(poster_candidate),
-        verify_url(hero_candidate),
-        verify_url(logo_candidate),
+        verify_url(steam_cdn_url(app_id, "library_600x900_2x.jpg")),
+        verify_url(steam_cdn_url(app_id, "library_hero.jpg")),
+        verify_url(steam_cdn_url(app_id, "logo.png")),
     );
 
     Ok(Some(FetchedMetadata {
@@ -195,18 +171,8 @@ pub(super) async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<Fetche
         release_date,
         release_year,
         description,
-        developer: normalize_non_empty(
-            data.get("developers")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str()),
-        ),
-        publisher: normalize_non_empty(
-            data.get("publishers")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str()),
-        ),
+        developer: normalize_non_empty(data.pointer("/developers/0").and_then(|v| v.as_str())),
+        publisher: normalize_non_empty(data.pointer("/publishers/0").and_then(|v| v.as_str())),
         controller_support,
         is_non_numbered_mainline: false,
         source: "steam".to_string(),
@@ -214,7 +180,6 @@ pub(super) async fn fetch_steam_appdetails(app_id: &str) -> Result<Option<Fetche
         steam_poster_url,
         steam_hero_url,
         steam_logo_url,
-        icon_url: None,
     }))
 }
 

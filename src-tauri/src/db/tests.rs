@@ -4,7 +4,7 @@ use rusqlite::params;
 use uuid::Uuid;
 
 #[test]
-fn schema_fts_and_crud_roundtrip() {
+fn schema_and_crud_roundtrip() {
     let conn = open_in_memory().unwrap();
 
     let series = create_series(&conn, "Final Fantasy", None, None, None, false).unwrap();
@@ -33,11 +33,6 @@ fn schema_fts_and_crud_roundtrip() {
     )
     .unwrap();
 
-    // FTS5 search
-    let hits = search_games_fts(&conn, "Fantasy").unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].id, g1.id);
-
     // Unmerge sub-series promotes to top-level
     unmerge_sub_series(&conn, &sub.id).unwrap();
     let all_series = list_series(&conn).unwrap();
@@ -46,14 +41,23 @@ fn schema_fts_and_crud_roundtrip() {
     assert!(promoted.is_manual_override);
 
     // Manual override blocks automatic franchise collection assignment
-    move_game_to_series(&conn, &g1.id, Some(&sub.id), Some(0), true).unwrap();
+    move_games_to_series_batch(&conn, &[g1.id.clone()], Some(&sub.id), true).unwrap();
     let assigned = assign_game_to_franchise_collection(&conn, &g1.id, "Wrong Series").unwrap();
     assert!(assigned.is_none());
     let refreshed = get_game(&conn, &g1.id).unwrap().unwrap();
     assert_eq!(refreshed.series_id.as_deref(), Some(sub.id.as_str()));
 
     // Blacklist prevents future upsert
-    add_blacklisted_item(&conn, "steam", "12345", "Blocked Game").unwrap();
+    blacklist_games_batch(
+        &conn,
+        &[crate::models::BlacklistGameEntry {
+            game_id: g1.id.clone(),
+            source_type: "steam".into(),
+            identifier: "12345".into(),
+            title: "Blocked Game".into(),
+        }],
+    )
+    .unwrap();
     let blocked = DiscoveredGame {
         title: "Blocked Game".into(),
         launcher_type: "steam".into(),
@@ -81,8 +85,6 @@ fn schema_fts_and_crud_roundtrip() {
 fn bulk_update_and_controller_normalization_and_standalone_json() {
     let conn = open_in_memory().unwrap();
     let series = create_series(&conn, "Test Series", None, None, None, true).unwrap();
-    let cat1 = create_category(&conn, "Favorites", false, None, false).unwrap();
-    let cat2 = create_category(&conn, "Co-op", false, None, false).unwrap();
 
     let g1 = create_manual_game(
         &conn,
@@ -125,8 +127,6 @@ fn bulk_update_and_controller_normalization_and_standalone_json() {
         "publisher": "Pub Y",
         "controller_support": "partial",
         "completion_status": "completed",
-        "category_ids_set": [cat1.id],
-        "category_ids_add": [cat2.id],
     });
     let req: BulkUpdateGamesRequest = serde_json::from_value(req_json).unwrap();
     assert_eq!(req.series_id, Some(None));
@@ -141,10 +141,6 @@ fn bulk_update_and_controller_normalization_and_standalone_json() {
     assert_eq!(updated1.publisher.as_deref(), Some("Pub Y"));
     assert_eq!(updated1.controller_support, "controller"); // partial -> controller
     assert_eq!(updated1.completion_status, "completed");
-
-    let cats = list_all_category_items(&conn).unwrap();
-    let g1_cats: Vec<_> = cats.iter().filter(|c| c.game_id == g1.id).collect();
-    assert_eq!(g1_cats.len(), 2);
 
     // Omitted series_id leaves series_id untouched
     let req2: BulkUpdateGamesRequest = serde_json::from_value(serde_json::json!({
@@ -242,7 +238,22 @@ fn reconciles_uninstalled_store_games() {
 fn v040_batch_upsert_dedup_and_blacklist_and_generations() {
     let conn = open_in_memory().unwrap();
     let rules = crate::models::default_generations();
-    add_blacklisted_item(&conn, "gog", "blocked-gog-1", "Blocked GOG").unwrap();
+    conn.execute(
+        "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+         VALUES ('bl-gog-1', 'Blocked GOG', 'Blocked GOG', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    blacklist_games_batch(
+        &conn,
+        &[crate::models::BlacklistGameEntry {
+            game_id: "bl-gog-1".into(),
+            source_type: "gog".into(),
+            identifier: "blocked-gog-1".into(),
+            title: "Blocked GOG".into(),
+        }],
+    )
+    .unwrap();
 
     let items = vec![
         DiscoveredGame {
@@ -326,7 +337,7 @@ fn v040_batch_upsert_dedup_and_blacklist_and_generations() {
 
     // Clear blacklist
     assert_eq!(clear_blacklist(&conn).unwrap(), 1);
-    assert!(!is_blacklisted(&conn, "gog", "blocked-gog-1").unwrap());
+    assert!(list_blacklisted_items(&conn).unwrap().is_empty());
 }
 
 #[test]
@@ -468,7 +479,10 @@ fn batch_delete_move_and_blacklist_transactions() {
     )
     .unwrap();
     assert_eq!(bl.len(), 1);
-    assert!(is_blacklisted(&conn, "steam", "976730").unwrap());
+    assert!(list_blacklisted_items(&conn)
+        .unwrap()
+        .iter()
+        .any(|b| b.source_type == "steam" && b.identifier == "976730"));
     assert!(get_game(&conn, &g1.id).unwrap().is_none());
 
     delete_games_batch(&conn, &[g2.id.clone(), g3.id.clone()]).unwrap();
@@ -513,10 +527,6 @@ fn v060_icon_path_roundtrip() {
 
     let reloaded = get_game(&conn, &g.id).unwrap().unwrap();
     assert_eq!(reloaded.icon_path.as_deref(), Some("/cache/icons/icon-test.webp"));
-
-    let fts_hits = search_games_fts(&conn, "Icon").unwrap();
-    assert_eq!(fts_hits.len(), 1);
-    assert_eq!(fts_hits[0].icon_path.as_deref(), Some("/cache/icons/icon-test.webp"));
 }
 
 #[test]
@@ -552,11 +562,6 @@ fn v070_new_game_columns_roundtrip() {
     assert!(reloaded.is_franchise_locked);
     assert_eq!(reloaded.extra_generation_ids, vec!["gen-8", "gen-9"]);
     assert_eq!(reloaded.edition_tag.as_deref(), Some("remake"));
-
-    let fts_hits = search_games_fts(&conn, "Resident").unwrap();
-    assert_eq!(fts_hits.len(), 1);
-    assert_eq!(fts_hits[0].franchise.as_deref(), Some("Resident Evil"));
-    assert_eq!(fts_hits[0].edition_tag.as_deref(), Some("remake"));
 
     // Invalid JSON in extra_generation_ids falls back to empty Vec
     conn.execute(
@@ -960,15 +965,22 @@ fn skip_launcher_override_round_trip() {
     )
     .unwrap();
 
-    let mut src = list_sources_for_game(&conn, &game.id)
+    let src = list_sources_for_game(&conn, &game.id)
         .unwrap()
         .into_iter()
         .next()
         .unwrap();
     assert_eq!(src.skip_launcher_override, None);
 
-    src.skip_launcher_override = Some(true);
-    update_game_source(&conn, &src).unwrap();
+    patch_game_source(
+        &conn,
+        &src.id,
+        &crate::models::GameSourcePatch {
+            skip_launcher_override: Some(Some(true)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         get_game_source(&conn, &src.id)
             .unwrap()
@@ -977,8 +989,15 @@ fn skip_launcher_override_round_trip() {
         Some(true)
     );
 
-    src.skip_launcher_override = Some(false);
-    update_game_source(&conn, &src).unwrap();
+    patch_game_source(
+        &conn,
+        &src.id,
+        &crate::models::GameSourcePatch {
+            skip_launcher_override: Some(Some(false)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         get_game_source(&conn, &src.id)
             .unwrap()
@@ -987,8 +1006,15 @@ fn skip_launcher_override_round_trip() {
         Some(false)
     );
 
-    src.skip_launcher_override = None;
-    update_game_source(&conn, &src).unwrap();
+    patch_game_source(
+        &conn,
+        &src.id,
+        &crate::models::GameSourcePatch {
+            skip_launcher_override: Some(None),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         get_game_source(&conn, &src.id)
             .unwrap()
@@ -1159,17 +1185,6 @@ fn merge_and_split_games_roundtrip() {
         [],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter, pin_to_home) VALUES ('c1', 'JRPGs', 0, 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO category_items (category_id, game_id, position) VALUES ('c1', 'g2', 0)",
-        [],
-    )
-    .unwrap();
-
     let mut labels = HashMap::new();
     labels.insert("s1".to_string(), "PC Remaster".to_string());
 
@@ -1187,11 +1202,6 @@ fn merge_and_split_games_roundtrip() {
     assert_eq!(s2.edition_label.as_deref(), Some("Chrono Trigger (SNES)"));
     assert!(s1.is_default);
     assert!(!s2.is_default);
-    // Manual category preserved on primary
-    let cat_items = list_all_category_items(&conn).unwrap();
-    assert!(cat_items
-        .iter()
-        .any(|ci| ci.category_id == "c1" && ci.game_id == "g1"));
 
     // Split s2 back out
     let split_id = split_game_source(&conn, "s2").unwrap();
@@ -2040,35 +2050,19 @@ fn unlink_and_update_game_source_invariants() {
     )
     .unwrap();
 
-    // set_default_game_source with invalid ID must NOT clear s1's default flag.
-    assert!(set_default_game_source(&conn, "g1", "nonexistent").is_err());
+    // patch_game_source with invalid ID must NOT clear s1's default flag.
+    let set_default = crate::models::GameSourcePatch {
+        is_default: Some(true),
+        ..Default::default()
+    };
+    assert!(patch_game_source(&conn, "nonexistent", &set_default).is_err());
     let s1_def: i32 = conn
         .query_row("SELECT is_default FROM game_sources WHERE id = 's1'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(s1_def, 1);
 
-    // update_game_source setting s2 as default must clear s1.
-    let s2 = GameSource {
-        id: "s2".into(),
-        game_id: "g1".into(),
-        launcher_type: "epic".into(),
-        external_app_id: None,
-        edition_label: None,
-        platform_label: "PC".into(),
-        emulator_id: None,
-        emulator_profile_id: None,
-        rom_path: None,
-        install_dir: None,
-        executable_path: None,
-        launch_uri: None,
-        install_uri: None,
-        launch_args: None,
-        is_installed: true,
-        is_default: true,
-        install_size_bytes: None,
-        skip_launcher_override: None,
-    };
-    update_game_source(&conn, &s2).unwrap();
+    // patch_game_source setting s2 as default must clear s1.
+    patch_game_source(&conn, "s2", &set_default).unwrap();
     let s1_def_after: i32 = conn
         .query_row("SELECT is_default FROM game_sources WHERE id = 's1'", [], |r| r.get(0))
         .unwrap();
@@ -2094,18 +2088,6 @@ fn migrate_v0_14_1_updates_is_idempotent() {
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter, filter_rules_json, pin_to_home)
-         VALUES ('cat-dropped', 'Dropped', 1, '{\"completion_statuses\":[\"dropped\"]}', 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter, filter_rules_json, pin_to_home)
-         VALUES ('cat-keep', 'Completed', 1, '{\"completion_statuses\":[\"completed\"]}', 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
         "INSERT INTO emulators (id, name, executable_path, launch_args_template, file_extensions_json, preset_id, auto_update_enabled)
          VALUES ('vita3k', 'Vita3K', 'C:/Vita3K/Vita3K.exe', '--fullscreen \"{rom_path}\"', '[\".vpk\"]', 'vita3k', 1)",
         [],
@@ -2125,15 +2107,6 @@ fn migrate_v0_14_1_updates_is_idempotent() {
     .unwrap();
 
     migrate_v0_14_1_updates(&conn).unwrap();
-
-    let dropped_exists: i64 = conn
-        .query_row("SELECT COUNT(*) FROM categories WHERE id = 'cat-dropped'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(dropped_exists, 0);
-    let keep_exists: i64 = conn
-        .query_row("SELECT COUNT(*) FROM categories WHERE id = 'cat-keep'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(keep_exists, 1);
 
     let vita_args: String = conn
         .query_row("SELECT launch_args_template FROM emulators WHERE id = 'vita3k'", [], |r| r.get(0))
@@ -2430,42 +2403,16 @@ fn save_emulator_avoids_pk_collision_across_emulators_db2_15() {
 }
 
 #[test]
-fn migrate_v0_14_1_strips_dropped_from_combined_smart_category_db2_21() {
-    let conn = open_in_memory().unwrap();
-    let cat = create_category(
-        &conn,
-        "Backlog",
-        true,
-        Some(r#"["unplayed","dropped"]"#),
-        false,
-    )
-    .unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_14_1_updates'",
-        [],
-    )
-    .unwrap();
-    migrate_v0_14_1_updates(&conn).unwrap();
-
-    let rules: String = conn
-        .query_row(
-            "SELECT filter_rules_json FROM categories WHERE id = ?1",
-            params![cat.id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(rules, r#"["unplayed"]"#);
-}
-
-#[test]
 fn patch_app_settings_preserves_backend_owned_keys_conf_01() {
     let conn = open_in_memory().unwrap();
-    let mut s = AppSettings::default();
-    s.custom_platform_banners.insert("SNES".into(), "custom.webp".into());
-    let st = s.stores.entry("steam".into()).or_default();
-    st.enabled = false;
-    st.last_synced_at = Some("2026-01-01T00:00:00Z".into());
-    save_app_settings(&conn, &s).unwrap();
+    patch_app_settings(
+        &conn,
+        &serde_json::json!({
+            "custom_platform_banners": { "SNES": "custom.webp" },
+            "stores": { "steam": { "enabled": false } }
+        }),
+    )
+    .unwrap();
 
     let patched = patch_app_settings(
         &conn,
@@ -2531,56 +2478,6 @@ fn patch_game_source_updates_only_supplied_fields_and_generation_conf_09() {
 }
 
 #[test]
-fn db01_search_games_fts_splits_punctuation() {
-    let conn = open_in_memory().unwrap();
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
-         VALUES ('g1', 'Half-Life 2', 'Half-Life 2', 'km_only', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    let hits = search_games_fts(&conn, "Half-Life").unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].id, "g1");
-}
-
-#[test]
-fn db04_init_schema_rebuilds_empty_fts_for_existing_games() {
-    let conn = Connection::open_in_memory().unwrap();
-    configure_connection(&conn).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE games (
-            id TEXT PRIMARY KEY,
-            series_id TEXT NULL,
-            series_position INTEGER NOT NULL DEFAULT 0,
-            title TEXT NOT NULL,
-            sort_title TEXT NOT NULL,
-            description TEXT NULL,
-            release_date TEXT NULL,
-            developer TEXT NULL,
-            publisher TEXT NULL,
-            controller_support TEXT NOT NULL DEFAULT 'km_only',
-            completion_status TEXT NOT NULL DEFAULT 'unplayed',
-            is_favorite INTEGER NOT NULL DEFAULT 0,
-            is_hidden INTEGER NOT NULL DEFAULT 0,
-            poster_path TEXT NULL,
-            hero_path TEXT NULL,
-            logo_path TEXT NULL,
-            metadata_json TEXT NULL,
-            added_at TEXT NOT NULL,
-            is_series_manual_override INTEGER NOT NULL DEFAULT 0
-        );
-        INSERT INTO games (id, title, sort_title, added_at)
-        VALUES ('legacy-1', 'Chrono Trigger', 'Chrono Trigger', '2024-01-01T00:00:00Z');",
-    )
-    .unwrap();
-    init_schema(&conn).unwrap();
-    let hits = search_games_fts(&conn, "Chrono").unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].id, "legacy-1");
-}
-
-#[test]
 fn db08_update_series_rejects_self_parent_and_cycle() {
     let conn = open_in_memory().unwrap();
     let a = create_series(&conn, "Series A", None, None, None, false).unwrap();
@@ -2598,40 +2495,6 @@ fn db08_update_series_rejects_self_parent_and_cycle() {
     // Valid reparent succeeds
     b.parent_series_id = None;
     assert!(update_series(&conn, &b).is_ok());
-}
-
-#[test]
-fn db09_migrate_v0_14_1_preserves_manual_dropped_category() {
-    let conn = open_in_memory().unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_14_1_updates'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter, filter_rules_json, pin_to_home)
-         VALUES ('cat-manual', 'Dropped', 0, NULL, 0),
-                ('cat-smart', 'Dropped', 1, '[\"dropped\"]', 0)",
-        [],
-    )
-    .unwrap();
-    migrate_v0_14_1_updates(&conn).unwrap();
-    let manual_exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM categories WHERE id = 'cat-manual')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let smart_exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM categories WHERE id = 'cat-smart')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(manual_exists);
-    assert!(!smart_exists);
 }
 
 #[test]
@@ -2707,7 +2570,6 @@ fn db14_assign_game_to_franchise_collection_excludes_manual_override_from_count(
 fn db24_member_posters_exclude_hidden_and_sort_null_release_last() {
     let conn = open_in_memory().unwrap();
     let s = create_series(&conn, "Test Series", None, None, None, false).unwrap();
-    let cat = create_category(&conn, "Test Cat", false, None, false).unwrap();
     conn.execute(
         "INSERT INTO games (id, series_id, series_position, title, sort_title, release_date, poster_path, is_hidden, controller_support, completion_status, is_favorite, added_at)
          VALUES ('g-null', ?1, 0, 'No Date', 'No Date', NULL, 'null.webp', 0, 'km_only', 'unplayed', 0, '2026-01-01T00:00:00Z'),
@@ -2716,12 +2578,8 @@ fn db24_member_posters_exclude_hidden_and_sort_null_release_last() {
         params![s.id],
     )
     .unwrap();
-    add_games_to_category(&conn, &cat.id, &["g-null".into(), "g-1999".into(), "g-hid".into()])
-        .unwrap();
     let sp = get_series_member_posters(&conn, &s.id, 10).unwrap();
     assert_eq!(sp, vec!["1999.webp", "null.webp"]);
-    let cp = get_category_member_posters(&conn, &cat.id, 10).unwrap();
-    assert_eq!(cp, vec!["null.webp", "1999.webp"]);
 }
 
 #[test]
@@ -2861,9 +2719,7 @@ fn migrate_v0_14_4_updates_normalizes_idempotently() {
 #[test]
 fn db02_patch_app_settings_rejects_invalid_value_without_resetting() {
     let conn = open_in_memory().unwrap();
-    let mut initial = AppSettings::default();
-    initial.close_to_tray = false;
-    save_app_settings(&conn, &initial).unwrap();
+    patch_app_settings(&conn, &serde_json::json!({ "close_to_tray": false })).unwrap();
 
     let bad_null = serde_json::json!({ "close_to_tray": null });
     assert!(patch_app_settings(&conn, &bad_null).is_err());
@@ -2964,45 +2820,45 @@ fn db05_patch_game_source_promotes_sibling_or_keeps_self_default() {
 }
 
 #[test]
-fn db12_migrate_v0_14_1_strips_dropped_from_completion_statuses_non_dropped_name() {
-    let conn = open_in_memory().unwrap();
-    conn.execute(
-        "DELETE FROM app_settings WHERE key = 'migrated_v0_14_1_updates'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO categories (id, name, is_smart_filter, filter_rules_json)
-         VALUES ('cat-mix', 'Backlog Mix', 1, '{\"completion_statuses\":[\"unplayed\",\"dropped\"]}')",
-        [],
-    )
-    .unwrap();
-
-    migrate_v0_14_1_updates(&conn).unwrap();
-
-    let updated: String = conn
-        .query_row(
-            "SELECT filter_rules_json FROM categories WHERE id = 'cat-mix'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let val: serde_json::Value = serde_json::from_str(&updated).unwrap();
-    assert_eq!(val["completion_statuses"], serde_json::json!(["unplayed"]));
-}
-
-#[test]
 fn db15_xbox_blacklist_is_ascii_case_insensitive() {
     let conn = open_in_memory().unwrap();
-    add_blacklisted_item(
-        &conn,
-        "xbox",
-        "Microsoft.Halo_8WEKYB3D8BBWE!App",
-        "Halo",
+    conn.execute(
+        "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
+         VALUES ('gx-bl', 'Halo', 'Halo', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
+        [],
     )
     .unwrap();
-    assert!(is_blacklisted(&conn, "xbox", "microsoft.halo_8wekyb3d8bbwe!app").unwrap());
-    assert!(is_blacklisted(&conn, "XBOX", "MICROSOFT.HALO_8WEKYB3D8BBWE!APP").unwrap());
+    blacklist_games_batch(
+        &conn,
+        &[crate::models::BlacklistGameEntry {
+            game_id: "gx-bl".into(),
+            source_type: "xbox".into(),
+            identifier: "Microsoft.Halo_8WEKYB3D8BBWE!App".into(),
+            title: "Halo".into(),
+        }],
+    )
+    .unwrap();
+    let lower_blocked = DiscoveredGame {
+        title: "Halo".into(),
+        launcher_type: "xbox".into(),
+        external_app_id: Some("microsoft.halo_8wekyb3d8bbwe!app".into()),
+        edition_label: None,
+        platform_label: "PC".into(),
+        emulator_id: None,
+        emulator_profile_id: None,
+        multi_disc_group_key: None,
+        rom_path: None,
+        install_dir: None,
+        executable_path: None,
+        launch_uri: None,
+        install_uri: None,
+        launch_args: None,
+        is_installed: false,
+        install_size_bytes: None,
+        release_date: None,
+        controller_support: None,
+    };
+    assert_eq!(upsert_discovered_game(&conn, &lower_blocked).unwrap(), None);
 }
 
 #[test]
@@ -3058,37 +2914,6 @@ fn core02_get_app_settings_includes_emulator_last_game_count() {
         settings.stores.get("emulator").map(|c| c.last_game_count),
         Some(2)
     );
-}
-
-#[test]
-fn db10_update_category_clears_items_when_converted_to_smart_filter() {
-    let conn = open_in_memory().unwrap();
-    conn.execute(
-        "INSERT INTO games (id, title, sort_title, controller_support, completion_status, is_favorite, is_hidden, added_at)
-         VALUES ('gc1', 'CatGame', 'CatGame', 'none', 'unplayed', 0, 0, '2026-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    let cat = create_category(&conn, "ManualCat", false, None, false).unwrap();
-    conn.execute(
-        "INSERT INTO category_items (category_id, game_id) VALUES (?1, 'gc1')",
-        params![cat.id],
-    )
-    .unwrap();
-    let updated = Category {
-        is_smart_filter: true,
-        filter_rules_json: Some("{}".to_string()),
-        ..cat.clone()
-    };
-    update_category(&conn, &updated).unwrap();
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM category_items WHERE category_id = ?1",
-            params![cat.id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0);
 }
 
 #[test]

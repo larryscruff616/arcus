@@ -2,8 +2,9 @@
 
 use super::{
     emit_library_updated, emit_sync_progress, get_active_sync_store, is_job_cancelled,
-    is_job_in_flight, open_default_db, persist_and_emit_sync_status, set_active_sync_store,
-    update_app_settings_json, JobGuard, ACTIVE_JOB_ID, CANCELLED_JOB_ID, SYNC_CANCEL,
+    is_job_in_flight, make_sync_status, open_default_db, persist_and_emit_sync_status,
+    set_active_sync_store, update_settings_map_entry, JobGuard, ACTIVE_JOB_ID, CANCELLED_JOB_ID,
+    SYNC_CANCEL,
 };
 use crate::credentials;
 use crate::db;
@@ -66,24 +67,16 @@ pub async fn disconnect_store(app: AppHandle, store: String) -> Result<(), Strin
     let key_for_db = key.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let conn = open_default_db()?;
-        update_app_settings_json(&conn, |base| {
-            let base_obj = base
-                .as_object_mut()
-                .ok_or_else(|| "Stored app_settings is not a JSON object".to_string())?;
-            let stores_obj = base_obj
-                .entry("stores".to_string())
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                .as_object_mut()
-                .ok_or_else(|| "Stored app_settings.stores is not a JSON object".to_string())?;
-            let entry = stores_obj
-                .entry(key_for_db)
-                .or_insert_with(|| serde_json::to_value(StoreConnectionSettings::default()).unwrap_or_default());
-            if let Some(entry_obj) = entry.as_object_mut() {
+        update_settings_map_entry(
+            &conn,
+            "stores",
+            key_for_db,
+            || serde_json::to_value(StoreConnectionSettings::default()).unwrap_or_default(),
+            |entry_obj| {
                 entry_obj.insert("connected".to_string(), serde_json::Value::Bool(false));
                 entry_obj.insert("enabled".to_string(), serde_json::Value::Bool(false));
-            }
-            Ok(())
-        })
+            },
+        )
     })
     .await
     .map_err(|e| format!("Failed to join disconnect task: {e}"))??;
@@ -106,32 +99,32 @@ pub fn cancel_sync(app: AppHandle) -> Result<(), String> {
     if active_id > 0 {
         CANCELLED_JOB_ID.store(active_id, Ordering::SeqCst);
         let store = get_active_sync_store().unwrap_or_else(|| "all".to_string());
-        let cancelling = StoreSyncStatus {
+        let cancelling = make_sync_status(
             store,
-            phase: "cancelling".to_string(),
-            is_running: true,
-            progress_current: 0,
-            progress_total: 0,
-            last_synced_at: None,
-            game_count: 0,
-            error_message: None,
-            detail_message: Some("Cancelling sync...".to_string()),
-        };
+            "cancelling",
+            true,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some("Cancelling sync...".to_string()),
+        );
         persist_and_emit_sync_status(&app, &cancelling);
     } else if !is_job_in_flight() {
         let conn = open_default_db()?;
         let _ = db::reset_stale_sync_states(&conn);
-        let cancelled = StoreSyncStatus {
-            store: "all".to_string(),
-            phase: "cancelled".to_string(),
-            is_running: false,
-            progress_current: 0,
-            progress_total: 0,
-            last_synced_at: None,
-            game_count: 0,
-            error_message: None,
-            detail_message: Some("Sync cancelled".to_string()),
-        };
+        let cancelled = make_sync_status(
+            "all".to_string(),
+            "cancelled",
+            false,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some("Sync cancelled".to_string()),
+        );
         emit_sync_progress(&app, &cancelled);
         emit_library_updated(&app);
     }
@@ -155,17 +148,7 @@ async fn sync_store_inner(
     } else {
         "scanning_installed"
     };
-    let started = StoreSyncStatus {
-        store: store_key.clone(),
-        phase: initial_phase.to_string(),
-        is_running: true,
-        progress_current: 0,
-        progress_total: 0,
-        last_synced_at: None,
-        game_count: 0,
-        error_message: None,
-        detail_message: None,
-    };
+    let started = make_sync_status(store_key.clone(), initial_phase, true, 0, 0, 0, None, None, None);
     persist_and_emit_sync_status(&app, &started);
 
     let discovered_result: Result<Vec<_>, String> = if store_key == "emulator" {
@@ -193,17 +176,17 @@ async fn sync_store_inner(
     };
 
     if is_job_cancelled(job_id) {
-        let cancelled = StoreSyncStatus {
-            store: store_key,
-            phase: "cancelled".to_string(),
-            is_running: false,
-            progress_current: 0,
-            progress_total: 0,
-            last_synced_at: None,
-            game_count: 0,
-            error_message: None,
-            detail_message: Some("Sync cancelled".to_string()),
-        };
+        let cancelled = make_sync_status(
+            store_key,
+            "cancelled",
+            false,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some("Sync cancelled".to_string()),
+        );
         persist_and_emit_sync_status(&app, &cancelled);
         return Ok(cancelled);
     }
@@ -256,17 +239,17 @@ async fn sync_store_inner(
             let (count, new_game_ids, routes, generations) = match prep_res {
                 Ok(v) => v,
                 Err(err) => {
-                    let failed = StoreSyncStatus {
-                        store: store_key,
-                        phase: "error".to_string(),
-                        is_running: false,
-                        progress_current: 0,
-                        progress_total: 0,
-                        last_synced_at: None,
-                        game_count: 0,
-                        error_message: Some(err.clone()),
-                        detail_message: None,
-                    };
+                    let failed = make_sync_status(
+                        store_key,
+                        "error",
+                        false,
+                        0,
+                        0,
+                        0,
+                        None,
+                        Some(err.clone()),
+                        None,
+                    );
                     persist_and_emit_sync_status(&app, &failed);
                     return Err(err);
                 }
@@ -277,17 +260,17 @@ async fn sync_store_inner(
 
             let mut enrich_failed = 0i32;
             if !new_game_ids.is_empty() && !is_job_cancelled(job_id) {
-                let fetching_status = StoreSyncStatus {
-                    store: store_key.clone(),
-                    phase: "fetching_metadata".to_string(),
-                    is_running: true,
-                    progress_current: 0,
-                    progress_total: new_game_ids.len() as i32,
-                    last_synced_at: None,
-                    game_count: count,
-                    error_message: None,
-                    detail_message: None,
-                };
+                let fetching_status = make_sync_status(
+                    store_key.clone(),
+                    "fetching_metadata",
+                    true,
+                    0,
+                    new_game_ids.len() as i32,
+                    count,
+                    None,
+                    None,
+                    None,
+                );
                 persist_and_emit_sync_status(&app, &fetching_status);
                 if let Ok(failed) = super::metadata::enrich_new_games_with_metadata(
                     &app,
@@ -312,31 +295,21 @@ async fn sync_store_inner(
                     if !was_cancelled {
                         let sk = store_for_update.clone();
                         let ts = now_for_update.clone();
-                        if let Err(e) = update_app_settings_json(&conn, |base| {
-                            let base_obj = base.as_object_mut().ok_or_else(|| {
-                                "Stored app_settings is not a JSON object".to_string()
-                            })?;
-                            let stores_obj = base_obj
-                                .entry("stores".to_string())
-                                .or_insert_with(|| {
-                                    serde_json::Value::Object(serde_json::Map::new())
-                                })
-                                .as_object_mut()
-                                .ok_or_else(|| {
-                                    "Stored app_settings.stores is not a JSON object".to_string()
-                                })?;
-                            let entry = stores_obj.entry(sk).or_insert_with(|| {
+                        if let Err(e) = update_settings_map_entry(
+                            &conn,
+                            "stores",
+                            sk,
+                            || {
                                 serde_json::to_value(StoreConnectionSettings::default())
                                     .unwrap_or_default()
-                            });
-                            if let Some(entry_obj) = entry.as_object_mut() {
+                            },
+                            |entry_obj| {
                                 entry_obj.insert(
                                     "last_synced_at".to_string(),
                                     serde_json::Value::String(ts),
                                 );
-                            }
-                            Ok(())
-                        }) {
+                            },
+                        ) {
                             eprintln!(
                                 "[arcus] Failed to persist last_synced_at for {store_for_update}: {e}"
                             );
@@ -355,20 +328,16 @@ async fn sync_store_inner(
             .await
             .unwrap_or(count);
 
-            let done = StoreSyncStatus {
-                store: store_key,
-                phase: if was_cancelled {
-                    "cancelled".to_string()
-                } else {
-                    "complete".to_string()
-                },
-                is_running: false,
-                progress_current: persisted_count,
-                progress_total: persisted_count,
-                last_synced_at: if was_cancelled { None } else { Some(now) },
-                game_count: persisted_count,
-                error_message: None,
-                detail_message: if was_cancelled {
+            let done = make_sync_status(
+                store_key,
+                if was_cancelled { "cancelled" } else { "complete" },
+                false,
+                persisted_count,
+                persisted_count,
+                persisted_count,
+                (!was_cancelled).then_some(now),
+                None,
+                if was_cancelled {
                     Some("Sync cancelled".to_string())
                 } else if enrich_failed > 0 {
                     Some(format!(
@@ -377,23 +346,23 @@ async fn sync_store_inner(
                 } else {
                     None
                 },
-            };
+            );
             persist_and_emit_sync_status(&app, &done);
             emit_library_updated(&app);
             Ok(done)
         }
         Err(err) => {
-            let failed = StoreSyncStatus {
-                store: store_key,
-                phase: "error".to_string(),
-                is_running: false,
-                progress_current: 0,
-                progress_total: 0,
-                last_synced_at: None,
-                game_count: 0,
-                error_message: Some(err.clone()),
-                detail_message: None,
-            };
+            let failed = make_sync_status(
+                store_key,
+                "error",
+                false,
+                0,
+                0,
+                0,
+                None,
+                Some(err.clone()),
+                None,
+            );
             persist_and_emit_sync_status(&app, &failed);
             Err(err)
         }
@@ -475,17 +444,7 @@ pub async fn sync_all_stores(
                 }
             }
             Err(e) => {
-                let failed = StoreSyncStatus {
-                    store: s,
-                    phase: "error".to_string(),
-                    is_running: false,
-                    progress_current: 0,
-                    progress_total: 0,
-                    last_synced_at: None,
-                    game_count: 0,
-                    error_message: Some(e),
-                    detail_message: None,
-                };
+                let failed = make_sync_status(s, "error", false, 0, 0, 0, None, Some(e), None);
                 persist_and_emit_sync_status(&app, &failed);
                 results.push(failed);
             }

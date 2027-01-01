@@ -1,7 +1,7 @@
 use super::{
     extract_year_from_str, get_with_429_retry, html_unescape, http_client, is_title_match,
     normalize_non_empty, normalize_release_date_iso, percent_encode, pick_best_by_year_rule,
-    simplify_search_query, strip_html_tags, MAX_METADATA_BODY_BYTES,
+    strip_html_tags, MAX_METADATA_BODY_BYTES,
 };
 use crate::models::{ArtworkCandidate, ArtworkCandidates, FetchedMetadata};
 use regex::Regex;
@@ -207,12 +207,18 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
         steam_poster_url: art.posters.first().map(|c| c.url.clone()),
         steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
         steam_logo_url: art.logos.first().map(|c| c.url.clone()),
-        icon_url: None,
     };
 
     (meta, art)
 }
 
+pub(super) async fn fetch_launchbox_detail(
+    client: &reqwest::Client,
+    detail_url: &str,
+) -> Option<(FetchedMetadata, ArtworkCandidates)> {
+    let detail_html = super::get_text_opt_limited(client, detail_url).await?;
+    Some(parse_launchbox_detail_page(&detail_html, detail_url))
+}
 
 fn metadata_completeness_score(m: &FetchedMetadata) -> u8 {
     (m.steam_poster_url.is_some() as u8)
@@ -279,32 +285,12 @@ pub(super) async fn fetch_from_launchbox_with_year(
                 let client_clone = client.clone();
                 let target_clone = target_title.clone();
                 join_set.spawn(async move {
-                    let Ok(_permit) = permit_sem.acquire_owned().await else {
-                        return None;
-                    };
-                    let detail_resp = get_with_429_retry(&client_clone, &detail_url, None)
-                        .await
-                        .ok()?;
-                    if !detail_resp.status().is_success() {
-                        return None;
-                    }
-                    let detail_html = crate::artwork::read_response_text_limited(
-                        detail_resp,
-                        MAX_METADATA_BODY_BYTES,
-                    )
-                    .await
-                    .ok()?;
-                    let (meta, art) = parse_launchbox_detail_page(&detail_html, &detail_url);
-                    if meta
-                        .title
+                    let _permit = permit_sem.acquire_owned().await.ok()?;
+                    let (meta, art) = fetch_launchbox_detail(&client_clone, &detail_url).await?;
+                    meta.title
                         .as_deref()
-                        .map(|t| is_title_match(&target_clone, t))
-                        .unwrap_or(false)
-                    {
-                        Some((meta, art))
-                    } else {
-                        None
-                    }
+                        .is_some_and(|t| is_title_match(&target_clone, t))
+                        .then_some((meta, art))
                 });
             }
 
@@ -321,8 +307,7 @@ pub(super) async fn fetch_from_launchbox_with_year(
 
     let mut best = run_query(title).await?;
     if best.is_none() {
-        let simplified = simplify_search_query(title);
-        if !simplified.is_empty() && !simplified.eq_ignore_ascii_case(title.trim()) {
+        if let Some(simplified) = super::simplified_fallback_query(title) {
             best = run_query(&simplified).await?;
         }
     }

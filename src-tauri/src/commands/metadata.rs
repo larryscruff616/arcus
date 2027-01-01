@@ -2,9 +2,9 @@
 
 use super::{
     apply_franchise_and_collection, emit_library_updated, emit_sync_progress, is_blank,
-    is_job_cancelled, open_default_db, persist_and_emit_sync_status, resolve_resource_path,
-    resolve_route_for_launcher, update_app_settings_json, GameMetadataGuard, JobGuard,
-    ACTIVE_JOB_ID, SYNC_CANCEL,
+    is_job_cancelled, make_sync_status, open_default_db, persist_and_emit_sync_status,
+    resolve_resource_path, resolve_route_for_launcher, update_app_settings_json,
+    GameMetadataGuard, JobGuard, ACTIVE_JOB_ID, SYNC_CANCEL,
 };
 use crate::artwork;
 use crate::credentials;
@@ -38,6 +38,7 @@ struct GameMetadataTarget {
     missing_logo: bool,
 }
 
+#[derive(Clone)]
 struct BulkJobState {
     app: AppHandle,
     status_key: String,
@@ -65,7 +66,7 @@ impl BulkJobState {
 
     fn emit_progress(&self, detail: Option<String>, persist: bool, emit_interval: Option<Duration>) {
         let done = self.completed.fetch_add(1, Ordering::SeqCst) + 1;
-        let status = make_status(
+        let status = make_sync_status(
             self.status_key.clone(),
             "fetching_metadata",
             true,
@@ -104,7 +105,7 @@ impl BulkJobState {
         } else {
             self.total
         };
-        let finished = make_status(
+        let finished = make_sync_status(
             self.status_key.clone(),
             if was_cancelled { "cancelled" } else { "complete" },
             false,
@@ -128,33 +129,8 @@ impl BulkJobState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_status(
-    store: String,
-    phase: &str,
-    is_running: bool,
-    progress_current: i32,
-    progress_total: i32,
-    game_count: i32,
-    last_synced_at: Option<String>,
-    error_message: Option<String>,
-    detail_message: Option<String>,
-) -> StoreSyncStatus {
-    StoreSyncStatus {
-        store,
-        phase: phase.to_string(),
-        is_running,
-        progress_current,
-        progress_total,
-        last_synced_at,
-        game_count,
-        error_message,
-        detail_message,
-    }
-}
-
 fn emit_complete_empty(app: &AppHandle, status_key: String, detail: &str) -> StoreSyncStatus {
-    let done = make_status(
+    let done = make_sync_status(
         status_key,
         "complete",
         false,
@@ -170,7 +146,7 @@ fn emit_complete_empty(app: &AppHandle, status_key: String, detail: &str) -> Sto
 }
 
 fn emit_error_status(app: &AppHandle, status_key: String, err: &str) {
-    let failed = make_status(
+    let failed = make_sync_status(
         status_key,
         "error",
         false,
@@ -223,20 +199,15 @@ fn source_external_id(game: &Game, launcher: &str) -> Option<String> {
     })
 }
 
-fn load_game_metadata_target(
-    game_id: &str,
-    skip_if_complete: bool,
+fn build_game_metadata_target(
+    g: Game,
     fallback_launcher: &str,
     force_emulator_launcher: bool,
-) -> Option<GameMetadataTarget> {
-    let conn = open_default_db().ok()?;
-    let g = db::get_game(&conn, game_id).ok()??;
-    if skip_if_complete && !is_blank(&g.description) && !is_blank(&g.poster_path) {
-        return None;
-    }
-    let missing_poster = is_blank(&g.poster_path);
-    let missing_hero = is_blank(&g.hero_path);
-    let missing_logo = is_blank(&g.logo_path);
+    force_all_art: bool,
+) -> GameMetadataTarget {
+    let missing_poster = force_all_art || is_blank(&g.poster_path);
+    let missing_hero = force_all_art || is_blank(&g.hero_path);
+    let missing_logo = force_all_art || is_blank(&g.logo_path);
     let release_year = smart_match::extract_release_year(g.release_date.as_deref())
         .or_else(|| smart_match::extract_paren_year(&g.title));
     let steam_app_id = source_external_id(&g, "steam");
@@ -249,7 +220,7 @@ fn load_game_metadata_target(
             .map(|s| s.launcher_type.clone())
             .unwrap_or_else(|| fallback_launcher.to_string())
     };
-    Some(GameMetadataTarget {
+    GameMetadataTarget {
         title: g.title,
         release_year,
         steam_app_id,
@@ -260,7 +231,21 @@ fn load_game_metadata_target(
         missing_poster,
         missing_hero,
         missing_logo,
-    })
+    }
+}
+
+fn load_game_metadata_target(
+    game_id: &str,
+    skip_if_complete: bool,
+    fallback_launcher: &str,
+    force_emulator_launcher: bool,
+) -> Option<GameMetadataTarget> {
+    let conn = open_default_db().ok()?;
+    let g = db::get_game(&conn, game_id).ok()??;
+    if skip_if_complete && !is_blank(&g.description) && !is_blank(&g.poster_path) {
+        return None;
+    }
+    Some(build_game_metadata_target(g, fallback_launcher, force_emulator_launcher, false))
 }
 
 fn normalize_release_date_or_trim(rd: &str) -> Option<String> {
@@ -444,36 +429,20 @@ async fn run_bulk_route_metadata(
         if is_job_cancelled(job.job_id) {
             break;
         }
-        let sem = Arc::clone(&job.semaphore);
-        let fail_counter = Arc::clone(&job.failed_writes);
-        let job_id = job.job_id;
-        let app_handle = job.app.clone();
-        let status_key = job.status_key.clone();
-        let completed = Arc::clone(&job.completed);
-        let last_emit = Arc::clone(&job.last_emit);
-        let total = job.total;
+        let state = job.clone();
         let routes_map = routes.clone();
         let gen_rules = generations.to_vec();
         let fallback = fallback_launcher.to_string();
 
         join_set.spawn(async move {
-            let sem_for_state = Arc::clone(&sem);
-            let Ok(_permit) = sem.acquire_owned().await else {
+            let Ok(_permit) = Arc::clone(&state.semaphore).acquire_owned().await else {
                 return;
             };
-            if is_job_cancelled(job_id) {
+            if is_job_cancelled(state.job_id) {
                 return;
             }
-            let state = BulkJobState {
-                app: app_handle,
-                status_key,
-                job_id,
-                total,
-                completed,
-                failed_writes: fail_counter.clone(),
-                last_emit,
-                semaphore: sem_for_state,
-            };
+            let job_id = state.job_id;
+            let fail_counter = Arc::clone(&state.failed_writes);
             let load_id = game_id.clone();
             let loaded = tokio::task::spawn_blocking(move || {
                 load_game_metadata_target(&load_id, skip_if_complete, &fallback, force_emulator_launcher)
@@ -671,10 +640,9 @@ pub fn upload_custom_banner(platform_id: String, source_path: String) -> Result<
         let conn = open_default_db()?;
         let banner_path = paths.full_path.clone();
         update_app_settings_json(&conn, |base| {
-            let base_obj = base
+            let banners_obj = base
                 .as_object_mut()
-                .ok_or_else(|| "Stored app_settings is not a JSON object".to_string())?;
-            let banners_obj = base_obj
+                .ok_or_else(|| "Stored app_settings is not a JSON object".to_string())?
                 .entry("custom_platform_banners".to_string())
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
@@ -708,24 +676,8 @@ pub async fn refetch_game_metadata(
         let conn = open_default_db()?;
         let game = db::get_game(&conn, &game_id)?.ok_or_else(|| "Game not found".to_string())?;
         let (routes, generations) = load_routes_and_generations(&conn)?;
-        let primary_launcher = primary_source(&game)
-            .map(|s| s.launcher_type.clone())
-            .unwrap_or_else(|| "custom".to_string());
-        let route = resolve_route_for_launcher(&routes, &primary_launcher);
-        let (platform_label, is_rom) = game_platform_and_is_rom(&game);
-        let target = GameMetadataTarget {
-            release_year: smart_match::extract_release_year(game.release_date.as_deref())
-                .or_else(|| smart_match::extract_paren_year(&game.title)),
-            steam_app_id: source_external_id(&game, "steam"),
-            gog_product_id: source_external_id(&game, "gog"),
-            title: game.title,
-            is_rom,
-            primary_launcher,
-            platform_label,
-            missing_poster: true,
-            missing_hero: true,
-            missing_logo: true,
-        };
+        let target = build_game_metadata_target(game, "custom", false, true);
+        let route = resolve_route_for_launcher(&routes, &target.primary_launcher);
         (target, route, generations)
     };
 
@@ -848,7 +800,7 @@ pub async fn bulk_update_metadata(
         return Ok(emit_complete_empty(&app, status_key, "No matching games found"));
     }
 
-    let started = make_status(
+    let started = make_sync_status(
         status_key.clone(),
         "fetching_metadata",
         true,
@@ -967,7 +919,7 @@ pub async fn bulk_update_selected_metadata(
     };
 
     let total = game_ids.len() as i32;
-    let started = make_status(
+    let started = make_sync_status(
         status_key.clone(),
         "fetching_metadata",
         true,
@@ -987,34 +939,20 @@ pub async fn bulk_update_selected_metadata(
         if is_job_cancelled(job_id) {
             break;
         }
-        let sem = Arc::clone(&job.semaphore);
-        let done_counter = Arc::clone(&job.completed);
-        let fail_counter = Arc::clone(&job.failed_writes);
-        let last_emit = Arc::clone(&job.last_emit);
-        let app_handle = job.app.clone();
-        let store = job.status_key.clone();
+        let state = job.clone();
         let routes_map = routes.clone();
         let gen_rules = generations.clone();
         let src = source_norm.clone();
 
         join_set.spawn(async move {
-            let sem_for_state = Arc::clone(&sem);
-            let Ok(_permit) = sem.acquire_owned().await else {
+            let Ok(_permit) = Arc::clone(&state.semaphore).acquire_owned().await else {
                 return;
             };
-            if is_job_cancelled(job_id) {
+            if is_job_cancelled(state.job_id) {
                 return;
             }
-            let state = BulkJobState {
-                app: app_handle,
-                status_key: store,
-                job_id,
-                total,
-                completed: done_counter,
-                failed_writes: fail_counter.clone(),
-                last_emit,
-                semaphore: sem_for_state,
-            };
+            let job_id = state.job_id;
+            let fail_counter = Arc::clone(&state.failed_writes);
 
             let load_id = game_id.clone();
             let Some(target) = tokio::task::spawn_blocking(move || {

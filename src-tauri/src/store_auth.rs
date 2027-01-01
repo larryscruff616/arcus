@@ -181,11 +181,6 @@ fn store_display_name(store: &str) -> &'static str {
     }
 }
 
-pub fn finalize_store_auth(app: &AppHandle, store: &str, label: &str) {
-    let expected_gen = credentials::auth_generation(store);
-    finalize_store_auth_checked(app, store, label, expected_gen);
-}
-
 fn finalize_store_auth_checked(
     app: &AppHandle,
     store: &str,
@@ -1027,10 +1022,7 @@ async fn exchange_epic_code(code: &str, expected_gen: u64) -> Result<(), String>
     if credentials::auth_generation("epic") != expected_gen {
         return Err("Sign-in cancelled for 'epic'".to_string());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build Epic HTTP client: {e}"))?;
+    let client = crate::launchers::build_http_client(20, "Epic")?;
 
     let token_resp = client
         .post("https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token")
@@ -1193,10 +1185,7 @@ async fn exchange_xbox_code(code: &str, expected_gen: u64) -> Result<(), String>
     if credentials::auth_generation("xbox") != expected_gen {
         return Err("Sign-in cancelled for 'xbox'".to_string());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build Xbox HTTP client: {e}"))?;
+    let client = crate::launchers::build_http_client(20, "Xbox")?;
     let resp = client
         .post("https://login.live.com/oauth20_token.srf")
         .form(&[
@@ -1247,10 +1236,7 @@ async fn handle_xbox_msa_token(
         return Err("Sign-in cancelled for 'xbox'".to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build Xbox HTTP client: {e}"))?;
+    let client = crate::launchers::build_http_client(20, "Xbox")?;
 
     // 1) Exchange MSA token for Xbox Live User Token (prefer Playnite's d= format, retry raw / t= on HTTP 400).
     let ticket_candidates = [

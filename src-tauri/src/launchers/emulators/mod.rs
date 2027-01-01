@@ -224,12 +224,36 @@ pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Op
         cmd.current_dir(wd);
     }
 
-    cmd.args(split_args(&expanded));
+    cmd.args(normalize_launch_args_for_os(
+        split_args(&expanded),
+        cfg!(windows),
+    ));
 
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch emulator '{}': {e}", emu.executable_path))?;
     Ok(Some(child.id()))
+}
+
+/// Normalizes RetroArch libretro core path arguments (`-L <path>`, `--libretro <path>`,
+/// `--libretro=<path>`) to use Windows backslashes when `is_windows` is true.
+/// Leaves all other arguments and non-Windows invocations untouched.
+pub(super) fn normalize_launch_args_for_os(mut args: Vec<String>, is_windows: bool) -> Vec<String> {
+    if !is_windows {
+        return args;
+    }
+    let mut normalize_next = false;
+    for arg in &mut args {
+        if normalize_next {
+            *arg = arg.replace('/', "\\");
+            normalize_next = false;
+        } else if arg == "-L" || arg == "--libretro" {
+            normalize_next = true;
+        } else if let Some(rest) = arg.strip_prefix("--libretro=") {
+            *arg = format!("--libretro={}", rest.replace('/', "\\"));
+        }
+    }
+    args
 }
 
 fn resolve_working_dir<'a>(working_dir: Option<&'a str>, exe_path: &'a str) -> Option<&'a Path> {

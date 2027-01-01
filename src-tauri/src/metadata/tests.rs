@@ -100,7 +100,6 @@ fn parses_launchbox_search_and_detail_html() {
     assert_eq!(art.heroes.len(), 1);
     assert_eq!(art.logos.len(), 1);
     assert!(art.icons.is_empty());
-    assert_eq!(meta.icon_url, None);
 }
 
 #[test]
@@ -396,7 +395,6 @@ fn rank_search_results_prioritizes_exact_base_earliest_match() {
             cover_thumb_url: None,
             hero_url: None,
             logo_url: None,
-            icon_url: None,
             franchise_options: Vec::new(),
         }
     };
@@ -457,7 +455,6 @@ fn rank_search_results_places_accented_exact_match_first() {
         cover_thumb_url: None,
         hero_url: None,
         logo_url: None,
-        icon_url: None,
         franchise_options: Vec::new(),
     };
 
@@ -805,7 +802,6 @@ fn rank_search_results_tier2_uses_word_boundaries() {
         cover_thumb_url: None,
         hero_url: None,
         logo_url: None,
-        icon_url: None,
         franchise_options: Vec::new(),
     };
 

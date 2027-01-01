@@ -228,6 +228,14 @@ pub fn uninstall_source(source: &GameSource) -> Result<(), String> {
     }
 }
 
+/// Builds a `reqwest::Client` with the given timeout in seconds.
+pub(crate) fn build_http_client(timeout_secs: u64, label: &str) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| format!("Failed to build {label} HTTP client: {}", e.without_url()))
+}
+
 const ALLOWED_LAUNCHER_SCHEMES: &[&str] = &[
     "steam",
     "com.epicgames.launcher",
@@ -359,18 +367,6 @@ fn open_uri_unchecked(uri: &str) -> Result<(), String> {
             Err(e) => Err(format!("Failed to open URI '{uri}' on non-Windows host: {e}")),
         }
     }
-}
-
-/// Opens an `http://` or `https://` web URL using the OS default handler.
-pub fn open_web_url(url: &str) -> Result<(), String> {
-    let validated = validate_web_url(url)?;
-    open_uri_unchecked(validated)
-}
-
-/// Opens a known storefront/launcher URI using the OS default handler.
-pub fn open_launcher_uri(uri: &str) -> Result<(), String> {
-    let validated = validate_launcher_uri(uri)?;
-    open_uri_unchecked(validated)
 }
 
 /// Opens a validated web URL or allowlisted launcher URI using the OS default handler.

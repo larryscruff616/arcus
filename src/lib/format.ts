@@ -1,6 +1,5 @@
 import type {
   AppSettings,
-  Category,
   CollectionVisibilitySettings,
   CompletionStatus,
   ControllerSupport,
@@ -13,7 +12,6 @@ import type {
   MetadataRoutingKey,
   MetadataSourceConfig,
   Series,
-  SmartCategoryRules,
   SourceMetadataRoute,
   StoreLauncherType,
 } from '../types/arcus';
@@ -27,136 +25,47 @@ export function stripTrademarkSymbols(raw: string): string {
 }
 
 const TITLE_CASE_PREPOSITIONS = new Set([
-  'of',
-  'in',
-  'on',
-  'at',
-  'to',
-  'for',
-  'by',
-  'with',
-  'from',
-  'into',
-  'onto',
-  'upon',
-  'over',
-  'under',
-  'about',
-  'as',
-  'per',
-  'via',
-  'between',
-  'through',
-  'without',
-  'against',
-  'during',
-  'before',
-  'after',
-  'above',
-  'below',
-  'among',
-  'near',
-  'past',
-  'off',
-  'out',
-  'up',
-  'down',
+  'of', 'in', 'on', 'at', 'to', 'for', 'by', 'with', 'from', 'into', 'onto', 'upon',
+  'over', 'under', 'about', 'as', 'per', 'via', 'between', 'through', 'without',
+  'against', 'during', 'before', 'after', 'above', 'below', 'among', 'near', 'past',
+  'off', 'out', 'up', 'down',
 ]);
 
 const HYPHEN_LOWERCASE_WORDS = new Set([
-  ...TITLE_CASE_PREPOSITIONS,
-  'a',
-  'an',
-  'the',
-  'and',
-  'or',
-  'but',
-  'nor',
+  ...TITLE_CASE_PREPOSITIONS, 'a', 'an', 'the', 'and', 'or', 'but', 'nor',
 ]);
 
 const ORDINAL_RE = /^\d+(?:st|nd|rd|th)$/i;
+const WORD_CORE_RE = /^([^\p{L}\d]*)([\p{L}\d]+)([^\p{L}\d]*)$/u;
 
 const TITLE_CASE_ACRONYMS = new Set([
-  'pc',
-  'ps',
-  'ps1',
-  'ps2',
-  'ps3',
-  'ps4',
-  'ps5',
-  'psp',
-  'psx',
-  'nes',
-  'snes',
-  'n64',
-  'gba',
-  'gbc',
-  'gb',
-  'nds',
-  'ds',
-  '3ds',
-  'ngc',
-  'vr',
-  'ar',
-  'ai',
-  'rpg',
-  'jrpg',
-  'fps',
-  'tps',
-  'rts',
-  'mmo',
-  'mmorpg',
-  'dlc',
-  'hd',
-  'uhd',
-  '4k',
-  '2d',
-  '3d',
-  'dx',
-  'dx11',
-  'dx12',
-  'cpu',
-  'gpu',
-  'usb',
-  'dvd',
-  'cd',
-  'tv',
-  'uk',
-  'us',
-  'usa',
-  'eu',
-  'jp',
-  'goty',
-  'ui',
-  'ux',
-  'api',
-  'os',
-  'dos',
-  'xp',
+  'pc', 'ps', 'ps1', 'ps2', 'ps3', 'ps4', 'ps5', 'psp', 'psx', 'nes', 'snes', 'n64',
+  'gba', 'gbc', 'gb', 'nds', 'ds', '3ds', 'ngc', 'vr', 'ar', 'ai', 'rpg', 'jrpg',
+  'fps', 'tps', 'rts', 'mmo', 'mmorpg', 'dlc', 'hd', 'uhd', '4k', '2d', '3d', 'dx',
+  'dx11', 'dx12', 'cpu', 'gpu', 'usb', 'dvd', 'cd', 'tv', 'uk', 'us', 'usa', 'eu',
+  'jp', 'goty', 'ui', 'ux', 'api', 'os', 'dos', 'xp',
 ]);
 
 const TITLE_CASE_ROMAN_NUMERALS = new Set([
-  'ii',
-  'iii',
-  'iv',
-  'vi',
-  'vii',
-  'viii',
-  'ix',
-  'xi',
-  'xii',
-  'xiii',
-  'xiv',
-  'xv',
-  'xvi',
-  'xvii',
-  'xviii',
-  'xix',
-  'xx',
+  'ii', 'iii', 'iv', 'vi', 'vii', 'viii', 'ix', 'xi', 'xii', 'xiii', 'xiv', 'xv',
+  'xvi', 'xvii', 'xviii', 'xix', 'xx',
 ]);
 
 export function foldDiacritics(s: string): string {
   return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
+function formatTitleWord(token: string, keepLower: (coreLower: string) => boolean): string {
+  const m = token.match(WORD_CORE_RE);
+  const core = m ? m[2] : token.replace(/[^\p{L}\d]/gu, '');
+  if (ORDINAL_RE.test(core)) {
+    return m ? `${m[1]}${core.toLowerCase()}${m[3]}` : token.toLowerCase();
+  }
+  const coreLower = core.toLowerCase();
+  if (TITLE_CASE_ACRONYMS.has(coreLower) || TITLE_CASE_ROMAN_NUMERALS.has(coreLower)) {
+    return m ? `${m[1]}${core.toUpperCase()}${m[3]}` : token.toUpperCase();
+  }
+  return keepLower(coreLower) ? token : token.replace(/\p{Ll}/u, (ch) => ch.toLocaleUpperCase());
 }
 
 export function toSmartTitleCase(raw: string): string {
@@ -164,80 +73,30 @@ export function toSmartTitleCase(raw: string): string {
   if (!trimmed) return '';
 
   const parts = trimmed.split(/(\s+)/);
-  const wordIndices: number[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    if (parts[i] && !/^\s+$/.test(parts[i])) {
-      wordIndices.push(i);
-    }
-  }
-  const lastWordIdx = wordIndices[wordIndices.length - 1];
+  const wordIndices = parts.reduce<number[]>((acc, p, i) => (p && !/^\s+$/.test(p) ? (acc.push(i), acc) : acc), []);
   const firstWordIdx = wordIndices[0];
-
+  const lastWordIdx = wordIndices[wordIndices.length - 1];
   let afterColonOrDash = false;
 
   for (const idx of wordIndices) {
     const token = parts[idx];
-    const isFirstWord = idx === firstWordIdx;
-    const isLastWord = idx === lastWordIdx;
-
     if (token.includes('-')) {
       const segs = token.split(/(-)/);
-      const wordSegIndices: number[] = [];
-      for (let i = 0; i < segs.length; i++) {
-        if (segs[i] && segs[i] !== '-') wordSegIndices.push(i);
-      }
-      const firstSegIdx = wordSegIndices[0];
-      const lastSegIdx = wordSegIndices[wordSegIndices.length - 1];
-
+      const segIndices = segs.reduce<number[]>((acc, s, i) => (s && s !== '-' ? (acc.push(i), acc) : acc), []);
+      const firstSeg = segIndices[0];
+      const lastSeg = segIndices[segIndices.length - 1];
       parts[idx] = segs
         .map((seg, segIdx) => {
           if (seg === '-' || !seg || /\p{Lu}/u.test(seg)) return seg;
-          const m = seg.match(/^([^\p{L}\d]*)([\p{L}\d]+)([^\p{L}\d]*)$/u);
-          const core = m ? m[2] : seg;
-          if (ORDINAL_RE.test(core)) {
-            return m ? `${m[1]}${core.toLowerCase()}${m[3]}` : seg.toLowerCase();
-          }
-          const coreLower = core.toLowerCase();
-          if (
-            TITLE_CASE_ACRONYMS.has(coreLower) ||
-            TITLE_CASE_ROMAN_NUMERALS.has(coreLower)
-          ) {
-            return m ? `${m[1]}${core.toUpperCase()}${m[3]}` : seg.toUpperCase();
-          }
-          const isInternal = segIdx !== firstSegIdx && segIdx !== lastSegIdx;
-          if (isInternal && HYPHEN_LOWERCASE_WORDS.has(coreLower)) {
-            return seg;
-          }
-          return seg.replace(/\p{Ll}/u, (ch) => ch.toLocaleUpperCase());
+          const isInternal = segIdx !== firstSeg && segIdx !== lastSeg;
+          return formatTitleWord(seg, (c) => isInternal && HYPHEN_LOWERCASE_WORDS.has(c));
         })
         .join('');
     } else if (!/\p{Lu}/u.test(token)) {
-      const m = token.match(/^([^\p{L}\d]*)([\p{L}\d]+)([^\p{L}\d]*)$/u);
-      const core = m ? m[2] : token.replace(/[^\p{L}\d]/gu, '');
-      if (ORDINAL_RE.test(core)) {
-        parts[idx] = m ? `${m[1]}${core.toLowerCase()}${m[3]}` : token.toLowerCase();
-      } else {
-        const coreLower = core.toLowerCase();
-        if (
-          TITLE_CASE_ACRONYMS.has(coreLower) ||
-          TITLE_CASE_ROMAN_NUMERALS.has(coreLower)
-        ) {
-          parts[idx] = m ? `${m[1]}${core.toUpperCase()}${m[3]}` : token.toUpperCase();
-        } else {
-          const shouldKeepLower =
-            !isFirstWord &&
-            !isLastWord &&
-            !afterColonOrDash &&
-            TITLE_CASE_PREPOSITIONS.has(coreLower);
-          if (!shouldKeepLower) {
-            parts[idx] = token.replace(/\p{Ll}/u, (ch) => ch.toLocaleUpperCase());
-          }
-        }
-      }
+      const isEdge = idx === firstWordIdx || idx === lastWordIdx || afterColonOrDash;
+      parts[idx] = formatTitleWord(token, (c) => !isEdge && TITLE_CASE_PREPOSITIONS.has(c));
     }
-
-    afterColonOrDash =
-      token.endsWith(':') || token.endsWith('—') || token.endsWith('–') || token === '-';
+    afterColonOrDash = token.endsWith(':') || token.endsWith('—') || token.endsWith('–') || token === '-';
   }
 
   return parts.join('');
@@ -268,30 +127,9 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 const MONTH_NAME_TO_NUMBER: Record<string, number> = {
-  jan: 1,
-  january: 1,
-  feb: 2,
-  february: 2,
-  mar: 3,
-  march: 3,
-  apr: 4,
-  april: 4,
-  may: 5,
-  jun: 6,
-  june: 6,
-  jul: 7,
-  july: 7,
-  aug: 8,
-  august: 8,
-  sep: 9,
-  sept: 9,
-  september: 9,
-  oct: 10,
-  october: 10,
-  nov: 11,
-  november: 11,
-  dec: 12,
-  december: 12,
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,
+  september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
 };
 
 function validateYmd(
@@ -475,7 +313,6 @@ export const DEFAULT_SOURCE_METADATA_ROUTES: Record<MetadataRoutingKey, SourceMe
 
 export const DEFAULT_COLLECTION_VISIBILITY: CollectionVisibilitySettings = {
   show_in_library: true,
-  show_in_favorites: true,
   show_in_sources: true,
   show_in_platform_filter: true,
   show_in_controller_filter: true,
@@ -484,172 +321,18 @@ export const DEFAULT_COLLECTION_VISIBILITY: CollectionVisibilitySettings = {
   show_in_type_filter: false,
   show_in_search: true,
   min_games_for_collection: 2,
-  category_overrides: {},
 };
 
 export const DEFAULT_GENERATIONS: GenerationRule[] = [
-  {
-    id: 'gen-1',
-    name: 'Generation 1',
-    start_date: '1972-09-01',
-    platforms: ['Magnavox Odyssey', 'Odyssey', 'Atari Home Pong', 'Pong'],
-    is_custom: false,
-  },
-  {
-    id: 'gen-2',
-    name: 'Generation 2',
-    start_date: '1976-11-01',
-    platforms: [
-      'Atari 2600',
-      'Atari 5200',
-      'Fairchild Channel F',
-      'Intellivision',
-      'ColecoVision',
-      'Magnavox Odyssey 2',
-      'Odyssey 2',
-      'Vectrex',
-    ],
-    is_custom: false,
-  },
-  {
-    id: 'gen-3',
-    name: 'Generation 3',
-    start_date: '1985-10-18',
-    platforms: [
-      'Nintendo Entertainment System',
-      'NES',
-      'Famicom',
-      'Sega Master System',
-      'Master System',
-      'Sega Mark III',
-      'Atari 7800',
-    ],
-    is_custom: false,
-  },
-  {
-    id: 'gen-4',
-    name: 'Generation 4',
-    start_date: '1989-08-14',
-    platforms: [
-      'Sega Genesis',
-      'Genesis',
-      'Mega Drive',
-      'Sega Mega Drive',
-      'Super Nintendo Entertainment System',
-      'Super Nintendo',
-      'SNES',
-      'Super Famicom',
-      'Sega CD',
-      'Mega CD',
-      'Sega 32X',
-      'PC Engine',
-      'TurboGrafx-16',
-      'Neo Geo',
-      'Neo Geo CD',
-      'SNK Neo Geo CD',
-      'Game Boy',
-      'Nintendo Game Boy',
-      'Game Gear',
-      'Sega Game Gear',
-      'Atari Lynx',
-    ],
-    is_custom: false,
-  },
-  {
-    id: 'gen-5',
-    name: 'Generation 5',
-    start_date: '1995-05-11',
-    platforms: [
-      'Sega Saturn',
-      'Saturn',
-      'PlayStation',
-      'PlayStation 1',
-      'PS1',
-      'PSX',
-      'Nintendo 64',
-      'N64',
-      '3DO',
-      'Atari Jaguar',
-      'Game Boy Color',
-      'GBC',
-      'Virtual Boy',
-      'Neo Geo Pocket',
-      'Neo Geo Pocket Color',
-    ],
-    is_custom: false,
-  },
-  {
-    id: 'gen-6',
-    name: 'Generation 6',
-    start_date: '2000-10-26',
-    platforms: [
-      'PlayStation 2',
-      'PS2',
-      'Nintendo GameCube',
-      'GameCube',
-      'NGC',
-      'Xbox',
-      'Dreamcast',
-      'Sega Dreamcast',
-      'Game Boy Advance',
-      'GBA',
-      'N-Gage',
-      'WonderSwan',
-      'WonderSwan Color',
-    ],
-    is_custom: false,
-  },
-  {
-    id: 'gen-7',
-    name: 'Generation 7',
-    start_date: '2005-11-22',
-    platforms: [
-      'Xbox 360',
-      'PlayStation 3',
-      'PS3',
-      'Nintendo Wii',
-      'Wii',
-      'Nintendo DS',
-      'NDS',
-      'PSP',
-      'PlayStation Portable',
-    ],
-    is_custom: false,
-  },
-  {
-    id: 'gen-8',
-    name: 'Generation 8',
-    start_date: '2013-11-15',
-    platforms: [
-      'PlayStation 4',
-      'PS4',
-      'Xbox One',
-      'Wii U',
-      'Nintendo Wii U',
-      'Nintendo Switch',
-      'Switch',
-      'Nintendo 3DS',
-      '3DS',
-      'PlayStation Vita',
-      'PS Vita',
-    ],
-    is_custom: false,
-  },
-  {
-    id: 'gen-9',
-    name: 'Generation 9',
-    start_date: '2020-11-10',
-    platforms: [
-      'PlayStation 5',
-      'PS5',
-      'Xbox Series X|S',
-      'Xbox Series X',
-      'Xbox Series S',
-      'Nintendo Switch 2',
-      'Switch 2',
-    ],
-    is_custom: false,
-  },
+  { id: 'gen-1', name: 'Generation 1', start_date: '1972-09-01', is_custom: false, platforms: ['Magnavox Odyssey', 'Odyssey', 'Atari Home Pong', 'Pong'] },
+  { id: 'gen-2', name: 'Generation 2', start_date: '1976-11-01', is_custom: false, platforms: ['Atari 2600', 'Atari 5200', 'Fairchild Channel F', 'Intellivision', 'ColecoVision', 'Magnavox Odyssey 2', 'Odyssey 2', 'Vectrex'] },
+  { id: 'gen-3', name: 'Generation 3', start_date: '1985-10-18', is_custom: false, platforms: ['Nintendo Entertainment System', 'NES', 'Famicom', 'Sega Master System', 'Master System', 'Sega Mark III', 'Atari 7800'] },
+  { id: 'gen-4', name: 'Generation 4', start_date: '1989-08-14', is_custom: false, platforms: ['Sega Genesis', 'Genesis', 'Mega Drive', 'Sega Mega Drive', 'Super Nintendo Entertainment System', 'Super Nintendo', 'SNES', 'Super Famicom', 'Sega CD', 'Mega CD', 'Sega 32X', 'PC Engine', 'TurboGrafx-16', 'Neo Geo', 'Neo Geo CD', 'SNK Neo Geo CD', 'Game Boy', 'Nintendo Game Boy', 'Game Gear', 'Sega Game Gear', 'Atari Lynx'] },
+  { id: 'gen-5', name: 'Generation 5', start_date: '1995-05-11', is_custom: false, platforms: ['Sega Saturn', 'Saturn', 'PlayStation', 'PlayStation 1', 'PS1', 'PSX', 'Nintendo 64', 'N64', '3DO', 'Atari Jaguar', 'Game Boy Color', 'GBC', 'Virtual Boy', 'Neo Geo Pocket', 'Neo Geo Pocket Color'] },
+  { id: 'gen-6', name: 'Generation 6', start_date: '2000-10-26', is_custom: false, platforms: ['PlayStation 2', 'PS2', 'Nintendo GameCube', 'GameCube', 'NGC', 'Xbox', 'Dreamcast', 'Sega Dreamcast', 'Game Boy Advance', 'GBA', 'N-Gage', 'WonderSwan', 'WonderSwan Color'] },
+  { id: 'gen-7', name: 'Generation 7', start_date: '2005-11-22', is_custom: false, platforms: ['Xbox 360', 'PlayStation 3', 'PS3', 'Nintendo Wii', 'Wii', 'Nintendo DS', 'NDS', 'PSP', 'PlayStation Portable'] },
+  { id: 'gen-8', name: 'Generation 8', start_date: '2013-11-15', is_custom: false, platforms: ['PlayStation 4', 'PS4', 'Xbox One', 'Wii U', 'Nintendo Wii U', 'Nintendo Switch', 'Switch', 'Nintendo 3DS', '3DS', 'PlayStation Vita', 'PS Vita'] },
+  { id: 'gen-9', name: 'Generation 9', start_date: '2020-11-10', is_custom: false, platforms: ['PlayStation 5', 'PS5', 'Xbox Series X|S', 'Xbox Series X', 'Xbox Series S', 'Nintendo Switch 2', 'Switch 2'] },
 ];
 
 function parseDateToYmdKey(raw: string | null | undefined): string | null {
@@ -765,79 +448,6 @@ export function getGameGenerations(
   return result;
 }
 
-export function evaluateSmartCategory(
-  game: Game,
-  rulesJson: string | null | undefined,
-  generations: GenerationRule[]
-): boolean {
-  if (!rulesJson) return false;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rulesJson);
-  } catch {
-    return false;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return false;
-  }
-  const rules = parsed as SmartCategoryRules;
-
-  if (typeof rules.controller_mode === 'string' && rules.controller_mode !== 'both') {
-    if (game.controller_support !== rules.controller_mode) {
-      return false;
-    }
-  }
-
-  if (Array.isArray(rules.completion_statuses) && rules.completion_statuses.length > 0) {
-    const validStatuses = rules.completion_statuses.filter(
-      (status): status is CompletionStatus => typeof status === 'string'
-    );
-    if (validStatuses.length === 0 || !validStatuses.includes(game.completion_status)) {
-      return false;
-    }
-  }
-
-  if (Array.isArray(rules.platforms) && rules.platforms.length > 0) {
-    const validPlatforms = rules.platforms.filter(
-      (p): p is string => typeof p === 'string'
-    );
-    if (validPlatforms.length === 0) {
-      return false;
-    }
-    const allowed = new Set(validPlatforms.map((p) => p.trim().toLowerCase()));
-    const hasMatch = (game.sources ?? []).some((s) =>
-      allowed.has((s.platform_label ?? '').trim().toLowerCase())
-    );
-    if (!hasMatch) {
-      return false;
-    }
-  }
-
-  if (Array.isArray(rules.generation_ids) && rules.generation_ids.length > 0) {
-    const validGenIds = rules.generation_ids.filter(
-      (id): id is string => typeof id === 'string'
-    );
-    if (validGenIds.length === 0) {
-      return false;
-    }
-    const gameGens = getGameGenerations(game, generations);
-    if (!gameGens.some((id) => validGenIds.includes(id))) {
-      return false;
-    }
-  }
-
-  if (Array.isArray(rules.edition_tags) && rules.edition_tags.length > 0) {
-    const validTags = rules.edition_tags.filter(
-      (tag): tag is EditionTag => typeof tag === 'string'
-    );
-    if (validTags.length === 0 || !game.edition_tag || !validTags.includes(game.edition_tag)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
 export function compareNamesAZ(a: string, b: string): number {
   return a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
 }
@@ -897,10 +507,6 @@ export function sortSeriesFlatAZ(series: Series[]): Series[] {
 export function hasActiveLibraryFilters(filters: LibraryFilterState): boolean {
   const visMode = filters.visibility_mode ?? (filters.show_hidden ? 'both' : 'visible');
   return (
-    Boolean(filters.category_id) ||
-    filters.favorites_only ||
-    !filters.show_installed ||
-    !filters.show_uninstalled ||
     filters.controller_mode !== 'both' ||
     visMode !== 'visible' ||
     (filters.metadata_filter !== undefined && filters.metadata_filter !== 'all') ||
@@ -915,7 +521,6 @@ export function hasActiveLibraryFilters(filters: LibraryFilterState): boolean {
 
 interface LibraryFilterMatchContext {
   isGameInstalled: (g: Game) => boolean;
-  activeCategoryGameIds: Set<string> | null;
   availableGenerations: GenerationRule[];
   seriesById: Map<string, Series>;
   ignoreHidden?: boolean;
@@ -931,9 +536,7 @@ export function doesGameMatchLibraryFilters(
     if (visMode === 'visible' && game.is_hidden) return false;
     if (visMode === 'hidden' && !game.is_hidden) return false;
   }
-  if (filters.metadata_filter === 'missing_cover' && Boolean(game.poster_path?.trim())) {
-    return false;
-  }
+  if (filters.metadata_filter === 'missing_cover' && Boolean(game.poster_path?.trim())) return false;
   if (
     filters.metadata_filter === 'missing_metadata' &&
     Boolean(game.description?.trim()) &&
@@ -942,201 +545,80 @@ export function doesGameMatchLibraryFilters(
   ) {
     return false;
   }
-  const installed = ctx.isGameInstalled(game);
-  if (!filters.show_installed && installed) return false;
-  if (!filters.show_uninstalled && !installed) return false;
-  if (filters.favorites_only && !game.is_favorite) return false;
-  if (ctx.activeCategoryGameIds && !ctx.activeCategoryGameIds.has(game.id)) return false;
-  if (filters.controller_mode !== 'both' && game.controller_support !== filters.controller_mode) {
-    return false;
-  }
-  if (
-    filters.sources.length > 0 &&
-    !(game.sources ?? []).some((s) => filters.sources.includes(s.launcher_type))
-  ) {
-    return false;
-  }
+  if (filters.controller_mode !== 'both' && game.controller_support !== filters.controller_mode) return false;
+  if (filters.sources.length > 0 && !(game.sources ?? []).some((s) => filters.sources.includes(s.launcher_type))) return false;
   if (filters.platforms.length > 0) {
-    const allowedPlatforms = new Set(filters.platforms.map((p) => p.trim().toLowerCase()));
-    if (!(game.sources ?? []).some((s) => allowedPlatforms.has((s.platform_label ?? '').trim().toLowerCase()))) {
-      return false;
-    }
+    const allowed = new Set(filters.platforms.map((p) => p.trim().toLowerCase()));
+    if (!(game.sources ?? []).some((s) => allowed.has((s.platform_label ?? '').trim().toLowerCase()))) return false;
   }
-  if (
-    filters.completion_statuses.length > 0 &&
-    !filters.completion_statuses.includes(game.completion_status)
-  ) {
-    return false;
-  }
+  if (filters.completion_statuses.length > 0 && !filters.completion_statuses.includes(game.completion_status)) return false;
   if (filters.generation_ids.length > 0) {
     const gameGens = getGameGenerations(game, ctx.availableGenerations);
-    if (!gameGens.some((id) => filters.generation_ids.includes(id))) {
-      return false;
-    }
+    if (!gameGens.some((id) => filters.generation_ids.includes(id))) return false;
   }
-  if (filters.edition_tags.length > 0) {
-    if (!game.edition_tag || !filters.edition_tags.includes(game.edition_tag)) {
-      return false;
-    }
-  }
+  if (filters.edition_tags.length > 0 && (!game.edition_tag || !filters.edition_tags.includes(game.edition_tag))) return false;
   const q = foldDiacritics(filters.search_query.trim());
   if (q) {
     const parentSeries = game.series_id ? ctx.seriesById.get(game.series_id) : undefined;
-    const matchTitle = foldDiacritics(game.title).includes(q);
-    const matchSeries = parentSeries ? foldDiacritics(parentSeries.name).includes(q) : false;
-    const matchPlatform = (game.sources ?? []).some((s) => foldDiacritics(s.platform_label).includes(q));
-    if (!matchTitle && !matchSeries && !matchPlatform) return false;
+    const matched =
+      foldDiacritics(game.title).includes(q) ||
+      (parentSeries ? foldDiacritics(parentSeries.name).includes(q) : false) ||
+      (game.sources ?? []).some((s) => foldDiacritics(s.platform_label).includes(q));
+    if (!matched) return false;
   }
   return true;
 }
 
 export function describeActiveLibraryFilters(
   filters: LibraryFilterState,
-  categories: Category[],
   generations: GenerationRule[]
 ): string[] {
   const labels: string[] = [];
-
-  if (filters.category_id) {
-    const cat = categories.find((c) => c.id === filters.category_id);
-    if (cat) labels.push(cat.name);
-  }
-  if (filters.favorites_only) {
-    labels.push('Favorites');
-  }
-  if (!filters.show_installed && !filters.show_uninstalled) {
-    labels.push('No install state');
-  } else if (!filters.show_installed && filters.show_uninstalled) {
-    labels.push('Uninstalled only');
-  } else if (filters.show_installed && !filters.show_uninstalled) {
-    labels.push('Installed only');
-  }
   const visMode = filters.visibility_mode ?? (filters.show_hidden ? 'both' : 'visible');
-  if (visMode === 'hidden') {
-    labels.push('Hidden only');
-  } else if (visMode === 'both') {
-    labels.push('Visible + Hidden');
-  }
-  if (filters.metadata_filter === 'missing_cover') {
-    labels.push('Missing cover');
-  } else if (filters.metadata_filter === 'missing_metadata') {
-    labels.push('Missing metadata');
-  }
-  if (filters.controller_mode !== 'both') {
-    labels.push(CONTROLLER_LABELS[filters.controller_mode]);
-  }
-  for (const src of filters.sources) {
-    labels.push(LAUNCHER_LABELS[src] ?? src);
-  }
-  for (const plat of filters.platforms) {
-    labels.push(plat);
-  }
-  for (const status of filters.completion_statuses) {
-    labels.push(STATUS_LABELS[status] ?? status);
-  }
+  if (visMode === 'hidden') labels.push('Hidden only');
+  else if (visMode === 'both') labels.push('Visible + Hidden');
+  if (filters.metadata_filter === 'missing_cover') labels.push('Missing cover');
+  else if (filters.metadata_filter === 'missing_metadata') labels.push('Missing metadata');
+  if (filters.controller_mode !== 'both') labels.push(CONTROLLER_LABELS[filters.controller_mode]);
+  for (const src of filters.sources) labels.push(LAUNCHER_LABELS[src] ?? src);
+  for (const plat of filters.platforms) labels.push(plat);
+  for (const status of filters.completion_statuses) labels.push(STATUS_LABELS[status] ?? status);
   const genList = generations.length > 0 ? generations : DEFAULT_GENERATIONS;
   for (const genId of filters.generation_ids) {
     const gen = genList.find((g) => g.id === genId);
     labels.push(gen ? gen.name : genId);
   }
-  for (const tag of filters.edition_tags) {
-    labels.push(EDITION_TAG_LABELS[tag] ?? tag);
-  }
+  for (const tag of filters.edition_tags) labels.push(EDITION_TAG_LABELS[tag] ?? tag);
   const q = filters.search_query.trim();
-  if (q) {
-    labels.push(`"${q}"`);
-  }
-
+  if (q) labels.push(`"${q}"`);
   return labels;
-}
-
-export function isDefaultFlatCategory(cat: Category): boolean {
-  if (cat.is_smart_filter && cat.filter_rules_json) {
-    try {
-      const rules = JSON.parse(cat.filter_rules_json) as SmartCategoryRules;
-      if (
-        (Array.isArray(rules.generation_ids) && rules.generation_ids.length > 0) ||
-        (Array.isArray(rules.edition_tags) && rules.edition_tags.length > 0)
-      ) {
-        return true;
-      }
-    } catch {
-      // Fall through to name check
-    }
-  }
-  const trimmed = cat.name.trim();
-  return /^generation\s+\d+$/i.test(trimmed) || /^(remasters?|remakes?)$/i.test(trimmed);
-}
-
-export function getCategoryShowsCollections(
-  cat: Category,
-  vis?: CollectionVisibilitySettings
-): boolean {
-  const overrideVal = vis?.category_overrides?.[cat.id];
-  if (typeof overrideVal === 'boolean') {
-    return overrideVal;
-  }
-  return !isDefaultFlatCategory(cat);
 }
 
 export function shouldShowCollectionsInView(
   settings: AppSettings,
-  filters: LibraryFilterState,
-  categories: Category[]
+  filters: LibraryFilterState
 ): boolean {
   if (settings.library_view_mode !== 'series_merged') return false;
   const vis: CollectionVisibilitySettings = {
     ...DEFAULT_COLLECTION_VISIBILITY,
     ...(settings.collection_visibility ?? {}),
-    category_overrides: {
-      ...(settings.collection_visibility?.category_overrides ?? {}),
-    },
   };
-
+  const checks: Array<[boolean, boolean]> = [
+    [filters.sources.length > 0, vis.show_in_sources],
+    [filters.platforms.length > 0, vis.show_in_platform_filter],
+    [filters.controller_mode !== 'both', vis.show_in_controller_filter],
+    [filters.completion_statuses.length > 0, vis.show_in_status_filter],
+    [filters.generation_ids.length > 0, vis.show_in_generation_filter],
+    [filters.edition_tags.length > 0, vis.show_in_type_filter],
+    [filters.search_query.trim().length > 0, vis.show_in_search],
+  ];
   let hasScopedContext = false;
-
-  if (filters.category_id) {
+  for (const [active, allowed] of checks) {
+    if (!active) continue;
     hasScopedContext = true;
-    const cat = categories.find((c) => c.id === filters.category_id);
-    if (cat && !getCategoryShowsCollections(cat, vis)) return false;
+    if (!allowed) return false;
   }
-  if (filters.favorites_only) {
-    hasScopedContext = true;
-    if (!vis.show_in_favorites) return false;
-  }
-  if (filters.sources.length > 0) {
-    hasScopedContext = true;
-    if (!vis.show_in_sources) return false;
-  }
-  if (filters.platforms.length > 0) {
-    hasScopedContext = true;
-    if (!vis.show_in_platform_filter) return false;
-  }
-  if (filters.controller_mode !== 'both') {
-    hasScopedContext = true;
-    if (!vis.show_in_controller_filter) return false;
-  }
-  if (filters.completion_statuses.length > 0) {
-    hasScopedContext = true;
-    if (!vis.show_in_status_filter) return false;
-  }
-  if (filters.generation_ids.length > 0) {
-    hasScopedContext = true;
-    if (!vis.show_in_generation_filter) return false;
-  }
-  if (filters.edition_tags.length > 0) {
-    hasScopedContext = true;
-    if (!vis.show_in_type_filter) return false;
-  }
-  if (filters.search_query.trim().length > 0) {
-    hasScopedContext = true;
-    if (!vis.show_in_search) return false;
-  }
-
-  if (!hasScopedContext) {
-    return vis.show_in_library;
-  }
-  return true;
+  return hasScopedContext ? true : vis.show_in_library;
 }
 
 export const COVER_ASPECT_CLASS = 'aspect-[264/374]';

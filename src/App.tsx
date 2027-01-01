@@ -65,7 +65,6 @@ function ArcusShell() {
     selectedGameId,
     selectedSeriesId,
     selectedKeys,
-    seriesHubCategoryId,
     seriesHubFilters,
     activeModal,
     setActiveModal,
@@ -73,7 +72,6 @@ function ArcusShell() {
     openSettingsModal,
     closeSettingsModal,
     removeConfirm,
-    closeRemoveConfirm,
     toggleDevMode,
     updateFilters,
     updateSettings,
@@ -108,19 +106,7 @@ function ArcusShell() {
     if (stale) setActiveModal({ type: 'none' });
   }, [activeModal, games, series, setActiveModal]);
 
-  const stateRef = useRef({
-    series,
-    settings,
-    activeView,
-    activeModal,
-    settingsModalOpen,
-    removeConfirm,
-    contextMenu,
-    searchQuery: filters.search_query,
-    selectedKeysLength: selectedKeys.length,
-    canGoBack,
-  });
-  stateRef.current = {
+  const currentState = {
     series,
     settings,
     activeView,
@@ -132,6 +118,8 @@ function ArcusShell() {
     selectedKeysLength: selectedKeys.length,
     canGoBack,
   };
+  const stateRef = useRef(currentState);
+  stateRef.current = currentState;
 
   const draggedPathsRef = useRef<string[]>([]);
   const zoomTargetRef = useRef<number>(settings.poster_zoom);
@@ -355,78 +343,36 @@ function ArcusShell() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    clearSelection,
-    closeContextMenu,
-    closeRemoveConfirm,
-    closeSettingsModal,
-    goBack,
-    navigateLibrary,
-    navigateSeriesList,
-    openSettingsModal,
-    setActiveModal,
-    toggleDevMode,
-    updateFilters,
+    clearSelection, closeContextMenu, closeSettingsModal, goBack,
+    navigateLibrary, navigateSeriesList, openSettingsModal, toggleDevMode, updateFilters,
   ]);
 
   const renderModal = () => {
     switch (activeModal.type) {
-      case 'edit_game':
-        return <EditGameModal key={activeModal.gameId} gameId={activeModal.gameId} onClose={closeModal} />;
-      case 'bulk_edit_games':
-        return <EditGameModal key={activeModal.gameIds.join(',')} gameIds={activeModal.gameIds} onClose={closeModal} />;
-      case 'bulk_search_metadata':
-        return (
-          <BulkMetadataModal
-            key={activeModal.gameIds.join(',')}
-            gameIds={activeModal.gameIds}
-            fromSeries={activeModal.fromSeries}
-            onClose={closeModal}
-          />
-        );
-      case 'merge_games':
-        return <MergeGamesModal key={activeModal.gameIds.join(',')} gameIds={activeModal.gameIds} onClose={closeModal} />;
-      case 'edit_series':
-        return <EditSeriesModal key={activeModal.seriesId} seriesId={activeModal.seriesId} onClose={closeModal} />;
-      case 'add_manual_game':
-        return <AddManualGameModal onClose={closeModal} />;
-      case 'create_sub_series':
-        return (
-          <SimpleNameModal
-            key={activeModal.parentSeriesId || 'root'}
-            title={activeModal.parentSeriesId ? 'Create Sub-Collection' : 'Create New Collection'}
-            placeholder={activeModal.parentSeriesId ? 'e.g. Spin-offs & Side Stories' : 'e.g. Dark Souls'}
-            confirmLabel="Create"
-            onConfirm={(name) => void createSeries(name, activeModal.parentSeriesId || null)}
-            onClose={closeModal}
-          />
-        );
-      case 'shortcut_import':
-        return (
-          <ShortcutImportModal
-            key={activeModal.items.map((i) => i.source_path).join('|')}
-            items={activeModal.items}
-            onClose={closeModal}
-          />
-        );
-      case 'missing_files':
-        return <MissingFilesModal onClose={closeModal} />;
-      case 'duplicate_finder':
-        return <DuplicateFinderModal onClose={closeModal} />;
+      case 'edit_game': return <EditGameModal key={activeModal.gameId} gameId={activeModal.gameId} onClose={closeModal} />;
+      case 'bulk_edit_games': return <EditGameModal key={activeModal.gameIds.join(',')} gameIds={activeModal.gameIds} onClose={closeModal} />;
+      case 'bulk_search_metadata': return <BulkMetadataModal key={activeModal.gameIds.join(',')} gameIds={activeModal.gameIds} fromSeries={activeModal.fromSeries} onClose={closeModal} />;
+      case 'merge_games': return <MergeGamesModal key={activeModal.gameIds.join(',')} gameIds={activeModal.gameIds} onClose={closeModal} />;
+      case 'edit_series': return <EditSeriesModal key={activeModal.seriesId} seriesId={activeModal.seriesId} onClose={closeModal} />;
+      case 'add_manual_game': return <AddManualGameModal onClose={closeModal} />;
+      case 'create_sub_series': return (
+        <SimpleNameModal
+          key={activeModal.parentSeriesId || 'root'}
+          title={activeModal.parentSeriesId ? 'Create Sub-Collection' : 'Create New Collection'}
+          placeholder={activeModal.parentSeriesId ? 'e.g. Spin-offs & Side Stories' : 'e.g. Dark Souls'}
+          confirmLabel="Create"
+          onConfirm={(name) => void createSeries(name, activeModal.parentSeriesId || null)}
+          onClose={closeModal}
+        />
+      );
+      case 'shortcut_import': return <ShortcutImportModal key={activeModal.items.map((i) => i.source_path).join('|')} items={activeModal.items} onClose={closeModal} />;
+      case 'missing_files': return <MissingFilesModal onClose={closeModal} />;
+      case 'duplicate_finder': return <DuplicateFinderModal onClose={closeModal} />;
       case 'search_metadata': {
         const g = games.find((item) => item.id === activeModal.gameId);
-        if (!g) return null;
-        return (
-          <MetadataSearchModal
-            key={`${g.id}:${activeModal.initialSource}`}
-            gameId={g.id}
-            initialTitle={g.title}
-            initialSource={activeModal.initialSource}
-            onClose={closeModal}
-          />
-        );
+        return g ? <MetadataSearchModal key={`${g.id}:${activeModal.initialSource}`} gameId={g.id} initialTitle={g.title} initialSource={activeModal.initialSource} onClose={closeModal} /> : null;
       }
-      default:
-        return null;
+      default: return null;
     }
   };
 
@@ -441,11 +387,7 @@ function ArcusShell() {
           {(activeView === 'library' || activeView === 'home' || activeView === 'settings') && <LibraryView />}
           {activeView === 'series' && <SeriesListView />}
           {activeView === 'series_hub' && selectedSeriesId && (
-            <SeriesHubView
-              seriesId={selectedSeriesId}
-              categoryId={seriesHubCategoryId}
-              libraryFilters={seriesHubFilters}
-            />
+            <SeriesHubView seriesId={selectedSeriesId} libraryFilters={seriesHubFilters} />
           )}
           {activeView === 'game_detail' && selectedGameId && (
             <GameDetailView key={selectedGameId} gameId={selectedGameId} />

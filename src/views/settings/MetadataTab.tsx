@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { type ReactNode, useMemo, useState } from 'react';
 import { AlertTriangle, Check, KeyRound, Loader2, RefreshCw, RotateCcw } from 'lucide-react';
 import { InlineConfirmActions, SectionCard } from '../../components/ui/SettingsPrimitives';
 import { useArcus } from '../../store/ArcusStore';
@@ -9,25 +9,9 @@ import type {
   MetadataRoutingKey,
   SourceMetadataRoute,
 } from '../../types/arcus';
-import {
-  compareNamesAZ,
-  DEFAULT_SOURCE_METADATA_ROUTES,
-  METADATA_ROUTING_KEYS,
-} from '../../lib/format';
-import {
-  CLS_BTN,
-  CLS_BTN_PRIMARY,
-  CLS_INPUT,
-  CLS_INPUT_CARD,
-  CLS_LABEL,
-  SyncProgressBanner,
-  TabHeader,
-} from './shared';
-import {
-  ARTWORK_PROVIDER_OPTIONS,
-  METADATA_PROVIDER_OPTIONS,
-  ROUTING_SOURCE_LABELS,
-} from './types';
+import { compareNamesAZ, DEFAULT_SOURCE_METADATA_ROUTES, METADATA_ROUTING_KEYS } from '../../lib/format';
+import { CLS_BTN, CLS_BTN_PRIMARY, CLS_INPUT, CLS_INPUT_CARD, CLS_LABEL, SyncProgressBanner, TabHeader } from './shared';
+import { ARTWORK_PROVIDER_OPTIONS, METADATA_PROVIDER_OPTIONS, ROUTING_SOURCE_LABELS } from './types';
 
 function RouteSelect({
   label,
@@ -47,11 +31,7 @@ function RouteSelect({
   return (
     <label className="block">
       <span className={CLS_LABEL}>{label}</span>
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className={`${CLS_INPUT_CARD} w-full px-2 text-[11px]`}
-      >
+      <select value={value} onChange={(e) => onChange(e.target.value)} className={`${CLS_INPUT_CARD} w-full px-2 text-[11px]`}>
         {includeNone && <option value="">None</option>}
         {options.map((opt) => (
           <option key={opt.value} value={opt.value} disabled={opt.value === disabledValue}>
@@ -60,6 +40,82 @@ function RouteSelect({
         ))}
       </select>
     </label>
+  );
+}
+
+function CredentialForm({
+  title,
+  saved,
+  testing,
+  clearing,
+  disableAny,
+  disableSubmit,
+  submitLabel,
+  inline,
+  onSubmit,
+  onClear,
+  children,
+}: {
+  title: string;
+  saved: boolean;
+  testing: boolean;
+  clearing: boolean;
+  disableAny: boolean;
+  disableSubmit: boolean;
+  submitLabel: string;
+  inline?: boolean;
+  onSubmit: () => void;
+  onClear: () => Promise<void>;
+  children: ReactNode;
+}) {
+  const actions = (
+    <>
+      <button type="submit" disabled={disableSubmit} className={`${CLS_BTN_PRIMARY} px-3`}>
+        {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+        {submitLabel}
+      </button>
+      {saved && (
+        <InlineConfirmActions
+          label="Clear"
+          confirmLabel="Confirm Clear"
+          disabled={disableAny}
+          busy={clearing}
+          onConfirm={onClear}
+        />
+      )}
+    </>
+  );
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!disableSubmit) onSubmit();
+      }}
+      className="space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
+          <h2 className="text-[13px] font-semibold text-slate-100">{title}</h2>
+        </div>
+        {saved && (
+          <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
+            Saved in DPAPI
+          </span>
+        )}
+      </div>
+      {inline ? (
+        <div className="flex flex-wrap gap-2">
+          {children}
+          {actions}
+        </div>
+      ) : (
+        <>
+          {children}
+          <div className="flex flex-wrap items-center gap-2">{actions}</div>
+        </>
+      )}
+    </form>
   );
 }
 
@@ -125,15 +181,11 @@ export function MetadataTab() {
         onSuccess();
         pushToast(messages.ok, 'success');
       } else {
-        if (!hadExisting) {
-          for (const key of written) await arcusApi.saveCredential(key, '').catch(() => {});
-        }
+        if (!hadExisting) for (const key of written) await arcusApi.saveCredential(key, '').catch(() => {});
         pushToast(messages.authFail, 'error');
       }
     } catch (err) {
-      if (!hadExisting) {
-        for (const key of written) await arcusApi.saveCredential(key, '').catch(() => {});
-      }
+      if (!hadExisting) for (const key of written) await arcusApi.saveCredential(key, '').catch(() => {});
       pushToast(`${messages.errorPrefix}: ${String(err)}`, 'error');
     } finally {
       await refreshLibrary().catch(() => {});
@@ -160,10 +212,7 @@ export function MetadataTab() {
     }
   };
 
-  const handleUpdateMetadataRoute = (
-    key: MetadataRoutingKey,
-    patch: Partial<SourceMetadataRoute>
-  ) => {
+  const handleUpdateMetadataRoute = (key: MetadataRoutingKey, patch: Partial<SourceMetadataRoute>) => {
     const current = settings.source_metadata_routes?.[key] ?? DEFAULT_SOURCE_METADATA_ROUTES[key];
     const nextRoute: SourceMetadataRoute = { ...current, ...patch };
     if (nextRoute.fallback && nextRoute.fallback === nextRoute.primary) nextRoute.fallback = null;
@@ -172,6 +221,8 @@ export function MetadataTab() {
     });
   };
 
+  const anyKeyBusy = testingKey !== 'none' || clearingKey !== 'none';
+
   return (
     <>
       <TabHeader
@@ -179,11 +230,7 @@ export function MetadataTab() {
         description="Configure per-source routing for Metadata, Cover Art, Background, and Clear Logo, plus optional API keys."
       />
 
-      <SyncProgressBanner
-        syncStatus={syncStatus}
-        fallbackMessage="Updating metadata…"
-        onCancel={() => void cancelSync()}
-      />
+      <SyncProgressBanner syncStatus={syncStatus} fallbackMessage="Updating metadata…" onCancel={() => void cancelSync()} />
 
       <SectionCard
         title="Per-Source Metadata & Artwork Routing"
@@ -210,36 +257,29 @@ export function MetadataTab() {
             const heroVal: ArtworkProviderId = route.hero_artwork ?? route.artwork ?? 'same';
             const logoVal: ArtworkProviderId = route.logo_artwork ?? 'steamgriddb';
 
-            const missingIgdb =
+            const missingWarnings = [
               !settings.has_igdb_credentials &&
-              (route.primary === 'igdb' ||
-                route.fallback === 'igdb' ||
-                coverVal === 'igdb' ||
-                heroVal === 'igdb' ||
-                logoVal === 'igdb');
-            const missingSgdb =
+                [route.primary, route.fallback, coverVal, heroVal, logoVal].includes('igdb') &&
+                'IGDB key missing',
               !settings.has_steamgriddb_key &&
-              (coverVal === 'steamgriddb' || heroVal === 'steamgriddb' || logoVal === 'steamgriddb');
+                [coverVal, heroVal, logoVal].includes('steamgriddb') &&
+                'SteamGridDB key missing',
+            ].filter(Boolean) as string[];
 
             return (
               <div key={key} className="space-y-2.5 rounded-none border border-white/[0.06] bg-[#0E1015] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[12px] font-semibold text-slate-100">
-                      {ROUTING_SOURCE_LABELS[key]}
-                    </span>
-                    {missingIgdb && (
-                      <span className="inline-flex items-center gap-1 rounded-none border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                    <span className="text-[12px] font-semibold text-slate-100">{ROUTING_SOURCE_LABELS[key]}</span>
+                    {missingWarnings.map((msg) => (
+                      <span
+                        key={msg}
+                        className="inline-flex items-center gap-1 rounded-none border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                      >
                         <AlertTriangle className="h-2.5 w-2.5" />
-                        IGDB key missing
+                        {msg}
                       </span>
-                    )}
-                    {missingSgdb && (
-                      <span className="inline-flex items-center gap-1 rounded-none border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                        <AlertTriangle className="h-2.5 w-2.5" />
-                        SteamGridDB key missing
-                      </span>
-                    )}
+                    ))}
                   </div>
                   <button
                     type="button"
@@ -265,9 +305,7 @@ export function MetadataTab() {
                     options={METADATA_PROVIDER_OPTIONS}
                     includeNone
                     disabledValue={route.primary}
-                    onChange={(v) =>
-                      handleUpdateMetadataRoute(key, { fallback: v ? (v as MetadataProviderId) : null })
-                    }
+                    onChange={(v) => handleUpdateMetadataRoute(key, { fallback: v ? (v as MetadataProviderId) : null })}
                   />
                   <RouteSelect
                     label="Cover Art"
@@ -385,11 +423,15 @@ export function MetadataTab() {
         </div>
       </div>
 
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (testingKey === 'igdb' || clearingKey !== 'none') return;
-          if (!settings.has_igdb_credentials && (!igdbClientId.trim() || !igdbSecret.trim())) return;
+      <CredentialForm
+        title="IGDB (Twitch OAuth)"
+        saved={Boolean(settings.has_igdb_credentials)}
+        testing={testingKey === 'igdb'}
+        clearing={clearingKey === 'igdb'}
+        disableAny={anyKeyBusy}
+        disableSubmit={anyKeyBusy || (!settings.has_igdb_credentials && (!igdbClientId.trim() || !igdbSecret.trim()))}
+        submitLabel="Save & Test IGDB"
+        onSubmit={() =>
           void handleTestCredentials(
             'igdb',
             Boolean(settings.has_igdb_credentials),
@@ -407,76 +449,36 @@ export function MetadataTab() {
               authFail: 'IGDB authentication failed — check Twitch Client ID & Secret',
               errorPrefix: 'IGDB test failed',
             }
-          );
-        }}
-        className="space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5"
+          )
+        }
+        onClear={() =>
+          handleClearCredentials(
+            'igdb',
+            ['igdb_client_id', 'igdb_client_secret'],
+            () => {
+              setIgdbClientId('');
+              setIgdbSecret('');
+            },
+            'IGDB credentials'
+          )
+        }
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
-            <h2 className="text-[13px] font-semibold text-slate-100">IGDB (Twitch OAuth)</h2>
-          </div>
-          {settings.has_igdb_credentials && (
-            <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
-              Saved in DPAPI
-            </span>
-          )}
-        </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <input
-            value={igdbClientId}
-            onChange={(e) => setIgdbClientId(e.target.value)}
-            placeholder="Twitch Client ID"
-            className={CLS_INPUT}
-          />
-          <input
-            type="password"
-            value={igdbSecret}
-            onChange={(e) => setIgdbSecret(e.target.value)}
-            placeholder="Twitch Client Secret"
-            className={CLS_INPUT}
-          />
+          <input value={igdbClientId} onChange={(e) => setIgdbClientId(e.target.value)} placeholder="Twitch Client ID" className={CLS_INPUT} />
+          <input type="password" value={igdbSecret} onChange={(e) => setIgdbSecret(e.target.value)} placeholder="Twitch Client Secret" className={CLS_INPUT} />
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="submit"
-            disabled={
-              testingKey === 'igdb' ||
-              clearingKey !== 'none' ||
-              (!settings.has_igdb_credentials && (!igdbClientId.trim() || !igdbSecret.trim()))
-            }
-            className={`${CLS_BTN_PRIMARY} px-3`}
-          >
-            {testingKey === 'igdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Save &amp; Test IGDB
-          </button>
-          {settings.has_igdb_credentials && (
-            <InlineConfirmActions
-              label="Clear"
-              confirmLabel="Confirm Clear"
-              disabled={testingKey === 'igdb' || clearingKey !== 'none'}
-              busy={clearingKey === 'igdb'}
-              onConfirm={() =>
-                handleClearCredentials(
-                  'igdb',
-                  ['igdb_client_id', 'igdb_client_secret'],
-                  () => {
-                    setIgdbClientId('');
-                    setIgdbSecret('');
-                  },
-                  'IGDB credentials'
-                )
-              }
-            />
-          )}
-        </div>
-      </form>
+      </CredentialForm>
 
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (testingKey === 'sgdb' || clearingKey !== 'none') return;
-          if (!settings.has_steamgriddb_key && !sgdbKey.trim()) return;
+      <CredentialForm
+        title="SteamGridDB"
+        saved={Boolean(settings.has_steamgriddb_key)}
+        testing={testingKey === 'sgdb'}
+        clearing={clearingKey === 'sgdb'}
+        disableAny={anyKeyBusy}
+        disableSubmit={anyKeyBusy || (!settings.has_steamgriddb_key && !sgdbKey.trim())}
+        submitLabel="Save & Test Key"
+        inline
+        onSubmit={() =>
           void handleTestCredentials(
             'sgdb',
             Boolean(settings.has_steamgriddb_key),
@@ -488,54 +490,12 @@ export function MetadataTab() {
               authFail: 'SteamGridDB verification failed — check your API key',
               errorPrefix: 'SteamGridDB test failed',
             }
-          );
-        }}
-        className="space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5"
+          )
+        }
+        onClear={() => handleClearCredentials('sgdb', ['steamgriddb_api_key'], () => setSgdbKey(''), 'SteamGridDB key')}
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
-            <h2 className="text-[13px] font-semibold text-slate-100">SteamGridDB</h2>
-          </div>
-          {settings.has_steamgriddb_key && (
-            <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
-              Saved in DPAPI
-            </span>
-          )}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <input
-            type="password"
-            value={sgdbKey}
-            onChange={(e) => setSgdbKey(e.target.value)}
-            placeholder="SteamGridDB API Key"
-            className={`${CLS_INPUT} flex-1`}
-          />
-          <button
-            type="submit"
-            disabled={
-              testingKey === 'sgdb' ||
-              clearingKey !== 'none' ||
-              (!settings.has_steamgriddb_key && !sgdbKey.trim())
-            }
-            className={`${CLS_BTN_PRIMARY} px-3`}
-          >
-            {testingKey === 'sgdb' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Save &amp; Test Key
-          </button>
-          {settings.has_steamgriddb_key && (
-            <InlineConfirmActions
-              label="Clear"
-              confirmLabel="Confirm Clear"
-              disabled={testingKey === 'sgdb' || clearingKey !== 'none'}
-              busy={clearingKey === 'sgdb'}
-              onConfirm={() =>
-                handleClearCredentials('sgdb', ['steamgriddb_api_key'], () => setSgdbKey(''), 'SteamGridDB key')
-              }
-            />
-          )}
-        </div>
-      </form>
+        <input type="password" value={sgdbKey} onChange={(e) => setSgdbKey(e.target.value)} placeholder="SteamGridDB API Key" className={`${CLS_INPUT} flex-1`} />
+      </CredentialForm>
     </>
   );
 }

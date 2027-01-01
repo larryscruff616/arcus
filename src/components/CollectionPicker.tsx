@@ -33,22 +33,11 @@ export interface CollectionPickerProps {
   listClassName?: string;
 }
 
-function SpecialOptionRow({
-  label,
-  active,
-  onClick,
-}: {
-  label: string;
-  active: boolean;
-  onClick: () => void;
-}) {
+function SpecialOptionRow({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   return (
     <button
-      type="button"
-      onClick={onClick}
-      className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
-        active ? 'bg-[#06C8C8]/12 text-[#2DD4BF]' : 'text-slate-300 hover:bg-white/6'
-      }`}
+      type="button" onClick={onClick}
+      className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${active ? 'bg-[#06C8C8]/12 text-[#2DD4BF]' : 'text-slate-300 hover:bg-white/6'}`}
     >
       <span className="truncate">{label}</span>
       {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
@@ -57,25 +46,10 @@ function SpecialOptionRow({
 }
 
 export function CollectionPicker({
-  items,
-  placeholder,
-  selectedId,
-  selectedIds,
-  multiSelect = false,
-  showStandalone = false,
-  standaloneLabel = 'None / Standalone',
-  onSelectStandalone,
-  standaloneActive = false,
-  showUnchanged = false,
-  unchangedLabel = 'Keep Unchanged (Mixed)',
-  onSelectUnchanged,
-  unchangedActive = false,
-  onSelect,
-  onCreate,
-  emptyLabel = 'No items found',
-  autoFocusSearch = false,
-  className = '',
-  listClassName = 'max-h-56',
+  items, placeholder, selectedId, selectedIds, multiSelect = false,
+  showStandalone = false, standaloneLabel = 'None / Standalone', onSelectStandalone, standaloneActive = false,
+  showUnchanged = false, unchangedLabel = 'Keep Unchanged (Mixed)', onSelectUnchanged, unchangedActive = false,
+  onSelect, onCreate, emptyLabel = 'No items found', autoFocusSearch = false, className = '', listClassName = 'max-h-56',
 }: CollectionPickerProps) {
   const [query, setQuery] = useState('');
   const [creating, setCreating] = useState(false);
@@ -86,84 +60,48 @@ export function CollectionPicker({
 
   const exactMatch = useMemo(() => {
     if (!normalizedQuery) return undefined;
-    const withCollectionSuffix = normalizedQuery.endsWith(' collection')
-      ? normalizedQuery
-      : `${normalizedQuery} collection`;
-    return items.find((item) => {
-      const normalizedLabel = item.label.trim().toLowerCase();
-      return normalizedLabel === normalizedQuery || normalizedLabel === withCollectionSuffix;
-    });
+    const withSuffix = normalizedQuery.endsWith(' collection') ? normalizedQuery : `${normalizedQuery} collection`;
+    return items.find((it) => { const l = it.label.trim().toLowerCase(); return l === normalizedQuery || l === withSuffix; });
   }, [items, normalizedQuery]);
 
-  const filteredItems = useMemo(() => {
-    if (!normalizedQuery) return items;
-    return items.filter(
-      (item) =>
-        item.label.toLowerCase().includes(normalizedQuery) ||
-        Boolean(item.parentLabel?.toLowerCase().includes(normalizedQuery))
-    );
-  }, [items, normalizedQuery]);
+  const filteredItems = useMemo(
+    () => (normalizedQuery ? items.filter((it) => it.label.toLowerCase().includes(normalizedQuery) || Boolean(it.parentLabel?.toLowerCase().includes(normalizedQuery))) : items),
+    [items, normalizedQuery]
+  );
 
   const canCreate = Boolean(onCreate && trimmed && !exactMatch && !creating);
-
-  const isSelected = (id: string): boolean => {
-    if (selectedIds) return selectedIds.includes(id);
-    return selectedId !== undefined && selectedId !== null && selectedId === id;
-  };
+  const isSelected = (id: string) => (selectedIds ? selectedIds.includes(id) : selectedId != null && selectedId === id);
 
   const handleCreate = async () => {
     if (!canCreate || !onCreate) return;
     setCreating(true);
-    try {
-      await onCreate(formattedCreateName);
-      setQuery('');
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (exactMatch) {
-      if (!exactMatch.disabled) onSelect(exactMatch.id);
-    } else if (canCreate) {
-      void handleCreate();
-    }
+    try { await onCreate(formattedCreateName); setQuery(''); } finally { setCreating(false); }
   };
 
   return (
     <div
       className={`flex flex-col overflow-hidden rounded-none border border-white/12 bg-[#161B26] p-1.5 shadow-2xl ${className}`}
-      onMouseDown={(e) => e.stopPropagation()}
-      onClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}
     >
       <div className="mb-1 flex items-center gap-1 border-b border-white/8 px-0.5 pb-1.5">
         <div className="relative flex min-w-0 flex-1 items-center">
           <Search className="pointer-events-none absolute left-2 h-3 w-3 text-slate-500" />
           <input
-            type="text"
-            autoFocus={autoFocusSearch}
-            value={query}
+            type="text" autoFocus={autoFocusSearch} value={query} placeholder={placeholder}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={placeholder}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return;
+              e.preventDefault(); e.stopPropagation();
+              if (exactMatch) { if (!exactMatch.disabled) onSelect(exactMatch.id); }
+              else if (canCreate) void handleCreate();
+            }}
             className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] py-1 pr-2 pl-6.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60 select-text"
           />
         </div>
         {onCreate && (
           <button
-            type="button"
-            disabled={!canCreate}
-            onClick={() => void handleCreate()}
-            title={
-              exactMatch
-                ? 'Already exists'
-                : trimmed
-                ? `Create "${formattedCreateName}"`
-                : 'Type a name to create'
-            }
+            type="button" disabled={!canCreate} onClick={() => void handleCreate()}
+            title={exactMatch ? 'Already exists' : trimmed ? `Create "${formattedCreateName}"` : 'Type a name to create'}
             className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-none bg-[#06C8C8] text-[#081214] transition-colors hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-35"
           >
             {creating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
@@ -171,73 +109,42 @@ export function CollectionPicker({
         )}
       </div>
 
-      {trimmed && exactMatch && (
-        <div className="mb-1 truncate px-1.5 text-[10px] text-slate-400">
-          Matches existing &ldquo;{exactMatch.label}&rdquo; below
-        </div>
-      )}
+      {trimmed && exactMatch && <div className="mb-1 truncate px-1.5 text-[10px] text-slate-400">Matches existing &ldquo;{exactMatch.label}&rdquo; below</div>}
 
       <div className={`overflow-y-auto ${listClassName}`}>
-        {showUnchanged && onSelectUnchanged && (
-          <SpecialOptionRow label={unchangedLabel} active={unchangedActive} onClick={onSelectUnchanged} />
-        )}
-        {showStandalone && onSelectStandalone && (
-          <SpecialOptionRow label={standaloneLabel} active={standaloneActive} onClick={onSelectStandalone} />
-        )}
+        {showUnchanged && onSelectUnchanged && <SpecialOptionRow label={unchangedLabel} active={unchangedActive} onClick={onSelectUnchanged} />}
+        {showStandalone && onSelectStandalone && <SpecialOptionRow label={standaloneLabel} active={standaloneActive} onClick={onSelectStandalone} />}
 
         {filteredItems.length === 0 ? (
           <div className="px-2.5 py-2 text-center text-[11px] text-slate-500">
-            {trimmed && onCreate && !exactMatch
-              ? `Press + or Enter to create "${formattedCreateName}"`
-              : emptyLabel}
+            {trimmed && onCreate && !exactMatch ? `Press + or Enter to create "${formattedCreateName}"` : emptyLabel}
           </div>
-        ) : (
-          filteredItems.map((item) => {
-            const active = isSelected(item.id);
-            const disabled = Boolean(item.disabled);
-            return (
-              <button
-                key={item.id}
-                type="button"
-                disabled={disabled}
-                onClick={() => !disabled && onSelect(item.id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${
-                  item.isSub ? 'pl-5' : ''
-                } ${
-                  disabled
-                    ? 'cursor-not-allowed text-slate-500'
-                    : active
-                    ? 'bg-[#06C8C8]/12 text-[#2DD4BF]'
-                    : 'text-slate-200 hover:bg-white/6'
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  {multiSelect && (
-                    <span
-                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-none border ${
-                        disabled
-                          ? 'border-white/10 bg-white/[0.03]'
-                          : active
-                          ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]'
-                          : 'border-white/20 bg-[#0E1015]'
-                      }`}
-                    >
-                      {active && !disabled && <Check className="h-3 w-3 stroke-[3]" />}
-                    </span>
-                  )}
-                  <span className="truncate">{item.isSub ? `↳ ${item.label}` : item.label}</span>
-                </span>
-                {item.badge ? (
-                  <span className="shrink-0 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]/80">
-                    {item.badge}
+        ) : filteredItems.map((item) => {
+          const active = isSelected(item.id);
+          const disabled = Boolean(item.disabled);
+          return (
+            <button
+              key={item.id} type="button" disabled={disabled} onClick={() => !disabled && onSelect(item.id)}
+              className={`flex w-full items-center justify-between gap-2 rounded-none px-2.5 py-1.5 text-left text-xs transition-colors ${item.isSub ? 'pl-5' : ''} ${
+                disabled ? 'cursor-not-allowed text-slate-500' : active ? 'bg-[#06C8C8]/12 text-[#2DD4BF]' : 'text-slate-200 hover:bg-white/6'
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                {multiSelect && (
+                  <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-none border ${
+                    disabled ? 'border-white/10 bg-white/[0.03]' : active ? 'border-[#06C8C8] bg-[#06C8C8] text-[#081214]' : 'border-white/20 bg-[#0E1015]'
+                  }`}>
+                    {active && !disabled && <Check className="h-3 w-3 stroke-[3]" />}
                   </span>
-                ) : (
-                  !multiSelect && active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
                 )}
-              </button>
-            );
-          })
-        )}
+                <span className="truncate">{item.isSub ? `↳ ${item.label}` : item.label}</span>
+              </span>
+              {item.badge
+                ? <span className="shrink-0 rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]/80">{item.badge}</span>
+                : !multiSelect && active && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
+            </button>
+          );
+        })}
       </div>
     </div>
   );

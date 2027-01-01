@@ -1,6 +1,6 @@
 use super::{
     escape_igdb_query, http_client, is_title_match, normalize_non_empty, parse_retry_after_capped,
-    pick_best_by_year_rule, simplify_search_query, MAX_METADATA_BODY_BYTES,
+    pick_best_by_year_rule, MAX_METADATA_BODY_BYTES,
 };
 use crate::models::{ArtworkCandidate, ArtworkCandidates, FetchedMetadata};
 use chrono::{DateTime, Datelike, Utc};
@@ -268,6 +268,34 @@ pub(super) fn extract_igdb_franchise(g: &IgdbGame) -> (Option<String>, Option<St
     (None, None)
 }
 
+pub(super) fn extract_igdb_companies(g: &IgdbGame) -> (Option<String>, Option<String>) {
+    let mut developer = None;
+    let mut publisher = None;
+    if let Some(companies) = &g.involved_companies {
+        for ic in companies {
+            let name = ic
+                .company
+                .as_ref()
+                .and_then(|c| normalize_non_empty(c.name.as_deref()));
+            if ic.developer == Some(true) && developer.is_none() {
+                developer = name.clone();
+            }
+            if ic.publisher == Some(true) && publisher.is_none() {
+                publisher = name;
+            }
+        }
+    }
+    (developer, publisher)
+}
+
+pub(super) fn clean_igdb_image_id(img: &IgdbImage) -> Option<&str> {
+    img.image_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(super) fn igdb_image_url(img_id: &str, size: &str) -> String {
+    format!("https://images.igdb.com/igdb/image/upload/{size}/{img_id}.jpg")
+}
+
 pub(super) async fn fetch_from_igdb_with_rule(
     client_id: &str,
     client_secret: &str,
@@ -283,23 +311,26 @@ pub(super) async fn fetch_from_igdb_with_rule(
         );
         let client = client.clone();
         async move {
-            post_igdb_games_with_retry(&client, client_id, client_secret, &query, "query").await
+            post_igdb_games_with_retry(&client, client_id, client_secret, &query, "query")
+                .await
+                .map(|games| {
+                    games
+                        .into_iter()
+                        .filter(|g| {
+                            g.name
+                                .as_deref()
+                                .map(|n| is_title_match(title, n))
+                                .unwrap_or(false)
+                        })
+                        .collect::<Vec<_>>()
+                })
         }
     };
 
-    let mut games = run_query(title).await?;
-    let mut matched_games: Vec<IgdbGame> = games
-        .into_iter()
-        .filter(|g| g.name.as_deref().map(|n| is_title_match(title, n)).unwrap_or(false))
-        .collect();
+    let mut matched_games = run_query(title).await?;
     if matched_games.is_empty() {
-        let simplified = simplify_search_query(title);
-        if !simplified.is_empty() && !simplified.eq_ignore_ascii_case(title.trim()) {
-            games = run_query(&simplified).await?;
-            matched_games = games
-                .into_iter()
-                .filter(|g| g.name.as_deref().map(|n| is_title_match(title, n)).unwrap_or(false))
-                .collect();
+        if let Some(simplified) = super::simplified_fallback_query(title) {
+            matched_games = run_query(&simplified).await?;
         }
     }
     let Some(g) = pick_best_igdb_game_with_rule(&matched_games, release_year, is_rom) else {
@@ -311,70 +342,37 @@ pub(super) async fn fetch_from_igdb_with_rule(
         .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
         .map(|dt| (Some(dt.format("%Y-%m-%d").to_string()), Some(dt.year())))
         .unwrap_or((None, None));
-
     let (franchise_name, external_franchise_id) = extract_igdb_franchise(g);
-
-    let mut developer = None;
-    let mut publisher = None;
-    if let Some(companies) = &g.involved_companies {
-        for ic in companies {
-            if ic.developer == Some(true) && developer.is_none() {
-                developer = ic
-                    .company
-                    .as_ref()
-                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
-            }
-            if ic.publisher == Some(true) && publisher.is_none() {
-                publisher = ic
-                    .company
-                    .as_ref()
-                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
-            }
-        }
-    }
+    let (developer, publisher) = extract_igdb_companies(g);
 
     let mut art = ArtworkCandidates::default();
     let mut cover_url = None;
-    if let Some(img_id) = g
-        .cover
-        .as_ref()
-        .and_then(|c| c.image_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let full = format!("https://images.igdb.com/igdb/image/upload/t_cover_big_2x/{img_id}.jpg");
-        let thumb = format!("https://images.igdb.com/igdb/image/upload/t_cover_big/{img_id}.jpg");
-        cover_url = Some(full.clone());
-        art.posters.push(ArtworkCandidate {
-            url: full,
-            thumb_url: Some(thumb),
-            width: g.cover.as_ref().and_then(|c| c.width),
-            height: g.cover.as_ref().and_then(|c| c.height),
-            source: "igdb".to_string(),
-        });
+    if let Some(cover) = g.cover.as_ref() {
+        if let Some(img_id) = clean_igdb_image_id(cover) {
+            let full = igdb_image_url(img_id, "t_cover_big_2x");
+            cover_url = Some(full.clone());
+            art.posters.push(ArtworkCandidate {
+                url: full,
+                thumb_url: Some(igdb_image_url(img_id, "t_cover_big")),
+                width: cover.width,
+                height: cover.height,
+                source: "igdb".to_string(),
+            });
+        }
     }
 
     let mut hero_url = None;
     for list in [&g.artworks, &g.screenshots] {
         if let Some(imgs) = list {
             for img in imgs.iter().take(6) {
-                if let Some(img_id) = img
-                    .image_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let full =
-                        format!("https://images.igdb.com/igdb/image/upload/t_1080p/{img_id}.jpg");
-                    let thumb = format!(
-                        "https://images.igdb.com/igdb/image/upload/t_screenshot_med/{img_id}.jpg"
-                    );
+                if let Some(img_id) = clean_igdb_image_id(img) {
+                    let full = igdb_image_url(img_id, "t_1080p");
                     if hero_url.is_none() {
                         hero_url = Some(full.clone());
                     }
                     art.heroes.push(ArtworkCandidate {
                         url: full,
-                        thumb_url: Some(thumb),
+                        thumb_url: Some(igdb_image_url(img_id, "t_screenshot_med")),
                         width: img.width,
                         height: img.height,
                         source: "igdb".to_string(),
@@ -400,7 +398,6 @@ pub(super) async fn fetch_from_igdb_with_rule(
         steam_poster_url: cover_url,
         steam_hero_url: hero_url,
         steam_logo_url: None,
-        icon_url: None,
     };
 
     Ok(Some((meta, art)))

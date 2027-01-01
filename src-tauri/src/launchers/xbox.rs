@@ -745,17 +745,6 @@ pub fn filter_owned_pc_titles_with_gp_mode(
     out
 }
 
-/// Filters Xbox Live TitleHub candidates to ONLY owned PC games (with Game Pass
-/// catalog exclusion enabled).
-pub fn filter_owned_pc_titles(
-    candidates: &[XboxTitleCandidate],
-    gp_pfns: &HashSet<String>,
-    gp_product_ids: &HashSet<String>,
-    owned_override_ids: &HashSet<String>,
-) -> Vec<DiscoveredGame> {
-    filter_owned_pc_titles_with_gp_mode(candidates, gp_pfns, gp_product_ids, owned_override_ids, true)
-}
-
 async fn fetch_gamepass_pc_exclusions() -> (HashSet<String>, HashSet<String>) {
     let mut gp_pfns = HashSet::new();
     let mut gp_product_ids = HashSet::new();
@@ -1009,10 +998,7 @@ async fn fetch_titlehub_batch_games(
     uhs: &str,
     pfns: &[String],
 ) -> Result<HashMap<String, DiscoveredGame>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = crate::launchers::build_http_client(20, "Xbox")?;
     let auth = format!("XBL3.0 x={uhs};{xsts_token}");
     let mut out: HashMap<String, DiscoveredGame> = HashMap::new();
 
@@ -1169,10 +1155,7 @@ async fn fetch_owned_games(
     mygames_ok: &mut bool,
     titlehistory_pc_by_pfn: &mut HashMap<String, DiscoveredGame>,
 ) -> Result<Vec<DiscoveredGame>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = crate::launchers::build_http_client(20, "Xbox")?;
 
     let active_xuid_check = ctx.xuid.trim().to_string();
     if active_xuid_check.is_empty() || !active_xuid_check.chars().all(|c| c.is_ascii_digit()) {
@@ -1510,7 +1493,13 @@ mod tests {
             },
         ];
 
-        let filtered = filter_owned_pc_titles(&candidates, &gp_pfns, &gp_product_ids, &owned_override);
+        let filtered = filter_owned_pc_titles_with_gp_mode(
+            &candidates,
+            &gp_pfns,
+            &gp_product_ids,
+            &owned_override,
+            true,
+        );
         let titles: Vec<&str> = filtered.iter().map(|g| g.title.as_str()).collect();
         assert_eq!(titles, vec!["Age of Empires IV", "Forza Horizon 5"]);
         assert_eq!(

@@ -12,6 +12,7 @@ import type {
   MetadataSourceId,
   ParsedShortcutItem,
 } from '../types/arcus';
+import { GameSearchResultRow, SearchBarForm } from './MetadataSearchModal';
 import { ModalShell } from './ui/ModalShell';
 
 interface DraftShortcutItem {
@@ -37,14 +38,6 @@ interface DraftShortcutItem {
   logo_url: string | null;
   metadata_applied: boolean;
 }
-
-const DRAFT_SOURCE_OPTIONS: { id: MetadataSourceId; label: string }[] = [
-  { id: 'igdb', label: 'IGDB' },
-  { id: 'steam', label: 'Steam' },
-  { id: 'gog', label: 'GOG' },
-  { id: 'launchbox', label: 'LaunchBox' },
-  { id: 'steamgriddb', label: 'SteamGridDB' },
-];
 
 const SOURCE_TYPE_OPTIONS = [
   'custom',
@@ -130,7 +123,6 @@ function DraftMetadataPickerModal({
   const [results, setResults] = useState<MetadataSearchResult[]>([]);
   const [loading, setLoading] = useState(false);
   const [applyingId, setApplyingId] = useState<string | null>(null);
-  const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
 
   const reqIdRef = useRef(0);
@@ -149,7 +141,6 @@ function DraftMetadataPickerModal({
     const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
-    setFailedThumbs(new Set());
     try {
       const items = await arcusApi.searchMetadataBySource(trimmed, src);
       if (reqId !== reqIdRef.current) return;
@@ -178,11 +169,10 @@ function DraftMetadataPickerModal({
           cover_url: art.posters?.[0]?.url ?? item.cover_url,
           hero_url: art.heroes?.[0]?.url ?? item.hero_url,
           logo_url: art.logos?.[0]?.url ?? item.logo_url,
-          icon_url: null,
         });
       } else {
         const enriched = await arcusApi.enrichMetadataSearchResult(item);
-        onApply({ ...enriched, icon_url: null });
+        onApply(enriched);
       }
       onClose();
     } catch (err) {
@@ -190,7 +180,7 @@ function DraftMetadataPickerModal({
         `Could not fetch full metadata for "${item.title}": ${errText(err)}. Applied basic match instead.`,
         'warning'
       );
-      onApply({ ...item, icon_url: null });
+      onApply(item);
       onClose();
     } finally {
       setApplyingId(null);
@@ -217,43 +207,16 @@ function DraftMetadataPickerModal({
         </button>
       }
     >
-      <form
-        className="flex shrink-0 items-center gap-2 border-b border-white/8 bg-[#131722]/60 px-4 py-2.5"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!applyingId) void runSearch(query, source);
-        }}
-      >
-        <input
-          type="text"
-          disabled={Boolean(applyingId)}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Game title..."
-          autoFocus
-          className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:opacity-50"
-        />
-        <select
-          disabled={Boolean(applyingId)}
-          value={source}
-          onChange={(e) => setSource(e.target.value as MetadataSourceId)}
-          className="rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:opacity-50"
-        >
-          {DRAFT_SOURCE_OPTIONS.map((opt) => (
-            <option key={opt.id} value={opt.id} className="bg-[#161B26]">
-              {opt.label}
-            </option>
-          ))}
-        </select>
-        <button
-          type="submit"
-          disabled={loading || Boolean(applyingId)}
-          className="inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
-        >
-          {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
-          Search
-        </button>
-      </form>
+      <SearchBarForm
+        query={query}
+        source={source}
+        placeholder="Game title..."
+        disabled={Boolean(applyingId)}
+        loading={loading}
+        onQueryChange={setQuery}
+        onSourceChange={setSource}
+        onSubmit={() => !applyingId && void runSearch(query, source)}
+      />
 
       <div className="min-h-[220px] flex-1 overflow-y-auto p-4">
         {loading ? (
@@ -271,77 +234,20 @@ function DraftMetadataPickerModal({
           </div>
         ) : (
           <div className="space-y-2">
-            {results.map((item, idx) => {
-              const thumbKey = `${item.source}-${item.external_id}-${idx}`;
-              const thumbSrc = item.cover_thumb_url || item.cover_url;
-              const isBusy = applyingId === item.external_id;
-              const pills = [
-                item.cover_url && 'Cover',
-                item.hero_url && 'Hero',
-                item.logo_url && 'Logo',
-              ].filter((p): p is string => Boolean(p));
-
-              return (
-                <button
-                  key={thumbKey}
-                  type="button"
-                  disabled={Boolean(applyingId)}
-                  onClick={() => void handleChoose(item)}
-                  className="flex w-full items-center gap-3 rounded-none border border-white/10 bg-[#161B26] p-2.5 text-left transition-colors hover:border-[#06C8C8] hover:bg-[#1A202E] disabled:opacity-60"
-                >
-                  <div className="aspect-[264/374] w-14 shrink-0 overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-                    {thumbSrc && !failedThumbs.has(thumbKey) ? (
-                      <img
-                        src={thumbSrc}
-                        alt={item.title}
-                        loading="lazy"
-                        decoding="async"
-                        onError={() =>
-                          setFailedThumbs((prev) => new Set(prev).add(thumbKey))
-                        }
-                        className="h-full w-full object-contain"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-slate-600">
-                        <ImageIcon className="h-4 w-4" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-[13px] font-semibold text-slate-100">
-                        {item.title}
-                      </span>
-                      {item.release_year && (
-                        <span className="rounded-none border border-white/10 bg-[#0E1015] px-1.5 py-0.5 text-[10px] text-slate-300">
-                          {item.release_year}
-                        </span>
-                      )}
-                    </div>
-                    {(item.developer || item.publisher) && (
-                      <p className="mt-0.5 truncate text-[11px] text-slate-400">
-                        {[item.developer, item.publisher].filter(Boolean).join(' · ')}
-                      </p>
-                    )}
-                    {pills.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {pills.map((pill) => (
-                          <span
-                            key={pill}
-                            className="rounded-none border border-[#06C8C8]/30 bg-[#06C8C8]/10 px-1.5 py-0.5 text-[10px] text-[#2DD4BF]"
-                          >
-                            {pill}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+            {results.map((item, idx) => (
+              <GameSearchResultRow
+                key={`${item.source}-${item.external_id}-${idx}`}
+                item={item}
+                disabled={Boolean(applyingId)}
+                showDetails
+                trailing={
                   <span className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/10 px-2 py-1 text-[11px] font-medium text-[#2DD4BF]">
-                    {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Use Match'}
+                    {applyingId === item.external_id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Use Match'}
                   </span>
-                </button>
-              );
-            })}
+                }
+                onClick={() => void handleChoose(item)}
+              />
+            ))}
           </div>
         )}
       </div>

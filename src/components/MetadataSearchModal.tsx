@@ -60,30 +60,94 @@ const SGDB_TABS: { key: SupportedArtworkKind; label: string; emptyLabel: string 
   { key: 'logo', label: 'Logos', emptyLabel: 'logos' },
 ];
 
-const TEXT_FIELDS: { key: CompareFieldKey; label: string; multiline?: boolean }[] = [
-  { key: 'release_date', label: 'Release Date' },
-  { key: 'developer', label: 'Developer' },
-  { key: 'publisher', label: 'Publisher' },
-  { key: 'franchise', label: 'Franchise' },
-  { key: 'controller_support', label: 'Controller Support' },
-  { key: 'description', label: 'Synopsis', multiline: true },
-];
-
-const IMAGE_FIELDS: {
-  key: SupportedArtworkKind;
+interface CompareFieldDef {
+  key: CompareFieldKey;
   label: string;
-  frameClass: string;
-  fitClass: string;
-}[] = [
-  { key: 'poster', label: 'Cover Art', frameClass: 'aspect-[264/374] w-28', fitClass: 'object-contain' },
-  { key: 'hero', label: 'Background Image', frameClass: 'aspect-video w-full max-w-[260px]', fitClass: 'object-cover' },
-  { key: 'logo', label: 'Clear Logo', frameClass: 'aspect-[3/1] w-full max-w-[240px] p-2', fitClass: 'object-contain' },
+  kind: 'text' | 'image';
+  multiline?: boolean;
+  frameClass?: string;
+  fitClass?: string;
+  getOld: (game: Game | undefined) => string;
+  getNew: (candidate: MetadataSearchResult) => string;
+}
+
+const COMPARE_FIELDS: CompareFieldDef[] = [
+  {
+    key: 'release_date',
+    label: 'Release Date',
+    kind: 'text',
+    getOld: (g) => formatCompareDate(g?.release_date),
+    getNew: (c) => formatCompareDate(c.release_date),
+  },
+  {
+    key: 'developer',
+    label: 'Developer',
+    kind: 'text',
+    getOld: (g) => g?.developer?.trim() ?? '',
+    getNew: (c) => c.developer?.trim() ?? '',
+  },
+  {
+    key: 'publisher',
+    label: 'Publisher',
+    kind: 'text',
+    getOld: (g) => g?.publisher?.trim() ?? '',
+    getNew: (c) => c.publisher?.trim() ?? '',
+  },
+  {
+    key: 'franchise',
+    label: 'Franchise',
+    kind: 'text',
+    getOld: (g) => g?.franchise?.trim() ?? '',
+    getNew: (c) => c.franchise_name?.trim() ?? '',
+  },
+  {
+    key: 'controller_support',
+    label: 'Controller Support',
+    kind: 'text',
+    getOld: (g) => (g?.controller_support ? formatCompareController(g.controller_support) : ''),
+    getNew: (c) => (c.controller_support ? formatCompareController(c.controller_support) : ''),
+  },
+  {
+    key: 'description',
+    label: 'Synopsis',
+    kind: 'text',
+    multiline: true,
+    getOld: (g) => g?.description?.trim() ?? '',
+    getNew: (c) => c.description?.trim() ?? '',
+  },
+  {
+    key: 'poster',
+    label: 'Cover Art',
+    kind: 'image',
+    frameClass: 'aspect-[264/374] w-28',
+    fitClass: 'object-contain',
+    getOld: (g) => toAssetUrl(g?.poster_path) ?? '',
+    getNew: (c) => c.cover_url?.trim() ?? '',
+  },
+  {
+    key: 'hero',
+    label: 'Background Image',
+    kind: 'image',
+    frameClass: 'aspect-video w-full max-w-[260px]',
+    fitClass: 'object-cover',
+    getOld: (g) => toAssetUrl(g?.hero_path) ?? '',
+    getNew: (c) => c.hero_url?.trim() ?? '',
+  },
+  {
+    key: 'logo',
+    label: 'Clear Logo',
+    kind: 'image',
+    frameClass: 'aspect-[3/1] w-full max-w-[240px] p-2',
+    fitClass: 'object-contain',
+    getOld: (g) => toAssetUrl(g?.logo_path) ?? '',
+    getNew: (c) => c.logo_url?.trim() ?? '',
+  },
 ];
 
-const ALL_COMPARE_FIELDS: CompareFieldKey[] = [
-  ...TEXT_FIELDS.map((f) => f.key),
-  ...IMAGE_FIELDS.map((f) => f.key),
-];
+const COMPARE_FIELD_MAP = Object.fromEntries(COMPARE_FIELDS.map((f) => [f.key, f])) as Record<
+  CompareFieldKey,
+  CompareFieldDef
+>;
 
 const BTN_SECONDARY =
   'inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] font-medium text-slate-300 transition-colors hover:bg-white/6 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50';
@@ -118,49 +182,17 @@ function errMessage(err: unknown): string {
   return String(err);
 }
 
-function getFieldPair(
-  field: CompareFieldKey,
-  game: Game | undefined,
-  candidate: MetadataSearchResult
-): { oldRaw: string; newRaw: string } {
-  switch (field) {
-    case 'release_date':
-      return { oldRaw: formatCompareDate(game?.release_date), newRaw: formatCompareDate(candidate.release_date) };
-    case 'developer':
-      return { oldRaw: game?.developer?.trim() ?? '', newRaw: candidate.developer?.trim() ?? '' };
-    case 'publisher':
-      return { oldRaw: game?.publisher?.trim() ?? '', newRaw: candidate.publisher?.trim() ?? '' };
-    case 'franchise':
-      return { oldRaw: game?.franchise?.trim() ?? '', newRaw: candidate.franchise_name?.trim() ?? '' };
-    case 'controller_support':
-      return {
-        oldRaw: game?.controller_support ? formatCompareController(game.controller_support) : '',
-        newRaw: candidate.controller_support ? formatCompareController(candidate.controller_support) : '',
-      };
-    case 'description':
-      return { oldRaw: game?.description?.trim() ?? '', newRaw: candidate.description?.trim() ?? '' };
-    case 'poster':
-      return { oldRaw: toAssetUrl(game?.poster_path) ?? '', newRaw: candidate.cover_url?.trim() ?? '' };
-    case 'hero':
-      return { oldRaw: toAssetUrl(game?.hero_path) ?? '', newRaw: candidate.hero_url?.trim() ?? '' };
-    case 'logo':
-      return { oldRaw: toAssetUrl(game?.logo_path) ?? '', newRaw: candidate.logo_url?.trim() ?? '' };
-  }
-}
-
 function computeDefaultChoices(
   game: Game | undefined,
   candidate: MetadataSearchResult
 ): Record<CompareFieldKey, 'old' | 'new'> {
   const result = {} as Record<CompareFieldKey, 'old' | 'new'>;
-  for (const field of ALL_COMPARE_FIELDS) {
-    const { oldRaw, newRaw } = getFieldPair(field, game, candidate);
-    const isImage = field === 'poster' || field === 'hero' || field === 'logo';
-    if (!newRaw || (field === 'franchise' && game?.is_franchise_locked) || (!isImage && newRaw.trim() === oldRaw.trim())) {
-      result[field] = 'old';
-    } else {
-      result[field] = 'new';
-    }
+  for (const field of COMPARE_FIELDS) {
+    const oldRaw = field.getOld(game);
+    const newRaw = field.getNew(candidate);
+    const locked = field.key === 'franchise' && game?.is_franchise_locked;
+    const sameText = field.kind === 'text' && newRaw.trim() === oldRaw.trim();
+    result[field.key] = !newRaw || locked || sameText ? 'old' : 'new';
   }
   return result;
 }
@@ -209,7 +241,7 @@ function FallbackImg({
   );
 }
 
-function SearchBarForm({
+export function SearchBarForm({
   query,
   source,
   placeholder,
@@ -265,7 +297,7 @@ function SearchBarForm({
   );
 }
 
-function GameSearchResultRow({
+export function GameSearchResultRow({
   item,
   selected,
   disabled,
@@ -570,7 +602,7 @@ export function MetadataSearchModal({
   const [sgdbSelected, setSgdbSelected] = useState<Partial<Record<SupportedArtworkKind, string>>>({});
   const [sgdbError, setSgdbError] = useState<string | null>(null);
   const [choices, setChoices] = useState<Record<CompareFieldKey, 'old' | 'new'>>(() =>
-    Object.fromEntries(ALL_COMPARE_FIELDS.map((f) => [f, 'old'])) as Record<CompareFieldKey, 'old' | 'new'>
+    Object.fromEntries(COMPARE_FIELDS.map((f) => [f.key, 'old'])) as Record<CompareFieldKey, 'old' | 'new'>
   );
 
   const sourceFranchiseOptions = useMemo(() => {
@@ -595,9 +627,9 @@ export function MetadataSearchModal({
     (key: CompareFieldKey, candidate: MetadataSearchResult): string => {
       if (key === 'controller_support') return newControllerValue ? formatCompareController(newControllerValue) : '';
       if (key === 'franchise') return newFranchiseValue.trim();
-      return getFieldPair(key, game, candidate).newRaw;
+      return COMPARE_FIELD_MAP[key].getNew(candidate);
     },
-    [game, newControllerValue, newFranchiseValue]
+    [newControllerValue, newFranchiseValue]
   );
 
   const mountedRef = useRef(true);
@@ -744,7 +776,6 @@ export function MetadataSearchModal({
             cover_url: chosen.poster ?? null,
             hero_url: chosen.hero ?? null,
             logo_url: chosen.logo ?? null,
-            icon_url: null,
           },
           chosenKinds,
           true
@@ -761,9 +792,9 @@ export function MetadataSearchModal({
 
   const handleApplySelected = useCallback(async () => {
     if (!enrichedCandidate || applying) return;
-    const selectedFields = ALL_COMPARE_FIELDS.filter(
-      (key) => choices[key] === 'new' && Boolean(getEffectiveNewRaw(key, enrichedCandidate))
-    );
+    const selectedFields = COMPARE_FIELDS.filter(
+      (f) => choices[f.key] === 'new' && Boolean(getEffectiveNewRaw(f.key, enrichedCandidate))
+    ).map((f) => f.key);
     if (selectedFields.length === 0) {
       pushToast('Kept existing metadata', 'info');
       onClose();
@@ -815,19 +846,20 @@ export function MetadataSearchModal({
 
   const setAllChoices = (mode: 'old' | 'new') => {
     const next = {} as Record<CompareFieldKey, 'old' | 'new'>;
-    for (const f of ALL_COMPARE_FIELDS) {
-      if (mode === 'old' || !enrichedCandidate || (f === 'franchise' && game?.is_franchise_locked)) {
-        next[f] = 'old';
-      } else {
-        next[f] = getEffectiveNewRaw(f, enrichedCandidate) ? 'new' : 'old';
-      }
+    for (const f of COMPARE_FIELDS) {
+      next[f.key] =
+        mode === 'old' || !enrichedCandidate || (f.key === 'franchise' && game?.is_franchise_locked)
+          ? 'old'
+          : getEffectiveNewRaw(f.key, enrichedCandidate)
+          ? 'new'
+          : 'old';
     }
     setChoices(next);
   };
 
   const selectedItem = selectedIdx !== null ? results[selectedIdx] : undefined;
   const selectedNewCount = enrichedCandidate
-    ? ALL_COMPARE_FIELDS.filter((k) => choices[k] === 'new' && Boolean(getEffectiveNewRaw(k, enrichedCandidate))).length
+    ? COMPARE_FIELDS.filter((f) => choices[f.key] === 'new' && Boolean(getEffectiveNewRaw(f.key, enrichedCandidate))).length
     : 0;
   const sgdbSelectedKinds = (Object.keys(sgdbSelected) as SupportedArtworkKind[]).filter((k) =>
     Boolean(sgdbSelected[k]?.trim())
@@ -1093,11 +1125,42 @@ export function MetadataSearchModal({
             </div>
 
             <div className="divide-y divide-white/6 px-4">
-              {TEXT_FIELDS.map(({ key, label, multiline }) => {
-                const { oldRaw } = getFieldPair(key, game, enrichedCandidate);
+              {COMPARE_FIELDS.map((field) => {
+                const { key, label, kind, multiline, frameClass, fitClass } = field;
+                const oldRaw = field.getOld(game);
                 const newRaw = getEffectiveNewRaw(key, enrichedCandidate);
                 const choice = choices[key];
                 const hasNew = Boolean(newRaw);
+                const setChoice = (side: 'old' | 'new') => setChoices((prev) => ({ ...prev, [key]: side }));
+
+                if (kind === 'image') {
+                  const renderPreview = (src: string, alt: string) =>
+                    src ? (
+                      <div className={`flex items-center justify-center overflow-hidden rounded-none bg-[#0E1015] ${frameClass}`}>
+                        <FallbackImg src={src} alt={alt} className={`h-full w-full ${fitClass}`} iconClassName="h-5 w-5" />
+                      </div>
+                    ) : (
+                      <div className="flex h-14 items-center justify-center text-[12px] text-slate-500 italic">None</div>
+                    );
+                  return (
+                    <div key={key} className="grid grid-cols-[132px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-3 py-1.5">
+                      <span className="text-[11px] font-medium text-slate-300">{label}</span>
+                      <CompareFieldCell center selected={choice === 'old'} disabled={applying} onClick={() => setChoice('old')}>
+                        {renderPreview(oldRaw, `Current ${label}`)}
+                      </CompareFieldCell>
+                      <CompareFieldCell
+                        center
+                        selected={choice === 'new'}
+                        disabled={applying}
+                        unavailable={!hasNew}
+                        onClick={() => hasNew && setChoice('new')}
+                      >
+                        {renderPreview(newRaw, `New ${label}`)}
+                      </CompareFieldCell>
+                    </div>
+                  );
+                }
+
                 const isYearOnlyRelease =
                   key === 'release_date' &&
                   !enrichedCandidate.release_date?.trim() &&
@@ -1111,6 +1174,8 @@ export function MetadataSearchModal({
                 const textClass = `pr-5 text-[12px] ${
                   multiline ? 'max-h-24 overflow-y-auto whitespace-pre-wrap leading-relaxed' : 'break-words'
                 }`;
+                const editableBoxClass = (active: boolean) =>
+                  active ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100' : 'border-white/8 bg-[#161B26]/60 text-slate-300';
 
                 return (
                   <div key={key} className="grid grid-cols-[132px_minmax(0,1fr)_minmax(0,1fr)] items-start gap-3 py-1.5">
@@ -1124,24 +1189,12 @@ export function MetadataSearchModal({
                       )}
                     </div>
 
-                    <CompareFieldCell
-                      selected={choice === 'old'}
-                      disabled={applying}
-                      onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
-                    >
-                      <div className={textClass}>
-                        {oldRaw || <span className="text-slate-500 italic">None</span>}
-                      </div>
+                    <CompareFieldCell selected={choice === 'old'} disabled={applying} onClick={() => setChoice('old')}>
+                      <div className={textClass}>{oldRaw || <span className="text-slate-500 italic">None</span>}</div>
                     </CompareFieldCell>
 
                     {key === 'controller_support' ? (
-                      <div
-                        className={`rounded-none border px-2.5 py-1.5 ${
-                          choice === 'new' && newControllerValue
-                            ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
-                            : 'border-white/8 bg-[#161B26]/60 text-slate-300'
-                        }`}
-                      >
+                      <div className={`rounded-none border px-2.5 py-1.5 ${editableBoxClass(choice === 'new' && Boolean(newControllerValue))}`}>
                         <div className="flex items-center gap-2">
                           <select
                             aria-label="New Controller Support"
@@ -1151,7 +1204,7 @@ export function MetadataSearchModal({
                             onChange={(e) => {
                               const nextVal = e.target.value as '' | 'controller' | 'km_only';
                               setNewControllerValue(nextVal);
-                              setChoices((prev) => ({ ...prev, controller_support: nextVal ? 'new' : 'old' }));
+                              setChoice(nextVal ? 'new' : 'old');
                             }}
                             className={SELECT_CLASS}
                           >
@@ -1162,24 +1215,14 @@ export function MetadataSearchModal({
                           <UseNewCheckButton
                             active={choice === 'new' && Boolean(newControllerValue)}
                             disabled={!newControllerValue || applying}
-                            title={
-                              choice === 'new' && newControllerValue
-                                ? 'Selected new controller support'
-                                : 'Use new controller support'
-                            }
+                            title={choice === 'new' && newControllerValue ? 'Selected new controller support' : 'Use new controller support'}
                             ariaLabel="Use new controller support"
-                            onClick={() => setChoices((prev) => ({ ...prev, controller_support: 'new' }))}
+                            onClick={() => setChoice('new')}
                           />
                         </div>
                       </div>
                     ) : key === 'franchise' ? (
-                      <div
-                        className={`space-y-1.5 rounded-none border px-2.5 py-1.5 ${
-                          choice === 'new' && newFranchiseValue.trim()
-                            ? 'border-[#06C8C8] bg-[#06C8C8]/10 text-slate-100'
-                            : 'border-white/8 bg-[#161B26]/60 text-slate-300'
-                        }`}
-                      >
+                      <div className={`space-y-1.5 rounded-none border px-2.5 py-1.5 ${editableBoxClass(choice === 'new' && Boolean(newFranchiseValue.trim()))}`}>
                         <div className="flex items-center gap-2">
                           <select
                             aria-label="New Franchise"
@@ -1191,14 +1234,12 @@ export function MetadataSearchModal({
                               const nextVal = e.target.value;
                               if (nextVal === '__custom__') {
                                 setCustomFranchiseMode(true);
-                                if (newFranchiseValue.trim()) {
-                                  setChoices((prev) => ({ ...prev, franchise: 'new' }));
-                                }
+                                if (newFranchiseValue.trim()) setChoice('new');
                                 return;
                               }
                               setCustomFranchiseMode(false);
                               setNewFranchiseValue(nextVal);
-                              setChoices((prev) => ({ ...prev, franchise: nextVal ? 'new' : 'old' }));
+                              setChoice(nextVal ? 'new' : 'old');
                             }}
                             className={SELECT_CLASS}
                           >
@@ -1230,9 +1271,7 @@ export function MetadataSearchModal({
                                 : 'Use new franchise'
                             }
                             ariaLabel="Use new franchise"
-                            onClick={() => {
-                              if (!isLockedFranchise) setChoices((prev) => ({ ...prev, franchise: 'new' }));
-                            }}
+                            onClick={() => !isLockedFranchise && setChoice('new')}
                           />
                         </div>
                         {customFranchiseMode && (
@@ -1246,7 +1285,7 @@ export function MetadataSearchModal({
                               if (isLockedFranchise) return;
                               const nextVal = e.target.value;
                               setNewFranchiseValue(nextVal);
-                              setChoices((prev) => ({ ...prev, franchise: nextVal.trim() ? 'new' : 'old' }));
+                              setChoice(nextVal.trim() ? 'new' : 'old');
                             }}
                             className="w-full rounded-none border border-white/12 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 placeholder-slate-500 outline-none focus:border-[#06C8C8] disabled:cursor-not-allowed disabled:opacity-50"
                           />
@@ -1257,7 +1296,7 @@ export function MetadataSearchModal({
                         selected={choice === 'new'}
                         disabled={applying}
                         unavailable={!hasNew}
-                        onClick={() => hasNew && setChoices((prev) => ({ ...prev, [key]: 'new' }))}
+                        onClick={() => hasNew && setChoice('new')}
                       >
                         <div className={textClass}>
                           {newRaw || (
@@ -1270,42 +1309,6 @@ export function MetadataSearchModal({
                         </div>
                       </CompareFieldCell>
                     )}
-                  </div>
-                );
-              })}
-
-              {IMAGE_FIELDS.map(({ key, label, frameClass, fitClass }) => {
-                const { oldRaw, newRaw } = getFieldPair(key, game, enrichedCandidate);
-                const choice = choices[key];
-                const renderPreview = (src: string, alt: string) =>
-                  src ? (
-                    <div className={`flex items-center justify-center overflow-hidden rounded-none bg-[#0E1015] ${frameClass}`}>
-                      <FallbackImg src={src} alt={alt} className={`h-full w-full ${fitClass}`} iconClassName="h-5 w-5" />
-                    </div>
-                  ) : (
-                    <div className="flex h-14 items-center justify-center text-[12px] text-slate-500 italic">None</div>
-                  );
-
-                return (
-                  <div key={key} className="grid grid-cols-[132px_minmax(0,1fr)_minmax(0,1fr)] items-center gap-3 py-1.5">
-                    <span className="text-[11px] font-medium text-slate-300">{label}</span>
-                    <CompareFieldCell
-                      center
-                      selected={choice === 'old'}
-                      disabled={applying}
-                      onClick={() => setChoices((prev) => ({ ...prev, [key]: 'old' }))}
-                    >
-                      {renderPreview(oldRaw, `Current ${label}`)}
-                    </CompareFieldCell>
-                    <CompareFieldCell
-                      center
-                      selected={choice === 'new'}
-                      disabled={applying}
-                      unavailable={!newRaw}
-                      onClick={() => newRaw && setChoices((prev) => ({ ...prev, [key]: 'new' }))}
-                    >
-                      {renderPreview(newRaw, `New ${label}`)}
-                    </CompareFieldCell>
                   </div>
                 );
               })}

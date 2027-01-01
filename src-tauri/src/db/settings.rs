@@ -1,8 +1,6 @@
 use crate::models::{AppSettings, BlacklistedItem, GenerationRule, StoreSyncStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
-use uuid::Uuid;
-use super::{normalize_blacklist_key, now_iso};
 
 pub fn list_blacklisted_items(conn: &Connection) -> Result<Vec<BlacklistedItem>, String> {
     let mut stmt = conn
@@ -26,79 +24,10 @@ pub fn list_blacklisted_items(conn: &Connection) -> Result<Vec<BlacklistedItem>,
     Ok(out)
 }
 
-pub fn add_blacklisted_item(
-    conn: &Connection,
-    source_type: &str,
-    identifier: &str,
-    title: &str,
-) -> Result<BlacklistedItem, String> {
-    let (norm_source, norm_ident) = normalize_blacklist_key(source_type, identifier);
-    if norm_source.is_empty() || norm_ident.is_empty() {
-        return Err("Blacklist source_type and identifier cannot be empty".to_string());
-    }
-    let id = Uuid::new_v4().to_string();
-    let added_at = now_iso();
-    let actual_id: String = conn
-        .query_row(
-            "INSERT INTO blacklisted_items (id, source_type, identifier, title, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(source_type, identifier) DO UPDATE SET
-                 title = excluded.title,
-                 added_at = excluded.added_at
-             RETURNING id",
-            params![id, norm_source, norm_ident, title, added_at],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(BlacklistedItem {
-        id: actual_id,
-        source_type: norm_source,
-        identifier: norm_ident,
-        title: title.to_string(),
-        added_at,
-    })
-}
-
 pub fn remove_blacklisted_item(conn: &Connection, id: &str) -> Result<(), String> {
     conn.execute("DELETE FROM blacklisted_items WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-pub fn is_blacklisted(conn: &Connection, source_type: &str, identifier: &str) -> Result<bool, String> {
-    let (norm_source, norm_ident) = normalize_blacklist_key(source_type, identifier);
-    let exists: Option<i32> = if norm_source == "rom" {
-        conn.query_row(
-            "SELECT 1 FROM blacklisted_items
-             WHERE LOWER(source_type) = 'rom'
-               AND LOWER(REPLACE(identifier, '/', '\\')) = ?1
-             LIMIT 1",
-            params![norm_ident],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-    } else if norm_source == "xbox" {
-        conn.query_row(
-            "SELECT 1 FROM blacklisted_items
-             WHERE LOWER(source_type) = 'xbox'
-               AND LOWER(identifier) = ?1
-             LIMIT 1",
-            params![norm_ident],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-    } else {
-        conn.query_row(
-            "SELECT 1 FROM blacklisted_items WHERE source_type = ?1 AND identifier = ?2 LIMIT 1",
-            params![norm_source, norm_ident],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-    };
-    Ok(exists.is_some())
 }
 
 pub fn clear_blacklist(conn: &Connection) -> Result<usize, String> {
@@ -177,16 +106,6 @@ pub fn get_app_settings(conn: &Connection) -> Result<AppSettings, String> {
     }
 
     Ok(settings)
-}
-
-pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<(), String> {
-    let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES ('app_settings', ?1)",
-        params![json],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Atomically merges only the top-level keys present in `patch` into the stored `AppSettings` JSON (CONF-01).

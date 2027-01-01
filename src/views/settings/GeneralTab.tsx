@@ -53,12 +53,7 @@ export function GeneralTab() {
         }
         headerAction={
           <>
-            <button
-              type="button"
-              disabled={checkingUpdate || installingUpdate}
-              onClick={() => void checkForUpdates(false)}
-              className={CLS_BTN}
-            >
+            <button type="button" disabled={checkingUpdate || installingUpdate} onClick={() => void checkForUpdates(false)} className={CLS_BTN}>
               <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
               {checkingUpdate ? 'Checking…' : 'Check for Updates'}
             </button>
@@ -69,11 +64,7 @@ export function GeneralTab() {
                 onClick={() => void installAppUpdate()}
                 className={CLS_BTN_PRIMARY}
               >
-                {installingUpdate ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Download className="h-3.5 w-3.5" />
-                )}
+                {installingUpdate ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
                 {installingUpdate ? 'Installing…' : 'Download & Install Update'}
               </button>
             )}
@@ -89,11 +80,7 @@ export function GeneralTab() {
 
       <SectionCard title="Window, Startup & Launching" className="space-y-2">
         <SettingRow label="Close to system tray">
-          <ToggleSwitch
-            ariaLabel="Close to system tray"
-            checked={settings.close_to_tray}
-            onChange={(checked) => void updateSettings({ close_to_tray: checked })}
-          />
+          <ToggleSwitch ariaLabel="Close to system tray" checked={settings.close_to_tray} onChange={(checked) => void updateSettings({ close_to_tray: checked })} />
         </SettingRow>
 
         <div className="space-y-1.5">
@@ -101,18 +88,10 @@ export function GeneralTab() {
             <ToggleSwitch
               ariaLabel="Start Arcus with Windows"
               checked={settings.start_with_windows}
-              onChange={(checked) =>
-                void updateSettings({
-                  start_with_windows: checked,
-                  ...(!checked ? { start_minimized: false } : {}),
-                })
-              }
+              onChange={(checked) => void updateSettings({ start_with_windows: checked, ...(!checked ? { start_minimized: false } : {}) })}
             />
           </SettingRow>
-          <SettingRow
-            label="Start minimized"
-            className={`pl-6 ${settings.start_with_windows ? '' : 'opacity-50'}`}
-          >
+          <SettingRow label="Start minimized" className={`pl-6 ${settings.start_with_windows ? '' : 'opacity-50'}`}>
             <ToggleSwitch
               ariaLabel="Start minimized"
               disabled={!settings.start_with_windows}
@@ -123,31 +102,18 @@ export function GeneralTab() {
         </div>
 
         <SettingRow label="Auto-skip in-game sub-launchers (REDlauncher, Larian, Paradox, 2K, etc.)">
-          <ToggleSwitch
-            ariaLabel="Auto-skip in-game sub-launchers"
-            checked={settings.skip_game_launchers}
-            onChange={(checked) => void updateSettings({ skip_game_launchers: checked })}
-          />
+          <ToggleSwitch ariaLabel="Auto-skip in-game sub-launchers" checked={settings.skip_game_launchers} onChange={(checked) => void updateSettings({ skip_game_launchers: checked })} />
         </SettingRow>
 
-        <SettingRow
-          label="Launch GOG games through GOG Galaxy"
-          description="Off by default — GOG games launch directly without opening Galaxy."
-        >
-          <ToggleSwitch
-            ariaLabel="Launch GOG games through GOG Galaxy"
-            checked={settings.gog_launch_via_galaxy}
-            onChange={(checked) => void updateSettings({ gog_launch_via_galaxy: checked })}
-          />
+        <SettingRow label="Launch GOG games through GOG Galaxy" description="Off by default — GOG games launch directly without opening Galaxy.">
+          <ToggleSwitch ariaLabel="Launch GOG games through GOG Galaxy" checked={settings.gog_launch_via_galaxy} onChange={(checked) => void updateSettings({ gog_launch_via_galaxy: checked })} />
         </SettingRow>
 
         <SettingRow label="When launching a game" htmlFor="arcus-on-game-launch">
           <select
             id="arcus-on-game-launch"
             value={settings.on_game_launch}
-            onChange={(e) =>
-              void updateSettings({ on_game_launch: e.target.value as OnGameLaunchBehavior })
-            }
+            onChange={(e) => void updateSettings({ on_game_launch: e.target.value as OnGameLaunchBehavior })}
             className={CLS_INPUT}
           >
             <option value="minimize_to_tray">Minimize to tray</option>

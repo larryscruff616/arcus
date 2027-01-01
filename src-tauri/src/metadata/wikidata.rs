@@ -1,6 +1,6 @@
 use super::{
-    extract_year_from_str, get_with_429_retry, http_client, is_title_match, percent_encode,
-    pick_best_by_year_rule, MAX_METADATA_BODY_BYTES,
+    extract_year_from_str, get_json_opt_limited, get_with_429_retry, http_client, is_title_match,
+    percent_encode, pick_best_by_year_rule, MAX_METADATA_BODY_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -27,8 +27,7 @@ fn extract_wikidata_p577_year(ev: &serde_json::Value, qid: &str) -> Option<i32> 
             if trimmed.starts_with('-') {
                 return None;
             }
-            let year_str = trimmed.get(..4)?;
-            year_str.parse::<i32>().ok().filter(|&y| (1950..=2100).contains(&y))
+            trimmed.get(..4)?.parse::<i32>().ok().filter(|&y| (1950..=2100).contains(&y))
         })
         .min()
 }
@@ -59,13 +58,13 @@ pub(super) async fn fetch_wikidata_series(
         return Ok(None);
     };
 
+    const EXCLUDED_DESC_TERMS: &[&str] = &[
+        "character", "series", "soundtrack", "developer", "album", "film", "movie",
+    ];
     let mut candidates: Vec<(Option<i32>, String, serde_json::Value)> = Vec::new();
     for item in items {
         let label = item.get("label").and_then(|l| l.as_str()).unwrap_or("");
-        let match_text = item
-            .pointer("/match/text")
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
+        let match_text = item.pointer("/match/text").and_then(|m| m.as_str()).unwrap_or("");
         if !is_title_match(title, label) && !is_title_match(title, match_text) {
             continue;
         }
@@ -74,32 +73,14 @@ pub(super) async fn fetch_wikidata_series(
             .and_then(|d| d.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !desc.contains("video game") {
-            continue;
-        }
-        if desc.contains("character")
-            || desc.contains("series")
-            || desc.contains("soundtrack")
-            || desc.contains("developer")
-            || desc.contains("album")
-            || desc.contains("film")
-            || desc.contains("movie")
-        {
+        if !desc.contains("video game") || EXCLUDED_DESC_TERMS.iter().any(|t| desc.contains(t)) {
             continue;
         }
         let Some(qid) = item.get("id").and_then(|i| i.as_str()).filter(|q| is_valid_wikidata_qid(q)) else {
             continue;
         };
         let entity_url = format!("https://www.wikidata.org/wiki/Special:EntityData/{qid}.json");
-        let Ok(er) = get_with_429_retry(&client, &entity_url, None).await else {
-            continue;
-        };
-        if !er.status().is_success() {
-            continue;
-        }
-        let Ok(ev) =
-            crate::artwork::read_response_json_limited::<serde_json::Value>(er, MAX_METADATA_BODY_BYTES)
-                .await
+        let Some(ev) = get_json_opt_limited::<serde_json::Value>(&client, &entity_url, None).await
         else {
             continue;
         };
@@ -136,24 +117,15 @@ pub(super) async fn fetch_wikidata_series(
         };
         let series_url =
             format!("https://www.wikidata.org/wiki/Special:EntityData/{series_qid}.json");
-        if let Ok(sr) = get_with_429_retry(&client, &series_url, None).await {
-            if !sr.status().is_success() {
-                continue;
-            }
-            if let Ok(sv) = crate::artwork::read_response_json_limited::<serde_json::Value>(
-                sr,
-                MAX_METADATA_BODY_BYTES,
-            )
-            .await
+        if let Some(sv) = get_json_opt_limited::<serde_json::Value>(&client, &series_url, None).await
+        {
+            if let Some(series_label) = sv
+                .pointer(&format!("/entities/{series_qid}/labels/en/value"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                if let Some(series_label) = sv
-                    .pointer(&format!("/entities/{series_qid}/labels/en/value"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Ok(Some((series_label.to_string(), series_qid.to_string())));
-                }
+                return Ok(Some((series_label.to_string(), series_qid.to_string())));
             }
         }
     }

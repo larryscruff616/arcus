@@ -781,32 +781,27 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
           initialSource={initialMetaSource}
           onApplied={(updated: Game, appliedFields: string[]) => {
             const has = (f: string) => appliedFields.includes(f);
-            if (has('title')) {
-              setTitle(updated.title);
-              setInitials((prev) => ({ ...prev, title: updated.title }));
-              markTouched('title', false);
-            }
-            if (has('sort_title')) {
-              setSortTitle(updated.sort_title);
-              setInitials((prev) => ({ ...prev, sortTitle: updated.sort_title }));
-              markTouched('sortTitle', false);
-            }
-            if (has('release_date')) {
-              setReleaseDate(normalizeDateInputValue(updated.release_date));
-              markTouched('releaseDate', false);
-            }
-            if (has('developer')) {
-              setDeveloper(updated.developer ?? '');
-              setInitials((prev) => ({ ...prev, dev: updated.developer ?? '' }));
-              markTouched('dev', false);
-            }
-            if (has('publisher')) {
-              setPublisher(updated.publisher ?? '');
-              setInitials((prev) => ({ ...prev, pub: updated.publisher ?? '' }));
-              markTouched('pub', false);
-            }
-            if (has('description')) setDescription(updated.description ?? '');
-            if (has('controller_support')) setControllerSupport(updated.controller_support);
+            const syncField = (
+              field: string,
+              value: string,
+              setter: (v: string) => void,
+              initKey?: keyof typeof initials,
+              touchKey?: string
+            ) => {
+              if (!has(field)) return;
+              setter(value);
+              if (initKey) setInitials((prev) => ({ ...prev, [initKey]: value }));
+              if (touchKey) markTouched(touchKey, false);
+            };
+
+            syncField('title', updated.title, setTitle, 'title', 'title');
+            syncField('sort_title', updated.sort_title, setSortTitle, 'sortTitle', 'sortTitle');
+            syncField('release_date', normalizeDateInputValue(updated.release_date), setReleaseDate, undefined, 'releaseDate');
+            syncField('developer', updated.developer ?? '', setDeveloper, 'dev', 'dev');
+            syncField('publisher', updated.publisher ?? '', setPublisher, 'pub', 'pub');
+            syncField('description', updated.description ?? '', setDescription);
+            syncField('controller_support', updated.controller_support, setControllerSupport);
+            syncField('edition_tag', updated.edition_tag ?? '', setEditionTag);
             if (has('franchise')) {
               setFranchise(updated.franchise ?? '');
               setFranchiseLock(updated.is_franchise_locked ? 'locked' : 'unlocked');
@@ -814,23 +809,11 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               markTouched('franchiseLock', false);
             }
             if (has('series_id')) {
-              if (updated.series_id) {
-                const nextObj = seriesById.get(updated.series_id);
-                if (nextObj) {
-                  const rootId = findRootSeriesId(nextObj.id, seriesById);
-                  setMainSeriesId(rootId);
-                  setSubSeriesId(nextObj.id !== rootId ? nextObj.id : '');
-                  setPendingAppliedSeriesId(null);
-                } else {
-                  setMainSeriesId(updated.series_id);
-                  setSubSeriesId('');
-                  setPendingAppliedSeriesId(updated.series_id);
-                }
-              } else {
-                setMainSeriesId('');
-                setSubSeriesId('');
-                setPendingAppliedSeriesId(null);
-              }
+              const nextObj = updated.series_id ? seriesById.get(updated.series_id) : undefined;
+              const rootId = nextObj ? findRootSeriesId(nextObj.id, seriesById) : updated.series_id ?? '';
+              setMainSeriesId(rootId);
+              setSubSeriesId(nextObj && nextObj.id !== rootId ? nextObj.id : '');
+              setPendingAppliedSeriesId(updated.series_id && !nextObj ? updated.series_id : null);
               setCollectionLock(updated.is_series_manual_override ? 'locked' : 'unlocked');
               markTouched('series', false);
               markTouched('seriesLock', false);
@@ -839,7 +822,6 @@ export function EditGameModal({ gameId, gameIds, onClose }: EditGameModalProps) 
               setGenerationId('');
               markTouched('gen', false);
             }
-            if (has('edition_tag')) setEditionTag(updated.edition_tag ?? '');
             if (has('poster')) setPosterPath(updated.poster_path);
             if (has('hero')) setHeroPath(updated.hero_path);
             if (has('logo')) setLogoPath(updated.logo_path);
