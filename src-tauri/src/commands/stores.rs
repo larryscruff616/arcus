@@ -1,21 +1,16 @@
 //! Store auth, connection state, and store sync commands.
 
 use super::{
-    emit_library_updated, emit_sync_progress, get_active_sync_store, is_job_cancelled,
-    is_job_in_flight, make_sync_status, open_default_db, persist_and_emit_sync_status,
-    set_active_sync_store, update_settings_map_entry, JobGuard, ACTIVE_JOB_ID, CANCELLED_JOB_ID,
-    SYNC_CANCEL,
+    emit_library_updated, emit_sync_error, emit_sync_progress, get_active_sync_store,
+    is_job_cancelled, is_job_in_flight, make_sync_status, open_default_db,
+    persist_and_emit_sync_status, resolve_routes_map, set_active_sync_store,
+    update_settings_map_entry, JobGuard, ACTIVE_JOB_ID, CANCELLED_JOB_ID, SYNC_CANCEL,
 };
 use crate::{credentials, db, launchers};
-use crate::models::{default_source_metadata_routes, StoreConnectionSettings, StoreSyncStatus};
+use crate::models::{StoreConnectionSettings, StoreSyncStatus};
 use chrono::Utc;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Manager};
-
-fn emit_sync_error(app: &AppHandle, store_key: String, err: &str) {
-    let failed = make_sync_status(store_key, "error", false, 0, 0, 0, None, Some(err.to_string()), None);
-    persist_and_emit_sync_status(app, &failed);
-}
 
 #[tauri::command]
 pub async fn open_store_login(app: AppHandle, store: String) -> Result<(), String> {
@@ -151,11 +146,7 @@ async fn sync_store_inner(
                 if seen.insert(mid.clone()) { new_ids.push(mid); }
             }
         }
-        let routes = if settings.source_metadata_routes.is_empty() {
-            default_source_metadata_routes()
-        } else {
-            settings.source_metadata_routes
-        };
+        let routes = resolve_routes_map(settings.source_metadata_routes);
         Ok((count, new_ids, routes, settings.generations))
     })
     .await

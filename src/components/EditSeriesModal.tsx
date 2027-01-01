@@ -5,7 +5,7 @@ import { arcusApi } from '../lib/api';
 import { toAssetUrl } from '../lib/artwork';
 import { toSmartTitleCase } from '../lib/format';
 import type { SeriesSortMode } from '../types/arcus';
-import { MediaSearchModal } from './MetadataSearchModal';
+import { FallbackImg, MediaSearchModal } from './MetadataSearchModal';
 import { ModalShell } from './ui/ModalShell';
 import { InlineConfirmActions } from './ui/SettingsPrimitives';
 
@@ -65,7 +65,6 @@ export function EditSeriesModal({ seriesId, onClose }: { seriesId: string; onClo
     hero: target?.hero_path ?? null,
     logo: target?.logo_path ?? null,
   });
-  const [failed, setFailed] = useState<Partial<Record<SeriesArtworkKind, boolean>>>({});
   const [urlInput, setUrlInput] = useState('');
   const [urlTarget, setUrlTarget] = useState<SeriesArtworkKind | null>(null);
   const [mediaSearchKind, setMediaSearchKind] = useState<SeriesArtworkKind | null>(null);
@@ -76,10 +75,8 @@ export function EditSeriesModal({ seriesId, onClose }: { seriesId: string; onClo
   busyRef.current = busy;
   const prevTargetPosterRef = useRef<string | null | undefined>(target?.poster_path);
 
-  const setArtworkPath = (kind: SeriesArtworkKind, path: string | null) => {
+  const setArtworkPath = (kind: SeriesArtworkKind, path: string | null) =>
     setArtwork((prev) => ({ ...prev, [kind]: path }));
-    setFailed((prev) => ({ ...prev, [kind]: false }));
-  };
 
   useEffect(() => { if (!target) onClose(); }, [target, onClose]);
 
@@ -260,11 +257,12 @@ export function EditSeriesModal({ seriesId, onClose }: { seriesId: string; onClo
             <div>
               <span className="mb-1.5 block text-[11px] text-slate-400">Cover</span>
               <div data-collection-drop-id={target.id} className="relative aspect-[264/374] w-[120px] overflow-hidden rounded-none border border-white/15 bg-[#161B26]">
-                {coverUrl && !failed.poster ? (
-                  <img src={coverUrl} alt={target.name} onError={() => setFailed((p) => ({ ...p, poster: true }))} className="h-full w-full object-cover" />
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center p-2 text-center text-[10px] font-medium text-slate-500">2×2 Collage (Default)</div>
-                )}
+                <FallbackImg
+                  src={coverUrl}
+                  alt={target.name}
+                  className="h-full w-full object-cover"
+                  fallback={<div className="flex h-full w-full items-center justify-center p-2 text-center text-[10px] font-medium text-slate-500">2×2 Collage (Default)</div>}
+                />
                 {isDropHovered && (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-none border-2 border-white bg-white/28 backdrop-blur-[1px]">
                     <Plus className="h-7 w-7 stroke-[2.75] text-white drop-shadow" />
@@ -297,11 +295,12 @@ export function EditSeriesModal({ seriesId, onClose }: { seriesId: string; onClo
                   </p>
                   <div className="flex flex-wrap items-center gap-3">
                     <div className={slot.boxClass}>
-                      {slot.url && !failed[slot.kind] ? (
-                        <img src={slot.url} alt="" onError={() => setFailed((p) => ({ ...p, [slot.kind]: true }))} className={slot.imgClass} />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-500">{slot.emptyText}</div>
-                      )}
+                      <FallbackImg
+                        src={slot.url}
+                        alt=""
+                        className={slot.imgClass}
+                        fallback={<div className="flex h-full w-full items-center justify-center text-[10px] text-slate-500">{slot.emptyText}</div>}
+                      />
                     </div>
                     <ArtworkActionButtons
                       kind={slot.kind} hasValue={Boolean(artwork[slot.kind])} busy={busy}

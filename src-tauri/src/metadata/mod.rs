@@ -421,7 +421,7 @@ fn initial_meta(release_year: Option<i32>, is_rom: bool) -> FetchedMetadata {
     }
 }
 
-fn extract_effective_ids(meta: &FetchedMetadata, steam_app_id: Option<&str>, gog_product_id: Option<&str>) -> (Option<String>, Option<String>) {
+pub(super) fn extract_effective_ids(meta: &FetchedMetadata, steam_app_id: Option<&str>, gog_product_id: Option<&str>) -> (Option<String>, Option<String>) {
     let discovered_steam = matches!(meta.source.as_str(), "steam" | "steam_store")
         .then(|| meta.external_id.as_deref().map(str::trim).filter(|s| is_ascii_digits(s))).flatten().map(String::from);
     let discovered_gog = (meta.source == "gog").then(|| normalize_non_empty(meta.external_id.as_deref())).flatten();
@@ -432,7 +432,7 @@ fn finalize_controller_support(is_rom: bool, current: Option<&str>) -> String {
     if is_rom || matches!(current, Some("controller" | "full" | "partial")) { "controller".to_string() } else { "km_only".to_string() }
 }
 
-async fn apply_wikidata_fallback(meta: &mut FetchedMetadata, cleaned: &str, year: Option<i32>, is_rom: bool) {
+pub(super) async fn apply_wikidata_fallback(meta: &mut FetchedMetadata, cleaned: &str, year: Option<i32>, is_rom: bool) {
     if meta.franchise_name.is_none() {
         if let Ok(Some((franchise, qid))) = fetch_wikidata_series(cleaned, year, is_rom).await {
             meta.franchise_name = Some(franchise);
@@ -442,7 +442,7 @@ async fn apply_wikidata_fallback(meta: &mut FetchedMetadata, cleaned: &str, year
     }
 }
 
-async fn apply_pcgw_controller_fallback(
+pub(super) async fn apply_pcgw_controller_fallback(
     meta: &mut FetchedMetadata,
     cleaned: &str,
     year: Option<i32>,
@@ -493,7 +493,7 @@ pub async fn fetch_game_metadata(
     Ok(meta)
 }
 
-async fn query_single_metadata_source_with_art(
+pub(super) async fn query_single_metadata_source_with_art(
     source: &str,
     cleaned_title: &str,
     release_year: Option<i32>,

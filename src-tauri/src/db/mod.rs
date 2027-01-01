@@ -39,6 +39,7 @@ pub use backup::{backup_database, restore_database, list_auto_backups, run_daily
 
 use migrations::{has_column, has_table, migrate_emulator_platform_columns, migrate_game_columns, migrate_game_source_columns, migrate_series_columns, migrate_v0_13_emulator_args, migrate_v0_13_repair_multi_platform_rom_labels, migrate_v0_14_1_updates, migrate_v0_14_4_updates, migrate_v0_14_updates, normalize_completion_status};
 use games::is_primary_or_sole_source;
+use sources::{promote_default_source, MARK_SOURCE_UNINSTALLED_SQL};
 #[cfg(test)]
 use games::normalize_external_app_id_for_lookup;
 #[cfg(test)]
@@ -75,38 +76,60 @@ pub(super) fn with_immediate_tx<T>(
     with_tx(conn, "BEGIN IMMEDIATE", label, f)
 }
 
-pub(super) fn query_all<T, P, F>(
-    conn: &Connection,
-    sql: &str,
-    p: P,
-    f: F,
-) -> Result<Vec<T>, String>
-where
-    P: rusqlite::Params,
-    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-{
+pub(super) fn exec_sql(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<usize, String> {
+    conn.execute(sql, p).map_err(|e| e.to_string())
+}
+
+pub(super) fn query_opt<T, P: rusqlite::Params, F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>>(
+    conn: &Connection, sql: &str, p: P, f: F,
+) -> Result<Option<T>, String> {
+    conn.query_row(sql, p, f).optional().map_err(|e| e.to_string())
+}
+
+pub(super) fn exists_row(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<bool, String> {
+    conn.query_row(sql, p, |r| r.get(0)).map_err(|e| e.to_string())
+}
+
+pub(super) fn query_all<T, P: rusqlite::Params, F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>>(
+    conn: &Connection, sql: &str, p: P, f: F,
+) -> Result<Vec<T>, String> {
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(p, f).map_err(|e| e.to_string())?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+}
+
+pub(super) fn group_sources_by_game(conn: &Connection) -> Result<HashMap<String, Vec<GameSource>>, String> {
+    let mut by_game: HashMap<String, Vec<GameSource>> = HashMap::new();
+    for s in list_all_sources(conn)? {
+        by_game.entry(s.game_id.clone()).or_default().push(s);
+    }
+    Ok(by_game)
+}
+
+pub(super) fn list_series_descendants(conn: &Connection, series_id: &str) -> Result<Vec<String>, String> {
+    query_all(
+        conn,
+        "WITH RECURSIVE desc_tree(id, depth) AS (
+             SELECT id, 0 FROM series WHERE id = ?1
+             UNION
+             SELECT s.id, d.depth + 1 FROM series s INNER JOIN desc_tree d ON s.parent_series_id = d.id
+         )
+         SELECT id FROM desc_tree ORDER BY depth DESC",
+        params![series_id],
+        |r| r.get::<_, String>(0),
+    )
+}
+
+pub(super) fn normalize_path_key(raw: &str) -> String {
+    raw.trim().replace('/', "\\").to_ascii_lowercase()
 }
 
 pub(super) fn get_setting_json(conn: &Connection, key: &str) -> Result<Option<String>, String> {
-    conn.query_row(
-        "SELECT value_json FROM app_settings WHERE key = ?1",
-        params![key],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(|e| e.to_string())
+    query_opt(conn, "SELECT value_json FROM app_settings WHERE key = ?1", params![key], |r| r.get(0))
 }
 
 pub(super) fn set_setting_json(conn: &Connection, key: &str, value_json: &str) -> Result<(), String> {
-    conn.execute(
-        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES (?1, ?2)",
-        params![key, value_json],
-    )
-    .map_err(|e| e.to_string())?;
+    exec_sql(conn, "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES (?1, ?2)", params![key, value_json])?;
     Ok(())
 }
 
@@ -282,26 +305,20 @@ pub(super) fn map_series_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Series
 }
 
 fn parse_extra_generation_ids(raw: Option<String>) -> Vec<String> {
-    let Some(s) = raw else {
-        return Vec::new();
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let parsed: Vec<String> = serde_json::from_str(trimmed).unwrap_or_default();
-    dedup_trimmed_vec(&parsed)
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .map(|parsed| dedup_trimmed_vec(&parsed))
+        .unwrap_or_default()
 }
 
 fn dedup_trimmed_vec(ids: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for id in ids {
         let t = id.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if seen.insert(t.to_string()) {
+        if !t.is_empty() && seen.insert(t.to_string()) {
             out.push(t.to_string());
         }
     }
@@ -310,11 +327,7 @@ fn dedup_trimmed_vec(ids: &[String]) -> Vec<String> {
 
 pub(super) fn serialize_extra_generation_ids(ids: &[String]) -> Option<String> {
     let cleaned = dedup_trimmed_vec(ids);
-    if cleaned.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&cleaned).ok()
-    }
+    (!cleaned.is_empty()).then(|| serde_json::to_string(&cleaned).ok()).flatten()
 }
 
 pub(super) fn normalize_optional_trimmed(val: Option<&str>) -> Option<String> {
@@ -322,9 +335,7 @@ pub(super) fn normalize_optional_trimmed(val: Option<&str>) -> Option<String> {
 }
 
 pub(super) fn normalize_edition_tag(val: Option<&str>) -> Option<String> {
-    val.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+    normalize_optional_trimmed(val).map(|s| s.to_ascii_lowercase())
 }
 
 pub(super) fn map_game_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Game> {
@@ -368,7 +379,7 @@ pub(super) fn normalize_blacklist_key(source_type: &str, identifier: &str) -> (S
     let norm_source = source_type.trim().to_ascii_lowercase();
     let trimmed_ident = identifier.trim();
     let norm_ident = if norm_source == "rom" {
-        trimmed_ident.replace('/', "\\").to_ascii_lowercase()
+        normalize_path_key(trimmed_ident)
     } else if norm_source == "xbox" {
         trimmed_ident.to_ascii_lowercase()
     } else {

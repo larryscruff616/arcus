@@ -313,22 +313,24 @@ pub(super) async fn fetch_from_gog_with_year(
 
     if let Some(ref pid) = product_id {
         if let Ok(Some((mut meta, mut art))) = fetch_gog_product_details(pid).await {
-            if meta.title.is_none() { meta.title = catalog_title; }
+            macro_rules! fill { ($field:ident, $val:expr) => { if meta.$field.is_none() { meta.$field = $val; } }; }
+            fill!(title, catalog_title);
             if meta.release_date.is_none() {
                 meta.release_date = catalog_release_date;
                 meta.release_year = meta.release_date.as_deref().and_then(extract_year_from_str);
             }
-            if meta.controller_support.is_none() { meta.controller_support = catalog_controller_support; }
-            if meta.developer.is_none() { meta.developer = catalog_developer; }
-            if meta.publisher.is_none() { meta.publisher = catalog_publisher; }
-            if meta.franchise_name.is_none() { meta.franchise_name = catalog_franchise_name; }
-            if art.posters.is_empty() {
-                push_gog_art(&mut art.posters, cover_raw, false);
-                if meta.steam_poster_url.is_none() { meta.steam_poster_url = art.posters.first().map(|c| c.url.clone()); }
-            }
-            if art.heroes.is_empty() {
-                push_gog_art(&mut art.heroes, hero_raw, false);
-                if meta.steam_hero_url.is_none() { meta.steam_hero_url = art.heroes.first().map(|c| c.url.clone()); }
+            fill!(controller_support, catalog_controller_support);
+            fill!(developer, catalog_developer);
+            fill!(publisher, catalog_publisher);
+            fill!(franchise_name, catalog_franchise_name);
+            for (list, raw, dst) in [
+                (&mut art.posters, cover_raw, &mut meta.steam_poster_url),
+                (&mut art.heroes, hero_raw, &mut meta.steam_hero_url),
+            ] {
+                if list.is_empty() {
+                    push_gog_art(list, raw, false);
+                    if dst.is_none() { *dst = list.first().map(|c| c.url.clone()); }
+                }
             }
             return Ok(Some((meta, art)));
         }

@@ -1,47 +1,17 @@
 import type React from 'react';
 import type {
-  AppSettings,
-  AppUpdateInfo,
-  BannerManifest,
-  BlacklistedItem,
-  BulkSelectedMetadataRequest,
-  BulkUpdateGamesRequest,
-  CompletionStatus,
-  ControllerFilterMode,
-  CoverFitMode,
-  EditionTag,
-  Emulator,
-  Game,
-  LauncherType,
-  LibraryFilterState,
-  LibrarySortField,
-  LibraryViewMode,
-  MetadataSourceId,
-  ParsedShortcutItem,
-  Series,
-  StoreLauncherType,
-  StoreSyncStatus,
-  SyncStatus,
+  AppSettings, AppUpdateInfo, BannerManifest, BlacklistedItem, BulkSelectedMetadataRequest,
+  BulkUpdateGamesRequest, CompletionStatus, ControllerFilterMode, CoverFitMode, EditionTag,
+  Emulator, Game, LauncherType, LibraryFilterState, LibrarySortField, LibraryViewMode,
+  MetadataSourceId, ParsedShortcutItem, Series, StoreLauncherType, StoreSyncStatus, SyncStatus,
   VisibilityFilterMode,
 } from '../types/arcus';
 
-export type ActiveView =
-  | 'library'
-  | 'home'
-  | 'series'
-  | 'series_hub'
-  | 'game_detail'
-  | 'settings';
+export type ActiveView = 'library' | 'home' | 'series' | 'series_hub' | 'game_detail' | 'settings';
 
 export type SettingsTab =
-  | 'general'
-  | 'appearance'
-  | 'stores'
-  | 'emulators'
-  | 'metadata'
-  | 'collections'
-  | 'generations'
-  | 'data';
+  | 'general' | 'appearance' | 'stores' | 'emulators'
+  | 'metadata' | 'collections' | 'generations' | 'data';
 
 export type ActiveModal =
   | { type: 'none' }
@@ -136,11 +106,7 @@ export interface BannerSettingsContextValue {
 
 export interface ToastsContextValue {
   toasts: ToastMessage[];
-  pushToast: (
-    message: string,
-    tone?: ToastMessage['tone'],
-    options?: { silent?: boolean }
-  ) => void;
+  pushToast: (message: string, tone?: ToastMessage['tone'], options?: { silent?: boolean }) => void;
   dismissToast: (id: string) => void;
 }
 
@@ -182,11 +148,7 @@ export interface ArcusCoreContextValue {
 
   navigateLibrary: (opts?: { resetSource?: boolean }) => void;
   navigateSeriesList: () => void;
-  navigateSeriesHub: (
-    seriesId: string,
-    filterSnapshot?: LibraryFilterState | null,
-    showHidden?: boolean
-  ) => void;
+  navigateSeriesHub: (seriesId: string, filterSnapshot?: LibraryFilterState | null, showHidden?: boolean) => void;
   clearSeriesHubFilters: () => void;
   navigateGameDetail: (gameId: string) => void;
   navigateSettings: (tab?: SettingsTab) => void;
@@ -236,20 +198,10 @@ export interface ArcusCoreContextValue {
   addManualGame: (input: { title: string; executablePath: string; launchArgs: string; platform: string }) => Promise<void>;
   updateGame: (game: Game) => Promise<void>;
   bulkUpdateGames: (req: BulkUpdateGamesRequest) => Promise<boolean>;
-  mergeGames: (
-    primaryGameId: string,
-    secondaryGameIds: string[],
-    sourceLabels?: Record<string, string>
-  ) => Promise<boolean>;
+  mergeGames: (primaryGameId: string, secondaryGameIds: string[], sourceLabels?: Record<string, string>) => Promise<boolean>;
   splitGameSource: (sourceId: string) => Promise<string | null>;
-  bulkUpdateMetadata: (
-    targetKind: 'store' | 'platform',
-    targetValue: string,
-    overwriteArtwork: boolean
-  ) => Promise<void>;
-  bulkUpdateSelectedMetadata: (
-    request: BulkSelectedMetadataRequest
-  ) => Promise<StoreSyncStatus | null>;
+  bulkUpdateMetadata: (targetKind: 'store' | 'platform', targetValue: string, overwriteArtwork: boolean) => Promise<void>;
+  bulkUpdateSelectedMetadata: (request: BulkSelectedMetadataRequest) => Promise<StoreSyncStatus | null>;
   setGameStatus: (gameId: string, status: CompletionStatus) => Promise<void>;
   toggleHideGame: (gameIds: string[], hidden: boolean) => Promise<void>;
   hideSeries: (seriesId: string, hidden: boolean) => Promise<void>;
@@ -264,12 +216,7 @@ export interface ArcusCoreContextValue {
   deleteUnusedSeries: () => Promise<number>;
   unmergeSubSeries: (seriesId: string) => Promise<void>;
   moveGamesToSeries: (gameIds: string[], seriesId: string | null) => Promise<void>;
-  reorderGameInSeries: (
-    seriesId: string,
-    draggedId: string,
-    targetId: string,
-    displayedOrderIds?: string[]
-  ) => Promise<void>;
+  reorderGameInSeries: (seriesId: string, draggedId: string, targetId: string, displayedOrderIds?: string[]) => Promise<void>;
   reorderSubSeries: (parentSeriesId: string, orderedSubIds: string[]) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;

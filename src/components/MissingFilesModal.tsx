@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, Edit3, Loader2, RefreshCw, Trash2 } from '
 import { arcusApi } from '../lib/api';
 import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
 import type { MissingFileEntry } from '../types/arcus';
+import { errMessage, useMountedFlag } from './MetadataSearchModal';
 import { ModalShell } from './ui/ModalShell';
 
 export function MissingFilesModal({ onClose }: { onClose: () => void }) {
@@ -13,13 +14,8 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [removingSourceId, setRemovingSourceId] = useState<string | null>(null);
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedFlag();
   const reqIdRef = useRef(0);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
 
   const runCheck = useCallback(async () => {
     const reqId = ++reqIdRef.current;
@@ -29,13 +25,13 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
       if (mountedRef.current && reqId === reqIdRef.current) setEntries(Array.isArray(result) ? result : []);
     } catch (err) {
       if (mountedRef.current && reqId === reqIdRef.current) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(errMessage(err));
         setEntries([]);
       }
     } finally {
       if (mountedRef.current && reqId === reqIdRef.current) setLoading(false);
     }
-  }, []);
+  }, [mountedRef]);
 
   useEffect(() => { void runCheck(); }, [runCheck]);
 

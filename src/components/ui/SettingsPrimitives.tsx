@@ -13,7 +13,7 @@ export interface SectionCardProps {
 export function SectionCard({ title, description, icon, headerAction, className = '', children }: SectionCardProps) {
   const hasHeader = title != null || description != null || icon != null || headerAction != null;
   return (
-    <section className={`space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 ${className}`}>
+    <section className={`min-w-0 space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 ${className}`}>
       {hasHeader && (
         <div className="flex flex-wrap items-start justify-between gap-2.5">
           <div className="min-w-0">

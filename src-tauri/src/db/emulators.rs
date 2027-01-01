@@ -1,8 +1,8 @@
 use crate::models::{Emulator, EmulatorPlatform};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use uuid::Uuid;
-use super::{query_all, with_immediate_tx};
+use super::{exec_sql, exists_row, query_all, query_opt, with_immediate_tx};
 
 const EMU_COLS: &str = "id, name, executable_path, working_dir, launch_args_template, file_extensions_json, preset_id, auto_update_enabled, installed_version";
 const EMU_PLAT_COLS: &str = "id, emulator_id, platform_name, rom_folders_json, scan_subfolders, group_multi_disc, exclude_patterns_json, profile_name, launch_args_template, file_extensions_json";
@@ -46,10 +46,12 @@ pub fn list_emulators(conn: &Connection) -> Result<Vec<Emulator>, String> {
 }
 
 pub fn get_emulator(conn: &Connection, emulator_id: &str) -> Result<Option<Emulator>, String> {
-    let mut emu = conn
-        .query_row(&format!("SELECT {EMU_COLS} FROM emulators WHERE id = ?1"), params![emulator_id], map_emulator_row)
-        .optional()
-        .map_err(|e| e.to_string())?;
+    let mut emu = query_opt(
+        conn,
+        &format!("SELECT {EMU_COLS} FROM emulators WHERE id = ?1"),
+        params![emulator_id],
+        map_emulator_row,
+    )?;
     if let Some(ref mut e) = emu {
         e.platforms = Some(list_emulator_platforms(conn, &e.id)?);
     }
@@ -89,22 +91,20 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
 
         if let Some(platforms) = &emulator.platforms {
             let mut kept_profile_ids = HashSet::new();
-            conn.execute("DELETE FROM emulator_platforms WHERE emulator_id = ?1", params![emu_id])
-                .map_err(|e| e.to_string())?;
+            exec_sql(conn, "DELETE FROM emulator_platforms WHERE emulator_id = ?1", params![emu_id])?;
             for p in platforms {
                 let mut pid = if p.id.trim().is_empty() { Uuid::new_v4().to_string() } else { p.id.trim().to_string() };
-                let owned_by_other: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM emulator_platforms WHERE id = ?1 AND emulator_id != ?2)",
-                        params![pid, emu_id],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| e.to_string())?;
+                let owned_by_other = exists_row(
+                    conn,
+                    "SELECT EXISTS(SELECT 1 FROM emulator_platforms WHERE id = ?1 AND emulator_id != ?2)",
+                    params![pid, emu_id],
+                )?;
                 if owned_by_other || kept_profile_ids.contains(&pid) {
                     pid = Uuid::new_v4().to_string();
                 }
                 kept_profile_ids.insert(pid.clone());
-                conn.execute(
+                exec_sql(
+                    conn,
                     "INSERT INTO emulator_platforms (
                         id, emulator_id, platform_name, rom_folders_json, scan_subfolders,
                         group_multi_disc, exclude_patterns_json, profile_name,
@@ -115,8 +115,7 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
                         i32::from(p.group_multi_disc), p.exclude_patterns_json, p.profile_name,
                         p.launch_args_template, p.file_extensions_json,
                     ],
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             }
             // DB-29: Clear stale emulator_profile_id references for removed platform profiles.
             let stale_ids = query_all(
@@ -126,11 +125,11 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
                 |r| r.get::<_, String>(0),
             )?;
             for stale_id in stale_ids.into_iter().filter(|id| !kept_profile_ids.contains(id)) {
-                conn.execute(
+                exec_sql(
+                    conn,
                     "UPDATE game_sources SET emulator_profile_id = NULL WHERE emulator_id = ?1 AND emulator_profile_id = ?2",
                     params![emu_id, stale_id],
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             }
         }
         Ok(())
@@ -141,10 +140,8 @@ pub fn save_emulator(conn: &Connection, emulator: &Emulator) -> Result<Emulator,
 
 pub fn delete_emulator(conn: &Connection, emulator_id: &str) -> Result<(), String> {
     with_immediate_tx(conn, "delete_emulator", || {
-        conn.execute("UPDATE game_sources SET emulator_profile_id = NULL WHERE emulator_id = ?1", params![emulator_id])
-            .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM emulators WHERE id = ?1", params![emulator_id])
-            .map_err(|e| e.to_string())?;
+        exec_sql(conn, "UPDATE game_sources SET emulator_profile_id = NULL WHERE emulator_id = ?1", params![emulator_id])?;
+        exec_sql(conn, "DELETE FROM emulators WHERE id = ?1", params![emulator_id])?;
         Ok(())
     })
 }

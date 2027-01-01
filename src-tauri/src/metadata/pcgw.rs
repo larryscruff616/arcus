@@ -105,48 +105,34 @@ async fn resolve_pcgamingwiki_page_name(
     gog_product_id: Option<&str>,
     is_rom: bool,
 ) -> Result<Option<String>, String> {
+    let mut where_clauses = Vec::new();
     if let Some(sid) = steam_app_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
-        let escaped = escape_cargo_value(sid);
-        let where_clause = format!("Steam_AppID HOLDS '{escaped}'");
-        if let Some(page) =
-            query_pcgw_infobox_where(client, &where_clause, release_year, is_rom).await?
-        {
-            return Ok(Some(page));
-        }
+        where_clauses.push(format!("Steam_AppID HOLDS '{}'", escape_cargo_value(sid)));
     }
     if let Some(gid) = gog_product_id.map(str::trim).filter(|s| is_ascii_digits(s)) {
-        let escaped = escape_cargo_value(gid);
-        let where_clause = format!("GOGcom_ID HOLDS '{escaped}'");
-        if let Some(page) =
-            query_pcgw_infobox_where(client, &where_clause, release_year, is_rom).await?
-        {
-            return Ok(Some(page));
-        }
+        where_clauses.push(format!("GOGcom_ID HOLDS '{}'", escape_cargo_value(gid)));
     }
     let trimmed_title = title.trim();
-    if trimmed_title.is_empty() {
+    if trimmed_title.is_empty() && where_clauses.is_empty() {
         return Ok(None);
     }
-    let escaped = escape_cargo_value(trimmed_title);
-    if let Some(page) =
-        query_pcgw_infobox_where(client, &format!("_pageName='{escaped}'"), release_year, is_rom)
-            .await?
-    {
-        return Ok(Some(page));
-    }
-    let cleaned = clean_game_title(trimmed_title);
-    if !cleaned.is_empty() && cleaned != trimmed_title {
-        let escaped_clean = escape_cargo_value(&cleaned);
-        if let Some(page) = query_pcgw_infobox_where(
-            client,
-            &format!("_pageName='{escaped_clean}'"),
-            release_year,
-            is_rom,
-        )
-        .await?
-        {
+    let cleaned = if trimmed_title.is_empty() {
+        String::new()
+    } else {
+        where_clauses.push(format!("_pageName='{}'", escape_cargo_value(trimmed_title)));
+        let c = clean_game_title(trimmed_title);
+        if !c.is_empty() && c != trimmed_title {
+            where_clauses.push(format!("_pageName='{}'", escape_cargo_value(&c)));
+        }
+        c
+    };
+    for where_clause in &where_clauses {
+        if let Some(page) = query_pcgw_infobox_where(client, where_clause, release_year, is_rom).await? {
             return Ok(Some(page));
         }
+    }
+    if trimmed_title.is_empty() {
+        return Ok(None);
     }
     let search_query = if cleaned.is_empty() {
         trimmed_title

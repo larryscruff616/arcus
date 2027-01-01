@@ -12,6 +12,8 @@ export const CLS_BTN =
   'inline-flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50';
 export const CLS_BTN_PRIMARY =
   'inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50';
+export const CLS_BTN_ACCENT =
+  'inline-flex items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50';
 export const CLS_LABEL = 'mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase';
 
 export const isSyncActive = (s: SyncStatus): boolean =>
@@ -49,14 +51,14 @@ export function SearchInput({
   clearLabel?: string; autoFocus?: boolean; className?: string; inputClassName?: string;
 }) {
   return (
-    <div className={`flex items-center gap-2 rounded-none border border-white/10 px-2.5 py-1 ${className}`}>
+    <div className={`flex min-w-0 items-center gap-2 rounded-none border border-white/10 px-2.5 py-1 ${className}`}>
       <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
       <input
         autoFocus={autoFocus}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        className={`w-full bg-transparent text-slate-100 placeholder-slate-500 outline-none ${inputClassName}`}
+        className={`min-w-0 w-full bg-transparent text-slate-100 placeholder-slate-500 outline-none ${inputClassName}`}
       />
       {value && (
         <button type="button" onClick={() => onChange('')} aria-label={clearLabel} className="text-slate-500 hover:text-slate-200">

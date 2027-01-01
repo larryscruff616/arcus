@@ -5,7 +5,8 @@ use crate::credentials;
 use crate::launchers::{
     build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
     make_pc_game, merge_owned_games, percent_encode_uri_component as encode_query_component,
-    send_get_with_retry, strip_trademarks_and_collapse_ws,
+    persist_oauth_token_pair, resolve_oauth_token, save_secret_ctx, send_get_with_retry,
+    strip_trademarks_and_collapse_ws,
 };
 use crate::models::DiscoveredGame;
 use serde::Deserialize;
@@ -139,6 +140,25 @@ fn build_epic_install_uri(app_name: &str) -> String {
     )
 }
 
+fn make_epic_game(
+    app_name: String,
+    title: String,
+    ns: &str,
+    cat: &str,
+    is_installed: bool,
+) -> DiscoveredGame {
+    let launch_uri = build_epic_launch_uri(ns, cat, &app_name);
+    let install_uri = build_epic_install_uri(&app_name);
+    make_pc_game(
+        "epic",
+        app_name,
+        title,
+        is_installed,
+        Some(launch_uri),
+        Some(install_uri),
+    )
+}
+
 /// Parses an Epic Games Launcher `.item` JSON manifest into a `DiscoveredGame`.
 pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
     let clean = json_str.trim_start_matches('\u{feff}');
@@ -179,9 +199,6 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
         .trim()
         .to_string();
 
-    let launch_uri = build_epic_launch_uri(&namespace, &catalog_item, &app_name);
-    let install_uri = build_epic_install_uri(&app_name);
-
     let install_dir = manifest
         .install_location
         .map(|s| s.trim().to_string())
@@ -204,14 +221,7 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
         _ => None,
     };
 
-    let mut game = make_pc_game(
-        "epic",
-        app_name,
-        title,
-        true,
-        Some(launch_uri),
-        Some(install_uri),
-    );
+    let mut game = make_epic_game(app_name, title, &namespace, &catalog_item, true);
     game.install_dir = install_dir;
     game.executable_path = executable_path;
     game.install_size_bytes = manifest.install_size.filter(|&n| n > 0);
@@ -272,21 +282,14 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     let mut games_by_id = index_games_by_id(scan_installed_local());
 
     if include_owned {
-        let access_opt = get_trimmed_secret("epic_access_token");
-        let refresh_opt = get_trimmed_secret("epic_refresh_token");
         let account_id = get_trimmed_secret("epic_account_id").unwrap_or_default();
-
-        let (token_to_use, effective_refresh) = match (access_opt, refresh_opt) {
-            (Some(tok), rt) => (Some(tok), rt),
-            (None, Some(rt)) => match refresh_epic_token(&rt).await {
-                Ok((new_access, new_refresh)) => (Some(new_access), Some(new_refresh)),
-                Err(e) => {
-                    eprintln!("[arcus][epic] token refresh failed during scan: {e}");
-                    (None, Some(rt))
-                }
-            },
-            (None, None) => (None, None),
-        };
+        let (token_to_use, effective_refresh) = resolve_oauth_token(
+            "epic",
+            "epic_access_token",
+            "epic_refresh_token",
+            |rt| async move { refresh_epic_token(&rt).await },
+        )
+        .await;
 
         if let Some(tok) = token_to_use {
             match fetch_owned_games(&tok, effective_refresh.as_deref(), &account_id).await {
@@ -354,29 +357,20 @@ async fn refresh_epic_token(refresh_token: &str) -> Result<(String, String), Str
         .json()
         .await
         .map_err(|e| format!("Failed to parse Epic token response: {e}"))?;
-    let new_access = body
-        .access_token
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Epic token refresh did not return access_token".to_string())?;
-    if credentials::auth_generation("epic") != auth_gen {
-        return Err("Epic account was disconnected while refreshing token".to_string());
-    }
-    credentials::save_secret("epic_access_token", &new_access)
-        .map_err(|e| format!("Failed to persist refreshed Epic access token: {e}"))?;
-    let effective_refresh = if let Some(new_refresh) =
-        body.refresh_token.filter(|s| !s.trim().is_empty())
-    {
-        credentials::save_secret("epic_refresh_token", &new_refresh)
-            .map_err(|e| format!("Failed to persist rotated Epic refresh token: {e}"))?;
-        new_refresh
-    } else {
-        refresh_token.to_string()
-    };
+    let pair = persist_oauth_token_pair(
+        "epic",
+        "Epic",
+        auth_gen,
+        "epic_access_token",
+        "epic_refresh_token",
+        body.access_token,
+        body.refresh_token,
+        refresh_token,
+    )?;
     if let Some(acct) = body.account_id.filter(|s| !s.trim().is_empty()) {
-        credentials::save_secret("epic_account_id", &acct)
-            .map_err(|e| format!("Failed to persist Epic account id: {e}"))?;
+        save_secret_ctx("epic_account_id", &acct, "Epic account id")?;
     }
-    Ok((new_access, effective_refresh))
+    Ok(pair)
 }
 
 #[derive(Deserialize)]
@@ -477,14 +471,6 @@ fn is_valid_epic_fallback_asset(namespace: &str, app_name: &str) -> bool {
         })
 }
 
-async fn send_epic_get_with_retry(
-    client: &reqwest::Client,
-    url: &str,
-    bearer_token: &str,
-) -> Result<reqwest::Response, String> {
-    send_get_with_retry(client, url, Some(bearer_token), Some(EPIC_USER_AGENT), "Epic").await
-}
-
 async fn fetch_owned_games(
     token: &str,
     refresh_token: Option<&str>,
@@ -511,7 +497,14 @@ async fn fetch_owned_games(
             Some(c) => format!("{lib_base_url}&cursor={}", encode_query_component(c)),
             None => lib_base_url.to_string(),
         };
-        let mut resp = send_epic_get_with_retry(&client, &lib_url, &active_token).await?;
+        let mut resp = send_get_with_retry(
+            &client,
+            &lib_url,
+            Some(&active_token),
+            Some(EPIC_USER_AGENT),
+            "Epic",
+        )
+        .await?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
             if let Some(rt) = refresh_token {
@@ -519,7 +512,14 @@ async fn fetch_owned_games(
                     Ok((new_tok, _)) => {
                         refreshed_once = true;
                         active_token = new_tok;
-                        resp = send_epic_get_with_retry(&client, &lib_url, &active_token).await?;
+                        resp = send_get_with_retry(
+                            &client,
+                            &lib_url,
+                            Some(&active_token),
+                            Some(EPIC_USER_AGENT),
+                            "Epic",
+                        )
+                        .await?;
                     }
                     Err(e) => {
                         return Err(format!("Epic token refresh failed on library page {page_idx}: {e}"));
@@ -586,16 +586,7 @@ async fn fetch_owned_games(
                 .map(|s| clean_epic_title(&s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| clean_epic_title(&app_name));
-            let launch_uri = build_epic_launch_uri(&ns, &cat, &app_name);
-            let install_uri = build_epic_install_uri(&app_name);
-            lib_out.push(make_pc_game(
-                "epic",
-                app_name,
-                title,
-                false,
-                Some(launch_uri),
-                Some(install_uri),
-            ));
+            lib_out.push(make_epic_game(app_name, title, &ns, &cat, false));
         }
 
         let next = body
@@ -615,13 +606,27 @@ async fn fetch_owned_games(
 
     // 2) Fallback: launcher public assets endpoint
     let assets_url = "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/Windows?label=Live";
-    let mut resp = send_epic_get_with_retry(&client, assets_url, &active_token).await?;
+    let mut resp = send_get_with_retry(
+        &client,
+        assets_url,
+        Some(&active_token),
+        Some(EPIC_USER_AGENT),
+        "Epic",
+    )
+    .await?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
         if let Some(rt) = refresh_token {
             let (new_tok, _) = refresh_epic_token(rt).await?;
             active_token = new_tok;
-            resp = send_epic_get_with_retry(&client, assets_url, &active_token).await?;
+            resp = send_get_with_retry(
+                &client,
+                assets_url,
+                Some(&active_token),
+                Some(EPIC_USER_AGENT),
+                "Epic",
+            )
+            .await?;
         }
     }
 
@@ -642,17 +647,8 @@ async fn fetch_owned_games(
             continue;
         }
         let cat = asset.catalog_item_id.unwrap_or_default();
-        let launch_uri = build_epic_launch_uri(&ns, &cat, &app_name);
-        let install_uri = build_epic_install_uri(&app_name);
-
-        out.push(make_pc_game(
-            "epic",
-            app_name.clone(),
-            clean_epic_title(&app_name),
-            false,
-            Some(launch_uri),
-            Some(install_uri),
-        ));
+        let title = clean_epic_title(&app_name);
+        out.push(make_epic_game(app_name, title, &ns, &cat, false));
     }
 
     Ok(out)

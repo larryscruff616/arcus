@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Check, Image as ImageIcon, Loader2, Search } from 'lucide-react';
 import { arcusApi } from '../lib/api';
 import { normalizeControllerSupport, stripTrademarkSymbols, toSmartTitleCase } from '../lib/format';
 import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
-import type { MetadataSearchResult, MetadataSourceId, ParsedShortcutItem } from '../types/arcus';
-import { errMessage, GameSearchResultRow, SearchBarForm, SearchModalShell, SearchStateView } from './MetadataSearchModal';
+import type { MetadataSearchResult, ParsedShortcutItem } from '../types/arcus';
+import { errMessage, FallbackImg, GameSearchResultRow, SearchBarForm, SearchModalShell, SearchStateView, useMetadataSearch } from './MetadataSearchModal';
 import { ModalShell } from './ui/ModalShell';
 
 interface DraftShortcutItem {
@@ -70,37 +70,8 @@ function DraftMetadataPickerModal({
   onClose: () => void;
 }) {
   const { pushToast } = useArcusToasts();
-  const [query, setQuery] = useState(() => stripTrademarkSymbols(initialQuery));
-  const [source, setSource] = useState<MetadataSourceId>('steam');
-  const [results, setResults] = useState<MetadataSearchResult[]>([]);
-  const [loading, setLoading] = useState(false);
   const [applyingId, setApplyingId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const reqIdRef = useRef(0);
-  const queryRef = useRef(query);
-  queryRef.current = query;
-
-  const runSearch = useCallback(async (q: string, src: MetadataSourceId) => {
-    const trimmed = q.trim();
-    if (!trimmed) {
-      reqIdRef.current += 1;
-      setResults([]); setError(null); setLoading(false);
-      return;
-    }
-    const reqId = ++reqIdRef.current;
-    setLoading(true); setError(null);
-    try {
-      const items = await arcusApi.searchMetadataBySource(trimmed, src);
-      if (reqId === reqIdRef.current) setResults(items);
-    } catch (err) {
-      if (reqId === reqIdRef.current) { setResults([]); setError(errMessage(err)); }
-    } finally {
-      if (reqId === reqIdRef.current) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => { void runSearch(queryRef.current, source); }, [source, runSearch]);
+  const { query, setQuery, source, setSource, results, loading, error, runSearch } = useMetadataSearch(initialQuery, 'steam');
 
   const handleChoose = async (item: MetadataSearchResult) => {
     if (applyingId) return;
@@ -206,7 +177,6 @@ export function ShortcutImportModal({ items, onClose }: { items: ParsedShortcutI
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [saving, setSaving] = useState(false);
   const [metaSearchTargetIndex, setMetaSearchTargetIndex] = useState<number | null>(null);
-  const [failedPreviewUrls, setFailedPreviewUrls] = useState<Set<string>>(() => new Set());
 
   const isBatch = drafts.length > 1;
   const activeDraft = drafts[selectedIndex] ?? drafts[0];
@@ -470,11 +440,7 @@ export function ShortcutImportModal({ items, onClose }: { items: ParsedShortcutI
                   <div key={key}>
                     <div className="mb-1 text-[10px] text-slate-500">{label}</div>
                     <div className={`flex w-full items-center justify-center overflow-hidden rounded-none border border-white/10 bg-[#0E1015] ${frameClass}`}>
-                      {url && !failedPreviewUrls.has(url) ? (
-                        <img src={url} alt="" onError={() => setFailedPreviewUrls((p) => new Set(p).add(url))} className={imgClass} />
-                      ) : (
-                        <ImageIcon className="h-4 w-4 text-slate-600" />
-                      )}
+                      <FallbackImg src={url} alt="" className={imgClass} fallback={<ImageIcon className="h-4 w-4 text-slate-600" />} />
                     </div>
                   </div>
                 );

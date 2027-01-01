@@ -6,8 +6,8 @@ import {
 } from 'lucide-react';
 import type { CompletionStatus, MetadataSourceId } from '../types/arcus';
 import { type ContextMenuState, useArcusCore, useArcusContextMenu } from '../store/ArcusStore';
-import { LAUNCHER_LABELS, sortSeriesFlatAZ, STATUS_LABELS } from '../lib/format';
-import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
+import { LAUNCHER_LABELS, STATUS_LABELS } from '../lib/format';
+import { buildSeriesPickerItems, CollectionPicker } from './CollectionPicker';
 
 const METADATA_SOURCES: { id: MetadataSourceId; label: string }[] = [
   { id: 'igdb', label: 'IGDB' }, { id: 'gog', label: 'GOG' }, { id: 'steam', label: 'Steam' },
@@ -133,13 +133,7 @@ function ContextMenuPanel({ contextMenu, closeContextMenu }: { contextMenu: Cont
   const targetExists = contextMenu.kind === 'series' ? series.some((s) => s.id === contextMenu.seriesId) : games.some((g) => g.id === contextMenu.gameId);
   useEffect(() => { if (!targetExists) closeContextMenu(); }, [targetExists, closeContextMenu]);
 
-  const seriesItems = useMemo<CollectionPickerItem[]>(() => {
-    const byId = new Map(series.map((s) => [s.id, s]));
-    return sortSeriesFlatAZ(series).map((s) => ({
-      id: s.id, label: s.name, isSub: Boolean(s.parent_series_id),
-      parentLabel: s.parent_series_id ? byId.get(s.parent_series_id)?.name : undefined,
-    }));
-  }, [series]);
+  const seriesItems = useMemo(() => buildSeriesPickerItems(series), [series]);
 
   const panelProps = { 'data-context-menu': 'true', onClick: (e: React.MouseEvent) => e.stopPropagation(), onContextMenu: (e: React.MouseEvent) => e.preventDefault() };
   const closeAndRun = (fn: () => void) => () => { fn(); closeContextMenu(); };

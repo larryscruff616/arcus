@@ -1,8 +1,10 @@
 use crate::models::{compute_game_generation, normalize_controller_support, GameSource, MissingFileEntry};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::path::Path;
 use uuid::Uuid;
-use super::{has_table, is_primary_or_sole_source, load_generation_rules, make_sort_title, map_source_row, normalize_optional_trimmed, now_iso, query_all, sanitize_title, with_immediate_tx, SOURCE_COLS};
+use super::{exec_sql, exists_row, has_table, is_primary_or_sole_source, load_generation_rules, make_sort_title, map_source_row, normalize_optional_trimmed, now_iso, query_all, query_opt, sanitize_title, with_immediate_tx, SOURCE_COLS};
+
+pub(super) const MARK_SOURCE_UNINSTALLED_SQL: &str = "UPDATE game_sources SET is_installed = 0, install_dir = NULL, executable_path = NULL, install_size_bytes = NULL WHERE id = ?1";
 
 fn take_digits(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut digits = String::new();
@@ -57,29 +59,22 @@ fn sort_game_sources(sources: &mut [GameSource]) {
     });
 }
 
-fn promote_default_source(conn: &Connection, game_id: &str, exclude_id: Option<&str>) -> Result<usize, String> {
-    if let Some(ex) = exclude_id {
-        conn.execute(
-            "UPDATE game_sources SET is_default = 1
-             WHERE id = (
-                 SELECT id FROM game_sources
-                 WHERE game_id = ?1 AND id != ?2
-                 ORDER BY is_installed DESC, id ASC LIMIT 1
-             )",
-            params![game_id, ex],
-        )
-    } else {
-        conn.execute(
-            "UPDATE game_sources SET is_default = 1
-             WHERE id = (
-                 SELECT id FROM game_sources
-                 WHERE game_id = ?1
-                 ORDER BY is_default DESC, is_installed DESC, id ASC LIMIT 1
-             )",
-            params![game_id],
-        )
-    }
-    .map_err(|e| e.to_string())
+fn count_game_sources(conn: &Connection, game_id: &str) -> Result<i64, String> {
+    conn.query_row("SELECT COUNT(*) FROM game_sources WHERE game_id = ?1", params![game_id], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn promote_default_source(conn: &Connection, game_id: &str, exclude_id: Option<&str>) -> Result<usize, String> {
+    exec_sql(
+        conn,
+        "UPDATE game_sources SET is_default = 1
+         WHERE id = (
+             SELECT id FROM game_sources
+             WHERE game_id = ?1 AND (?2 IS NULL OR id != ?2)
+             ORDER BY is_default DESC, is_installed DESC, id ASC LIMIT 1
+         )",
+        params![game_id, exclude_id],
+    )
 }
 
 pub fn list_all_sources(conn: &Connection) -> Result<Vec<GameSource>, String> {
@@ -100,36 +95,29 @@ pub fn list_sources_for_game(conn: &Connection, game_id: &str) -> Result<Vec<Gam
 }
 
 pub fn get_game_source(conn: &Connection, source_id: &str) -> Result<Option<GameSource>, String> {
-    conn.query_row(
+    query_opt(
+        conn,
         &format!("SELECT {SOURCE_COLS} FROM game_sources WHERE id = ?1"),
         params![source_id],
         map_source_row,
     )
-    .optional()
-    .map_err(|e| e.to_string())
 }
 
 pub fn unlink_game_source(conn: &Connection, source_id: &str) -> Result<(), String> {
     with_immediate_tx(conn, "unlink_game_source", || {
-        let Some((game_id, was_default)) = conn
-            .query_row(
-                "SELECT game_id, is_default FROM game_sources WHERE id = ?1",
-                params![source_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
+        let Some((game_id, was_default)) = query_opt(
+            conn,
+            "SELECT game_id, is_default FROM game_sources WHERE id = ?1",
+            params![source_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)),
+        )?
         else {
             return Err("Game source not found".to_string());
         };
-        let total: i64 = conn
-            .query_row("SELECT COUNT(*) FROM game_sources WHERE game_id = ?1", params![game_id], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if total <= 1 {
+        if count_game_sources(conn, &game_id)? <= 1 {
             return Err("Cannot unlink the only source of a game".to_string());
         }
-        conn.execute("DELETE FROM game_sources WHERE id = ?1", params![source_id])
-            .map_err(|e| e.to_string())?;
+        exec_sql(conn, "DELETE FROM game_sources WHERE id = ?1", params![source_id])?;
         if was_default != 0 {
             promote_default_source(conn, &game_id, None)?;
         }
@@ -165,14 +153,11 @@ pub fn patch_game_source(
         if let Some(ref val) = patch.executable_path { src.executable_path = val.clone(); }
 
         if src.is_default {
-            conn.execute(
-                "UPDATE game_sources SET is_default = 0 WHERE game_id = ?1 AND id != ?2",
-                params![src.game_id, src.id],
-            )
-            .map_err(|e| e.to_string())?;
+            exec_sql(conn, "UPDATE game_sources SET is_default = 0 WHERE game_id = ?1 AND id != ?2", params![src.game_id, src.id])?;
         }
 
-        conn.execute(
+        exec_sql(
+            conn,
             "UPDATE game_sources SET
                 edition_label = ?2, platform_label = ?3, emulator_id = ?4,
                 emulator_profile_id = ?5, skip_launcher_override = ?6,
@@ -183,33 +168,27 @@ pub fn patch_game_source(
                 src.emulator_profile_id, src.skip_launcher_override.map(i32::from),
                 i32::from(src.is_default), src.launch_args, src.executable_path,
             ],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
         if !src.is_default {
-            let has_default: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM game_sources WHERE game_id = ?1 AND is_default = 1)",
-                    params![src.game_id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
+            let has_default = exists_row(
+                conn,
+                "SELECT EXISTS(SELECT 1 FROM game_sources WHERE game_id = ?1 AND is_default = 1)",
+                params![src.game_id],
+            )?;
             if !has_default && promote_default_source(conn, &src.game_id, Some(&src.id))? == 0 {
-                conn.execute("UPDATE game_sources SET is_default = 1 WHERE id = ?1", params![src.id])
-                    .map_err(|e| e.to_string())?;
+                exec_sql(conn, "UPDATE game_sources SET is_default = 1 WHERE id = ?1", params![src.id])?;
                 src.is_default = true;
             }
         }
 
         if src.platform_label != prev_platform && is_primary_or_sole_source(conn, &src.game_id, &src.id)? {
-            let game_meta: Option<(i32, Option<String>)> = conn
-                .query_row(
-                    "SELECT is_generation_manual_override, release_date FROM games WHERE id = ?1",
-                    params![src.game_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
+            let game_meta: Option<(i32, Option<String>)> = query_opt(
+                conn,
+                "SELECT is_generation_manual_override, release_date FROM games WHERE id = ?1",
+                params![src.game_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             if let Some((0, release_date)) = game_meta {
                 let rules = load_generation_rules(conn);
                 let gen_id = compute_game_generation(
@@ -218,11 +197,11 @@ pub fn patch_game_source(
                     release_date.as_deref(),
                     &rules,
                 );
-                conn.execute(
+                exec_sql(
+                    conn,
                     "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
                     params![src.game_id, gen_id],
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             }
         }
         Ok(src)
@@ -233,34 +212,27 @@ pub fn patch_game_source(
 /// Returns the newly created game ID.
 pub fn split_game_source(conn: &Connection, source_id: &str) -> Result<String, String> {
     with_immediate_tx(conn, "split", || {
-        let (parent_game_id, edition_label, launcher_type, platform_label): (String, Option<String>, String, String) = conn
-            .query_row(
-                "SELECT game_id, edition_label, launcher_type, platform_label FROM game_sources WHERE id = ?1",
-                params![source_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Game source not found".to_string())?;
+        let (parent_game_id, edition_label, launcher_type, platform_label): (String, Option<String>, String, String) = query_opt(
+            conn,
+            "SELECT game_id, edition_label, launcher_type, platform_label FROM game_sources WHERE id = ?1",
+            params![source_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+        .ok_or_else(|| "Game source not found".to_string())?;
 
-        let source_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM game_sources WHERE game_id = ?1", params![parent_game_id], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if source_count < 2 {
+        if count_game_sources(conn, &parent_game_id)? < 2 {
             return Err("Cannot split a game that has fewer than 2 sources".to_string());
         }
 
         let (parent_title, parent_controller, parent_gen, parent_release_date, parent_series_id, parent_franchise): (
             String, String, Option<String>, Option<String>, Option<String>, Option<String>,
-        ) = conn
-            .query_row(
-                "SELECT title, controller_support, generation_id, release_date, series_id, franchise FROM games WHERE id = ?1",
-                params![parent_game_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Parent game not found".to_string())?;
+        ) = query_opt(
+            conn,
+            "SELECT title, controller_support, generation_id, release_date, series_id, franchise FROM games WHERE id = ?1",
+            params![parent_game_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?
+        .ok_or_else(|| "Parent game not found".to_string())?;
 
         let is_rom = launcher_type == "emulator";
         let rules = load_generation_rules(conn);
@@ -280,8 +252,7 @@ pub fn split_game_source(conn: &Connection, source_id: &str) -> Result<String, S
             params![new_game_id, parent_series_id, parent_franchise, new_title, new_sort_title, controller_support, recomputed_gen, now_iso()],
         )
         .map_err(|e| format!("Failed to create split game row: {e}"))?;
-        conn.execute("UPDATE game_sources SET game_id = ?1, is_default = 1 WHERE id = ?2", params![new_game_id, source_id])
-            .map_err(|e| e.to_string())?;
+        exec_sql(conn, "UPDATE game_sources SET game_id = ?1, is_default = 1 WHERE id = ?2", params![new_game_id, source_id])?;
         promote_default_source(conn, &parent_game_id, None)?;
         Ok(new_game_id)
     })
@@ -297,15 +268,13 @@ pub fn update_source_install_state(
     executable_path: Option<&str>,
     launch_args: Option<&str>,
 ) -> Result<bool, String> {
-    let Some((cur_installed_int, cur_dir, cur_exe, cur_args, cur_size)) = conn
-        .query_row(
-            "SELECT is_installed, install_dir, executable_path, launch_args, install_size_bytes
-             FROM game_sources WHERE id = ?1",
-            params![source_id],
-            |r| Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
+    let Some((cur_installed_int, cur_dir, cur_exe, cur_args, cur_size)) = query_opt(
+        conn,
+        "SELECT is_installed, install_dir, executable_path, launch_args, install_size_bytes
+         FROM game_sources WHERE id = ?1",
+        params![source_id],
+        |r| Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?)),
+    )?
     else {
         return Ok(false);
     };
@@ -321,21 +290,17 @@ pub fn update_source_install_state(
         if cur_installed && next_dir == cur_dir.as_deref() && next_exe == cur_exe.as_deref() && next_args == cur_args.as_deref() {
             return Ok(false);
         }
-        conn.execute(
+        exec_sql(
+            conn,
             "UPDATE game_sources SET is_installed = 1, install_dir = ?2, executable_path = ?3, launch_args = ?4 WHERE id = ?1",
             params![source_id, next_dir, next_exe, next_args],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         Ok(true)
     } else {
         if !cur_installed && cur_dir.is_none() && cur_exe.is_none() && cur_size.is_none() {
             return Ok(false);
         }
-        conn.execute(
-            "UPDATE game_sources SET is_installed = 0, install_dir = NULL, executable_path = NULL, install_size_bytes = NULL WHERE id = ?1",
-            params![source_id],
-        )
-        .map_err(|e| e.to_string())?;
+        exec_sql(conn, MARK_SOURCE_UNINSTALLED_SQL, params![source_id])?;
         Ok(true)
     }
 }

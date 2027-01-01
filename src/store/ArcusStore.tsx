@@ -31,16 +31,21 @@ const CollectionDropHoverContext = createContext<CollectionDropHoverContextValue
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-function resetRunningStores(stores: Record<string, StoreSyncStatus>, fallbackPhase: StoreSyncStatus['phase']): Record<string, StoreSyncStatus> {
+function updateRunningStores(
+  stores: Record<string, StoreSyncStatus>,
+  phase: StoreSyncStatus['phase'],
+  isRunning = false
+): Record<string, StoreSyncStatus> {
   const next: Record<string, StoreSyncStatus> = {};
   for (const [key, entry] of Object.entries(stores)) {
-    next[key] = entry.is_running || entry.phase === 'cancelling' ? { ...entry, is_running: false, phase: fallbackPhase } : entry;
+    const shouldUpdate = entry.is_running || (!isRunning && entry.phase === 'cancelling');
+    next[key] = shouldUpdate ? { ...entry, is_running: isRunning, phase } : entry;
   }
   return next;
 }
 
 const finishSyncState = (prev: SyncStatus, phase: StoreSyncStatus['phase']): SyncStatus => ({
-  ...prev, is_syncing: false, active_store: null, stores: resetRunningStores(prev.stores, phase),
+  ...prev, is_syncing: false, active_store: null, stores: updateRunningStores(prev.stores, phase),
 });
 
 function mergeIncomingSettings(current: AppSettings, normSettings: AppSettings): AppSettings {
@@ -87,15 +92,14 @@ function buildBlacklistEntries(gameIds: string[], games: Game[]): { entries: Bla
   const removeOnlyGameIds: string[] = [];
   for (const id of gameIds) {
     const game = games.find((g) => g.id === id);
-    const nonCustomSources = (game?.sources ?? []).filter((s) => s.launcher_type !== 'custom');
-    const gameEntries = nonCustomSources.flatMap((src): BlacklistGameEntry[] => {
-      if (src.launcher_type === 'custom') return [];
+    const beforeLen = entries.length;
+    for (const src of game?.sources ?? []) {
+      if (src.launcher_type === 'custom') continue;
       const sourceType: BlacklistSourceType = src.launcher_type === 'emulator' ? 'rom' : src.launcher_type;
       const identifier = src.external_app_id?.trim() || src.rom_path?.trim() || src.executable_path?.trim() || '';
-      return identifier ? [{ game_id: id, source_type: sourceType, identifier, title: game?.title ?? id }] : [];
-    });
-    if (gameEntries.length === 0) removeOnlyGameIds.push(id);
-    else entries.push(...gameEntries);
+      if (identifier) entries.push({ game_id: id, source_type: sourceType, identifier, title: game?.title ?? id });
+    }
+    if (entries.length === beforeLen) removeOnlyGameIds.push(id);
   }
   return { entries, removeOnlyGameIds };
 }
@@ -259,9 +263,10 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       const info = await arcusApi.checkAppUpdate();
       setAppUpdate(info);
       if (!silent) {
+        const hasUpdate = Boolean(info.update_available && info.latest_version);
         pushToast(
-          info.update_available && info.latest_version ? `Arcus ${info.latest_version} is available!` : `You're up to date (v${info.current_version})`,
-          info.update_available && info.latest_version ? 'info' : 'success'
+          hasUpdate ? `Arcus ${info.latest_version} is available!` : `You're up to date (v${info.current_version})`,
+          hasUpdate ? 'info' : 'success'
         );
       }
     } catch (err) {
@@ -474,6 +479,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const runOptimisticMutation = useCallback(async (fn: () => Promise<void>, errorPrefix: string, alwaysRefresh = false) => {
     let mutationError: unknown = null;
+    mutationVersionRef.current += 1;
     inFlightMutationsRef.current += 1;
     try { await fn(); } catch (err) { mutationError = err; }
     finally { inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1); }
@@ -546,7 +552,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const setGameStatus = useCallback(async (gameId: string, status: CompletionStatus) => {
     if (!gamesRef.current.find((g) => g.id === gameId)) return;
-    mutationVersionRef.current += 1;
     setGames((prev) => prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g)));
     await runOptimisticMutation(() => arcusApi.setGamesCompletionStatus([gameId], status), 'Failed to update status');
   }, [runOptimisticMutation]);
@@ -554,7 +559,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const toggleHideGame = useCallback(async (gameIds: string[], hidden: boolean) => {
     if (gameIds.length === 0) return;
     const idSet = new Set(gameIds);
-    mutationVersionRef.current += 1;
     setGames((prev) => prev.map((g) => (idSet.has(g.id) ? { ...g, is_hidden: hidden } : g)));
     clearSelection();
     pushToast(`${hidden ? 'Hidden' : 'Unhidden'} ${plural(gameIds.length, 'game')}`, 'info');
@@ -575,7 +579,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       ? buildBlacklistEntries(gameIds, gamesRef.current)
       : { entries: [], removeOnlyGameIds: [] };
 
-    mutationVersionRef.current += 1;
     setRemoveConfirm(null);
     clearSelection();
     setGames((prev) => prev.filter((g) => !idSet.has(g.id)));
@@ -642,7 +645,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const updateSeries = useCallback(async (updated: Series, opts?: { markManualOverride?: boolean }) => {
     const nextSeries: Series = { ...updated, name: toSmartTitleCase(updated.name), is_manual_override: opts?.markManualOverride ?? updated.is_manual_override };
-    mutationVersionRef.current += 1;
     setSeries((prev) => prev.map((s) => (s.id === updated.id ? nextSeries : s)).sort((a, b) => compareNamesAZ(a.name, b.name)));
     pushToast(`Updated "${nextSeries.name}"`, 'success');
     await runOptimisticMutation(() => arcusApi.updateSeries(nextSeries), 'Failed to update collection');
@@ -650,7 +652,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const deleteSeries = useCallback(async (seriesId: string) => {
     const targetParentId = seriesRef.current.find((s) => s.id === seriesId)?.parent_series_id ?? null;
-    mutationVersionRef.current += 1;
     setSeries((prev) => prev.filter((s) => s.id !== seriesId).map((s) => (s.parent_series_id === seriesId ? { ...s, parent_series_id: targetParentId } : s)));
     setGames((prev) => prev.map((g) => (g.series_id === seriesId ? { ...g, series_id: null } : g)));
     if (selectedSeriesIdRef.current === seriesId) navigateSeriesListRef.current();
@@ -680,7 +681,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     if (gameIds.length === 0) return;
     const idSet = new Set(gameIds);
     const dest = targetSeriesId ? (seriesRef.current.find((s) => s.id === targetSeriesId)?.name ?? 'Collection') : 'Standalone';
-    mutationVersionRef.current += 1;
     setGames((prev) => prev.map((g) => (idSet.has(g.id) ? { ...g, series_id: targetSeriesId, is_series_manual_override: true } : g)));
     clearSelection();
     pushToast(`Moved ${plural(gameIds.length, 'game')} to ${dest}`, 'success');
@@ -705,7 +705,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const reorderSubSeries = useCallback(async (parentSeriesId: string, orderedSubIds: string[]) => {
     if (orderedSubIds.length === 0) return;
     const posMap = new Map(orderedSubIds.map((id, idx) => [id, idx]));
-    mutationVersionRef.current += 1;
     setSeries((prev) =>
       prev.map((s) => {
         const nextPos = posMap.get(s.id);
@@ -773,14 +772,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     try {
       await arcusApi.cancelSync();
       // Keep is_syncing true with phase 'cancelling' until terminal 'cancelled' event arrives (CONF-06)
-      setSyncStatus((prev) => {
-        if (!prev.is_syncing) return prev;
-        const nextStores = { ...prev.stores };
-        for (const key of Object.keys(nextStores)) {
-          if (nextStores[key].is_running) nextStores[key] = { ...nextStores[key], phase: 'cancelling', is_running: true };
-        }
-        return { ...prev, is_syncing: true, stores: nextStores };
-      });
+      setSyncStatus((prev) =>
+        prev.is_syncing ? { ...prev, is_syncing: true, stores: updateRunningStores(prev.stores, 'cancelling', true) } : prev
+      );
       pushToast('Cancelling sync…', 'info');
     } catch (err) {
       setSyncStatus((prev) => finishSyncState(prev, 'error'));

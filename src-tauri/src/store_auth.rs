@@ -441,18 +441,14 @@ fn extract_param_from_segment_list(list: &str, needle: &str) -> Option<String> {
 fn extract_param_from_str(haystack: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=");
     if let Some((before_frag, frag)) = haystack.split_once('#') {
-        if let Some(val) = extract_param_from_segment_list(frag, &needle) {
-            return Some(val);
-        }
-        if let Some((_, query)) = before_frag.split_once('?') {
-            return extract_param_from_segment_list(query, &needle);
-        }
-        return None;
+        return extract_param_from_segment_list(frag, &needle).or_else(|| {
+            before_frag
+                .split_once('?')
+                .and_then(|(_, q)| extract_param_from_segment_list(q, &needle))
+        });
     }
-    if let Some((_, query)) = haystack.split_once('?') {
-        return extract_param_from_segment_list(query, &needle);
-    }
-    extract_param_from_segment_list(haystack, &needle)
+    let list = haystack.split_once('?').map_or(haystack, |(_, q)| q);
+    extract_param_from_segment_list(list, &needle)
 }
 
 fn extract_query_param(url: &Url, key: &str) -> Option<String> {
@@ -830,9 +826,32 @@ async fn poll_steam(
 }
 
 #[derive(Deserialize)]
-struct GogTokenResponse {
+struct OAuthTokenResponse {
     access_token: Option<String>,
     refresh_token: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+fn save_oauth_tokens(
+    store: &str,
+    expected_gen: u64,
+    label: &str,
+    access_key: &str,
+    refresh_key: &str,
+    account_key: Option<&str>,
+    body: OAuthTokenResponse,
+) -> Result<(), String> {
+    let access = non_empty_raw(body.access_token)
+        .ok_or_else(|| format!("{label} token response missing access_token"))?;
+    let refresh = non_empty_raw(body.refresh_token);
+    let account = non_empty_raw(body.account_id);
+    let mut pairs: Vec<(&str, &str)> = vec![(access_key, access.as_str())];
+    push_opt_secret(&mut pairs, refresh_key, &refresh);
+    if let Some(key) = account_key {
+        push_opt_secret(&mut pairs, key, &account);
+    }
+    save_secrets_atomic(store, expected_gen, &pairs)
 }
 
 async fn poll_gog(win: &WebviewWindow, expected_gen: u64) -> PollOutcome {
@@ -848,11 +867,8 @@ async fn poll_gog(win: &WebviewWindow, expected_gen: u64) -> PollOutcome {
 }
 
 async fn exchange_gog_code(code: &str, expected_gen: u64) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let body: GogTokenResponse = send_json_ok(
+    let client = crate::launchers::build_http_client(20, "GOG")?;
+    let body: OAuthTokenResponse = send_json_ok(
         client.get("https://auth.gog.com/token").query(&[
             ("client_id", GOG_CLIENT_ID),
             ("client_secret", GOG_CLIENT_SECRET),
@@ -863,19 +879,7 @@ async fn exchange_gog_code(code: &str, expected_gen: u64) -> Result<(), String> 
         "GOG token exchange",
     )
     .await?;
-    let access = non_empty_raw(body.access_token)
-        .ok_or_else(|| "GOG token response missing access_token".to_string())?;
-    let refresh = non_empty_raw(body.refresh_token);
-    let mut pairs: Vec<(&str, &str)> = vec![("gog_access_token", access.as_str())];
-    push_opt_secret(&mut pairs, "gog_refresh_token", &refresh);
-    save_secrets_atomic("gog", expected_gen, &pairs)
-}
-
-#[derive(Deserialize)]
-struct EpicTokenResponse {
-    access_token: Option<String>,
-    refresh_token: Option<String>,
-    account_id: Option<String>,
+    save_oauth_tokens("gog", expected_gen, "GOG", "gog_access_token", "gog_refresh_token", None, body)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -925,7 +929,7 @@ fn extract_epic_code_from_page_text(text: &str) -> Option<String> {
 async fn exchange_epic_code(code: &str, expected_gen: u64) -> Result<(), String> {
     ensure_gen("epic", expected_gen)?;
     let client = crate::launchers::build_http_client(20, "Epic")?;
-    let body: EpicTokenResponse = send_json_ok(
+    let body: OAuthTokenResponse = send_json_ok(
         client
             .post("https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token")
             .header("Authorization", format!("Basic {EPIC_BASIC_AUTH}"))
@@ -938,14 +942,7 @@ async fn exchange_epic_code(code: &str, expected_gen: u64) -> Result<(), String>
         "Epic token exchange",
     )
     .await?;
-    let access = non_empty_raw(body.access_token)
-        .ok_or_else(|| "Epic token response missing access_token".to_string())?;
-    let refresh = non_empty_raw(body.refresh_token);
-    let acct = non_empty_raw(body.account_id);
-    let mut pairs: Vec<(&str, &str)> = vec![("epic_access_token", access.as_str())];
-    push_opt_secret(&mut pairs, "epic_refresh_token", &refresh);
-    push_opt_secret(&mut pairs, "epic_account_id", &acct);
-    save_secrets_atomic("epic", expected_gen, &pairs)
+    save_oauth_tokens("epic", expected_gen, "Epic", "epic_access_token", "epic_refresh_token", Some("epic_account_id"), body)
 }
 
 async fn poll_epic(win: &WebviewWindow, expected_gen: u64) -> PollOutcome {
@@ -1043,16 +1040,10 @@ async fn poll_xbox(win: &WebviewWindow, expected_gen: u64) -> PollOutcome {
     PollOutcome::Pending
 }
 
-#[derive(Deserialize)]
-struct XboxTokenExchangeResponse {
-    access_token: Option<String>,
-    refresh_token: Option<String>,
-}
-
 async fn exchange_xbox_code(code: &str, expected_gen: u64) -> Result<(), String> {
     ensure_gen("xbox", expected_gen)?;
     let client = crate::launchers::build_http_client(20, "Xbox")?;
-    let body: XboxTokenExchangeResponse = send_json_ok(
+    let body: OAuthTokenResponse = send_json_ok(
         client.post("https://login.live.com/oauth20_token.srf").form(&[
             ("grant_type", "authorization_code"),
             ("client_id", "38cd2fa8-66fd-4760-afb2-405eb65d5b0c"),

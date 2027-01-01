@@ -15,14 +15,15 @@ use super::steam::fetch_steam_appdetails;
 use super::steamgriddb::{SgdbAssetResponse, SgdbGame, SgdbSearchResponse};
 use super::wikidata::fetch_wikidata_series;
 use super::{
-    clean_game_title, escape_igdb_query, extract_year_from_str,
-    fetch_artwork_by_source_with_year, fetch_game_metadata_with_route_and_art,
-    get_igdb_credentials, get_json_limited, get_json_opt_limited, get_sgdb_api_key,
-    get_with_429_retry, http_client, is_ascii_digits, is_title_match, json_id_string,
-    normalize_exact_title, normalize_non_empty, normalize_release_date_iso,
-    parse_gog_features_controller_support, percent_encode, pick_best_by_year_rule,
-    push_artwork_candidate, query_single_metadata_source, simplified_fallback_query,
-    steam_cdn_candidates, steam_cdn_url, strip_trademark_symbols, MAX_METADATA_BODY_BYTES,
+    apply_pcgw_controller_fallback, apply_wikidata_fallback, clean_game_title, escape_igdb_query,
+    extract_effective_ids, extract_year_from_str, fetch_artwork_by_source_with_year,
+    fetch_game_metadata_with_route_and_art, get_igdb_credentials, get_json_limited,
+    get_json_opt_limited, get_sgdb_api_key, get_with_429_retry, http_client, is_ascii_digits,
+    is_title_match, json_id_string, normalize_exact_title, normalize_non_empty,
+    normalize_release_date_iso, parse_gog_features_controller_support, percent_encode,
+    pick_best_by_year_rule, push_artwork_candidate, query_single_metadata_source,
+    simplified_fallback_query, steam_cdn_candidates, steam_cdn_url, strip_trademark_symbols,
+    MAX_METADATA_BODY_BYTES,
 };
 use crate::models::{ArtworkCandidates, FetchedMetadata, MetadataSearchResult};
 use chrono::{DateTime, Datelike, Utc};
@@ -503,24 +504,17 @@ pub async fn fetch_selected_source_metadata(
         other => return Err(format!("Unsupported metadata source '{other}'")),
     };
 
+    let effective_year = meta.release_year.or(release_year);
     if need_controller {
         if is_rom {
             meta.controller_support = Some("controller".to_string());
-        } else if meta.controller_support.as_deref() != Some("controller") {
-            let eff_steam = steam_app_id.filter(|s| !s.trim().is_empty())
-                .or_else(|| (meta.source == "steam").then_some(meta.external_id.as_deref()).flatten());
-            let eff_gog = gog_product_id.filter(|s| !s.trim().is_empty())
-                .or_else(|| (meta.source == "gog").then_some(meta.external_id.as_deref()).flatten());
-            if let Ok(Some(support)) = fetch_pcgw_controller_support_with_ids(&cleaned, meta.release_year.or(release_year), eff_steam, eff_gog).await {
-                meta.controller_support = Some(support);
-            }
+        } else {
+            let (eff_steam, eff_gog) = extract_effective_ids(&meta, steam_app_id, gog_product_id);
+            apply_pcgw_controller_fallback(&mut meta, &cleaned, effective_year, eff_steam.as_deref(), eff_gog.as_deref(), false).await;
         }
     }
-    if need_franchise && meta.franchise_name.is_none() && source_key != "steamgriddb" {
-        if let Ok(Some((franchise, qid))) = fetch_wikidata_series(&cleaned, meta.release_year.or(release_year), is_rom).await {
-            meta.franchise_name = Some(franchise);
-            if meta.external_franchise_id.is_none() { meta.external_franchise_id = Some(qid); }
-        }
+    if need_franchise && source_key != "steamgriddb" {
+        apply_wikidata_fallback(&mut meta, &cleaned, effective_year, is_rom).await;
     }
     Ok((meta, art))
 }

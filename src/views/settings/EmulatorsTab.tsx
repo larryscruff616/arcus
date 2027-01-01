@@ -8,7 +8,7 @@ import { useArcus } from '../../store/ArcusStore';
 import { arcusApi } from '../../lib/api';
 import type { DetectedEmulator, Emulator, EmulatorPlatform, EmulatorPreset, RetroArchCoreInfo } from '../../types/arcus';
 import {
-  CLS_BTN, CLS_BTN_PRIMARY, CLS_INPUT, CLS_INPUT_CARD, CLS_INPUT_CARD_MONO,
+  CLS_BTN, CLS_BTN_ACCENT, CLS_BTN_PRIMARY, CLS_INPUT, CLS_INPUT_CARD, CLS_INPUT_CARD_MONO,
   CLS_INPUT_MONO, CLS_LABEL, isSyncActive, omitKey, SearchInput, TabHeader, useTabEscape,
 } from './shared';
 import {
@@ -71,7 +71,7 @@ function buildFinalEmulator({ draft, extsDraft, exclsDraft, profExtDrafts }: Dra
 
 function Field({ label, hint, meta, children }: { label: string; hint?: ReactNode; meta?: ReactNode; children: ReactNode }) {
   return (
-    <div>
+    <div className="min-w-0">
       {meta ? (
         <div className="mb-1 flex items-center justify-between gap-2">
           <span className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">{label}</span>
@@ -93,7 +93,7 @@ function PathField({
 }) {
   return (
     <Field label={label} meta={meta}>
-      <div className="flex gap-2">
+      <div className="flex min-w-0 gap-2">
         <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className={`${CLS_INPUT_MONO} min-w-0 flex-1`} />
         <button type="button" onClick={onBrowse} className={`${CLS_BTN} shrink-0`}>Browse</button>
       </div>
@@ -109,11 +109,11 @@ function RomFoldersEditor({
 }) {
   const rows = romFolders.length === 0 ? [''] : romFolders;
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <span className={CLS_LABEL}>ROM Folders ({romFolders.length})</span>
       <div className="space-y-1.5">
         {rows.map((folder, idx) => (
-          <div key={`${platId}-folder-${idx}`} className="flex gap-2">
+          <div key={`${platId}-folder-${idx}`} className="flex min-w-0 gap-2">
             <input value={folder} onChange={(e) => onUpdate(idx, e.target.value)} placeholder="Paste or browse ROM folder path..." className={`${CLS_INPUT_CARD_MONO} min-w-0 flex-1`} />
             <button type="button" onClick={() => onBrowse(idx)} className={`${CLS_BTN} shrink-0`}>Browse</button>
             {romFolders.length >= 1 && (
@@ -217,50 +217,51 @@ function EmulatorListPane({
 }
 
 function RetroArchCorePicker({
-  search, onSearch, loading, totalCores, filteredCores, onPick, onClose,
+  search, onSearch, loading, hasExePath, totalCores, filteredCores, onPick, onClose,
 }: {
-  search: string; onSearch: (v: string) => void; loading: boolean; totalCores: number;
+  search: string; onSearch: (v: string) => void; loading: boolean; hasExePath: boolean; totalCores: number;
   filteredCores: RetroArchCoreInfo[]; onPick: (core: RetroArchCoreInfo) => void; onClose: () => void;
 }) {
+  const emptyMsg = !hasExePath
+    ? 'Set the RetroArch executable path above to detect your installed cores.'
+    : totalCores === 0
+      ? "No installed RetroArch cores found in the cores folder. Download cores in RetroArch's Online Updater or add a Custom Profile."
+      : 'No matching installed cores found.';
+
   return (
-    <div className="arcus-animate-in space-y-2 rounded-none border border-[#06C8C8]/30 bg-[#0E1015] p-2.5">
-      <div className="flex items-center gap-2">
+    <div className="arcus-animate-in min-w-0 space-y-2 overflow-hidden rounded-none border border-[#06C8C8]/30 bg-[#0E1015] p-2.5">
+      <div className="flex min-w-0 items-center gap-2">
         <SearchInput
           autoFocus
           value={search}
           onChange={onSearch}
-          placeholder="Search cores or platforms (e.g. mGBA, Genesis, SNES, PS1)..."
-          className="flex-1 bg-[#161B26]"
+          placeholder="Search installed cores or platforms (e.g. mGBA, Genesis, SNES, PS1)..."
+          className="min-w-0 flex-1 bg-[#161B26]"
           inputClassName="text-[11px]"
         />
-        <button type="button" onClick={onClose} className="rounded-none border border-white/10 bg-[#161B26] p-1 text-slate-400 hover:text-white" title="Close core picker">
+        <button type="button" onClick={onClose} className="shrink-0 rounded-none border border-white/10 bg-[#161B26] p-1 text-slate-400 hover:text-white" title="Close core picker">
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
-      <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+      <div className="max-h-56 min-w-0 space-y-1 overflow-x-hidden overflow-y-auto pr-0.5">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-4 text-[11px] text-slate-400">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" />Loading RetroArch cores…
           </div>
         ) : filteredCores.length === 0 ? (
-          <p className="py-4 text-center text-[11px] text-slate-500">
-            {totalCores === 0 ? 'No RetroArch cores detected. Set the RetroArch executable path above or add a Custom Profile.' : 'No matching cores found.'}
-          </p>
+          <p className="py-4 text-center text-[11px] text-slate-500">{emptyMsg}</p>
         ) : filteredCores.map((core) => (
           <button
             key={core.id}
             type="button"
             onClick={() => onPick(core)}
-            className="flex w-full items-center justify-between gap-2 rounded-none border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-[#06C8C8]/30 hover:bg-white/[0.05]"
+            className="flex w-full min-w-0 items-center justify-between gap-2 rounded-none border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-[#06C8C8]/30 hover:bg-white/[0.05]"
           >
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-[12px] font-medium text-slate-100">{core.name}</span>
-                {core.installed && <span className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-1.5 py-0.5 text-[9px] font-semibold text-[#2DD4BF]">Installed</span>}
-              </div>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12px] font-medium text-slate-100">{core.name}</div>
               <p className="truncate text-[10px] text-slate-400">{core.platforms.join(', ')}</p>
             </div>
-            <span className="shrink-0 font-mono text-[10px] text-slate-500">{core.core_file}</span>
+            <span className="max-w-[45%] shrink-0 truncate font-mono text-[10px] text-slate-500">{core.core_file}</span>
           </button>
         ))}
       </div>
@@ -269,12 +270,13 @@ function RetroArchCorePicker({
 }
 
 function PlatformProfileCard({
-  plat, isRa, isExpanded, retroArchCores, platformSuggestions, extDraft, excludeDraft,
+  plat, isRa, isExpanded, installedCores, allCores, loadingCores, platformSuggestions, extDraft, excludeDraft,
   onToggleExpand, onChangeCore, onUpdatePlat, onChangeExt, onChangeExclude,
   onUpdateFolder, onBrowseFolder, onAddFolder, onRemoveFolder, onRemove,
 }: {
   plat: EmulatorPlatform; isRa: boolean; isExpanded: boolean;
-  retroArchCores: RetroArchCoreInfo[]; platformSuggestions: string[]; extDraft: string; excludeDraft: string;
+  installedCores: RetroArchCoreInfo[]; allCores: RetroArchCoreInfo[]; loadingCores: boolean;
+  platformSuggestions: string[]; extDraft: string; excludeDraft: string;
   onToggleExpand: () => void; onChangeCore: (coreId: string) => void;
   onUpdatePlat: (patch: Partial<EmulatorPlatform>, immediate?: boolean) => void;
   onChangeExt: (v: string) => void; onChangeExclude: (v: string) => void;
@@ -283,21 +285,22 @@ function PlatformProfileCard({
 }) {
   const romFolders = parseJsonStringArray(plat.rom_folders_json, true);
   const validCount = romFolders.filter((f) => f.trim().length > 0).length;
-  const matchedCore = isRa ? findMatchingRetroArchCore(plat, retroArchCores) : null;
-  const coreSelectValue = matchedCore ? matchedCore.id : plat.profile_name ? 'saved-missing' : 'custom';
+  const matchedInstalled = isRa ? findMatchingRetroArchCore(plat, installedCores) : null;
+  const matchedKnown = matchedInstalled ?? (isRa ? findMatchingRetroArchCore(plat, allCores) : null);
+  const coreSelectValue = matchedInstalled ? matchedInstalled.id : plat.profile_name || matchedKnown ? 'saved-missing' : 'custom';
   const listId = `arcus-core-platforms-${plat.id}`;
-  const corePlatformOptions = matchedCore
-    ? [...matchedCore.platforms, ...platformSuggestions.filter((s) => !matchedCore.platforms.some((cp) => cp.toLowerCase() === s.toLowerCase()))]
+  const corePlatformOptions = matchedKnown
+    ? [...matchedKnown.platforms, ...platformSuggestions.filter((s) => !matchedKnown.platforms.some((cp) => cp.toLowerCase() === s.toLowerCase()))]
     : platformSuggestions;
 
   return (
-    <div className="rounded-none border border-white/[0.08] bg-[#0E1015]">
+    <div className="min-w-0 rounded-none border border-white/[0.08] bg-[#0E1015]">
       {isRa && (
-        <div className="flex items-center justify-between gap-2 px-2.5 py-2 hover:bg-white/[0.03]">
+        <div className="flex min-w-0 items-center justify-between gap-2 px-2.5 py-2 hover:bg-white/[0.03]">
           <button type="button" onClick={onToggleExpand} className="flex min-w-0 flex-1 items-center gap-2 text-left">
             {isExpanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />}
-            <span className="truncate text-[12px] font-semibold text-slate-100">{matchedCore?.name || plat.profile_name || plat.platform_name || 'Core Profile'}</span>
-            {plat.platform_name && <span className="shrink-0 rounded-none border border-white/10 bg-[#161B26] px-1.5 py-0.5 text-[10px] text-slate-300">{plat.platform_name}</span>}
+            <span className="truncate text-[12px] font-semibold text-slate-100">{matchedKnown?.name || plat.profile_name || plat.platform_name || 'Core Profile'}</span>
+            {plat.platform_name && <span className="max-w-[40%] shrink-0 truncate rounded-none border border-white/10 bg-[#161B26] px-1.5 py-0.5 text-[10px] text-slate-300">{plat.platform_name}</span>}
             <span className="truncate text-[10px] text-slate-500">{validCount} {validCount === 1 ? 'folder' : 'folders'}</span>
           </button>
           <InlineConfirmActions label={<Trash2 className="h-3.5 w-3.5" />} buttonClassName="border-rose-500/30 bg-rose-500/10 p-1 text-rose-300 hover:bg-rose-500/20" onConfirm={onRemove} />
@@ -305,19 +308,21 @@ function PlatformProfileCard({
       )}
 
       {isExpanded && (
-        <div className={`space-y-2.5 p-2.5 ${isRa ? 'border-t border-white/[0.06]' : ''}`}>
+        <div className={`min-w-0 space-y-2.5 p-2.5 ${isRa ? 'border-t border-white/[0.06]' : ''}`}>
           {isRa ? (
             <>
               <Field label="Core / Profile">
                 <select value={coreSelectValue} onChange={(e) => onChangeCore(e.target.value)} className={`${CLS_INPUT_CARD} w-full`}>
-                  {plat.profile_name && !matchedCore && <option value="saved-missing">{plat.profile_name} (not detected)</option>}
-                  {retroArchCores.map((core) => <option key={core.id} value={core.id}>{core.name}{core.installed ? ' (Installed)' : ''}</option>)}
+                  {!matchedInstalled && (plat.profile_name || matchedKnown) && (
+                    <option value="saved-missing">{plat.profile_name || matchedKnown?.name} {loadingCores ? '(loading…)' : '(not installed)'}</option>
+                  )}
+                  {installedCores.map((core) => <option key={core.id} value={core.id}>{core.name}</option>)}
                   <option value="custom">Custom</option>
                 </select>
               </Field>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
                 <Field label="Platform Name">
-                  <input list={listId} value={plat.platform_name} onChange={(e) => onUpdatePlat({ platform_name: e.target.value })} placeholder={matchedCore?.platforms[0] ?? 'e.g. Sega Genesis, Game Boy Advance'} className={`${CLS_INPUT_CARD} w-full`} />
+                  <input list={listId} value={plat.platform_name} onChange={(e) => onUpdatePlat({ platform_name: e.target.value })} placeholder={matchedKnown?.platforms[0] ?? 'e.g. Sega Genesis, Game Boy Advance'} className={`${CLS_INPUT_CARD} w-full`} />
                   <datalist id={listId}>{corePlatformOptions.map((opt) => <option key={opt} value={opt} />)}</datalist>
                 </Field>
                 <Field label="File Types (Profile)">
@@ -479,11 +484,18 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
   const platformSuggestions = useMemo(() => collectPlatformSuggestions(settings.generations, presets), [settings.generations, presets]);
   const matchedEmuPreset = useMemo(() => (emuDraft?.preset_id ? (presets.find((p) => p.id === emuDraft.preset_id) ?? null) : null), [emuDraft?.preset_id, presets]);
 
+  const installedRetroArchCores = useMemo(
+    () => retroArchCores.filter((c) => c.installed),
+    [retroArchCores]
+  );
+
   const filteredRetroArchCores = useMemo(() => {
     const q = corePickerSearch.trim().toLowerCase();
-    const list = q ? retroArchCores.filter((c) => c.name.toLowerCase().includes(q) || c.core_file.toLowerCase().includes(q) || c.platforms.some((pl) => pl.toLowerCase().includes(q))) : retroArchCores;
-    return [...list].sort((a, b) => (a.installed !== b.installed ? (a.installed ? -1 : 1) : byName(a, b)));
-  }, [retroArchCores, corePickerSearch]);
+    const list = q
+      ? installedRetroArchCores.filter((c) => c.name.toLowerCase().includes(q) || c.core_file.toLowerCase().includes(q) || c.platforms.some((pl) => pl.toLowerCase().includes(q)))
+      : installedRetroArchCores;
+    return [...list].sort(byName);
+  }, [installedRetroArchCores, corePickerSearch]);
 
   const saveDraftDirect = async (target: DraftSnapshot | null): Promise<Emulator | null> => {
     if (!target) return null;
@@ -713,7 +725,7 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
   const handleChangePlatformCore = (plat: EmulatorPlatform, coreId: string) => {
     if (!snapRef.current || coreId === 'saved-missing') return;
     if (coreId === 'custom') return updatePlatformDraft(plat.id, { profile_name: null }, true);
-    const core = retroArchCores.find((c) => c.id === coreId);
+    const core = installedRetroArchCores.find((c) => c.id === coreId);
     if (!core) return;
     const extJson = JSON.stringify(core.file_extensions ?? []);
     const curLower = plat.platform_name.trim().toLowerCase();
@@ -836,13 +848,13 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
           <ChevronRight className={`h-3.5 w-3.5 transition-transform ${presetDropdownOpen ? 'rotate-90' : ''}`} />
         </button>
         {presetDropdownOpen && (
-          <div className="arcus-animate-in mt-2 rounded-none border border-white/12 bg-[#161B26] p-3 shadow-2xl">
+          <div className="arcus-animate-in mt-2 min-w-0 overflow-hidden rounded-none border border-white/12 bg-[#161B26] p-3 shadow-2xl">
             <input autoFocus value={presetSearch} onChange={(e) => setPresetSearch(e.target.value)} placeholder="Search emulators or platforms (e.g. PCSX2, Dolphin, SNES, RetroArch)..." className={`${CLS_INPUT} mb-2.5 w-full`} />
-            <div className="max-h-[min(28rem,55vh)] space-y-1 overflow-y-auto">
+            <div className="max-h-[min(28rem,55vh)] min-w-0 space-y-1 overflow-x-hidden overflow-y-auto">
               {filteredPresets.map((p) => (
-                <button key={p.id} type="button" onClick={() => void handleAddPresetEmulator(p)} className="flex w-full items-center justify-between rounded-none px-2.5 py-1 text-left text-[12px] text-slate-200 hover:bg-white/6">
-                  <span className="font-medium">{p.name}</span>
-                  <span className="truncate pl-4 text-[10px] text-slate-500">{p.platforms.slice(0, 3).join(', ')}</span>
+                <button key={p.id} type="button" onClick={() => void handleAddPresetEmulator(p)} className="flex w-full min-w-0 items-center justify-between gap-4 rounded-none px-2.5 py-1 text-left text-[12px] text-slate-200 hover:bg-white/6">
+                  <span className="shrink-0 font-medium">{p.name}</span>
+                  <span className="min-w-0 truncate text-[10px] text-slate-500">{p.platforms.slice(0, 3).join(', ')}</span>
                 </button>
               ))}
               {filteredPresets.length === 0 && <p className="py-4 text-center text-[12px] text-slate-500">No matching presets found.</p>}
@@ -853,7 +865,7 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
 
       <datalist id="arcus-platform-suggestions">{platformSuggestions.map((p) => <option key={p} value={p} />)}</datalist>
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-[232px_1fr]">
+      <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-[232px_minmax(0,1fr)]">
         <EmulatorListPane
           emulators={emulators}
           selectedEmuId={selectedEmuId}
@@ -873,7 +885,7 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
             No emulators configured yet. Click <span className="font-medium text-slate-300">+ Add</span> inside the list header, <span className="font-medium text-slate-300">Auto-Detect</span> underneath it, or <span className="font-medium text-slate-300">Add Custom Emulator</span> above.
           </div>
         ) : emuDraft ? (
-          <SectionCard className="space-y-3.5">
+          <SectionCard className="min-w-0 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
               <div className="flex min-w-0 items-center gap-2">
                 <Cpu className="h-4 w-4 shrink-0 text-[#06C8C8]" />
@@ -918,9 +930,9 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
               </Field>
             </div>
 
-            <div className="space-y-2.5 border-t border-white/[0.06] pt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
+            <div className="min-w-0 space-y-2.5 border-t border-white/[0.06] pt-3">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
                   <h3 className="text-[12px] font-semibold text-slate-100">{selectedIsRetroArch ? 'RetroArch Core Profiles & ROM Folders' : 'Platforms & ROM Folders'}</h3>
                   <p className="text-[10px] text-slate-500">
                     {selectedIsRetroArch
@@ -957,7 +969,8 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
                   search={corePickerSearch}
                   onSearch={setCorePickerSearch}
                   loading={loadingRetroArchCores}
-                  totalCores={retroArchCores.length}
+                  hasExePath={Boolean(emuDraft.executable_path?.trim())}
+                  totalCores={installedRetroArchCores.length}
                   filteredCores={filteredRetroArchCores}
                   onPick={handleAddRetroArchCoreProfile}
                   onClose={() => setCorePickerOpen(false)}
@@ -967,18 +980,20 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
               {(emuDraft.platforms ?? []).length === 0 ? (
                 <div className="rounded-none border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-slate-500">
                   {selectedIsRetroArch
-                    ? 'No core profiles configured yet. Click "+ Add Core Profile" to pick a RetroArch core and ROM folder.'
+                    ? 'No core profiles configured yet. Click "+ Add Core Profile" to pick an installed RetroArch core and ROM folder.'
                     : 'No platforms configured yet. Click "+ Add Platform" to add a ROM scan folder.'}
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="min-w-0 space-y-2.5">
                   {(emuDraft.platforms ?? []).map((plat) => (
                     <PlatformProfileCard
                       key={plat.id}
                       plat={plat}
                       isRa={selectedIsRetroArch}
                       isExpanded={!selectedIsRetroArch || Boolean(expandedRetroArchProfiles[plat.id])}
-                      retroArchCores={retroArchCores}
+                      installedCores={installedRetroArchCores}
+                      allCores={retroArchCores}
+                      loadingCores={loadingRetroArchCores}
                       platformSuggestions={platformSuggestions}
                       extDraft={snap.profExtDrafts[plat.id] ?? formatExtensionsDraft(plat.file_extensions_json)}
                       excludeDraft={snap.exclsDraft[plat.id] ?? ''}
@@ -1015,7 +1030,7 @@ export function EmulatorsTab({ onRegisterFlush, onRegisterCancelTimer, onRegiste
                   type="button"
                   disabled={scanningEmuId === emuDraft.id || savingEmu || isAnySyncRunning}
                   onClick={() => void handleScanEmu()}
-                  className="inline-flex items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:opacity-50"
+                  className={`${CLS_BTN_ACCENT} px-3 py-1 text-[12px]`}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${scanningEmuId === emuDraft.id ? 'animate-spin' : ''}`} />
                   Scan ROMs Now

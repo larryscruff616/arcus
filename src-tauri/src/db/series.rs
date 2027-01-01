@@ -1,9 +1,24 @@
 use crate::models::Series;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
-use super::{ensure_collection_suffix, make_sort_title, map_series_row, normalize_optional_trimmed, query_all, sanitize_title, with_immediate_tx};
+use super::{ensure_collection_suffix, exec_sql, exists_row, list_series_descendants, make_sort_title, map_series_row, normalize_optional_trimmed, query_all, sanitize_title, with_immediate_tx};
 
 const SERIES_COLS: &str = "id, parent_series_id, name, sort_title, overview, display_mode, sort_mode, sort_position, poster_path, hero_path, logo_path, external_franchise_id, is_manual_override, collapse_in_library, custom_sub_order";
+
+fn clean_non_empty_title(raw: &str) -> Result<String, String> {
+    let clean = sanitize_title(raw);
+    if clean.is_empty() {
+        return Err("Series name cannot be empty".to_string());
+    }
+    Ok(clean)
+}
+
+fn require_series_affected(affected: usize, series_id: &str) -> Result<(), String> {
+    if affected == 0 {
+        return Err(format!("Series not found: {series_id}"));
+    }
+    Ok(())
+}
 
 pub fn list_series(conn: &Connection) -> Result<Vec<Series>, String> {
     query_all(conn, &format!("SELECT {SERIES_COLS} FROM series ORDER BY LOWER(name) ASC, name ASC"), [], map_series_row)
@@ -17,10 +32,7 @@ pub fn create_series(
     sort_mode: Option<&str>,
     is_manual_override: bool,
 ) -> Result<Series, String> {
-    let clean_name = sanitize_title(name);
-    if clean_name.is_empty() {
-        return Err("Series name cannot be empty".to_string());
-    }
+    let clean_name = clean_non_empty_title(name)?;
     let parent_series_id = parent_series_id.map(str::trim).filter(|s| !s.is_empty());
     let id = Uuid::new_v4().to_string();
     let final_name = if parent_series_id.is_none() { ensure_collection_suffix(&clean_name) } else { clean_name };
@@ -60,10 +72,7 @@ pub fn create_series(
 }
 
 pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
-    let clean_name = sanitize_title(&series.name);
-    if clean_name.is_empty() {
-        return Err("Series name cannot be empty".to_string());
-    }
+    let clean_name = clean_non_empty_title(&series.name)?;
     let parent_series_id = normalize_optional_trimmed(series.parent_series_id.as_deref());
     if parent_series_id.as_deref() == Some(series.id.as_str()) {
         return Err("A series cannot be its own parent".to_string());
@@ -73,20 +82,19 @@ pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
 
     with_immediate_tx(conn, "update_series", || {
         if let Some(ref pid) = parent_series_id {
-            let creates_cycle: bool = conn
-                .query_row(
-                    "WITH RECURSIVE ancestors(id) AS (
-                         SELECT id FROM series WHERE id = ?1
-                         UNION
-                         SELECT s.parent_series_id FROM series s
-                         INNER JOIN ancestors a ON s.id = a.id
-                         WHERE s.parent_series_id IS NOT NULL
-                     )
-                     SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)",
-                    params![pid, series.id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| format!("Failed to validate series hierarchy: {e}"))?;
+            let creates_cycle = exists_row(
+                conn,
+                "WITH RECURSIVE ancestors(id) AS (
+                     SELECT id FROM series WHERE id = ?1
+                     UNION
+                     SELECT s.parent_series_id FROM series s
+                     INNER JOIN ancestors a ON s.id = a.id
+                     WHERE s.parent_series_id IS NOT NULL
+                 )
+                 SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)",
+                params![pid, series.id],
+            )
+            .map_err(|e| format!("Failed to validate series hierarchy: {e}"))?;
             if creates_cycle {
                 return Err("Cannot set parent series: would create a cycle".to_string());
             }
@@ -107,10 +115,7 @@ pub fn update_series(conn: &Connection, series: &Series) -> Result<(), String> {
                 ],
             )
             .map_err(|e| format!("Failed to update series: {e}"))?;
-        if affected == 0 {
-            return Err(format!("Series not found: {}", series.id));
-        }
-        Ok(())
+        require_series_affected(affected, &series.id)
     })
 }
 
@@ -127,10 +132,7 @@ pub fn set_series_poster(
             params![series_id, poster_path, manual_override],
         )
         .map_err(|e| format!("Failed to update series poster: {e}"))?;
-    if affected == 0 {
-        return Err(format!("Series not found: {series_id}"));
-    }
-    Ok(())
+    require_series_affected(affected, series_id)
 }
 
 /// Promotes a Sub-Series out of its parent Main Series into an independent top-level Series card.
@@ -159,17 +161,12 @@ pub fn delete_series(conn: &Connection, series_id: &str) -> Result<(), String> {
             .optional()
             .map_err(|e| format!("Failed to read series parent: {e}"))?
             .ok_or_else(|| format!("Series not found: {series_id}"))?;
-        conn.execute("UPDATE series SET parent_series_id = ?2 WHERE parent_series_id = ?1", params![series_id, parent_id])
-            .map_err(|e| e.to_string())?;
-        conn.execute("UPDATE games SET series_id = NULL WHERE series_id = ?1", params![series_id])
-            .map_err(|e| e.to_string())?;
+        exec_sql(conn, "UPDATE series SET parent_series_id = ?2 WHERE parent_series_id = ?1", params![series_id, parent_id])?;
+        exec_sql(conn, "UPDATE games SET series_id = NULL WHERE series_id = ?1", params![series_id])?;
         let affected = conn
             .execute("DELETE FROM series WHERE id = ?1", params![series_id])
             .map_err(|e| format!("Failed to delete series: {e}"))?;
-        if affected == 0 {
-            return Err(format!("Series not found: {series_id}"));
-        }
-        Ok(())
+        require_series_affected(affected, series_id)
     })
 }
 
@@ -195,23 +192,9 @@ pub fn delete_unused_series(conn: &Connection) -> Result<usize, String> {
 
         let mut deleted_count = 0usize;
         for top_id in &unused_top_ids {
-            let descendant_ids = query_all(
-                conn,
-                "WITH RECURSIVE desc_tree(id, depth) AS (
-                     SELECT id, 0 FROM series WHERE id = ?1
-                     UNION
-                     SELECT s.id, d.depth + 1 FROM series s INNER JOIN desc_tree d ON s.parent_series_id = d.id
-                 )
-                 SELECT id FROM desc_tree ORDER BY depth DESC",
-                params![top_id],
-                |r| r.get::<_, String>(0),
-            )?;
-            for sid in descendant_ids {
-                conn.execute("UPDATE games SET series_id = NULL WHERE series_id = ?1", params![sid])
-                    .map_err(|e| e.to_string())?;
-                deleted_count += conn
-                    .execute("DELETE FROM series WHERE id = ?1", params![sid])
-                    .map_err(|e| e.to_string())?;
+            for sid in list_series_descendants(conn, top_id)? {
+                exec_sql(conn, "UPDATE games SET series_id = NULL WHERE series_id = ?1", params![sid])?;
+                deleted_count += exec_sql(conn, "DELETE FROM series WHERE id = ?1", params![sid])?;
             }
         }
 
@@ -236,9 +219,7 @@ pub fn delete_unused_series(conn: &Connection) -> Result<usize, String> {
             |r| r.get::<_, String>(0),
         )?;
         for sub_id in empty_sub_ids {
-            deleted_count += conn
-                .execute("DELETE FROM series WHERE id = ?1", params![sub_id])
-                .map_err(|e| e.to_string())?;
+            deleted_count += exec_sql(conn, "DELETE FROM series WHERE id = ?1", params![sub_id])?;
         }
         Ok(deleted_count)
     })

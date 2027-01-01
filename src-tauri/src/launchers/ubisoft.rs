@@ -91,35 +91,27 @@ fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
+fn read_pb_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_pb_varint(buf, pos)?).ok()?;
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
 fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Option<()> {
     match wire_type {
         0 => {
-            let _ = read_pb_varint(buf, pos)?;
+            read_pb_varint(buf, pos)?;
             Some(())
         }
-        1 => {
-            let next = pos.checked_add(8)?;
-            if next > buf.len() {
-                return None;
-            }
-            *pos = next;
-            Some(())
+        1 | 5 => {
+            let width = if wire_type == 1 { 8 } else { 4 };
+            let next = pos.checked_add(width)?;
+            (next <= buf.len()).then(|| *pos = next)
         }
         2 => {
-            let len = usize::try_from(read_pb_varint(buf, pos)?).ok()?;
-            let next = pos.checked_add(len)?;
-            if next > buf.len() {
-                return None;
-            }
-            *pos = next;
-            Some(())
-        }
-        5 => {
-            let next = pos.checked_add(4)?;
-            if next > buf.len() {
-                return None;
-            }
-            *pos = next;
+            read_pb_bytes(buf, pos)?;
             Some(())
         }
         _ => None,
@@ -131,18 +123,11 @@ fn decode_uplay_cache_game(buf: &[u8]) -> Option<UplayCacheGame> {
     let mut entry = UplayCacheGame::default();
     while pos < buf.len() {
         let tag = read_pb_varint(buf, &mut pos)?;
-        let field = tag >> 3;
-        let wire = tag & 0x07;
+        let (field, wire) = (tag >> 3, tag & 0x07);
         match (field, wire) {
             (1, 0) => entry.uplay_id = u32::try_from(read_pb_varint(buf, &mut pos)?).ok()?,
             (2, 0) => entry.install_id = u32::try_from(read_pb_varint(buf, &mut pos)?).ok()?,
-            (3, 2) => {
-                let len = usize::try_from(read_pb_varint(buf, &mut pos)?).ok()?;
-                let end = pos.checked_add(len)?;
-                let slice = buf.get(pos..end)?;
-                pos = end;
-                entry.game_info = String::from_utf8_lossy(slice).into_owned();
-            }
+            (3, 2) => entry.game_info = String::from_utf8_lossy(read_pb_bytes(buf, &mut pos)?).into_owned(),
             _ => skip_pb_field(buf, &mut pos, wire)?,
         }
     }
@@ -156,22 +141,11 @@ fn decode_uplay_cache_collection(buf: &[u8]) -> Vec<UplayCacheGame> {
         let Some(tag) = read_pb_varint(buf, &mut pos) else {
             break;
         };
-        let field = tag >> 3;
-        let wire = tag & 0x07;
+        let (field, wire) = (tag >> 3, tag & 0x07);
         if field == 1 && wire == 2 {
-            let Some(len_u64) = read_pb_varint(buf, &mut pos) else {
+            let Some(slice) = read_pb_bytes(buf, &mut pos) else {
                 break;
             };
-            let Ok(len) = usize::try_from(len_u64) else {
-                break;
-            };
-            let Some(end) = pos.checked_add(len) else {
-                break;
-            };
-            let Some(slice) = buf.get(pos..end) else {
-                break;
-            };
-            pos = end;
             if let Some(entry) = decode_uplay_cache_game(slice) {
                 out.push(entry);
             }

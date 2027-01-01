@@ -88,36 +88,43 @@ fn atomic_replace_with_bak(tmp_path: &Path, dest_path: &Path, context: &str) -> 
     Ok(())
 }
 
-pub fn backup_database(src_path: &Path, dest_path: &Path) -> Result<u64, String> {
+fn prepare_db_op<'a>(src_path: &Path, dest_path: &'a Path, src_label: &str, same_err: &str) -> Result<&'a Path, String> {
     if !src_path.exists() {
-        return Err(format!("Database file not found: {}", src_path.display()));
+        return Err(format!("{src_label} not found: {}", src_path.display()));
     }
     if paths_refer_to_same_file(src_path, dest_path) {
-        return Err("Backup destination cannot be the same file as the live database".to_string());
+        return Err(same_err.to_string());
     }
     let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    Ok(parent)
+}
+
+fn file_len(path: &Path, label: &str) -> Result<u64, String> {
+    Ok(std::fs::metadata(path).map_err(|e| format!("Failed to stat {label}: {e}"))?.len())
+}
+
+fn build_backup_entry(file_name: String, path: &Path, meta: &std::fs::Metadata) -> AutoBackupEntry {
+    AutoBackupEntry {
+        file_name,
+        path: path.to_string_lossy().to_string(),
+        size_bytes: meta.len(),
+        created_at: file_modified_rfc3339(meta),
+    }
+}
+
+pub fn backup_database(src_path: &Path, dest_path: &Path) -> Result<u64, String> {
+    let parent = prepare_db_op(src_path, dest_path, "Database file", "Backup destination cannot be the same file as the live database")?;
     let tmp_path = temp_db_path(parent, &file_name_or(dest_path, "backup.db"));
     vacuum_into_temp(src_path, &tmp_path, "backup")?;
     atomic_replace_with_bak(&tmp_path, dest_path, "backup")?;
-    Ok(std::fs::metadata(dest_path)
-        .map_err(|e| format!("Failed to stat backup file: {e}"))?
-        .len())
+    file_len(dest_path, "backup file")
 }
 
 pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String> {
-    if !src_path.exists() {
-        return Err(format!("Backup file not found: {}", src_path.display()));
-    }
-    if paths_refer_to_same_file(src_path, dest_path) {
-        return Err("Restore source cannot be the same file as the destination database".to_string());
-    }
-    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let parent = prepare_db_op(src_path, dest_path, "Backup file", "Restore source cannot be the same file as the destination database")?;
 
     // DB-30: Copy source backup (and any sibling -wal/-shm sidecars) to a writable temp copy
     // so WAL-mode backups located in read-only directories can be validated and restored cleanly.
@@ -211,9 +218,7 @@ pub fn restore_database(src_path: &Path, dest_path: &Path) -> Result<u64, String
     clear_initialized_db_path(dest_path);
     drop(_init_guard);
 
-    Ok(std::fs::metadata(dest_path)
-        .map_err(|e| format!("Failed to stat restored database: {e}"))?
-        .len())
+    file_len(dest_path, "restored database")
 }
 
 pub(super) fn is_auto_backup_filename(name: &str) -> bool {
@@ -244,12 +249,7 @@ pub fn list_auto_backups(backup_dir: &Path) -> Result<Vec<AutoBackupEntry>, Stri
             continue;
         };
         let Ok(meta) = entry.metadata() else { continue };
-        entries.push(AutoBackupEntry {
-            file_name,
-            path: path.to_string_lossy().to_string(),
-            size_bytes: meta.len(),
-            created_at: file_modified_rfc3339(&meta),
-        });
+        entries.push(build_backup_entry(file_name, &path, &meta));
     }
     entries.sort_by(|a, b| b.file_name.cmp(&a.file_name));
     Ok(entries)
@@ -300,10 +300,5 @@ pub fn run_daily_auto_backup(
     }
 
     let meta = std::fs::metadata(&dest_path).map_err(|e| format!("Failed to stat auto backup: {e}"))?;
-    Ok(Some(AutoBackupEntry {
-        file_name,
-        path: dest_path.to_string_lossy().to_string(),
-        size_bytes: meta.len(),
-        created_at: file_modified_rfc3339(&meta),
-    }))
+    Ok(Some(build_backup_entry(file_name, &dest_path, &meta)))
 }

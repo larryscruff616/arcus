@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, GitMerge, Layers, type LucideIcon, Pencil, Search, Trash2, X } from 'lucide-react';
 import { useArcusCore } from '../store/ArcusStore';
 import type { CompletionStatus } from '../types/arcus';
-import { sortSeriesFlatAZ, STATUS_LABELS } from '../lib/format';
-import { CollectionPicker, type CollectionPickerItem } from './CollectionPicker';
+import { STATUS_LABELS } from '../lib/format';
+import { buildSeriesPickerItems, CollectionPicker } from './CollectionPicker';
 
 const COMPLETION_STATUS_OPTIONS: CompletionStatus[] = ['unplayed', 'playing', 'completed'];
 const TONE_CLS = {
@@ -45,13 +45,7 @@ export function BulkActionBar() {
     return selectedGameIds.every((id) => Boolean(byId.get(id)?.is_hidden));
   }, [games, selectedGameIds]);
 
-  const seriesItems = useMemo<CollectionPickerItem[]>(() => {
-    const byId = new Map(series.map((s) => [s.id, s]));
-    return sortSeriesFlatAZ(series).map((s) => ({
-      id: s.id, label: s.name, isSub: Boolean(s.parent_series_id),
-      parentLabel: s.parent_series_id ? byId.get(s.parent_series_id)?.name : undefined,
-    }));
-  }, [series]);
+  const seriesItems = useMemo(() => buildSeriesPickerItems(series), [series]);
 
   if (!selectedKeys.length || !selectedGameIds.length) return null;
   const closeMenu = () => setOpenMenu('none');

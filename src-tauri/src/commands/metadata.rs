@@ -1,17 +1,17 @@
 //! Metadata enrichment, bulk metadata updates, artwork/banner depot, and credential commands.
 
 use super::{
-    apply_franchise_and_collection, emit_library_updated, emit_sync_progress, is_blank,
-    is_job_cancelled, make_sync_status, open_default_db, persist_and_emit_sync_status,
-    resolve_resource_path, resolve_route_for_launcher, update_app_settings_json,
-    GameMetadataGuard, JobGuard, ACTIVE_JOB_ID, SYNC_CANCEL,
+    apply_franchise_and_collection, emit_library_updated, emit_sync_error, emit_sync_progress,
+    is_blank, is_job_cancelled, make_sync_status, open_default_db, persist_and_emit_sync_status,
+    resolve_resource_path, resolve_route_for_launcher, resolve_routes_map,
+    update_app_settings_json, GameMetadataGuard, JobGuard, ACTIVE_JOB_ID, SYNC_CANCEL,
 };
 use crate::{artwork, credentials, db, metadata, smart_match};
 use crate::models::{
-    compute_game_generation, default_source_metadata_routes, normalize_controller_support,
-    ApplyMetadataResult, ArtworkCandidate, ArtworkCandidates, ArtworkPaths, BannerManifest,
-    BannerUpdateStatus, BulkSelectedMetadataRequest, FetchedMetadata, Game, GameSource,
-    GenerationRule, MetadataSearchResult, SourceMetadataRoute, StoreSyncStatus,
+    compute_game_generation, normalize_controller_support, ApplyMetadataResult, ArtworkCandidate,
+    ArtworkCandidates, ArtworkPaths, BannerManifest, BannerUpdateStatus,
+    BulkSelectedMetadataRequest, FetchedMetadata, Game, GameSource, GenerationRule,
+    MetadataSearchResult, SourceMetadataRoute, StoreSyncStatus,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -182,11 +182,6 @@ fn emit_complete_empty(app: &AppHandle, status_key: String, detail: &str) -> Sto
     done
 }
 
-fn emit_error_status(app: &AppHandle, status_key: String, err: &str) {
-    let failed = make_sync_status(status_key, "error", false, 0, 0, 0, None, Some(err.to_string()), None);
-    persist_and_emit_sync_status(app, &failed);
-}
-
 fn cleanup_artwork_files(paths: &ArtworkPaths) {
     let _ = std::fs::remove_file(&paths.full_path);
     let _ = std::fs::remove_file(&paths.thumb_path);
@@ -196,12 +191,7 @@ fn load_routes_and_generations(
     conn: &rusqlite::Connection,
 ) -> Result<(HashMap<String, SourceMetadataRoute>, Vec<GenerationRule>), String> {
     let settings = db::get_app_settings(conn)?;
-    let routes = if settings.source_metadata_routes.is_empty() {
-        default_source_metadata_routes()
-    } else {
-        settings.source_metadata_routes
-    };
-    Ok((routes, settings.generations))
+    Ok((resolve_routes_map(settings.source_metadata_routes), settings.generations))
 }
 
 fn primary_source(game: &Game) -> Option<&GameSource> {
@@ -290,6 +280,27 @@ fn assign_downloaded_path(dst: &mut Option<String>, src: Option<String>, overwri
         return false;
     };
     *dst = Some(path);
+    true
+}
+
+fn apply_title(game: &mut Game, raw: &str, overwrite: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (!overwrite && !game.title.trim().is_empty()) {
+        return false;
+    }
+    game.title = trimmed.to_string();
+    game.sort_title = db::make_sort_title(trimmed);
+    true
+}
+
+fn apply_release_date(dst: &mut Option<String>, src: Option<&str>, overwrite: bool) -> bool {
+    if !overwrite && !is_blank(dst) {
+        return false;
+    }
+    let Some(rd) = src.and_then(normalize_release_date_or_trim) else {
+        return false;
+    };
+    *dst = Some(rd);
     true
 }
 
@@ -392,11 +403,7 @@ fn apply_fetched_metadata(
     gen_rules: &[GenerationRule],
 ) {
     assign_opt_str(&mut game.description, meta.description.as_deref(), overwrite_text);
-    if overwrite_text || is_blank(&game.release_date) {
-        if let Some(rd) = meta.release_date.as_deref().and_then(normalize_release_date_or_trim) {
-            game.release_date = Some(rd);
-        }
-    }
+    apply_release_date(&mut game.release_date, meta.release_date.as_deref(), overwrite_text);
     assign_opt_str(&mut game.developer, meta.developer.as_deref(), overwrite_text);
     assign_opt_str(&mut game.publisher, meta.publisher.as_deref(), overwrite_text);
     apply_controller_support(&mut game.controller_support, meta.controller_support.as_deref(), overwrite_text);
@@ -536,18 +543,10 @@ async fn run_bulk_metadata_job(
                         }
                         persist_game_metadata_with_guard(&game_id, context_label, &fail_counter, move |conn, g| {
                             if f.title {
-                                if let Some(t) = meta.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                    if ow || g.title.trim().is_empty() {
-                                        g.title = t.to_string();
-                                        g.sort_title = db::make_sort_title(t);
-                                    }
-                                }
+                                if let Some(t) = meta.title.as_deref() { apply_title(g, t, ow); }
                             }
-                            if f.release_date && (ow || is_blank(&g.release_date)) {
-                                if let Some(rd) = meta.release_date.as_deref().and_then(normalize_release_date_or_trim) {
-                                    g.release_date = Some(rd);
-                                    apply_generation_if_auto(g, is_rom, &platform, &gen_rules);
-                                }
+                            if f.release_date && apply_release_date(&mut g.release_date, meta.release_date.as_deref(), ow) {
+                                apply_generation_if_auto(g, is_rom, &platform, &gen_rules);
                             }
                             if f.developer { assign_opt_str(&mut g.developer, meta.developer.as_deref(), ow); }
                             if f.publisher { assign_opt_str(&mut g.publisher, meta.publisher.as_deref(), ow); }
@@ -791,7 +790,7 @@ pub async fn bulk_update_metadata(
     let (matching_ids, routes, generations) = match prep_res {
         Ok(v) => v,
         Err(err) => {
-            emit_error_status(&app, status_key, &err);
+            emit_sync_error(&app, status_key, &err);
             return Err(err);
         }
     };
@@ -866,7 +865,7 @@ pub async fn bulk_update_selected_metadata(
     let (routes, generations) = match prep_res {
         Ok(v) => v,
         Err(err) => {
-            emit_error_status(&app, status_key, &err);
+            emit_sync_error(&app, status_key, &err);
             return Err(err);
         }
     };
@@ -985,17 +984,11 @@ pub async fn apply_metadata_search_result(
     let mut applied_fields = Vec::new();
     let mut failed_fields = Vec::new();
 
-    if flags.title {
-        let trimmed = enriched.title.trim();
-        if !trimmed.is_empty() {
-            game.title = trimmed.to_string();
-            game.sort_title = db::make_sort_title(trimmed);
-            applied_fields.extend(["title".to_string(), "sort_title".to_string()]);
-        }
+    if flags.title && apply_title(&mut game, &enriched.title, true) {
+        applied_fields.extend(["title".to_string(), "sort_title".to_string()]);
     }
     if flags.release_date {
-        if let Some(rd) = enriched.release_date.as_deref().and_then(normalize_release_date_or_trim) {
-            game.release_date = Some(rd);
+        if apply_release_date(&mut game.release_date, enriched.release_date.as_deref(), true) {
             applied_fields.push("release_date".to_string());
         }
         apply_generation_if_auto(&mut game, is_rom, &platform_label, &settings.generations);

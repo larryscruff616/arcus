@@ -3,8 +3,8 @@
 
 use crate::launchers::{
     build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
-    make_pc_game, merge_owned_games, strip_trademarks_and_collapse_ws, strip_xml_comments,
-    unescape_xml_entities,
+    json_non_empty_str, make_pc_game, merge_owned_games, strip_trademarks_and_collapse_ws,
+    strip_xml_comments, unescape_xml_entities,
 };
 #[cfg(test)]
 use crate::launchers::decode_xml_bytes;
@@ -206,11 +206,6 @@ fn is_ea_publisher(publisher: &str) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn read_installer_data_xml(path: &std::path::Path) -> Option<String> {
-    read_xml_file(path)
-}
-
-#[cfg(target_os = "windows")]
 fn scan_installed_ea() -> Vec<DiscoveredGame> {
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -273,7 +268,7 @@ fn scan_installed_ea() -> Vec<DiscoveredGame> {
             continue;
         }
         let xml_path = dir.join("__Installer").join("installerdata.xml");
-        if let Some(xml) = read_installer_data_xml(&xml_path) {
+        if let Some(xml) = read_xml_file(&xml_path) {
             if let Some(game) =
                 parse_installer_data_xml(&xml, Some(dir.to_string_lossy().to_string()))
             {
@@ -316,16 +311,13 @@ pub fn parse_ea_owned_games_json(
     let owned_node = match val.pointer("/data/me/ownedGameProducts") {
         Some(node) if !node.is_null() => node,
         _ => {
-            if let Some(errs) = val.get("errors").and_then(|v| v.as_array()) {
-                if let Some(first_msg) = errs
-                    .first()
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Err(format!("EA GraphQL error: {first_msg}"));
-                }
+            if let Some(first_msg) = val
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .and_then(|errs| errs.first())
+                .and_then(|e| json_non_empty_str(e, "message"))
+            {
+                return Err(format!("EA GraphQL error: {first_msg}"));
             }
             return Err("EA GraphQL response missing data.me.ownedGameProducts".to_string());
         }
@@ -366,12 +358,8 @@ pub fn parse_ea_owned_games_json(
                 continue;
             }
 
-            let Some(offer_id) = item
-                .get("originOfferId")
-                .or_else(|| product.and_then(|p| p.get("originOfferId")))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let Some(offer_id) = json_non_empty_str(item, "originOfferId")
+                .or_else(|| product.and_then(|p| json_non_empty_str(p, "originOfferId")))
             else {
                 continue;
             };

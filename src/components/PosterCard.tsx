@@ -176,6 +176,45 @@ const cardBorderClass = (selected: boolean, focused: boolean) =>
   selected ? 'border-[#06C8C8] ring-2 ring-[#06C8C8]/75 shadow-[0_0_20px_rgba(6,200,200,0.3)]'
     : focused ? 'border-[#06C8C8]/80 ring-2 ring-[#06C8C8]/55' : '';
 
+const formatSourceLabel = (src: NonNullable<Game['sources']>[number]) => {
+  const launcherLabel = LAUNCHER_LABELS[src.launcher_type] ?? src.launcher_type;
+  const srcPlatform = src.platform_label?.trim();
+  return src.edition_label?.trim() || (srcPlatform ? `${launcherLabel} (${srcPlatform})` : launcherLabel);
+};
+
+function CardShell({
+  title, subtitle, subtitleClassName, shouldDim, selected, focused, bannerUrl, bannerAlt, dimClass,
+  dropId, stackEdge = false, children, overlay, footer,
+  ...rootProps
+}: {
+  title: string; subtitle?: string; subtitleClassName?: string; shouldDim: boolean;
+  selected: boolean; focused: boolean; bannerUrl?: string; bannerAlt: string; dimClass: string;
+  dropId?: string; stackEdge?: boolean; children: ReactNode; overlay?: ReactNode; footer?: ReactNode;
+} & Omit<React.HTMLAttributes<HTMLDivElement>, 'title'>) {
+  return (
+    <div data-selectable-card="true" className="group flex cursor-pointer flex-col select-none" {...rootProps}>
+      <div className="relative pt-2">
+        {stackEdge && (
+          <>
+            <div className="pointer-events-none absolute top-0 right-[11px] left-[11px] h-[3px] border-x border-t border-x-white/8 border-t-[#06C8C8]/30 bg-[#141A24]" />
+            <div className="pointer-events-none absolute top-[4px] right-[5px] left-[5px] h-[3px] border-x border-t border-x-white/12 border-t-[#06C8C8]/45 bg-[#1F2937]" />
+          </>
+        )}
+        <div data-collection-drop-id={dropId} className={`arcus-card relative flex w-full flex-col overflow-hidden rounded-none ${cardBorderClass(selected, focused)}`}>
+          <CardBanner url={bannerUrl} alt={bannerAlt} dimClass={dimClass} />
+          <div className={`relative ${COVER_ASPECT_CLASS} w-full overflow-hidden bg-[#1A202E]`}>{children}</div>
+          {overlay}
+        </div>
+      </div>
+      <div className="mt-2 px-0.5">
+        <p title={title} className={`truncate text-[13px] font-medium ${shouldDim ? 'text-slate-400' : 'text-slate-100 group-hover:text-white'}`}>{title}</p>
+        {subtitle && <p title={subtitle} className={`truncate text-[11px] ${subtitleClassName ?? 'text-slate-500'}`}>{subtitle}</p>}
+      </div>
+      {footer}
+    </div>
+  );
+}
+
 interface SeriesCardProps {
   seriesItem: Series; posters: string[]; badgeText?: string; subtitle?: string; installed?: boolean;
   selected?: boolean; focused?: boolean; isHidden?: boolean; memberGames?: Game[]; playMenuGames?: Game[];
@@ -237,58 +276,13 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   const checkGameInstalled = (g: Game) => (isGameInstalledFn ? isGameInstalledFn(g) : Boolean(g.sources?.some((s) => s.is_installed)));
 
   return (
-    <div data-selectable-card="true" className="group flex cursor-pointer flex-col select-none" draggable={draggable} onClick={onClick} onContextMenu={onContextMenu} onDragStart={onDragStart} onDragOver={onDragOver} onDrop={onDrop} onDragEnd={onDragEnd}>
-      <div className="relative pt-2">
-        {showCollectionStackEdge && (
-          <>
-            <div className="pointer-events-none absolute top-0 right-[11px] left-[11px] h-[3px] border-x border-t border-x-white/8 border-t-[#06C8C8]/30 bg-[#141A24]" />
-            <div className="pointer-events-none absolute top-[4px] right-[5px] left-[5px] h-[3px] border-x border-t border-x-white/12 border-t-[#06C8C8]/45 bg-[#1F2937]" />
-          </>
-        )}
-        <div data-collection-drop-id={seriesItem.id} className={`arcus-card relative flex w-full flex-col overflow-hidden rounded-none ${cardBorderClass(selected, focused)}`}>
-          <CardBanner url={bannerUrl} alt={`${seriesItem.name} platform banner`} dimClass={dimClass} />
-          <div className={`relative ${COVER_ASPECT_CLASS} w-full overflow-hidden bg-[#1A202E]`}>
-            {seriesItem.poster_path ? (
-              <ThumbImg path={seriesItem.poster_path} alt={seriesItem.name} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
-            ) : collagePaths.length >= 2 ? (
-              <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-[2px] bg-[#0E1015]">
-                {[0, 1, 2, 3].map((idx) => (
-                  <div key={idx} className="overflow-hidden bg-[#1A202E]">
-                    <ThumbImg path={collagePaths[idx % collagePaths.length]} alt="" className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04] ${dimClass}`} />
-                  </div>
-                ))}
-              </div>
-            ) : collagePaths[0] ? (
-              <ThumbImg path={collagePaths[0]} alt={seriesItem.name} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
-            ) : (
-              <div className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1A202E] to-[#0E1015] p-4 text-center text-sm font-semibold text-slate-300 ${dimClass}`}>{seriesItem.name}</div>
-            )}
-            <CardBadges selected={selected} isHidden={isHidden} />
-            <CardActionStrip
-              menuOpen={menuOpen} playBtnRef={playBtnRef} showPlay={hasPlayMenu} hasMenu
-              playTitle={`Play a game in ${seriesItem.name}`} editTitle={`Edit ${seriesItem.name}`} onEdit={onEdit}
-              onPlayClick={(e) => { e.stopPropagation(); setMenuOpen((p) => !p); }}
-            />
-            {onUnmerge && (
-              <button
-                type="button" title="Promote sub-collection to top-level Collection in Library"
-                onClick={(e) => { e.stopPropagation(); onUnmerge(); }}
-                className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-none border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
-              >
-                <Link2Off className="h-3 w-3" /> Unmerge
-              </button>
-            )}
-          </div>
-          <CollectionDropOverlay seriesId={seriesItem.id} />
-        </div>
-      </div>
-
-      <div className="mt-2 px-0.5">
-        <p title={seriesItem.name} className={`truncate text-[13px] font-medium ${shouldDim ? 'text-slate-400' : 'text-slate-100 group-hover:text-white'}`}>{seriesItem.name}</p>
-        {showCollectionGameCount && subtitle && <p title={subtitle} className="truncate text-[11px] leading-4 text-slate-400">{subtitle}</p>}
-      </div>
-
-      {menuOpen && (
+    <CardShell
+      title={seriesItem.name} subtitle={showCollectionGameCount ? subtitle : undefined} subtitleClassName="leading-4 text-slate-400"
+      shouldDim={shouldDim} selected={selected} focused={focused} bannerUrl={bannerUrl} bannerAlt={`${seriesItem.name} platform banner`}
+      dimClass={dimClass} dropId={seriesItem.id} stackEdge={showCollectionStackEdge}
+      draggable={draggable} onClick={onClick} onContextMenu={onContextMenu} onDragStart={onDragStart} onDragOver={onDragOver} onDrop={onDrop} onDragEnd={onDragEnd}
+      overlay={<CollectionDropOverlay seriesId={seriesItem.id} />}
+      footer={menuOpen && (
         <PlayMenuPortal menuRef={menuRef} dataAttr="data-collection-play-menu" pos={menuPos} maxHeightClass="max-h-80" title={seriesItem.name}>
           {playMenuSections.map((section, idx) => (
             <div key={section.id} className={section.label && idx > 0 ? 'mt-1 border-t border-white/6 pt-1' : undefined}>
@@ -308,7 +302,38 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
           ))}
         </PlayMenuPortal>
       )}
-    </div>
+    >
+      {seriesItem.poster_path ? (
+        <ThumbImg path={seriesItem.poster_path} alt={seriesItem.name} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
+      ) : collagePaths.length >= 2 ? (
+        <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-[2px] bg-[#0E1015]">
+          {[0, 1, 2, 3].map((idx) => (
+            <div key={idx} className="overflow-hidden bg-[#1A202E]">
+              <ThumbImg path={collagePaths[idx % collagePaths.length]} alt="" className={`h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04] ${dimClass}`} />
+            </div>
+          ))}
+        </div>
+      ) : collagePaths[0] ? (
+        <ThumbImg path={collagePaths[0]} alt={seriesItem.name} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
+      ) : (
+        <div className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1A202E] to-[#0E1015] p-4 text-center text-sm font-semibold text-slate-300 ${dimClass}`}>{seriesItem.name}</div>
+      )}
+      <CardBadges selected={selected} isHidden={isHidden} />
+      <CardActionStrip
+        menuOpen={menuOpen} playBtnRef={playBtnRef} showPlay={hasPlayMenu} hasMenu
+        playTitle={`Play a game in ${seriesItem.name}`} editTitle={`Edit ${seriesItem.name}`} onEdit={onEdit}
+        onPlayClick={(e) => { e.stopPropagation(); setMenuOpen((p) => !p); }}
+      />
+      {onUnmerge && (
+        <button
+          type="button" title="Promote sub-collection to top-level Collection in Library"
+          onClick={(e) => { e.stopPropagation(); onUnmerge(); }}
+          className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-none border border-white/15 bg-[#0E1015]/88 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF]"
+        >
+          <Link2Off className="h-3 w-3" /> Unmerge
+        </button>
+      )}
+    </CardShell>
   );
 });
 
@@ -334,45 +359,31 @@ export const GamePosterCard = memo(function GamePosterCard({
   const shouldDim = !installed && dimUninstalledGames, dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
 
   return (
-    <div data-selectable-card="true" className="group flex cursor-pointer flex-col select-none" onClick={onClick} onContextMenu={onContextMenu} draggable={draggable} onDragStart={onDragStart} onDragOver={onDragOver} onDrop={onDrop}>
-      <div className="pt-2">
-        <div className={`arcus-card relative flex w-full flex-col overflow-hidden rounded-none ${cardBorderClass(selected, focused)}`}>
-          <CardBanner url={bannerUrl} alt={`${platformLabel} banner`} dimClass={dimClass} />
-          <div className={`relative ${COVER_ASPECT_CLASS} w-full overflow-hidden bg-[#1A202E]`}>
-            {game.poster_path
-              ? <ThumbImg path={game.poster_path} alt={game.title} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
-              : <div className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${dimClass}`}>{game.title}</div>}
-            <CardBadges selected={selected} isHidden={game.is_hidden} />
-            <CardActionStrip
-              menuOpen={gamePlayMenuOpen} playBtnRef={gamePlayBtnRef} showPlay isInstall={!installed} hasMenu={hasMergedPicker}
-              playTitle={hasMergedPicker ? `Choose version to play for ${game.title}` : installed ? `Play ${game.title}` : `Install ${game.title}`}
-              onPlayClick={(e) => { e.stopPropagation(); if (hasMergedPicker) setGamePlayMenuOpen((p) => !p); else onPlay(); }}
-              editTitle={`Edit ${game.title}`} onEdit={onEdit}
-            />
-          </div>
-        </div>
-      </div>
-
-      <div className="mt-2 px-0.5">
-        <p title={game.title} className={`truncate text-[13px] font-medium ${shouldDim ? 'text-slate-400' : 'text-slate-100 group-hover:text-white'}`}>{game.title}</p>
-        {subtitle && <p title={subtitle} className="truncate text-[11px] text-slate-500">{subtitle}</p>}
-      </div>
-
-      {gamePlayMenuOpen && hasMergedPicker && (
+    <CardShell
+      title={game.title} subtitle={subtitle} shouldDim={shouldDim} selected={selected} focused={focused}
+      bannerUrl={bannerUrl} bannerAlt={`${platformLabel} banner`} dimClass={dimClass}
+      onClick={onClick} onContextMenu={onContextMenu} draggable={draggable} onDragStart={onDragStart} onDragOver={onDragOver} onDrop={onDrop}
+      footer={gamePlayMenuOpen && hasMergedPicker && (
         <PlayMenuPortal menuRef={gamePlayMenuRef} dataAttr="data-game-play-menu" pos={gamePlayMenuPos} maxHeightClass="max-h-72" title={game.title}>
-          {mergedSources.map((src) => {
-            const launcherLabel = LAUNCHER_LABELS[src.launcher_type] ?? src.launcher_type;
-            const srcPlatform = src.platform_label?.trim();
-            const label = src.edition_label?.trim() || (srcPlatform ? `${launcherLabel} (${srcPlatform})` : launcherLabel);
-            return (
-              <PlayMenuRow
-                key={src.id} installed={src.is_installed} canAct={src.is_installed ? Boolean(onPlaySource) : Boolean(onInstallSource)} label={label}
-                onClick={() => { setGamePlayMenuOpen(false); if (src.is_installed) onPlaySource?.(src.id); else onInstallSource?.(src.id); }}
-              />
-            );
-          })}
+          {mergedSources.map((src) => (
+            <PlayMenuRow
+              key={src.id} installed={src.is_installed} canAct={src.is_installed ? Boolean(onPlaySource) : Boolean(onInstallSource)} label={formatSourceLabel(src)}
+              onClick={() => { setGamePlayMenuOpen(false); if (src.is_installed) onPlaySource?.(src.id); else onInstallSource?.(src.id); }}
+            />
+          ))}
         </PlayMenuPortal>
       )}
-    </div>
+    >
+      {game.poster_path
+        ? <ThumbImg path={game.poster_path} alt={game.title} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
+        : <div className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${dimClass}`}>{game.title}</div>}
+      <CardBadges selected={selected} isHidden={game.is_hidden} />
+      <CardActionStrip
+        menuOpen={gamePlayMenuOpen} playBtnRef={gamePlayBtnRef} showPlay isInstall={!installed} hasMenu={hasMergedPicker}
+        playTitle={hasMergedPicker ? `Choose version to play for ${game.title}` : installed ? `Play ${game.title}` : `Install ${game.title}`}
+        onPlayClick={(e) => { e.stopPropagation(); if (hasMergedPicker) setGamePlayMenuOpen((p) => !p); else onPlay(); }}
+        editTitle={`Edit ${game.title}`} onEdit={onEdit}
+      />
+    </CardShell>
   );
 });
