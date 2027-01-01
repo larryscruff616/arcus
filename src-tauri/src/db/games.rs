@@ -3,29 +3,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
-use super::{create_series, ensure_collection_suffix, list_all_sources, list_sources_for_game, load_generation_rules, make_sort_title, map_game_row, normalize_blacklist_key, normalize_completion_status, normalize_edition_tag, normalize_optional_trimmed, now_iso, sanitize_title, serialize_extra_generation_ids, set_game_categories_inner};
+use super::{create_series, ensure_collection_suffix, list_all_sources, list_sources_for_game, load_generation_rules, make_sort_title, map_game_row, normalize_blacklist_key, normalize_completion_status, normalize_edition_tag, normalize_optional_trimmed, now_iso, sanitize_title, serialize_extra_generation_ids, GAME_COLS};
 
 pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, String> {
     let sql = if include_hidden {
-        "SELECT id, series_id, series_position, title, sort_title, description,
-                release_date, developer, publisher, controller_support,
-                completion_status, is_favorite, is_hidden,
-                poster_path, hero_path, logo_path, metadata_json,
-                added_at, is_series_manual_override,
-                last_played_at, generation_id, is_generation_manual_override, icon_path,
-                franchise, is_franchise_locked, extra_generation_ids, edition_tag
-         FROM games ORDER BY sort_title ASC"
+        format!("SELECT {GAME_COLS} FROM games ORDER BY sort_title ASC")
     } else {
-        "SELECT id, series_id, series_position, title, sort_title, description,
-                release_date, developer, publisher, controller_support,
-                completion_status, is_favorite, is_hidden,
-                poster_path, hero_path, logo_path, metadata_json,
-                added_at, is_series_manual_override,
-                last_played_at, generation_id, is_generation_manual_override, icon_path,
-                franchise, is_franchise_locked, extra_generation_ids, edition_tag
-         FROM games WHERE is_hidden = 0 ORDER BY sort_title ASC"
+        format!("SELECT {GAME_COLS} FROM games WHERE is_hidden = 0 ORDER BY sort_title ASC")
     };
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], map_game_row)
         .map_err(|e| e.to_string())?;
@@ -39,14 +25,7 @@ pub fn list_games(conn: &Connection, include_hidden: bool) -> Result<Vec<Game>, 
 pub fn get_game(conn: &Connection, game_id: &str) -> Result<Option<Game>, String> {
     let mut game = conn
         .query_row(
-            "SELECT id, series_id, series_position, title, sort_title, description,
-                    release_date, developer, publisher, controller_support,
-                    completion_status, is_favorite, is_hidden,
-                    poster_path, hero_path, logo_path, metadata_json,
-                    added_at, is_series_manual_override,
-                    last_played_at, generation_id, is_generation_manual_override, icon_path,
-                    franchise, is_franchise_locked, extra_generation_ids, edition_tag
-             FROM games WHERE id = ?1",
+            &format!("SELECT {GAME_COLS} FROM games WHERE id = ?1"),
             params![game_id],
             map_game_row,
         )
@@ -376,36 +355,6 @@ pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Res
                 )
                 .map_err(|e| e.to_string())?;
             }
-            if let Some(ref cat_ids) = req.category_ids_set {
-                set_game_categories_inner(conn, gid, cat_ids)?;
-            }
-            if let Some(ref cat_ids) = req.category_ids_add {
-                for cid in cat_ids {
-                    let is_smart: Option<i32> = conn
-                        .query_row(
-                            "SELECT is_smart_filter FROM categories WHERE id = ?1",
-                            params![cid],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(|e| e.to_string())?;
-                    if is_smart == Some(1) {
-                        return Err(format!("Cannot manually assign games to smart filter category: {cid}"));
-                    }
-                    let pos: i32 = conn
-                        .query_row(
-                            "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
-                            params![cid],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    conn.execute(
-                        "INSERT OR IGNORE INTO category_items (category_id, game_id, position) VALUES (?1, ?2, ?3)",
-                        params![cid, gid, pos],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
         }
         Ok(())
     })();
@@ -416,13 +365,6 @@ pub fn bulk_update_games(conn: &Connection, req: &BulkUpdateGamesRequest) -> Res
     }
     conn.execute_batch("COMMIT")
         .map_err(|e| format!("Failed to commit transaction: {}", e))?;
-    Ok(())
-}
-
-/// Removes a game entry from SQLite ONLY. Never deletes any files on disk.
-pub fn delete_game_from_db(conn: &Connection, game_id: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM games WHERE id = ?1", params![game_id])
-        .map_err(|e| format!("Failed to delete game from database: {}", e))?;
     Ok(())
 }
 
@@ -521,40 +463,6 @@ pub fn blacklist_games_batch(
             Err(err)
         }
     }
-}
-
-/// Freely moves a game to a Series, Sub-Series, or Standalone (`series_id = None`).
-pub fn move_game_to_series(
-    conn: &Connection,
-    game_id: &str,
-    series_id: Option<&str>,
-    position: Option<i32>,
-    lock_manual_override: bool,
-) -> Result<(), String> {
-    let pos = position.unwrap_or_else(|| {
-        if let Some(sid) = series_id {
-            conn.query_row(
-                "SELECT COALESCE(MAX(series_position), -1) + 1 FROM games WHERE series_id = ?1",
-                params![sid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        }
-    });
-
-    conn.execute(
-        "UPDATE games SET series_id = ?2, series_position = ?3, is_series_manual_override = ?4 WHERE id = ?1",
-        params![
-            game_id,
-            series_id,
-            pos,
-            if lock_manual_override { 1 } else { 0 }
-        ],
-    )
-    .map_err(|e| format!("Failed to move game to series: {}", e))?;
-    Ok(())
 }
 
 /// Moves multiple games to a Series, Sub-Series, or Standalone (`series_id = None`)
@@ -1176,19 +1084,12 @@ pub fn record_game_launched(conn: &Connection, game_id: &str) -> Result<(), Stri
 /// Returns up to `limit` most recently played games (ordered by `last_played_at DESC`) with `sources` attached.
 pub fn list_recently_played_games(conn: &Connection, limit: usize) -> Result<Vec<Game>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, series_id, series_position, title, sort_title, description,
-                    release_date, developer, publisher, controller_support,
-                    completion_status, is_favorite, is_hidden,
-                    poster_path, hero_path, logo_path, metadata_json,
-                    added_at, is_series_manual_override,
-                    last_played_at, generation_id, is_generation_manual_override, icon_path,
-                    franchise, is_franchise_locked, extra_generation_ids, edition_tag
-             FROM games
+        .prepare(&format!(
+            "SELECT {GAME_COLS} FROM games
              WHERE last_played_at IS NOT NULL AND is_hidden = 0
              ORDER BY last_played_at DESC
-             LIMIT ?1",
-        )
+             LIMIT ?1"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![limit as i64], map_game_row)
@@ -1361,7 +1262,7 @@ pub fn reconcile_store_installed_state(
 
 /// Merges one or more secondary games into a primary game inside an atomic transaction.
 /// Sources from secondary games are reassigned to `primary_game_id` with preserved/resolved labels,
-/// manual categories are copied, and secondary `games` rows are deleted.
+/// and secondary `games` rows are deleted.
 pub fn merge_games(
     conn: &Connection,
     primary_game_id: &str,
@@ -1467,31 +1368,6 @@ pub fn merge_games(
                 conn.execute(
                     "UPDATE game_sources SET game_id = ?1, is_default = 0, edition_label = ?2 WHERE id = ?3",
                     params![primary_game_id, label, src_id],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-
-            let sec_cats: Vec<String> = {
-                let mut stmt = conn
-                    .prepare("SELECT category_id FROM category_items WHERE game_id = ?1")
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![sec_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| e.to_string())?
-            };
-            for cid in sec_cats {
-                let pos: i32 = conn
-                    .query_row(
-                        "SELECT COALESCE(MAX(position), -1) + 1 FROM category_items WHERE category_id = ?1",
-                        params![cid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                conn.execute(
-                    "INSERT OR IGNORE INTO category_items (category_id, game_id, position) VALUES (?1, ?2, ?3)",
-                    params![cid, primary_game_id, pos],
                 )
                 .map_err(|e| e.to_string())?;
             }

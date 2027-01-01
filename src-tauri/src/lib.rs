@@ -232,6 +232,22 @@ pub mod playnite_yaml {
         let mut profiles: Vec<ProfileEntry> = Vec::new();
         let mut current_profile: Option<ProfileEntry> = None;
 
+        let push_platform = |pid: &str, platforms: &mut Vec<String>, seen: &mut HashSet<String>| {
+            if !pid.is_empty() {
+                let mapped = platform_names.get(pid).cloned().unwrap_or_else(|| pid.to_string());
+                if seen.insert(mapped.clone()) {
+                    platforms.push(mapped);
+                }
+            }
+        };
+        let push_ext = |raw: &str, extensions: &mut Vec<String>, seen: &mut HashSet<String>| {
+            if let Some(ext) = normalize_ext(raw) {
+                if seen.insert(ext.clone()) {
+                    extensions.push(ext);
+                }
+            }
+        };
+
         for line in yaml_text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -275,19 +291,14 @@ pub mod playnite_yaml {
                 continue;
             }
 
-            let at_profile_level = match profile_indent {
-                None => true,
-                Some(pi) => indent <= pi,
-            };
+            let at_profile_level = profile_indent.is_none_or(|pi| indent <= pi);
             let is_new_profile = trimmed.starts_with("- ")
                 && at_profile_level
                 && (active_list.is_none() || is_yaml_mapping_item(trimmed));
 
             if is_new_profile {
                 active_list = None;
-                if profile_indent.is_none() {
-                    profile_indent = Some(indent);
-                }
+                profile_indent.get_or_insert(indent);
                 if let Some(p) = current_profile.take() {
                     profiles.push(p);
                 }
@@ -300,26 +311,10 @@ pub mod playnite_yaml {
             if let Some(list_kind) = active_list {
                 if let Some(item) = trimmed.strip_prefix("- ") {
                     let val = unquote_yaml(item);
-                    if !val.is_empty() {
-                        match list_kind {
-                            "platforms" => {
-                                let mapped = platform_names
-                                    .get(&val)
-                                    .cloned()
-                                    .unwrap_or(val);
-                                if plat_seen.insert(mapped.clone()) {
-                                    platforms.push(mapped);
-                                }
-                            }
-                            "extensions" => {
-                                if let Some(ext) = normalize_ext(&val) {
-                                    if ext_seen.insert(ext.clone()) {
-                                        extensions.push(ext);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+                    match list_kind {
+                        "platforms" => push_platform(&val, &mut platforms, &mut plat_seen),
+                        "extensions" => push_ext(&val, &mut extensions, &mut ext_seen),
+                        _ => {}
                     }
                     continue;
                 } else {
@@ -344,32 +339,22 @@ pub mod playnite_yaml {
                         p.startup_args = Some(args);
                     }
                 }
-            } else if key_val.starts_with("Platforms:") {
-                let rest = strip_yaml_inline_comment(key_val["Platforms:".len()..].trim());
+            } else if let Some(raw_rest) = key_val.strip_prefix("Platforms:") {
+                let rest = strip_yaml_inline_comment(raw_rest.trim());
                 if rest.is_empty() {
                     active_list = Some("platforms");
                 } else if rest.starts_with('[') && rest.ends_with(']') {
                     for part in rest[1..rest.len() - 1].split(',') {
-                        let pid = unquote_yaml(part);
-                        if !pid.is_empty() {
-                            let mapped = platform_names.get(&pid).cloned().unwrap_or(pid);
-                            if plat_seen.insert(mapped.clone()) {
-                                platforms.push(mapped);
-                            }
-                        }
+                        push_platform(&unquote_yaml(part), &mut platforms, &mut plat_seen);
                     }
                 }
-            } else if key_val.starts_with("ImageExtensions:") {
-                let rest = strip_yaml_inline_comment(key_val["ImageExtensions:".len()..].trim());
+            } else if let Some(raw_rest) = key_val.strip_prefix("ImageExtensions:") {
+                let rest = strip_yaml_inline_comment(raw_rest.trim());
                 if rest.is_empty() {
                     active_list = Some("extensions");
                 } else if rest.starts_with('[') && rest.ends_with(']') {
                     for part in rest[1..rest.len() - 1].split(',') {
-                        if let Some(ext) = normalize_ext(part) {
-                            if ext_seen.insert(ext.clone()) {
-                                extensions.push(ext);
-                            }
-                        }
+                        push_ext(part, &mut extensions, &mut ext_seen);
                     }
                 }
             }
@@ -1046,7 +1031,6 @@ pub fn run() {
             commands::unmerge_sub_series,
             commands::delete_series,
             commands::delete_unused_series,
-            commands::set_game_categories,
             commands::open_store_login,
             commands::disconnect_store,
             commands::save_emulator,

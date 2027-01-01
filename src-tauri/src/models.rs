@@ -181,24 +181,6 @@ pub struct EmulatorPlatform {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Category {
-    pub id: String,
-    pub name: String,
-    pub is_smart_filter: bool,
-    pub filter_rules_json: Option<String>,
-    pub pin_to_home: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub poster_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CategoryItem {
-    pub category_id: String,
-    pub game_id: String,
-    pub position: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlacklistedItem {
     pub id: String,
     pub source_type: String, // "steam" | "epic" | "gog" | "ea" | "xbox" | "ubisoft" | "rom"
@@ -215,7 +197,7 @@ pub struct BlacklistGameEntry {
     pub title: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoreConnectionSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -227,17 +209,6 @@ pub struct StoreConnectionSettings {
     pub last_game_count: i32,
 }
 
-impl Default for StoreConnectionSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            connected: false,
-            last_synced_at: None,
-            last_game_count: 0,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSourceConfig {
     #[serde(default)]
@@ -247,28 +218,13 @@ pub struct MetadataSourceConfig {
 }
 
 pub fn default_metadata_sources() -> Vec<MetadataSourceConfig> {
-    vec![
-        MetadataSourceConfig {
-            id: "igdb".to_string(),
+    ["igdb", "gog", "steam", "launchbox", "steamgriddb"]
+        .into_iter()
+        .map(|id| MetadataSourceConfig {
+            id: id.to_string(),
             enabled: true,
-        },
-        MetadataSourceConfig {
-            id: "gog".to_string(),
-            enabled: true,
-        },
-        MetadataSourceConfig {
-            id: "steam".to_string(),
-            enabled: true,
-        },
-        MetadataSourceConfig {
-            id: "launchbox".to_string(),
-            enabled: true,
-        },
-        MetadataSourceConfig {
-            id: "steamgriddb".to_string(),
-            enabled: true,
-        },
-    ]
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -286,177 +242,23 @@ pub struct GenerationRule {
 }
 
 pub fn default_generations() -> Vec<GenerationRule> {
+    let rule = |id: &str, name: &str, start_date: &str, platforms: &[&str]| GenerationRule {
+        id: id.to_string(),
+        name: name.to_string(),
+        start_date: start_date.to_string(),
+        platforms: platforms.iter().map(|p| (*p).to_string()).collect(),
+        is_custom: false,
+    };
     vec![
-        GenerationRule {
-            id: "gen-1".to_string(),
-            name: "Generation 1".to_string(),
-            start_date: "1972-09-01".to_string(),
-            platforms: vec![
-                "Magnavox Odyssey".to_string(),
-                "Odyssey".to_string(),
-                "Atari Home Pong".to_string(),
-                "Pong".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-2".to_string(),
-            name: "Generation 2".to_string(),
-            start_date: "1976-11-01".to_string(),
-            platforms: vec![
-                "Atari 2600".to_string(),
-                "Atari 5200".to_string(),
-                "Fairchild Channel F".to_string(),
-                "Intellivision".to_string(),
-                "ColecoVision".to_string(),
-                "Magnavox Odyssey 2".to_string(),
-                "Odyssey 2".to_string(),
-                "Vectrex".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-3".to_string(),
-            name: "Generation 3".to_string(),
-            start_date: "1985-10-18".to_string(),
-            platforms: vec![
-                "Nintendo Entertainment System".to_string(),
-                "NES".to_string(),
-                "Famicom".to_string(),
-                "Sega Master System".to_string(),
-                "Master System".to_string(),
-                "Sega Mark III".to_string(),
-                "Atari 7800".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-4".to_string(),
-            name: "Generation 4".to_string(),
-            start_date: "1989-08-14".to_string(),
-            platforms: vec![
-                "Sega Genesis".to_string(),
-                "Genesis".to_string(),
-                "Mega Drive".to_string(),
-                "Sega Mega Drive".to_string(),
-                "Super Nintendo Entertainment System".to_string(),
-                "Super Nintendo".to_string(),
-                "Super NES".to_string(),
-                "SNES".to_string(),
-                "Super Famicom".to_string(),
-                "Sega CD".to_string(),
-                "Mega CD".to_string(),
-                "Sega 32X".to_string(),
-                "PC Engine".to_string(),
-                "TurboGrafx-16".to_string(),
-                "Neo Geo".to_string(),
-                "Neo Geo CD".to_string(),
-                "SNK Neo Geo CD".to_string(),
-                "Game Boy".to_string(),
-                "Nintendo Game Boy".to_string(),
-                "Game Gear".to_string(),
-                "Sega Game Gear".to_string(),
-                "Atari Lynx".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-5".to_string(),
-            name: "Generation 5".to_string(),
-            start_date: "1995-05-11".to_string(),
-            platforms: vec![
-                "Sega Saturn".to_string(),
-                "Saturn".to_string(),
-                "PlayStation".to_string(),
-                "PlayStation 1".to_string(),
-                "PS1".to_string(),
-                "PSX".to_string(),
-                "Nintendo 64".to_string(),
-                "N64".to_string(),
-                "3DO".to_string(),
-                "Atari Jaguar".to_string(),
-                "Game Boy Color".to_string(),
-                "Nintendo Game Boy Color".to_string(),
-                "GBC".to_string(),
-                "Virtual Boy".to_string(),
-                "Neo Geo Pocket".to_string(),
-                "Neo Geo Pocket Color".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-6".to_string(),
-            name: "Generation 6".to_string(),
-            start_date: "2000-10-26".to_string(),
-            platforms: vec![
-                "PlayStation 2".to_string(),
-                "PS2".to_string(),
-                "Nintendo GameCube".to_string(),
-                "GameCube".to_string(),
-                "NGC".to_string(),
-                "Xbox".to_string(),
-                "Dreamcast".to_string(),
-                "Sega Dreamcast".to_string(),
-                "Game Boy Advance".to_string(),
-                "Nintendo Game Boy Advance".to_string(),
-                "GBA".to_string(),
-                "N-Gage".to_string(),
-                "WonderSwan".to_string(),
-                "WonderSwan Color".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-7".to_string(),
-            name: "Generation 7".to_string(),
-            start_date: "2005-11-22".to_string(),
-            platforms: vec![
-                "Xbox 360".to_string(),
-                "PlayStation 3".to_string(),
-                "PS3".to_string(),
-                "Nintendo Wii".to_string(),
-                "Wii".to_string(),
-                "Nintendo DS".to_string(),
-                "NDS".to_string(),
-                "PSP".to_string(),
-                "PlayStation Portable".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-8".to_string(),
-            name: "Generation 8".to_string(),
-            start_date: "2013-11-15".to_string(),
-            platforms: vec![
-                "PlayStation 4".to_string(),
-                "PS4".to_string(),
-                "Xbox One".to_string(),
-                "Wii U".to_string(),
-                "Nintendo Wii U".to_string(),
-                "Nintendo Switch".to_string(),
-                "Switch".to_string(),
-                "Nintendo 3DS".to_string(),
-                "3DS".to_string(),
-                "PlayStation Vita".to_string(),
-                "PS Vita".to_string(),
-            ],
-            is_custom: false,
-        },
-        GenerationRule {
-            id: "gen-9".to_string(),
-            name: "Generation 9".to_string(),
-            start_date: "2020-11-10".to_string(),
-            platforms: vec![
-                "PlayStation 5".to_string(),
-                "PS5".to_string(),
-                "Xbox Series X|S".to_string(),
-                "Xbox Series X".to_string(),
-                "Xbox Series S".to_string(),
-                "Nintendo Switch 2".to_string(),
-                "Switch 2".to_string(),
-            ],
-            is_custom: false,
-        },
+        rule("gen-1", "Generation 1", "1972-09-01", &["Magnavox Odyssey", "Odyssey", "Atari Home Pong", "Pong"]),
+        rule("gen-2", "Generation 2", "1976-11-01", &["Atari 2600", "Atari 5200", "Fairchild Channel F", "Intellivision", "ColecoVision", "Magnavox Odyssey 2", "Odyssey 2", "Vectrex"]),
+        rule("gen-3", "Generation 3", "1985-10-18", &["Nintendo Entertainment System", "NES", "Famicom", "Sega Master System", "Master System", "Sega Mark III", "Atari 7800"]),
+        rule("gen-4", "Generation 4", "1989-08-14", &["Sega Genesis", "Genesis", "Mega Drive", "Sega Mega Drive", "Super Nintendo Entertainment System", "Super Nintendo", "Super NES", "SNES", "Super Famicom", "Sega CD", "Mega CD", "Sega 32X", "PC Engine", "TurboGrafx-16", "Neo Geo", "Neo Geo CD", "SNK Neo Geo CD", "Game Boy", "Nintendo Game Boy", "Game Gear", "Sega Game Gear", "Atari Lynx"]),
+        rule("gen-5", "Generation 5", "1995-05-11", &["Sega Saturn", "Saturn", "PlayStation", "PlayStation 1", "PS1", "PSX", "Nintendo 64", "N64", "3DO", "Atari Jaguar", "Game Boy Color", "Nintendo Game Boy Color", "GBC", "Virtual Boy", "Neo Geo Pocket", "Neo Geo Pocket Color"]),
+        rule("gen-6", "Generation 6", "2000-10-26", &["PlayStation 2", "PS2", "Nintendo GameCube", "GameCube", "NGC", "Xbox", "Dreamcast", "Sega Dreamcast", "Game Boy Advance", "Nintendo Game Boy Advance", "GBA", "N-Gage", "WonderSwan", "WonderSwan Color"]),
+        rule("gen-7", "Generation 7", "2005-11-22", &["Xbox 360", "PlayStation 3", "PS3", "Nintendo Wii", "Wii", "Nintendo DS", "NDS", "PSP", "PlayStation Portable"]),
+        rule("gen-8", "Generation 8", "2013-11-15", &["PlayStation 4", "PS4", "Xbox One", "Wii U", "Nintendo Wii U", "Nintendo Switch", "Switch", "Nintendo 3DS", "3DS", "PlayStation Vita", "PS Vita"]),
+        rule("gen-9", "Generation 9", "2020-11-10", &["PlayStation 5", "PS5", "Xbox Series X|S", "Xbox Series X", "Xbox Series S", "Nintendo Switch 2", "Switch 2"]),
     ]
 }
 
@@ -664,53 +466,21 @@ pub struct SourceMetadataRoute {
 }
 
 pub fn default_source_metadata_routes() -> HashMap<String, SourceMetadataRoute> {
+    let route = |primary: &str, fallback: &str| SourceMetadataRoute {
+        primary: primary.to_string(),
+        fallback: Some(fallback.to_string()),
+        artwork: "same".to_string(),
+        cover_artwork: None,
+        hero_artwork: None,
+        logo_artwork: default_logo_artwork(),
+    };
     let mut routes = HashMap::new();
-    routes.insert(
-        "gog".to_string(),
-        SourceMetadataRoute {
-            primary: "gog".to_string(),
-            fallback: Some("steam".to_string()),
-            artwork: "same".to_string(),
-            cover_artwork: None,
-            hero_artwork: None,
-            logo_artwork: default_logo_artwork(),
-        },
-    );
-    routes.insert(
-        "steam".to_string(),
-        SourceMetadataRoute {
-            primary: "steam".to_string(),
-            fallback: Some("igdb".to_string()),
-            artwork: "same".to_string(),
-            cover_artwork: None,
-            hero_artwork: None,
-            logo_artwork: default_logo_artwork(),
-        },
-    );
+    routes.insert("gog".to_string(), route("gog", "steam"));
+    routes.insert("steam".to_string(), route("steam", "igdb"));
     for key in ["epic", "ea", "xbox", "ubisoft", "custom"] {
-        routes.insert(
-            key.to_string(),
-            SourceMetadataRoute {
-                primary: "steam".to_string(),
-                fallback: Some("launchbox".to_string()),
-                artwork: "same".to_string(),
-                cover_artwork: None,
-                hero_artwork: None,
-                logo_artwork: default_logo_artwork(),
-            },
-        );
+        routes.insert(key.to_string(), route("steam", "launchbox"));
     }
-    routes.insert(
-        "emulator".to_string(),
-        SourceMetadataRoute {
-            primary: "igdb".to_string(),
-            fallback: Some("launchbox".to_string()),
-            artwork: "same".to_string(),
-            cover_artwork: None,
-            hero_artwork: None,
-            logo_artwork: default_logo_artwork(),
-        },
-    );
+    routes.insert("emulator".to_string(), route("igdb", "launchbox"));
     routes
 }
 
@@ -753,8 +523,6 @@ pub struct CollectionVisibilitySettings {
     #[serde(default = "default_true")]
     pub show_in_library: bool,
     #[serde(default = "default_true")]
-    pub show_in_favorites: bool,
-    #[serde(default = "default_true")]
     pub show_in_sources: bool,
     #[serde(default = "default_true")]
     pub show_in_platform_filter: bool,
@@ -770,15 +538,12 @@ pub struct CollectionVisibilitySettings {
     pub show_in_search: bool,
     #[serde(default = "default_min_games_for_collection")]
     pub min_games_for_collection: u32,
-    #[serde(default)]
-    pub category_overrides: HashMap<String, bool>,
 }
 
 impl Default for CollectionVisibilitySettings {
     fn default() -> Self {
         Self {
             show_in_library: true,
-            show_in_favorites: true,
             show_in_sources: true,
             show_in_platform_filter: true,
             show_in_controller_filter: true,
@@ -787,7 +552,6 @@ impl Default for CollectionVisibilitySettings {
             show_in_type_filter: false,
             show_in_search: true,
             min_games_for_collection: default_min_games_for_collection(),
-            category_overrides: HashMap::new(),
         }
     }
 }
@@ -1034,8 +798,6 @@ pub struct FetchedMetadata {
     pub steam_poster_url: Option<String>,
     pub steam_hero_url: Option<String>,
     pub steam_logo_url: Option<String>,
-    #[serde(default)]
-    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1073,7 +835,6 @@ pub struct MetadataSearchResult {
     pub cover_thumb_url: Option<String>,
     pub hero_url: Option<String>,
     pub logo_url: Option<String>,
-    pub icon_url: Option<String>,
     #[serde(default)]
     pub franchise_options: Vec<String>,
 }
@@ -1096,8 +857,6 @@ pub struct BannerManifestSummary {
 pub struct LibraryPayload {
     pub series: Vec<Series>,
     pub games: Vec<Game>,
-    pub categories: Vec<Category>,
-    pub category_items: Vec<CategoryItem>,
     pub emulators: Vec<Emulator>,
     pub blacklist: Vec<BlacklistedItem>,
     pub settings: AppSettings,
@@ -1126,8 +885,6 @@ pub struct BulkUpdateGamesRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub series_id: Option<Option<String>>,
     pub lock_series: Option<bool>,
-    pub category_ids_add: Option<Vec<String>>,
-    pub category_ids_set: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub developer: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]

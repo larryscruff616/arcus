@@ -89,6 +89,58 @@ where
     }
 }
 
+pub(super) fn update_settings_map_entry<F>(
+    conn: &rusqlite::Connection,
+    map_key: &str,
+    entry_key: String,
+    default_entry: impl FnOnce() -> serde_json::Value,
+    mutate: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+{
+    update_app_settings_json(conn, |base| {
+        let base_obj = base
+            .as_object_mut()
+            .ok_or_else(|| "Stored app_settings is not a JSON object".to_string())?;
+        let map_obj = base_obj
+            .entry(map_key.to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| format!("Stored app_settings.{map_key} is not a JSON object"))?;
+        let entry = map_obj.entry(entry_key).or_insert_with(default_entry);
+        if let Some(entry_obj) = entry.as_object_mut() {
+            mutate(entry_obj);
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_sync_status(
+    store: String,
+    phase: &str,
+    is_running: bool,
+    progress_current: i32,
+    progress_total: i32,
+    game_count: i32,
+    last_synced_at: Option<String>,
+    error_message: Option<String>,
+    detail_message: Option<String>,
+) -> StoreSyncStatus {
+    StoreSyncStatus {
+        store,
+        phase: phase.to_string(),
+        is_running,
+        progress_current,
+        progress_total,
+        last_synced_at,
+        game_count,
+        error_message,
+        detail_message,
+    }
+}
+
 pub fn is_job_in_flight() -> bool {
     JOB_IN_FLIGHT.load(Ordering::SeqCst)
 }
@@ -156,17 +208,17 @@ impl Drop for JobGuard {
         let was_cancelled = is_job_cancelled(self.job_id);
         if was_cancelled {
             if let Some((ref app, ref store)) = self.emit_target {
-                let cancelled = StoreSyncStatus {
-                    store: store.clone(),
-                    phase: "cancelled".to_string(),
-                    is_running: false,
-                    progress_current: 0,
-                    progress_total: 0,
-                    last_synced_at: None,
-                    game_count: 0,
-                    error_message: None,
-                    detail_message: Some("Sync cancelled".to_string()),
-                };
+                let cancelled = make_sync_status(
+                    store.clone(),
+                    "cancelled",
+                    false,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some("Sync cancelled".to_string()),
+                );
                 persist_and_emit_sync_status(app, &cancelled);
                 emit_library_updated(app);
             }

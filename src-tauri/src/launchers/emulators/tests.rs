@@ -1530,3 +1530,66 @@ fn emu11_clean_rom_title_preserves_rev_words_and_strips_revisions() {
     assert_eq!(clean_rom_title("Metroid (USA) (RevA)"), "Metroid");
     assert_eq!(clean_rom_title("Metroid (USA) (Rev B)"), "Metroid");
 }
+
+#[test]
+fn normalize_launch_args_for_os_fixes_libretro_paths_on_windows_only() {
+    // `-L` next arg normalization on Windows (mixed separators from saved DB profile)
+    let args_l = vec![
+        "-f".into(),
+        "-L".into(),
+        r"C:\RetroArch-Win64/cores/melondsds_libretro.dll".into(),
+        r"D:\ROMs\NDS\Mario.nds".into(),
+    ];
+    assert_eq!(
+        normalize_launch_args_for_os(args_l.clone(), true),
+        vec![
+            "-f",
+            "-L",
+            r"C:\RetroArch-Win64\cores\melondsds_libretro.dll",
+            r"D:\ROMs\NDS\Mario.nds",
+        ]
+    );
+    // Passthrough on Unix
+    assert_eq!(normalize_launch_args_for_os(args_l, false)[2], r"C:\RetroArch-Win64/cores/melondsds_libretro.dll");
+
+    // `--libretro` next arg normalization on Windows
+    let args_long = vec![
+        "--libretro".into(),
+        "C:/RetroArch/cores/melondsds_libretro.dll".into(),
+        "/roms/game.nds".into(),
+    ];
+    assert_eq!(
+        normalize_launch_args_for_os(args_long.clone(), true),
+        vec![
+            "--libretro",
+            r"C:\RetroArch\cores\melondsds_libretro.dll",
+            "/roms/game.nds",
+        ]
+    );
+    assert_eq!(normalize_launch_args_for_os(args_long, false)[1], "C:/RetroArch/cores/melondsds_libretro.dll");
+
+    // `--libretro=<path>` normalization on Windows
+    let args_eq = vec![
+        "--libretro=C:/RetroArch/cores/mgba_libretro.dll".into(),
+        "--config".into(),
+        "https://example.com/foo/bar".into(),
+    ];
+    assert_eq!(
+        normalize_launch_args_for_os(args_eq.clone(), true),
+        vec![
+            r"--libretro=C:\RetroArch\cores\mgba_libretro.dll",
+            "--config",
+            "https://example.com/foo/bar",
+        ]
+    );
+    assert_eq!(normalize_launch_args_for_os(args_eq, false)[0], "--libretro=C:/RetroArch/cores/mgba_libretro.dll");
+
+    // Non-libretro args left untouched on Windows
+    let args_other = vec![
+        "-f".into(),
+        "--appendconfig".into(),
+        "C:/RetroArch/config/override.cfg".into(),
+        "http://localhost/api".into(),
+    ];
+    assert_eq!(normalize_launch_args_for_os(args_other.clone(), true), args_other);
+}

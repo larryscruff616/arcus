@@ -711,7 +711,8 @@ mod tests {
 
     #[test]
     fn step_process_tree_tracks_multihop_descendants_handles_cycles_and_prunes() {
-        let mut tracked = HashSet::from([100u32]);
+        let mut tracked = HashMap::from([(100u32, Some(10u64))]);
+        let times = |pid: u32| Some(pid as u64 / 10);
         // 100 -> 200 -> 300, plus a cycle 400 <-> 401 unrelated, and self-parent 100 -> 100
         let snap1 = vec![
             (100, 100),
@@ -721,23 +722,23 @@ mod tests {
             (401, 400),
             (999, 0),
         ];
-        assert!(step_process_tree(&mut tracked, &snap1));
-        assert!(tracked.contains(&100));
-        assert!(tracked.contains(&200));
-        assert!(tracked.contains(&300));
-        assert!(!tracked.contains(&400));
-        assert!(!tracked.contains(&999));
+        assert!(step_process_tree_with_times(&mut tracked, &snap1, times));
+        assert!(tracked.contains_key(&100));
+        assert!(tracked.contains_key(&200));
+        assert!(tracked.contains_key(&300));
+        assert!(!tracked.contains_key(&400));
+        assert!(!tracked.contains_key(&999));
 
         // Parent 100 exits, child 200 and grandchild 300 remain alive
         let snap2 = vec![(200, 100), (300, 200)];
-        assert!(step_process_tree(&mut tracked, &snap2));
-        assert!(!tracked.contains(&100));
-        assert!(tracked.contains(&200));
-        assert!(tracked.contains(&300));
+        assert!(step_process_tree_with_times(&mut tracked, &snap2, times));
+        assert!(!tracked.contains_key(&100));
+        assert!(tracked.contains_key(&200));
+        assert!(tracked.contains_key(&300));
 
         // All tracked processes exit
         let snap3 = vec![(400, 401)];
-        assert!(!step_process_tree(&mut tracked, &snap3));
+        assert!(!step_process_tree_with_times(&mut tracked, &snap3, times));
         assert!(tracked.is_empty());
     }
 

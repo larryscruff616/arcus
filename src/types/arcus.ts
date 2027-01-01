@@ -92,7 +92,6 @@ export interface GenerationRule {
 
 export interface CollectionVisibilitySettings {
   show_in_library: boolean;
-  show_in_favorites: boolean;
   show_in_sources: boolean;
   show_in_platform_filter: boolean;
   show_in_controller_filter: boolean;
@@ -101,7 +100,6 @@ export interface CollectionVisibilitySettings {
   show_in_type_filter: boolean;
   show_in_search: boolean;
   min_games_for_collection: number;
-  category_overrides: Record<string, boolean>;
 }
 
 export interface AppUpdateInfo {
@@ -111,14 +109,6 @@ export interface AppUpdateInfo {
   release_url: string | null;
   installer_download_url: string | null;
   release_notes: string | null;
-}
-
-export interface SmartCategoryRules {
-  platforms?: string[];
-  controller_mode?: ControllerFilterMode;
-  completion_statuses?: CompletionStatus[];
-  generation_ids?: string[];
-  edition_tags?: EditionTag[];
 }
 
 export interface Series {
@@ -269,21 +259,6 @@ export interface DetectedEmulator {
   file_extensions: string[];
   installed_version: string | null;
   update_repo: string | null;
-}
-
-export interface Category {
-  id: string;
-  name: string;
-  is_smart_filter: boolean;
-  filter_rules_json: string | null;
-  pin_to_home: boolean;
-  poster_path?: string | null;
-}
-
-export interface CategoryItem {
-  category_id: string;
-  game_id: string;
-  position: number;
 }
 
 export interface BlacklistedItem {
@@ -471,7 +446,6 @@ export interface FetchedMetadata {
   steam_poster_url: string | null;
   steam_hero_url: string | null;
   steam_logo_url: string | null;
-  icon_url?: string | null;
 }
 
 export interface ArtworkCandidate {
@@ -507,7 +481,6 @@ export interface MetadataSearchResult {
   cover_thumb_url: string | null;
   hero_url: string | null;
   logo_url: string | null;
-  icon_url: string | null;
   franchise_options?: string[];
 }
 
@@ -546,8 +519,6 @@ export interface BulkUpdateGamesRequest {
   lock_franchise?: boolean;
   extra_generation_ids?: string[];
   edition_tag?: EditionTag | null;
-  category_ids_add?: string[];
-  category_ids_set?: string[];
   developer?: string | null;
   publisher?: string | null;
   controller_support?: ControllerSupport;
@@ -557,8 +528,6 @@ export interface BulkUpdateGamesRequest {
 export interface LibraryPayload {
   series: Series[];
   games: Game[];
-  categories: Category[];
-  category_items: CategoryItem[];
   emulators: Emulator[];
   blacklist: BlacklistedItem[];
   settings: AppSettings;
@@ -568,19 +537,15 @@ export interface LibraryPayload {
 
 export interface LibraryFilterState {
   search_query: string;
-  show_installed: boolean;
-  show_uninstalled: boolean;
   controller_mode: ControllerFilterMode;
   sources: LauncherType[];
   platforms: string[];
   generation_ids: string[];
   edition_tags: EditionTag[];
   completion_statuses: CompletionStatus[];
-  favorites_only: boolean;
   show_hidden: boolean;
   visibility_mode?: VisibilityFilterMode;
   metadata_filter?: MetadataDevFilter;
-  category_id: string | null;
   sort_by: LibrarySortField;
   view_mode: LibraryViewMode;
 }

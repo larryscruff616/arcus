@@ -39,8 +39,12 @@ function ArtworkSlot({
   onLocal,
   onClear,
 }: ArtworkSlotProps) {
-  const pad = compact ? 'gap-1 px-2.5' : 'gap-1.5 px-3';
-  const baseBtn = `flex items-center ${pad} rounded-none border py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50`;
+  const baseBtn = `flex items-center ${compact ? 'gap-1 px-2.5' : 'gap-1.5 px-3'} rounded-none border py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50`;
+  const actions: [string, ReactNode, () => void, string][] = [
+    ['Search', <Search className="h-3 w-3" />, onSearch, 'border-[#06C8C8]/35 bg-[#06C8C8]/10 font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60'],
+    ['From URL', <Link2 className="h-3 w-3" />, onUrl, 'border-white/10 bg-[#1A202E] text-slate-200 hover:border-[#06C8C8]/50'],
+    ['Local File', <FolderOpen className="h-3 w-3" />, onLocal, 'border-white/10 bg-[#1A202E] text-slate-200 hover:border-[#06C8C8]/50'],
+  ];
   return (
     <div className={compact ? 'space-y-2' : 'space-y-2.5'}>
       <span className="block text-[11px] font-medium text-slate-400">{label}</span>
@@ -48,37 +52,13 @@ function ArtworkSlot({
         <FallbackImg src={path ? toAssetUrl(path) : null} alt={`${label} preview`} className={imgClass} fallback={fallback} />
       </div>
       <div className={`flex flex-wrap ${compact ? 'gap-1.5' : 'gap-2'}`}>
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={onSearch}
-          className={`${baseBtn} border-[#06C8C8]/35 bg-[#06C8C8]/10 font-medium text-[#2DD4BF] hover:border-[#06C8C8]/60`}
-        >
-          <Search className="h-3 w-3" /> Search
-        </button>
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={onUrl}
-          className={`${baseBtn} border-white/10 bg-[#1A202E] text-slate-200 hover:border-[#06C8C8]/50`}
-        >
-          <Link2 className="h-3 w-3" /> From URL
-        </button>
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={onLocal}
-          className={`${baseBtn} border-white/10 bg-[#1A202E] text-slate-200 hover:border-[#06C8C8]/50`}
-        >
-          <FolderOpen className="h-3 w-3" /> Local File
-        </button>
+        {actions.map(([text, icon, onClick, cls]) => (
+          <button key={text} type="button" disabled={disabled} onClick={onClick} className={`${baseBtn} ${cls}`}>
+            {icon} {text}
+          </button>
+        ))}
         {path && (
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={onClear}
-            className={`${baseBtn} border-rose-500/25 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20`}
-          >
+          <button type="button" disabled={disabled} onClick={onClear} className={`${baseBtn} border-rose-500/25 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20`}>
             <Trash2 className="h-3 w-3" /> Clear
           </button>
         )}

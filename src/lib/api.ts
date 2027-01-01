@@ -87,8 +87,6 @@ export const arcusApi = {
     callIpc<GameSource>('patch_game_source', { sourceId, patch }),
   bulkUpdateGames: (request: BulkUpdateGamesRequest) =>
     callIpc<void>('bulk_update_games', { request }),
-  setGameCategories: (gameId: string, categoryIds: string[]) =>
-    callIpc<void>('set_game_categories', { gameId, categoryIds }),
   setGamesCompletionStatus: (gameIds: string[], completionStatus: CompletionStatus) =>
     callIpc<void>('set_games_completion_status', { gameIds, status: completionStatus }),
   removeGamesBatch: (gameIds: string[]) =>

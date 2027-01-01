@@ -87,21 +87,30 @@ fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Best-effort cleanup helper for superseded full/thumb cached WebP artwork files.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn remove_artwork_pair(full_path: Option<&str>, thumb_path: Option<&str>) {
-    for p in [full_path, thumb_path].into_iter().flatten() {
-        if p.trim().is_empty() {
-            continue;
-        }
-        match std::fs::remove_file(p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                eprintln!("[artwork] Failed to remove superseded artwork file '{p}': {e}");
-            }
-        }
+fn clamp_max(img: DynamicImage, max_w: u32, max_h: u32) -> DynamicImage {
+    if img.width() > max_w || img.height() > max_h {
+        img.resize(max_w, max_h, FilterType::Lanczos3)
+    } else {
+        img
     }
+}
+
+fn unique_stem(entity_id: &str) -> String {
+    format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8])
+}
+
+fn read_local_image_bounded(path: &Path) -> Result<DynamicImage, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat local image {}: {}", path.display(), e))?;
+    if meta.len() as usize > MAX_ARTWORK_BYTES {
+        return Err("Image exceeds maximum allowed size of 15 MB".to_string());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Failed to read local image {}: {}", path.display(), e))?;
+    if bytes.len() > MAX_ARTWORK_BYTES {
+        return Err("Image exceeds maximum allowed size of 15 MB".to_string());
+    }
+    decode_image_with_limits(&bytes).map_err(|e| format!("Failed to decode image file: {}", e))
 }
 
 fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPaths, String> {
@@ -112,85 +121,45 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
     let full_path = full_dir.join(format!("{}-{}.webp", kind, stem));
     let thumb_path = thumb_dir.join(format!("{}-{}.webp", kind, stem));
 
-    match kind {
+    let (full_img, thumb_img) = match kind {
         "poster" => {
-            let full_img = if img.width() > POSTER_FULL_H || img.height() > POSTER_FULL_H {
-                img.resize(POSTER_FULL_H, POSTER_FULL_H, FilterType::Lanczos3)
+            let full = clamp_max(img, POSTER_FULL_H, POSTER_FULL_H);
+            let thumb = if full.width() > POSTER_THUMB_H || full.height() > POSTER_THUMB_H {
+                full.resize(POSTER_THUMB_H, POSTER_THUMB_H, FilterType::Lanczos3)
             } else {
-                img
+                full.clone()
             };
-            let thumb_img = if full_img.width() > POSTER_THUMB_H || full_img.height() > POSTER_THUMB_H {
-                full_img.resize(POSTER_THUMB_H, POSTER_THUMB_H, FilterType::Lanczos3)
-            } else {
-                full_img.clone()
-            };
-            encode_webp(&full_img, &full_path)?;
-            encode_webp(&thumb_img, &thumb_path)?;
+            (full, thumb)
         }
         "collage" => {
-            let full_img = img.resize_to_fill(POSTER_FULL_W, POSTER_FULL_H, FilterType::Lanczos3);
-            let thumb_img = full_img.resize_exact(POSTER_THUMB_W, POSTER_THUMB_H, FilterType::Lanczos3);
-            encode_webp(&full_img, &full_path)?;
-            encode_webp(&thumb_img, &thumb_path)?;
+            let full = img.resize_to_fill(POSTER_FULL_W, POSTER_FULL_H, FilterType::Lanczos3);
+            let thumb = full.resize_exact(POSTER_THUMB_W, POSTER_THUMB_H, FilterType::Lanczos3);
+            (full, thumb)
         }
         "hero" => {
-            let full_img = if img.width() > HERO_MAX_W || img.height() > HERO_MAX_H {
-                img.resize(HERO_MAX_W, HERO_MAX_H, FilterType::Lanczos3)
-            } else {
-                img
-            };
-            let thumb_img = full_img.resize(640, 360, FilterType::Triangle);
-            encode_webp(&full_img, &full_path)?;
-            encode_webp(&thumb_img, &thumb_path)?;
+            let full = clamp_max(img, HERO_MAX_W, HERO_MAX_H);
+            let thumb = full.resize(640, 360, FilterType::Triangle);
+            (full, thumb)
         }
         "icon" => {
-            let full_img = img.resize(256, 256, FilterType::Lanczos3);
-            let thumb_img = full_img.resize(96, 96, FilterType::Triangle);
-            encode_webp(&full_img, &full_path)?;
-            encode_webp(&thumb_img, &thumb_path)?;
+            let full = img.resize(256, 256, FilterType::Lanczos3);
+            let thumb = full.resize(96, 96, FilterType::Triangle);
+            (full, thumb)
         }
         _ => {
             // logos / banners: preserve aspect ratio and alpha channel, clamped to safe WebP bounds
-            let full_img = if img.width() > LOGO_BANNER_MAX_DIM || img.height() > LOGO_BANNER_MAX_DIM {
-                img.resize(LOGO_BANNER_MAX_DIM, LOGO_BANNER_MAX_DIM, FilterType::Lanczos3)
-            } else {
-                img
-            };
-            let thumb_img = full_img.resize(480, 240, FilterType::Triangle);
-            encode_webp(&full_img, &full_path)?;
-            encode_webp(&thumb_img, &thumb_path)?;
+            let full = clamp_max(img, LOGO_BANNER_MAX_DIM, LOGO_BANNER_MAX_DIM);
+            let thumb = full.resize(480, 240, FilterType::Triangle);
+            (full, thumb)
         }
-    }
+    };
+    encode_webp(&full_img, &full_path)?;
+    encode_webp(&thumb_img, &thumb_path)?;
 
     Ok(ArtworkPaths {
         full_path: full_path.to_string_lossy().to_string(),
         thumb_path: thumb_path.to_string_lossy().to_string(),
     })
-}
-
-/// Returns `true` if the image at `path` has transparent inset corners,
-/// which indicates a circular icon (e.g., GOG `sidebarIcon2x`) rather than
-/// opaque rectangular box art.
-pub fn is_likely_circular_icon_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if meta.len() as usize > MAX_ARTWORK_BYTES {
-        return false;
-    }
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    let Ok(img) = decode_image_with_limits(&bytes) else {
-        return false;
-    };
-    let rgba = img.to_rgba8();
-    let (w, h) = (rgba.width(), rgba.height());
-    if w < 16 || h < 16 {
-        return false;
-    }
-    let corners = [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)];
-    corners.iter().all(|&(x, y)| rgba.get_pixel(x, y)[3] < 32)
 }
 
 /// Imports artwork from a local file path, validates decoding, and caches as WebP (full + thumb).
@@ -199,20 +168,8 @@ pub fn import_artwork_from_local_file(
     kind: &str,
     entity_id: &str,
 ) -> Result<ArtworkPaths, String> {
-    let meta = std::fs::metadata(source_path)
-        .map_err(|e| format!("Failed to stat local image {}: {}", source_path.display(), e))?;
-    if meta.len() as usize > MAX_ARTWORK_BYTES {
-        return Err("Image exceeds maximum allowed size of 15 MB".to_string());
-    }
-    let bytes = std::fs::read(source_path)
-        .map_err(|e| format!("Failed to read local image {}: {}", source_path.display(), e))?;
-    if bytes.len() > MAX_ARTWORK_BYTES {
-        return Err("Image exceeds maximum allowed size of 15 MB".to_string());
-    }
-    let img = decode_image_with_limits(&bytes)
-        .map_err(|e| format!("Failed to decode image file: {}", e))?;
-    let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
-    save_two_tier(img, kind, &stem)
+    let img = read_local_image_bounded(source_path)?;
+    save_two_tier(img, kind, &unique_stem(entity_id))
 }
 
 fn decode_image_with_limits(bytes: &[u8]) -> Result<DynamicImage, String> {
@@ -421,6 +378,30 @@ pub(crate) async fn read_response_json_limited<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse JSON response: {}", e))
 }
 
+async fn download_artwork_image(url: &str, label: &str) -> Result<DynamicImage, String> {
+    let parsed = validate_artwork_url(url)?;
+    let client = build_artwork_http_client()?;
+    let resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download {label}: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("{} returned HTTP {}", label, resp.status()));
+    }
+    let bytes = read_response_bytes_limited(resp, MAX_ARTWORK_BYTES)
+        .await
+        .map_err(|e| {
+            if e.contains("exceeds maximum") {
+                "Remote image exceeds maximum allowed size of 15 MB".to_string()
+            } else {
+                e
+            }
+        })?;
+    decode_image_with_limits(&bytes)
+        .map_err(|e| format!("Downloaded data is not a valid image: {}", e))
+}
+
 /// Downloads artwork from an HTTP/HTTPS URL (max 15 MB), verifies image decoding,
 /// and saves to the two-tier local WebP cache.
 pub async fn import_artwork_from_url(
@@ -428,39 +409,8 @@ pub async fn import_artwork_from_url(
     kind: &str,
     entity_id: &str,
 ) -> Result<ArtworkPaths, String> {
-    let parsed = validate_artwork_url(url)?;
-    let client = build_artwork_http_client()?;
-
-    let mut resp = client
-        .get(parsed)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download artwork: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("Artwork download returned HTTP {}", resp.status()));
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_ARTWORK_BYTES {
-            return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
-        }
-    }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed to read artwork bytes: {}", e))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
-            return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-
-    let img = decode_image_with_limits(&bytes)
-        .map_err(|e| format!("Downloaded data is not a valid image: {}", e))?;
-    let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
-    save_two_tier(img, kind, &stem)
+    let img = download_artwork_image(url, "artwork").await?;
+    save_two_tier(img, kind, &unique_stem(entity_id))
 }
 
 /// Validates that an auto-fetched poster image is genuinely vertical box art
@@ -475,37 +425,7 @@ pub async fn import_auto_poster_from_url(
     url: &str,
     entity_id: &str,
 ) -> Result<ArtworkPaths, String> {
-    let parsed = validate_artwork_url(url)?;
-    let client = build_artwork_http_client()?;
-
-    let mut resp = client
-        .get(parsed)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download poster: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("Poster download returned HTTP {}", resp.status()));
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_ARTWORK_BYTES {
-            return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
-        }
-    }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed to read poster bytes: {}", e))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
-            return Err("Remote image exceeds maximum allowed size of 15 MB".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-
-    let img = decode_image_with_limits(&bytes)
-        .map_err(|e| format!("Downloaded data is not a valid image: {}", e))?;
+    let img = download_artwork_image(url, "poster").await?;
     if !is_valid_vertical_poster_dimensions(img.width(), img.height()) {
         return Err(format!(
             "Rejected non-vertical or tiny poster image ({}x{})",
@@ -513,8 +433,7 @@ pub async fn import_auto_poster_from_url(
             img.height()
         ));
     }
-    let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
-    save_two_tier(img, "poster", &stem)
+    save_two_tier(img, "poster", &unique_stem(entity_id))
 }
 
 /// Plex-style 2x2 collage compositor for Series, Sub-Series, and Categories.
@@ -525,14 +444,7 @@ pub fn composite_collage_poster(
 ) -> Result<ArtworkPaths, String> {
     let valid_imgs: Vec<DynamicImage> = poster_paths
         .iter()
-        .filter_map(|p| {
-            let meta = std::fs::metadata(p).ok()?;
-            if meta.len() as usize > MAX_ARTWORK_BYTES {
-                return None;
-            }
-            let bytes = std::fs::read(p).ok()?;
-            decode_image_with_limits(&bytes).ok()
-        })
+        .filter_map(|p| read_local_image_bounded(Path::new(p)).ok())
         .take(4)
         .collect();
 
@@ -540,54 +452,36 @@ pub fn composite_collage_poster(
         return Err("No readable member posters available for collage".to_string());
     }
 
-    let mut canvas = RgbaImage::new(POSTER_FULL_W, POSTER_FULL_H);
-    // Dark obsidian background #0E1015
-    for px in canvas.pixels_mut() {
-        *px = image::Rgba([14, 16, 21, 255]);
-    }
+    let mut canvas = RgbaImage::from_pixel(POSTER_FULL_W, POSTER_FULL_H, image::Rgba([14, 16, 21, 255]));
+    let paste = |dst: &mut RgbaImage, img: &DynamicImage, w: u32, h: u32, x: u32, y: u32| {
+        let tile = img.resize_to_fill(w, h, FilterType::Lanczos3).to_rgba8();
+        let _ = dst.copy_from(&tile, x, y);
+    };
+    let half_w = POSTER_FULL_W / 2;
+    let half_h = POSTER_FULL_H / 2;
 
     match valid_imgs.len() {
-        1 => {
-            let tile = valid_imgs[0].resize_to_fill(POSTER_FULL_W, POSTER_FULL_H, FilterType::Lanczos3).to_rgba8();
-            let _ = canvas.copy_from(&tile, 0, 0);
-        }
+        1 => paste(&mut canvas, &valid_imgs[0], POSTER_FULL_W, POSTER_FULL_H, 0, 0),
         2 => {
-            let half_w = POSTER_FULL_W / 2;
-            let left = valid_imgs[0].resize_to_fill(half_w, POSTER_FULL_H, FilterType::Lanczos3).to_rgba8();
-            let right = valid_imgs[1].resize_to_fill(half_w, POSTER_FULL_H, FilterType::Lanczos3).to_rgba8();
-            let _ = canvas.copy_from(&left, 0, 0);
-            let _ = canvas.copy_from(&right, half_w, 0);
+            paste(&mut canvas, &valid_imgs[0], half_w, POSTER_FULL_H, 0, 0);
+            paste(&mut canvas, &valid_imgs[1], half_w, POSTER_FULL_H, half_w, 0);
         }
         3 => {
-            let half_w = POSTER_FULL_W / 2;
-            let half_h = POSTER_FULL_H / 2;
-            let top = valid_imgs[0].resize_to_fill(POSTER_FULL_W, half_h, FilterType::Lanczos3).to_rgba8();
-            let bl = valid_imgs[1].resize_to_fill(half_w, half_h, FilterType::Lanczos3).to_rgba8();
-            let br = valid_imgs[2].resize_to_fill(half_w, half_h, FilterType::Lanczos3).to_rgba8();
-            let _ = canvas.copy_from(&top, 0, 0);
-            let _ = canvas.copy_from(&bl, 0, half_h);
-            let _ = canvas.copy_from(&br, half_w, half_h);
+            paste(&mut canvas, &valid_imgs[0], POSTER_FULL_W, half_h, 0, 0);
+            paste(&mut canvas, &valid_imgs[1], half_w, half_h, 0, half_h);
+            paste(&mut canvas, &valid_imgs[2], half_w, half_h, half_w, half_h);
         }
         _ => {
             let gap = 4u32;
-            let cell_w = (POSTER_FULL_W - gap) / 2;
-            let cell_h = (POSTER_FULL_H - gap) / 2;
-            let positions = [
-                (0, 0),
-                (cell_w + gap, 0),
-                (0, cell_h + gap),
-                (cell_w + gap, cell_h + gap),
-            ];
-            for (img, (x, y)) in valid_imgs.iter().take(4).zip(positions.iter()) {
-                let tile = img.resize_to_fill(cell_w, cell_h, FilterType::Lanczos3).to_rgba8();
-                let _ = canvas.copy_from(&tile, *x, *y);
+            let (cw, ch) = ((POSTER_FULL_W - gap) / 2, (POSTER_FULL_H - gap) / 2);
+            let positions = [(0, 0), (cw + gap, 0), (0, ch + gap), (cw + gap, ch + gap)];
+            for (img, (x, y)) in valid_imgs.iter().take(4).zip(positions) {
+                paste(&mut canvas, img, cw, ch, x, y);
             }
         }
     }
 
-    let full_img = DynamicImage::ImageRgba8(canvas);
-    let stem = format!("{}-{}", sanitize_id(entity_id), &Uuid::new_v4().to_string()[..8]);
-    save_two_tier(full_img, "collage", &stem)
+    save_two_tier(DynamicImage::ImageRgba8(canvas), "collage", &unique_stem(entity_id))
 }
 
 fn sanitize_id(raw: &str) -> String {
@@ -800,6 +694,13 @@ pub async fn check_banner_depot_updates(manifest_path: &Path) -> BannerUpdateSta
         .map(|s| s.repo_commit)
         .unwrap_or_default();
     let checked_at = Utc::now().to_rfc3339();
+    let err_status = |error: String| BannerUpdateStatus {
+        current_commit: current_commit.clone(),
+        latest_commit: None,
+        update_available: false,
+        checked_at: checked_at.clone(),
+        error: Some(error),
+    };
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -807,59 +708,29 @@ pub async fn check_banner_depot_updates(manifest_path: &Path) -> BannerUpdateSta
         .build()
     {
         Ok(c) => c,
-        Err(e) => {
-            return BannerUpdateStatus {
-                current_commit,
-                latest_commit: None,
-                update_available: false,
-                checked_at,
-                error: Some(e.to_string()),
-            };
-        }
+        Err(e) => return err_status(e.to_string()),
     };
 
     let url = "https://api.github.com/repos/famicomrade/famicomrade.github.io/commits/main";
     match client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                let latest = json
-                    .get("sha")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let update_available = match &latest {
-                    Some(l) if !current_commit.is_empty() => l != &current_commit,
-                    _ => false,
-                };
-                return BannerUpdateStatus {
+        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+            Ok(json) => {
+                let latest_commit = json.get("sha").and_then(|v| v.as_str()).map(String::from);
+                let update_available = latest_commit
+                    .as_deref()
+                    .is_some_and(|l| !current_commit.is_empty() && l != current_commit);
+                BannerUpdateStatus {
                     current_commit,
-                    latest_commit: latest,
+                    latest_commit,
                     update_available,
                     checked_at,
                     error: None,
-                };
+                }
             }
-            BannerUpdateStatus {
-                current_commit,
-                latest_commit: None,
-                update_available: false,
-                checked_at,
-                error: Some("Unexpected GitHub API response format".to_string()),
-            }
-        }
-        Ok(resp) => BannerUpdateStatus {
-            current_commit,
-            latest_commit: None,
-            update_available: false,
-            checked_at,
-            error: Some(format!("GitHub API returned HTTP {}", resp.status())),
+            Err(_) => err_status("Unexpected GitHub API response format".to_string()),
         },
-        Err(e) => BannerUpdateStatus {
-            current_commit,
-            latest_commit: None,
-            update_available: false,
-            checked_at,
-            error: Some(e.to_string()),
-        },
+        Ok(resp) => err_status(format!("GitHub API returned HTTP {}", resp.status())),
+        Err(e) => err_status(e.to_string()),
     }
 }
 
@@ -943,41 +814,6 @@ mod tests {
 
         let _ = std::fs::remove_file(&paths.full_path);
         let _ = std::fs::remove_file(&paths.thumb_path);
-    }
-
-    #[test]
-    fn detects_circular_transparent_icon_vs_opaque_poster() {
-        let tmp = std::env::temp_dir().join(format!("arcus_icon_test_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let circle_path = tmp.join("circle.png");
-        let mut circle = RgbaImage::new(64, 64);
-        for y in 0..64 {
-            for x in 0..64 {
-                let dx = x as f32 - 31.5;
-                let dy = y as f32 - 31.5;
-                let alpha = if dx * dx + dy * dy <= 28.0 * 28.0 { 255 } else { 0 };
-                circle.put_pixel(x, y, image::Rgba([200, 100, 50, alpha]));
-            }
-        }
-        DynamicImage::ImageRgba8(circle)
-            .save_with_format(&circle_path, image::ImageFormat::Png)
-            .unwrap();
-
-        let rect_path = tmp.join("rect.png");
-        let mut rect = RgbaImage::new(64, 96);
-        for px in rect.pixels_mut() {
-            *px = image::Rgba([100, 150, 200, 255]);
-        }
-        DynamicImage::ImageRgba8(rect)
-            .save_with_format(&rect_path, image::ImageFormat::Png)
-            .unwrap();
-
-        assert!(is_likely_circular_icon_file(&circle_path));
-        assert!(!is_likely_circular_icon_file(&rect_path));
-        assert!(!is_likely_circular_icon_file(&tmp.join("missing.png")));
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1113,7 +949,8 @@ mod tests {
         let full = image::open(&paths.full_path).expect("clamped banner should decode");
         assert!(full.width() <= LOGO_BANNER_MAX_DIM && full.height() <= LOGO_BANNER_MAX_DIM);
 
-        remove_artwork_pair(Some(&paths.full_path), Some(&paths.thumb_path));
+        let _ = std::fs::remove_file(&paths.full_path);
+        let _ = std::fs::remove_file(&paths.thumb_path);
         assert!(!Path::new(&paths.full_path).exists());
         assert!(!Path::new(&paths.thumb_path).exists());
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1195,8 +1032,9 @@ mod tests {
         let b = composite_collage_poster(&paths_in, &entity_id).unwrap();
         assert_ne!(a.full_path, b.full_path);
         assert_ne!(a.thumb_path, b.thumb_path);
-        remove_artwork_pair(Some(&a.full_path), Some(&a.thumb_path));
-        remove_artwork_pair(Some(&b.full_path), Some(&b.thumb_path));
+        for p in [&a.full_path, &a.thumb_path, &b.full_path, &b.thumb_path] {
+            let _ = std::fs::remove_file(p);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

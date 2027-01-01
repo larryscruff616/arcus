@@ -1,6 +1,6 @@
 use super::{
-    clean_game_title, extract_year_from_str, get_with_429_retry, http_client, is_ascii_digits,
-    is_title_match, parse_retry_after_capped, percent_encode, pick_best_by_year_rule,
+    clean_game_title, extract_year_from_str, get_json_opt_limited, http_client, is_ascii_digits,
+    is_title_match, percent_encode, pick_best_by_year_rule, send_with_429_retry,
     MAX_METADATA_BODY_BYTES,
 };
 use regex::Regex;
@@ -9,6 +9,39 @@ use std::sync::OnceLock;
 // ---------------------------------------------------------------------------
 // PCGamingWiki Cargo API (Keyless Controller Support Fallback)
 // ---------------------------------------------------------------------------
+
+async fn query_pcgw_cargo(
+    client: &reqwest::Client,
+    table: &str,
+    fields: &str,
+    where_clause: &str,
+    limit: &str,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let resp = send_with_429_retry(
+        || {
+            client
+                .get("https://www.pcgamingwiki.com/w/api.php")
+                .query(&[
+                    ("action", "cargoquery"),
+                    ("tables", table),
+                    ("fields", fields),
+                    ("where", where_clause),
+                    ("format", "json"),
+                    ("limit", limit),
+                ])
+        },
+        &[500, 1200],
+    )
+    .await
+    .map_err(|e| format!("{label} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
+        .await
+        .map(Some)
+}
 
 pub(super) fn parse_pcgw_controller_row(row: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     let full = row
@@ -45,46 +78,23 @@ async fn query_pcgw_controller_exact(
     client: &reqwest::Client,
     page_name: &str,
 ) -> Result<Option<String>, String> {
-    let escaped = escape_cargo_value(page_name);
-    let where_clause = format!("_pageName='{escaped}'");
-    const BACKOFF_MS: [u64; 2] = [500, 1200];
-    let mut attempt = 0usize;
-    let resp = loop {
-        let r = client
-            .get("https://www.pcgamingwiki.com/w/api.php")
-            .query(&[
-                ("action", "cargoquery"),
-                ("tables", "Input"),
-                ("fields", "Full_controller_support,Controller_support"),
-                ("where", &where_clause),
-                ("format", "json"),
-                ("limit", "1"),
-            ])
-            .send()
-            .await
-            .map_err(|e| format!("PCGamingWiki request failed: {e}"))?;
-        if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < BACKOFF_MS.len() {
-            let delay = parse_retry_after_capped(r.headers(), BACKOFF_MS[attempt]);
-            attempt += 1;
-            tokio::time::sleep(delay).await;
-            continue;
-        }
-        break r;
-    };
-
-    if !resp.status().is_success() {
-        return Ok(None);
-    }
-    let val: serde_json::Value =
-        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
-    let Some(row) = val
-        .pointer("/cargoquery/0/title")
-        .and_then(|v| v.as_object())
+    let where_clause = format!("_pageName='{}'", escape_cargo_value(page_name));
+    let Some(val) = query_pcgw_cargo(
+        client,
+        "Input",
+        "Full_controller_support,Controller_support",
+        &where_clause,
+        "1",
+        "PCGamingWiki request",
+    )
+    .await?
     else {
         return Ok(None);
     };
-
-    Ok(parse_pcgw_controller_row(row))
+    Ok(val
+        .pointer("/cargoquery/0/title")
+        .and_then(|v| v.as_object())
+        .and_then(parse_pcgw_controller_row))
 }
 
 async fn resolve_pcgamingwiki_page_name(
@@ -147,22 +157,15 @@ async fn resolve_pcgamingwiki_page_name(
         "https://www.pcgamingwiki.com/w/api.php?action=query&list=search&srsearch={}&srlimit=10&format=json",
         percent_encode(search_query)
     );
-    let resp = get_with_429_retry(client, &search_url, None)
-        .await
-        .map_err(|e| format!("PCGamingWiki search failed: {e}"))?;
-    if resp.status().is_success() {
-        let val: serde_json::Value =
-            crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
-        if let Some(results) = val.pointer("/query/search").and_then(|v| v.as_array()) {
-            return Ok(select_pcgw_search_match_with_rule(
-                trimmed_title,
-                results,
-                release_year,
-                is_rom,
-            ));
-        }
-    }
-    Ok(None)
+    let Some(val) = get_json_opt_limited::<serde_json::Value>(client, &search_url, None).await else {
+        return Ok(None);
+    };
+    Ok(val
+        .pointer("/query/search")
+        .and_then(|v| v.as_array())
+        .and_then(|results| {
+            select_pcgw_search_match_with_rule(trimmed_title, results, release_year, is_rom)
+        }))
 }
 
 pub(super) async fn fetch_pcgw_controller_support_with_ids(
@@ -359,36 +362,18 @@ async fn query_pcgw_infobox_where(
     release_year: Option<i32>,
     is_rom: bool,
 ) -> Result<Option<String>, String> {
-    const BACKOFF_MS: [u64; 2] = [500, 1200];
-    let mut attempt = 0usize;
-    let resp = loop {
-        let r = client
-            .get("https://www.pcgamingwiki.com/w/api.php")
-            .query(&[
-                ("action", "cargoquery"),
-                ("tables", "Infobox_game"),
-                ("fields", "_pageName=Page,Released"),
-                ("where", where_clause),
-                ("format", "json"),
-                ("limit", "10"),
-            ])
-            .send()
-            .await
-            .map_err(|e| format!("PCGamingWiki Cargo request failed: {e}"))?;
-        if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < BACKOFF_MS.len() {
-            let delay = parse_retry_after_capped(r.headers(), BACKOFF_MS[attempt]);
-            attempt += 1;
-            tokio::time::sleep(delay).await;
-            continue;
-        }
-        break r;
-    };
-
-    if !resp.status().is_success() {
+    let Some(val) = query_pcgw_cargo(
+        client,
+        "Infobox_game",
+        "_pageName=Page,Released",
+        where_clause,
+        "10",
+        "PCGamingWiki Cargo request",
+    )
+    .await?
+    else {
         return Ok(None);
-    }
-    let val: serde_json::Value =
-        crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES).await?;
+    };
     let Some(rows) = val.get("cargoquery").and_then(|v| v.as_array()) else {
         return Ok(None);
     };
@@ -419,16 +404,4 @@ pub async fn resolve_pcgamingwiki_url_with_year(
     )
     .await?;
     Ok(page.and_then(|p| format_pcgw_wiki_url(&p)))
-}
-
-/// Resolves a game's PCGamingWiki article URL via the Cargo API using
-/// `Steam_AppID`, `GOGcom_ID`, exact `_pageName`, and finally normalized exact
-/// title matching against MediaWiki search results.
-pub async fn resolve_pcgamingwiki_url(
-    title: &str,
-    release_year: Option<i32>,
-    steam_app_id: Option<&str>,
-    gog_product_id: Option<&str>,
-) -> Result<Option<String>, String> {
-    resolve_pcgamingwiki_url_with_year(title, release_year, steam_app_id, gog_product_id, false).await
 }

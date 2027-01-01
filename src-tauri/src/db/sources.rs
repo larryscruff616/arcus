@@ -2,7 +2,7 @@ use crate::models::{compute_game_generation, normalize_controller_support, GameS
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use uuid::Uuid;
-use super::{has_table, is_primary_or_sole_source, load_generation_rules, make_sort_title, map_source_row, now_iso, sanitize_title};
+use super::{has_table, is_primary_or_sole_source, load_generation_rules, make_sort_title, map_source_row, now_iso, sanitize_title, SOURCE_COLS};
 
 fn natural_cmp_str(a: &str, b: &str) -> std::cmp::Ordering {
     let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
@@ -74,13 +74,7 @@ fn sort_game_sources(sources: &mut [GameSource]) {
 
 pub fn list_all_sources(conn: &Connection) -> Result<Vec<GameSource>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
-                    emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
-                    emulator_profile_id
-             FROM game_sources",
-        )
+        .prepare(&format!("SELECT {SOURCE_COLS} FROM game_sources"))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], map_source_row)
@@ -95,13 +89,7 @@ pub fn list_all_sources(conn: &Connection) -> Result<Vec<GameSource>, String> {
 
 pub fn list_sources_for_game(conn: &Connection, game_id: &str) -> Result<Vec<GameSource>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
-                    emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
-                    emulator_profile_id
-             FROM game_sources WHERE game_id = ?1",
-        )
+        .prepare(&format!("SELECT {SOURCE_COLS} FROM game_sources WHERE game_id = ?1"))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![game_id], map_source_row)
@@ -116,54 +104,12 @@ pub fn list_sources_for_game(conn: &Connection, game_id: &str) -> Result<Vec<Gam
 
 pub fn get_game_source(conn: &Connection, source_id: &str) -> Result<Option<GameSource>, String> {
     conn.query_row(
-        "SELECT id, game_id, launcher_type, external_app_id, edition_label, platform_label,
-                emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri,
-                launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override,
-                emulator_profile_id
-         FROM game_sources WHERE id = ?1",
+        &format!("SELECT {SOURCE_COLS} FROM game_sources WHERE id = ?1"),
         params![source_id],
         map_source_row,
     )
     .optional()
     .map_err(|e| e.to_string())
-}
-
-pub fn set_default_game_source(conn: &Connection, game_id: &str, source_id: &str) -> Result<(), String> {
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| format!("Failed to begin set_default_game_source transaction: {}", e))?;
-    let result = (|| -> Result<(), String> {
-        let exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM game_sources WHERE id = ?1 AND game_id = ?2",
-                params![source_id, game_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if exists == 0 {
-            return Err("Game source not found for the specified game".to_string());
-        }
-        conn.execute(
-            "UPDATE game_sources SET is_default = 0 WHERE game_id = ?1",
-            params![game_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE game_sources SET is_default = 1 WHERE id = ?1 AND game_id = ?2",
-            params![source_id, game_id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
-        }
-    }
 }
 
 pub fn unlink_game_source(conn: &Connection, source_id: &str) -> Result<(), String> {
@@ -208,100 +154,6 @@ pub fn unlink_game_source(conn: &Connection, source_id: &str) -> Result<(), Stri
                     params![next_id],
                 )
                 .map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
-        }
-    }
-}
-
-pub fn update_game_source(conn: &Connection, source: &GameSource) -> Result<(), String> {
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| format!("Failed to begin update_game_source transaction: {}", e))?;
-    let result = (|| -> Result<(), String> {
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM game_sources WHERE id = ?1 AND game_id = ?2)",
-                params![source.id, source.game_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if !exists {
-            return Err("Game source not found".to_string());
-        }
-        if source.is_default {
-            conn.execute(
-                "UPDATE game_sources SET is_default = 0 WHERE game_id = ?1 AND id != ?2",
-                params![source.game_id, source.id],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        let skip_override: Option<i32> = source.skip_launcher_override.map(|v| if v { 1 } else { 0 });
-        conn.execute(
-            "UPDATE game_sources SET
-                edition_label = ?2,
-                platform_label = ?3,
-                emulator_id = ?4,
-                launch_uri = ?5,
-                install_uri = ?6,
-                launch_args = ?7,
-                executable_path = ?8,
-                is_default = ?9,
-                skip_launcher_override = ?10,
-                emulator_profile_id = ?11
-             WHERE id = ?1",
-            params![
-                source.id,
-                source.edition_label,
-                source.platform_label,
-                source.emulator_id,
-                source.launch_uri,
-                source.install_uri,
-                source.launch_args,
-                source.executable_path,
-                if source.is_default { 1 } else { 0 },
-                skip_override,
-                source.emulator_profile_id,
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        if !source.is_default {
-            let has_default: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM game_sources WHERE game_id = ?1 AND is_default = 1)",
-                    params![source.game_id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if !has_default {
-                let promoted = conn
-                    .execute(
-                        "UPDATE game_sources SET is_default = 1
-                         WHERE id = (
-                             SELECT id FROM game_sources
-                             WHERE game_id = ?1 AND id != ?2
-                             ORDER BY is_installed DESC, id ASC
-                             LIMIT 1
-                         )",
-                        params![source.game_id, source.id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                if promoted == 0 {
-                    conn.execute(
-                        "UPDATE game_sources SET is_default = 1 WHERE id = ?1",
-                        params![source.id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
             }
         }
         Ok(())

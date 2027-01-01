@@ -2,7 +2,7 @@
 
 use super::{
     cached_emulators_path, emit_library_updated, enrich_new_games_with_metadata, is_job_cancelled,
-    open_default_db, persist_and_emit_sync_status, read_emulator_definitions_json,
+    make_sync_status, open_default_db, persist_and_emit_sync_status, read_emulator_definitions_json,
     resolve_resource_path, JobGuard, PLAYNITE_EMULATORS_RAW_BASE, SYNC_CANCEL,
 };
 use crate::artwork;
@@ -10,7 +10,7 @@ use crate::db;
 use crate::launchers;
 use crate::models::{
     default_source_metadata_routes, DetectedEmulator, Emulator, EmulatorPresetDatabase,
-    RetroArchCoreInfo, StoreSyncStatus,
+    RetroArchCoreInfo,
 };
 use chrono::Utc;
 use std::collections::HashSet;
@@ -225,17 +225,17 @@ pub async fn scan_emulator_roms(app: AppHandle, emulator_id: String) -> Result<i
         let job_id = job_guard.id();
         job_guard.set_emit_target(app.clone(), "emulator".to_string());
         let total = ids_to_enrich.len() as i32;
-        let fetching_status = StoreSyncStatus {
-            store: "emulator".to_string(),
-            phase: "fetching_metadata".to_string(),
-            is_running: true,
-            progress_current: 0,
-            progress_total: total,
-            last_synced_at: None,
-            game_count: imported,
-            error_message: None,
-            detail_message: None,
-        };
+        let fetching_status = make_sync_status(
+            "emulator".to_string(),
+            "fetching_metadata",
+            true,
+            0,
+            total,
+            imported,
+            None,
+            None,
+            None,
+        );
         persist_and_emit_sync_status(&app, &fetching_status);
 
         let app_handle = app.clone();
@@ -250,29 +250,17 @@ pub async fn scan_emulator_roms(app: AppHandle, emulator_id: String) -> Result<i
             )
             .await;
             let was_cancelled = is_job_cancelled(job_id) || SYNC_CANCEL.load(Ordering::SeqCst);
-            let done = StoreSyncStatus {
-                store: "emulator".to_string(),
-                phase: if was_cancelled {
-                    "cancelled".to_string()
-                } else {
-                    "complete".to_string()
-                },
-                is_running: false,
-                progress_current: total,
-                progress_total: total,
-                last_synced_at: if was_cancelled {
-                    None
-                } else {
-                    Some(Utc::now().to_rfc3339())
-                },
-                game_count: imported,
-                error_message: None,
-                detail_message: if was_cancelled {
-                    Some("Sync cancelled".to_string())
-                } else {
-                    None
-                },
-            };
+            let done = make_sync_status(
+                "emulator".to_string(),
+                if was_cancelled { "cancelled" } else { "complete" },
+                false,
+                total,
+                total,
+                imported,
+                (!was_cancelled).then(|| Utc::now().to_rfc3339()),
+                None,
+                was_cancelled.then(|| "Sync cancelled".to_string()),
+            );
             persist_and_emit_sync_status(&app_handle, &done);
             emit_library_updated(&app_handle);
             _guard.emit_target = None;

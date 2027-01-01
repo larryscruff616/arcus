@@ -11,15 +11,8 @@ import {
   parseDDMMYYYYToIso,
   toSmartTitleCase,
 } from '../../lib/format';
-import { CLS_BTN, CLS_BTN_PRIMARY, CLS_LABEL, TabHeader } from './shared';
+import { CLS_BTN, CLS_BTN_PRIMARY, CLS_LABEL, omitKey, TabHeader } from './shared';
 import type { GenerationsTabProps } from './types';
-
-function omitKey<T>(map: Record<string, T>, key: string): Record<string, T> {
-  if (!(key in map)) return map;
-  const copy = { ...map };
-  delete copy[key];
-  return copy;
-}
 
 function buildDateDrafts(rules: GenerationRule[]): Record<string, string> {
   const map: Record<string, string> = {};

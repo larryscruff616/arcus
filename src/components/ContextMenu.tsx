@@ -93,7 +93,7 @@ function MenuSubmenu({
 
 export function ContextMenu() {
   const { contextMenu, closeContextMenu } = useArcusContextMenu();
-  if (!contextMenu || contextMenu.kind === 'category') return null;
+  if (!contextMenu) return null;
   const targetId = contextMenu.kind === 'game' ? contextMenu.gameId : contextMenu.seriesId;
   return (
     <ContextMenuPanel
@@ -108,7 +108,7 @@ function ContextMenuPanel({
   contextMenu,
   closeContextMenu,
 }: {
-  contextMenu: Exclude<ContextMenuState, { kind: 'category' }>;
+  contextMenu: ContextMenuState;
   closeContextMenu: () => void;
 }) {
   const {

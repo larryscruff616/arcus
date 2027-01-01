@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Check, RefreshCw, Search, Upload, X } from 'lucide-react';
+import { Check, RefreshCw, Upload } from 'lucide-react';
 import {
   InlineConfirmActions,
   SectionCard,
@@ -10,7 +10,7 @@ import { useArcus } from '../../store/ArcusStore';
 import { arcusApi } from '../../lib/api';
 import { getStorefrontBannerVariants, toAssetUrl } from '../../lib/artwork';
 import type { CoverFitMode } from '../../types/arcus';
-import { CLS_BTN, CLS_INPUT, TabHeader } from './shared';
+import { CLS_BTN, CLS_INPUT, SearchInput, TabHeader } from './shared';
 import { PC_STOREFRONT_BANNER_IDS, groupBannerPlatforms } from './types';
 
 function BannerPreview({
@@ -315,25 +315,13 @@ export function AppearanceTab() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1">
-                <Search className="h-3.5 w-3.5 text-slate-400" />
-                <input
-                  value={bannerSearch}
-                  onChange={(e) => setBannerSearch(e.target.value)}
-                  placeholder="Search platforms (e.g. GOG, Steam, PS2, GameCube)..."
-                  className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
-                />
-                {bannerSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setBannerSearch('')}
-                    aria-label="Clear platform search"
-                    className="text-slate-500 hover:text-slate-200"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
+              <SearchInput
+                value={bannerSearch}
+                onChange={setBannerSearch}
+                placeholder="Search platforms (e.g. GOG, Steam, PS2, GameCube)..."
+                clearLabel="Clear platform search"
+                className="bg-[#161B26]"
+              />
 
               {groupedBannerPlatforms.length === 0 ? (
                 <p className="py-4 text-center text-[11px] text-slate-500">

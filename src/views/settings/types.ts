@@ -23,12 +23,11 @@ import { LAUNCHER_LABELS } from '../../lib/format';
 
 export type CollectionVisibilityToggleKey = Exclude<
   keyof CollectionVisibilitySettings,
-  'category_overrides' | 'min_games_for_collection'
+  'min_games_for_collection'
 >;
 
 export const COLLECTION_VISIBILITY_OPTIONS: { key: CollectionVisibilityToggleKey; label: string }[] = [
   { key: 'show_in_library', label: 'All Games Library' },
-  { key: 'show_in_favorites', label: 'Favorites' },
   { key: 'show_in_sources', label: 'Store / Source Filters' },
   { key: 'show_in_platform_filter', label: 'Platform Filter' },
   { key: 'show_in_controller_filter', label: 'Controller Filter' },

@@ -5,7 +5,6 @@
 //! - Foreign keys ON
 //! - `synchronous = NORMAL`
 //! - `temp_store = MEMORY`
-//! - FTS5 full-text search index kept in sync via triggers
 //! - `is_series_manual_override`, `is_franchise_locked`, and `is_manual_override` flags protect user edits from metadata updates.
 
 use crate::models::{normalize_controller_support, Game, GameSource, Series};
@@ -21,7 +20,6 @@ mod library;
 mod games;
 mod sources;
 mod series;
-mod categories;
 mod emulators;
 mod settings;
 mod backup;
@@ -31,22 +29,31 @@ mod tests;
 
 pub use schema::init_schema;
 pub use migrations::list_store_game_ids_missing_poster;
-pub use library::{load_library_payload, search_games_fts, get_sync_status};
-pub use games::{list_games, get_game, create_manual_game, update_game, bulk_update_games, delete_game_from_db, delete_games_batch, blacklist_games_batch, move_game_to_series, move_games_to_series_batch, reorder_games_in_series, reorder_sub_series, set_games_hidden, set_games_completion_status, upsert_discovered_game, upsert_discovered_games_batch, record_game_launched, list_recently_played_games, recompute_all_generations, reconcile_store_installed_state, merge_games, assign_game_to_franchise_collection};
-pub use sources::{list_all_sources, list_sources_for_game, get_game_source, set_default_game_source, unlink_game_source, update_game_source, patch_game_source, split_game_source, update_source_install_state, list_missing_file_sources};
+pub use library::{load_library_payload, get_sync_status};
+pub use games::{list_games, get_game, create_manual_game, update_game, bulk_update_games, delete_games_batch, blacklist_games_batch, move_games_to_series_batch, reorder_games_in_series, reorder_sub_series, set_games_hidden, set_games_completion_status, upsert_discovered_game, upsert_discovered_games_batch, record_game_launched, list_recently_played_games, recompute_all_generations, reconcile_store_installed_state, merge_games, assign_game_to_franchise_collection};
+pub use sources::{list_all_sources, list_sources_for_game, get_game_source, unlink_game_source, patch_game_source, split_game_source, update_source_install_state, list_missing_file_sources};
 pub use series::{list_series, create_series, update_series, set_series_poster, unmerge_sub_series, delete_series, delete_unused_series, get_series_member_posters};
-pub use categories::{get_category_member_posters, list_categories, list_all_category_items, create_category, update_category, set_category_poster, delete_category, add_games_to_category, remove_game_from_category, set_game_categories};
 pub use emulators::{list_emulators, get_emulator, list_emulator_platforms, save_emulator, delete_emulator};
-pub use settings::{list_blacklisted_items, add_blacklisted_item, remove_blacklisted_item, is_blacklisted, clear_blacklist, count_games_per_launcher, load_generation_rules, get_app_settings, save_app_settings, patch_app_settings, save_store_sync_status, reset_stale_sync_states};
+pub use settings::{list_blacklisted_items, remove_blacklisted_item, clear_blacklist, count_games_per_launcher, load_generation_rules, get_app_settings, patch_app_settings, save_store_sync_status, reset_stale_sync_states};
 pub use backup::{backup_database, restore_database, list_auto_backups, run_daily_auto_backup};
 
 use migrations::{has_column, has_table, migrate_emulator_platform_columns, migrate_game_columns, migrate_game_source_columns, migrate_series_columns, migrate_v0_13_emulator_args, migrate_v0_13_repair_multi_platform_rom_labels, migrate_v0_14_1_updates, migrate_v0_14_4_updates, migrate_v0_14_updates, normalize_completion_status};
 use games::is_primary_or_sole_source;
 #[cfg(test)]
 use games::normalize_external_app_id_for_lookup;
-use categories::set_game_categories_inner;
 #[cfg(test)]
 use backup::{append_path_suffix, is_auto_backup_filename};
+
+pub(super) const GAME_COLS: &str = "id, series_id, series_position, title, sort_title, description, \
+    release_date, developer, publisher, controller_support, completion_status, is_favorite, is_hidden, \
+    poster_path, hero_path, logo_path, metadata_json, added_at, is_series_manual_override, \
+    last_played_at, generation_id, is_generation_manual_override, icon_path, franchise, \
+    is_franchise_locked, extra_generation_ids, edition_tag";
+
+pub(super) const SOURCE_COLS: &str = "id, game_id, launcher_type, external_app_id, edition_label, \
+    platform_label, emulator_id, rom_path, install_dir, executable_path, launch_uri, install_uri, \
+    launch_args, is_installed, is_default, install_size_bytes, skip_launcher_override, \
+    emulator_profile_id";
 
 pub(super) fn initialized_db_paths() -> &'static Mutex<HashSet<PathBuf>> {
     static INIT_SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();

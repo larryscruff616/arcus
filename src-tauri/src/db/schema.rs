@@ -98,22 +98,6 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             skip_launcher_override INTEGER NULL
         );
 
-        CREATE TABLE IF NOT EXISTS categories (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            is_smart_filter INTEGER NOT NULL DEFAULT 0,
-            filter_rules_json TEXT NULL,
-            pin_to_home INTEGER NOT NULL DEFAULT 0,
-            poster_path TEXT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS category_items (
-            category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
-            game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-            position INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (category_id, game_id)
-        );
-
         CREATE TABLE IF NOT EXISTS blacklisted_items (
             id TEXT PRIMARY KEY,
             source_type TEXT NOT NULL,
@@ -143,52 +127,15 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_sources_launcher_ext ON game_sources(launcher_type, external_app_id);
         CREATE INDEX IF NOT EXISTS idx_sources_rom_path ON game_sources(rom_path);
         CREATE INDEX IF NOT EXISTS idx_emu_platforms_emu ON emulator_platforms(emulator_id);
-        CREATE INDEX IF NOT EXISTS idx_category_items_game ON category_items(game_id);
 
-        -- FTS5 full-text search index for instant global search
-        CREATE VIRTUAL TABLE IF NOT EXISTS games_fts USING fts5(
-            id UNINDEXED,
-            title,
-            description,
-            developer,
-            publisher,
-            content='games',
-            content_rowid='rowid'
-        );
-
-        CREATE TRIGGER IF NOT EXISTS games_fts_ai AFTER INSERT ON games BEGIN
-            INSERT INTO games_fts(rowid, id, title, description, developer, publisher)
-            VALUES (new.rowid, new.id, new.title, COALESCE(new.description, ''), COALESCE(new.developer, ''), COALESCE(new.publisher, ''));
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS games_fts_ad AFTER DELETE ON games BEGIN
-            INSERT INTO games_fts(games_fts, rowid, id, title, description, developer, publisher)
-            VALUES ('delete', old.rowid, old.id, old.title, COALESCE(old.description, ''), COALESCE(old.developer, ''), COALESCE(old.publisher, ''));
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS games_fts_au AFTER UPDATE OF title, description, developer, publisher ON games BEGIN
-            INSERT INTO games_fts(games_fts, rowid, id, title, description, developer, publisher)
-            VALUES ('delete', old.rowid, old.id, old.title, COALESCE(old.description, ''), COALESCE(old.developer, ''), COALESCE(old.publisher, ''));
-            INSERT INTO games_fts(rowid, id, title, description, developer, publisher)
-            VALUES (new.rowid, new.id, new.title, COALESCE(new.description, ''), COALESCE(new.developer, ''), COALESCE(new.publisher, ''));
-        END;
+        -- Remove legacy write-only FTS5 index & triggers if present in existing DBs
+        DROP TRIGGER IF EXISTS games_fts_ai;
+        DROP TRIGGER IF EXISTS games_fts_ad;
+        DROP TRIGGER IF EXISTS games_fts_au;
+        DROP TABLE IF EXISTS games_fts;
         ",
     )
     .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
-
-    // DB-04: Rebuild FTS5 index for pre-existing `games` rows in pre-FTS5 databases.
-    let games_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM games", [], |r| r.get(0))
-        .unwrap_or(0);
-    if games_count > 0 {
-        let fts_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM games_fts_docsize", [], |r| r.get(0))
-            .unwrap_or(0);
-        if fts_count == 0 {
-            conn.execute("INSERT INTO games_fts(games_fts) VALUES('rebuild')", [])
-                .map_err(|e| format!("Failed to rebuild games_fts index: {}", e))?;
-        }
-    }
 
     migrate_game_columns(conn)?;
     migrate_game_source_columns(conn)?;

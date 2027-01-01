@@ -1,8 +1,8 @@
 use super::{
-    clean_game_title, extract_year_from_str, get_gog_with_429_retry, get_with_429_retry,
-    http_client, is_title_match, normalize_non_empty, normalize_release_date_iso,
-    parse_gog_features_controller_support, percent_encode, pick_best_by_year_rule,
-    simplify_search_query, strip_html_tags, MAX_METADATA_BODY_BYTES,
+    clean_game_title, extract_year_from_str, get_gog_with_429_retry, get_json_opt_limited,
+    get_with_429_retry, http_client, is_title_match, normalize_non_empty,
+    normalize_release_date_iso, parse_gog_features_controller_support, percent_encode,
+    pick_best_by_year_rule, simplified_fallback_query, strip_html_tags, MAX_METADATA_BODY_BYTES,
 };
 use crate::models::{ArtworkCandidate, ArtworkCandidates, FetchedMetadata};
 use regex::Regex;
@@ -31,22 +31,11 @@ pub fn remove_gog_description_promos(html: &str) -> String {
     let mut current = html;
     loop {
         let trimmed = current.trim_start();
-        let matched_len = if let Some(m) = leading_a_re.find(trimmed) {
-            if promo_src_re.is_match(m.as_str()) && strip_html_tags(m.as_str()).is_empty() {
-                Some(m.end())
-            } else {
-                None
-            }
-        } else if let Some(m) = leading_div_re.find(trimmed) {
-            if promo_src_re.is_match(m.as_str()) && strip_html_tags(m.as_str()).is_empty() {
-                Some(m.end())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        let matched_len = [leading_a_re, leading_div_re].into_iter().find_map(|re| {
+            let m = re.find(trimmed)?;
+            (promo_src_re.is_match(m.as_str()) && strip_html_tags(m.as_str()).is_empty())
+                .then_some(m.end())
+        });
         let Some(len) = matched_len else {
             break;
         };
@@ -212,7 +201,6 @@ fn build_gog_fetched_metadata(
         steam_poster_url: art.posters.first().map(|c| c.url.clone()),
         steam_hero_url: art.heroes.first().map(|c| c.url.clone()),
         steam_logo_url: art.logos.first().map(|c| c.url.clone()),
-        icon_url: None,
     }
 }
 
@@ -362,60 +350,50 @@ pub(super) async fn fetch_gog_product_details(
             let cat_url = format!(
                 "https://catalog.gog.com/v1/catalog?query=like:{encoded}&limit=10&productType=in:game,pack"
             );
-            if let Ok(cr) = get_with_429_retry(&client, &cat_url, None).await {
-                if cr.status().is_success() {
-                    if let Ok(cv) = crate::artwork::read_response_json_limited::<serde_json::Value>(
-                        cr,
-                        MAX_METADATA_BODY_BYTES,
-                    )
-                    .await
-                    {
-                        let known_year = release_date.as_deref().and_then(extract_year_from_str);
-                        if let Some(prod) =
-                            cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
-                                // META-21: Prefer exact_id match in a first pass.
-                                arr.iter()
-                                    .find(|p| {
-                                        p.get("id")
-                                            .and_then(super::json_id_string)
-                                            .as_deref()
-                                            == Some(product_id)
-                                    })
-                                    .cloned()
-                                    .or_else(|| {
-                                        pick_best_gog_product(arr, &cleaned_t, known_year, false)
-                                    })
+            if let Some(cv) = get_json_opt_limited::<serde_json::Value>(&client, &cat_url, None).await
+            {
+                let known_year = release_date.as_deref().and_then(extract_year_from_str);
+                if let Some(prod) =
+                    cv.get("products").and_then(|v| v.as_array()).and_then(|arr| {
+                        // META-21: Prefer exact_id match in a first pass.
+                        arr.iter()
+                            .find(|p| {
+                                p.get("id")
+                                    .and_then(super::json_id_string)
+                                    .as_deref()
+                                    == Some(product_id)
                             })
-                        {
-                            push_gog_art(
-                                &mut art.posters,
-                                prod.get("coverVertical").and_then(|v| v.as_str()),
-                                true,
-                            );
-                            // META-21: Only insert coverHorizontal if art.heroes is empty.
-                            if art.heroes.is_empty() {
-                                push_gog_art(
-                                    &mut art.heroes,
-                                    prod.get("coverHorizontal").and_then(|v| v.as_str()),
-                                    false,
-                                );
-                            }
-                            if developer.is_none() {
-                                developer = json_first_str(&prod, "/developers/0");
-                            }
-                            if publisher.is_none() {
-                                publisher = json_first_str(&prod, "/publishers/0");
-                            }
-                            if release_date.is_none() {
-                                release_date = prod
-                                    .get("releaseDate")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(normalize_release_date_iso);
-                            }
-                            if controller_support.is_none() {
-                                controller_support = parse_gog_features_controller_support(&prod);
-                            }
-                        }
+                            .cloned()
+                            .or_else(|| pick_best_gog_product(arr, &cleaned_t, known_year, false))
+                    })
+                {
+                    push_gog_art(
+                        &mut art.posters,
+                        prod.get("coverVertical").and_then(|v| v.as_str()),
+                        true,
+                    );
+                    // META-21: Only insert coverHorizontal if art.heroes is empty.
+                    if art.heroes.is_empty() {
+                        push_gog_art(
+                            &mut art.heroes,
+                            prod.get("coverHorizontal").and_then(|v| v.as_str()),
+                            false,
+                        );
+                    }
+                    if developer.is_none() {
+                        developer = json_first_str(&prod, "/developers/0");
+                    }
+                    if publisher.is_none() {
+                        publisher = json_first_str(&prod, "/publishers/0");
+                    }
+                    if release_date.is_none() {
+                        release_date = prod
+                            .get("releaseDate")
+                            .and_then(|v| v.as_str())
+                            .and_then(normalize_release_date_iso);
+                    }
+                    if controller_support.is_none() {
+                        controller_support = parse_gog_features_controller_support(&prod);
                     }
                 }
             }
@@ -512,8 +490,7 @@ pub(super) async fn fetch_from_gog_with_year(
 
     let mut matched = find_product(&cleaned_title).await?;
     if matched.is_none() {
-        let simplified = simplify_search_query(&cleaned_title);
-        if !simplified.is_empty() && !simplified.eq_ignore_ascii_case(cleaned_title.trim()) {
+        if let Some(simplified) = simplified_fallback_query(&cleaned_title) {
             matched = find_product(&simplified).await?;
         }
     }

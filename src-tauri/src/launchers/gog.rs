@@ -763,42 +763,20 @@ pub fn is_gog_dlc_or_non_game(title: &str, game_type: Option<&str>) -> bool {
         return true;
     }
 
-    let phrase_patterns = [
-        "soundtrack",
-        "original score",
-        "artbook",
-        "art book",
-        "wallpaper",
-        "season pass",
-        "expansion pass",
-        "bonus content",
-        "bonus pack",
-        "goodies",
-        "digital goodies",
-        "game manual",
-        "digital manual",
-        "pdf manual",
-        "demo",
-        "dlc pack",
-        "dlc -",
-        "- dlc",
+    const PHRASES: &[&str] = &[
+        "soundtrack", "original score", "artbook", "art book", "wallpaper",
+        "season pass", "expansion pass", "bonus content", "bonus pack", "goodies",
+        "digital goodies", "game manual", "digital manual", "pdf manual",
+        "dlc pack", "dlc -", "- dlc",
     ];
-    if phrase_patterns.iter().any(|p| {
-        if *p == "demo" {
-            lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|tok| tok == *p)
-        } else {
-            lower.contains(p)
-        }
-    }) {
+    if PHRASES.iter().any(|p| lower.contains(p)) {
         return true;
     }
 
-    // Token-level checks for short acronyms/words like OST and DLC (avoid "mod" to preserve Garry's Mod).
+    // Token-level checks for short words/acronyms (avoid "mod" to preserve Garry's Mod).
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "ost" | "dlc"))
+        .any(|tok| matches!(tok, "ost" | "dlc" | "demo"))
 }
 
 /// Resolves and disk-verifies a GOG install candidate directory.
@@ -1160,10 +1138,7 @@ struct GogTokenResponse {
 
 async fn refresh_gog_token(refresh_token: &str) -> Result<(String, String), String> {
     let auth_gen = credentials::auth_generation("gog");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e.without_url()))?;
+    let client = crate::launchers::build_http_client(20, "GOG")?;
 
     let resp = client
         .get("https://auth.gog.com/token")
@@ -1237,10 +1212,7 @@ async fn fetch_owned_games(
     token: &str,
     refresh_token: Option<&str>,
 ) -> Result<Vec<DiscoveredGame>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(25))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = crate::launchers::build_http_client(25, "GOG")?;
 
     let mut active_token = token.to_string();
     let mut refreshed_once = false;

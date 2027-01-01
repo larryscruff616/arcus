@@ -3,11 +3,12 @@ use super::gog::{
     normalize_gog_img,
 };
 use super::igdb::{
-    collect_igdb_franchise_options, extract_igdb_franchise, fetch_from_igdb_with_rule,
-    igdb_is_non_base_game, post_igdb_games_with_retry,
+    clean_igdb_image_id, collect_igdb_franchise_options, extract_igdb_companies,
+    extract_igdb_franchise, fetch_from_igdb_with_rule, igdb_image_url, igdb_is_non_base_game,
+    post_igdb_games_with_retry,
 };
 use super::launchbox::{
-    fetch_from_launchbox_with_year, parse_launchbox_detail_page, parse_launchbox_search_results,
+    fetch_from_launchbox_with_year, fetch_launchbox_detail, parse_launchbox_search_results,
 };
 use super::pcgw::fetch_pcgw_controller_support_with_ids;
 use super::steam::fetch_steam_appdetails;
@@ -16,11 +17,12 @@ use super::wikidata::fetch_wikidata_series;
 use super::{
     clean_game_title, escape_igdb_query, extract_year_from_str,
     fetch_artwork_by_source_with_year, fetch_game_metadata_with_route_and_art,
-    get_igdb_credentials, get_json_limited, get_sgdb_api_key, get_with_429_retry, http_client,
-    is_ascii_digits, is_title_match, json_id_string, normalize_exact_title, normalize_non_empty,
-    normalize_release_date_iso, parse_gog_features_controller_support, percent_encode,
-    pick_best_by_year_rule, push_artwork_candidate, query_single_metadata_source,
-    simplify_search_query, steam_cdn_candidates, strip_trademark_symbols, MAX_METADATA_BODY_BYTES,
+    get_igdb_credentials, get_json_limited, get_json_opt_limited, get_sgdb_api_key,
+    get_with_429_retry, http_client, is_ascii_digits, is_title_match, json_id_string,
+    normalize_exact_title, normalize_non_empty, normalize_release_date_iso,
+    parse_gog_features_controller_support, percent_encode, pick_best_by_year_rule,
+    push_artwork_candidate, query_single_metadata_source, simplified_fallback_query,
+    steam_cdn_candidates, steam_cdn_url, strip_trademark_symbols, MAX_METADATA_BODY_BYTES,
 };
 use crate::models::{ArtworkCandidates, FetchedMetadata, MetadataSearchResult};
 use chrono::{DateTime, Datelike, Utc};
@@ -98,8 +100,7 @@ pub async fn search_metadata_by_source(
         return Ok(results);
     }
 
-    let simplified = simplify_search_query(trimmed);
-    if !simplified.is_empty() && !simplified.eq_ignore_ascii_case(trimmed) {
+    if let Some(simplified) = simplified_fallback_query(trimmed) {
         return search_metadata_by_source_once(&simplified, trimmed, source).await;
     }
 
@@ -118,21 +119,9 @@ async fn fetch_sgdb_first_asset(
     url: &str,
     portrait_only: bool,
 ) -> Option<(String, Option<String>)> {
-    let resp = get_with_429_retry(client, url, Some(key)).await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = crate::artwork::read_response_json_limited::<SgdbAssetResponse>(
-        resp,
-        MAX_METADATA_BODY_BYTES,
-    )
-    .await
-    .ok()?;
+    let body = get_json_opt_limited::<SgdbAssetResponse>(client, url, Some(key)).await?;
     let item = body.data?.into_iter().find(|a| {
-        if !portrait_only {
-            return true;
-        }
-        matches!((a.width, a.height), (Some(w), Some(h)) if w > 0 && h > 0 && h > w)
+        !portrait_only || matches!((a.width, a.height), (Some(w), Some(h)) if w > 0 && h > 0 && h > w)
     })?;
     let thumb = item.thumb.or_else(|| Some(item.url.clone()));
     Some((item.url, thumb))
@@ -225,38 +214,15 @@ async fn search_metadata_by_source_once(
                         .unwrap_or((None, None));
                     let franchise_options = collect_igdb_franchise_options(&g);
                     let (franchise_name, external_franchise_id) = extract_igdb_franchise(&g);
-                    let mut developer = None;
-                    let mut publisher = None;
-                    if let Some(companies) = &g.involved_companies {
-                        for ic in companies {
-                            if ic.developer == Some(true) && developer.is_none() {
-                                developer = ic
-                                    .company
-                                    .as_ref()
-                                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
-                            }
-                            if ic.publisher == Some(true) && publisher.is_none() {
-                                publisher = ic
-                                    .company
-                                    .as_ref()
-                                    .and_then(|c| normalize_non_empty(c.name.as_deref()));
-                            }
-                        }
-                    }
+                    let (developer, publisher) = extract_igdb_companies(&g);
                     let (cover_url, cover_thumb_url) = g
                         .cover
                         .as_ref()
-                        .and_then(|c| c.image_id.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .and_then(clean_igdb_image_id)
                         .map(|img_id| {
                             (
-                                Some(format!(
-                                    "https://images.igdb.com/igdb/image/upload/t_cover_big_2x/{img_id}.jpg"
-                                )),
-                                Some(format!(
-                                    "https://images.igdb.com/igdb/image/upload/t_cover_big/{img_id}.jpg"
-                                )),
+                                Some(igdb_image_url(img_id, "t_cover_big_2x")),
+                                Some(igdb_image_url(img_id, "t_cover_big")),
                             )
                         })
                         .unwrap_or((None, None));
@@ -265,14 +231,8 @@ async fn search_metadata_by_source_once(
                         .as_ref()
                         .and_then(|a| a.first())
                         .or_else(|| g.screenshots.as_ref().and_then(|s| s.first()))
-                        .and_then(|img| img.image_id.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|img_id| {
-                            format!(
-                                "https://images.igdb.com/igdb/image/upload/t_1080p/{img_id}.jpg"
-                            )
-                        });
+                        .and_then(clean_igdb_image_id)
+                        .map(|img_id| igdb_image_url(img_id, "t_1080p"));
 
                     MetadataSearchResult {
                         source: "igdb".to_string(),
@@ -290,7 +250,6 @@ async fn search_metadata_by_source_once(
                         cover_thumb_url,
                         hero_url,
                         logo_url: None,
-                        icon_url: None,
                         franchise_options,
                     }
                 })
@@ -367,7 +326,6 @@ async fn search_metadata_by_source_once(
                         cover_url,
                         hero_url,
                         logo_url: None,
-                        icon_url: None,
                         franchise_options: Vec::new(),
                     })
                 })
@@ -408,19 +366,10 @@ async fn search_metadata_by_source_once(
                         franchise_name: None,
                         external_franchise_id: None,
                         controller_support: None,
-                        cover_url: Some(format!(
-                            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900_2x.jpg"
-                        )),
-                        cover_thumb_url: Some(format!(
-                            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_600x900.jpg"
-                        )),
-                        hero_url: Some(format!(
-                            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
-                        )),
-                        logo_url: Some(format!(
-                            "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/logo.png"
-                        )),
-                        icon_url: None,
+                        cover_url: Some(steam_cdn_url(&app_id, "library_600x900_2x.jpg")),
+                        cover_thumb_url: Some(steam_cdn_url(&app_id, "library_600x900.jpg")),
+                        hero_url: Some(steam_cdn_url(&app_id, "library_hero.jpg")),
+                        logo_url: Some(steam_cdn_url(&app_id, "logo.png")),
                         franchise_options: Vec::new(),
                     })
                 })
@@ -453,22 +402,8 @@ async fn search_metadata_by_source_once(
                 let permit_sem = std::sync::Arc::clone(&sem);
                 let client_clone = client.clone();
                 join_set.spawn(async move {
-                    let Ok(_permit) = permit_sem.acquire_owned().await else {
-                        return None;
-                    };
-                    let detail_resp = get_with_429_retry(&client_clone, &detail_url, None)
-                        .await
-                        .ok()?;
-                    if !detail_resp.status().is_success() {
-                        return None;
-                    }
-                    let detail_html = crate::artwork::read_response_text_limited(
-                        detail_resp,
-                        MAX_METADATA_BODY_BYTES,
-                    )
-                    .await
-                    .ok()?;
-                    let (meta, art) = parse_launchbox_detail_page(&detail_html, &detail_url);
+                    let _permit = permit_sem.acquire_owned().await.ok()?;
+                    let (meta, art) = fetch_launchbox_detail(&client_clone, &detail_url).await?;
                     let external_id = meta.external_id.unwrap_or_else(|| detail_url.clone());
                     let title = meta.title?;
                     let cover_url = art.posters.first().map(|c| c.url.clone());
@@ -491,7 +426,6 @@ async fn search_metadata_by_source_once(
                             cover_url,
                             hero_url: art.heroes.first().map(|c| c.url.clone()),
                             logo_url: art.logos.first().map(|c| c.url.clone()),
-                            icon_url: None,
                         },
                     ))
                 });
@@ -532,9 +466,7 @@ async fn search_metadata_by_source_once(
                 let client_clone = client.clone();
                 let key = api_key.clone();
                 join_set.spawn(async move {
-                    let Ok(_permit) = permit_sem.acquire_owned().await else {
-                        return None;
-                    };
+                    let _permit = permit_sem.acquire_owned().await.ok()?;
                     let mut cover_url = None;
                     let mut cover_thumb_url = None;
                     let preview_urls = [
@@ -579,7 +511,6 @@ async fn search_metadata_by_source_once(
                             cover_thumb_url,
                             hero_url: None,
                             logo_url: None,
-                            icon_url: None,
                             franchise_options: Vec::new(),
                         },
                     ))
@@ -632,7 +563,6 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                     if enriched.logo_url.is_none() {
                         enriched.logo_url = logo;
                     }
-                    enriched.icon_url = None;
                 }
             }
         }
@@ -711,7 +641,6 @@ pub async fn enrich_search_result_details(result: &MetadataSearchResult) -> Meta
                     if enriched.logo_url.is_none() {
                         enriched.logo_url = logo;
                     }
-                    enriched.icon_url = None;
                 }
             }
         }

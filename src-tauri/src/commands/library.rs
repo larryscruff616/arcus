@@ -1,4 +1,4 @@
-//! Library, games CRUD, series, categories, and blacklist commands.
+//! Library, games CRUD, series, and blacklist commands.
 
 use super::{
     emit_library_updated, open_default_db, populate_credential_flags, resolve_resource_path,
@@ -17,21 +17,27 @@ use tauri::AppHandle;
 // Native File & Folder Dialogs (rfd)
 // ---------------------------------------------------------------------------
 
+fn build_file_dialog(title: &str, extensions: &[String]) -> rfd::FileDialog {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if !extensions.is_empty() {
+        let ext_refs: Vec<&str> = extensions
+            .iter()
+            .map(|e| e.trim_start_matches('.'))
+            .filter(|e| !e.is_empty())
+            .collect();
+        if !ext_refs.is_empty() {
+            dialog = dialog.add_filter("Supported Files", &ext_refs);
+        }
+    }
+    dialog
+}
+
 #[tauri::command]
 pub async fn pick_file(title: String, extensions: Vec<String>) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || {
-        let mut dialog = rfd::FileDialog::new().set_title(&title);
-        if !extensions.is_empty() {
-            let ext_refs: Vec<&str> = extensions
-                .iter()
-                .map(|e| e.trim_start_matches('.'))
-                .filter(|e| !e.is_empty())
-                .collect();
-            if !ext_refs.is_empty() {
-                dialog = dialog.add_filter("Supported Files", &ext_refs);
-            }
-        }
-        dialog.pick_file().map(|p| p.to_string_lossy().to_string())
+        build_file_dialog(&title, &extensions)
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
     })
     .await
     .map_err(|e| format!("Failed to join file dialog task: {e}"))
@@ -40,18 +46,7 @@ pub async fn pick_file(title: String, extensions: Vec<String>) -> Result<Option<
 #[tauri::command]
 pub async fn pick_files(title: String, extensions: Vec<String>) -> Result<Vec<String>, String> {
     tokio::task::spawn_blocking(move || {
-        let mut dialog = rfd::FileDialog::new().set_title(&title);
-        if !extensions.is_empty() {
-            let ext_refs: Vec<&str> = extensions
-                .iter()
-                .map(|e| e.trim_start_matches('.'))
-                .filter(|e| !e.is_empty())
-                .collect();
-            if !ext_refs.is_empty() {
-                dialog = dialog.add_filter("Supported Files", &ext_refs);
-            }
-        }
-        dialog
+        build_file_dialog(&title, &extensions)
             .pick_files()
             .unwrap_or_default()
             .into_iter()
@@ -330,16 +325,6 @@ pub fn delete_unused_series(app: AppHandle) -> Result<usize, String> {
     let deleted = db::delete_unused_series(&conn)?;
     emit_library_updated(&app);
     Ok(deleted)
-}
-
-// ---------------------------------------------------------------------------
-// Categories CRUD
-// ---------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn set_game_categories(game_id: String, category_ids: Vec<String>) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::set_game_categories(&conn, &game_id, &category_ids)
 }
 
 // ---------------------------------------------------------------------------

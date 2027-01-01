@@ -1,6 +1,6 @@
 use super::{
     clean_game_title, get_with_429_retry, http_client, is_ascii_digits, is_title_match,
-    percent_encode, pick_best_by_year_rule, simplify_search_query, MAX_METADATA_BODY_BYTES,
+    percent_encode, pick_best_by_year_rule, MAX_METADATA_BODY_BYTES,
 };
 use crate::credentials;
 use crate::models::{ArtworkCandidate, ArtworkCandidates};
@@ -233,24 +233,13 @@ pub(super) async fn fetch_sgdb_with_key_and_year(
         .map(str::trim)
         .filter(|s| is_ascii_digits(s))
     {
-        let resp = get_with_429_retry(
+        super::get_json_opt_limited::<serde_json::Value>(
             &client,
             &format!("https://www.steamgriddb.com/api/v2/games/steam/{sid}"),
             Some(api_key),
         )
         .await
-        .ok();
-        if let Some(r) = resp.filter(|r| r.status().is_success()) {
-            crate::artwork::read_response_json_limited::<serde_json::Value>(
-                r,
-                MAX_METADATA_BODY_BYTES,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.pointer("/data/id").and_then(|id| id.as_u64()))
-        } else {
-            None
-        }
+        .and_then(|v| v.pointer("/data/id").and_then(|id| id.as_u64()))
     } else {
         None
     };
@@ -260,27 +249,18 @@ pub(super) async fn fetch_sgdb_with_key_and_year(
         let client = client.clone();
         let match_against = match_against.to_string();
         async move {
-            let resp = get_with_429_retry(
+            let body: SgdbSearchResponse = super::get_json_limited(
                 &client,
                 &format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"),
                 Some(api_key),
+                "SteamGridDB search",
             )
-            .await
-            .map_err(|e| format!("SteamGridDB search failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "SteamGridDB search returned HTTP {}",
-                    resp.status()
-                ));
-            }
-            let body: SgdbSearchResponse =
-                crate::artwork::read_response_json_limited(resp, MAX_METADATA_BODY_BYTES)
-                    .await
-                    .map_err(|e| format!("Failed to parse SteamGridDB search: {e}"))?;
-            Ok(body
-                .data
-                .as_deref()
-                .and_then(|d| select_sgdb_match_id_with_rule(&match_against, d, release_year, is_rom)))
+            .await?;
+            Ok::<_, String>(
+                body.data
+                    .as_deref()
+                    .and_then(|d| select_sgdb_match_id_with_rule(&match_against, d, release_year, is_rom)),
+            )
         }
     };
 
@@ -293,8 +273,7 @@ pub(super) async fn fetch_sgdb_with_key_and_year(
             }
             let mut found = search_sgdb(&cleaned, &cleaned).await?;
             if found.is_none() {
-                let simplified = simplify_search_query(&cleaned);
-                if !simplified.is_empty() && !simplified.eq_ignore_ascii_case(cleaned.trim()) {
+                if let Some(simplified) = super::simplified_fallback_query(&cleaned) {
                     found = search_sgdb(&simplified, &cleaned).await?;
                 }
             }

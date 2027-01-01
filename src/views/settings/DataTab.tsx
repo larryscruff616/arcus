@@ -1,16 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Ban, Clock, Database, FolderOpen, Loader2, RotateCcw, Search, Trash2, X } from 'lucide-react';
-import {
-  InlineConfirmActions,
-  SectionCard,
-  SettingRow,
-  ToggleSwitch,
-} from '../../components/ui/SettingsPrimitives';
+import { Ban, Clock, Database, FolderOpen, Loader2, RotateCcw, Trash2 } from 'lucide-react';
+import { InlineConfirmActions, SectionCard, SettingRow, ToggleSwitch } from '../../components/ui/SettingsPrimitives';
 import { useArcus } from '../../store/ArcusStore';
 import { arcusApi } from '../../lib/api';
 import type { AutoBackupEntry } from '../../types/arcus';
 import { formatRelativeDate } from '../../lib/format';
-import { CLS_BTN, CLS_BTN_PRIMARY, TabHeader } from './shared';
+import { CLS_BTN, CLS_BTN_PRIMARY, SearchInput, TabHeader } from './shared';
 import { formatBackupSize, formatLauncherLabel, type DataTabProps } from './types';
 
 export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
@@ -111,15 +106,9 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
     setLoadingAutoBackups(true);
     void arcusApi
       .listAutoBackups()
-      .then((list) => {
-        if (active) setAutoBackups(Array.isArray(list) ? list : []);
-      })
-      .catch(() => {
-        if (active) setAutoBackups([]);
-      })
-      .finally(() => {
-        if (active) setLoadingAutoBackups(false);
-      });
+      .then((list) => active && setAutoBackups(Array.isArray(list) ? list : []))
+      .catch(() => active && setAutoBackups([]))
+      .finally(() => active && setLoadingAutoBackups(false));
     return () => {
       active = false;
     };
@@ -132,9 +121,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
       const updated = await arcusApi.listAutoBackups();
       setAutoBackups(Array.isArray(updated) ? updated : []);
       pushToast(
-        entry
-          ? `Automatic backup created: ${entry.file_name}`
-          : "Today's automatic backup already exists",
+        entry ? `Automatic backup created: ${entry.file_name}` : "Today's automatic backup already exists",
         entry ? 'success' : 'info'
       );
     } catch (err) {
@@ -171,21 +158,11 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
         className="space-y-3 p-4"
       >
         <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={busyIo}
-            onClick={() => void handleBackup()}
-            className={`${CLS_BTN_PRIMARY} px-3 py-1.5`}
-          >
+          <button type="button" disabled={busyIo} onClick={() => void handleBackup()} className={`${CLS_BTN_PRIMARY} px-3 py-1.5`}>
             {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
             {backingUp ? 'Exporting…' : 'Export Backup (.sqlite)'}
           </button>
-          <button
-            type="button"
-            disabled={busyIo}
-            onClick={() => void handleRestore()}
-            className={`${CLS_BTN} px-3 py-1.5 font-medium`}
-          >
+          <button type="button" disabled={busyIo} onClick={() => void handleRestore()} className={`${CLS_BTN} px-3 py-1.5 font-medium`}>
             <RotateCcw className="h-3.5 w-3.5 text-[#06C8C8]" />
             Restore from Backup
           </button>
@@ -210,12 +187,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
                 {restoringLibrary && <Loader2 className="h-3 w-3 animate-spin" />}
                 {restoringLibrary ? 'Restoring…' : 'Confirm Restore'}
               </button>
-              <button
-                type="button"
-                disabled={restoringLibrary}
-                onClick={() => setPendingRestorePath(null)}
-                className={`${CLS_BTN} text-[11px]`}
-              >
+              <button type="button" disabled={restoringLibrary} onClick={() => setPendingRestorePath(null)} className={`${CLS_BTN} text-[11px]`}>
                 Cancel
               </button>
             </div>
@@ -334,30 +306,18 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
         className="space-y-3 p-4"
       >
         {blacklist.length > 0 && (
-          <div className="flex items-center gap-2 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1.5">
-            <Search className="h-3.5 w-3.5 text-slate-400" />
-            <input
-              value={blacklistSearch}
-              onChange={(e) => setBlacklistSearch(e.target.value)}
-              placeholder="Search blacklisted titles or sources..."
-              className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
-            />
-            {blacklistSearch && (
-              <button type="button" onClick={() => setBlacklistSearch('')} className="text-slate-500 hover:text-slate-200">
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+          <SearchInput
+            value={blacklistSearch}
+            onChange={setBlacklistSearch}
+            placeholder="Search blacklisted titles or sources..."
+            className="bg-[#0E1015] py-1.5"
+          />
         )}
 
         <div className="space-y-2">
-          {blacklist.length === 0 ? (
+          {blacklist.length === 0 || filteredBlacklist.length === 0 ? (
             <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015] p-5 text-center text-[12px] text-slate-500">
-              Blacklist is empty.
-            </div>
-          ) : filteredBlacklist.length === 0 ? (
-            <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015] p-5 text-center text-[12px] text-slate-500">
-              No blacklisted items match &ldquo;{blacklistSearch}&rdquo;.
+              {blacklist.length === 0 ? 'Blacklist is empty.' : <>No blacklisted items match &ldquo;{blacklistSearch}&rdquo;.</>}
             </div>
           ) : (
             filteredBlacklist.map((item) => (

@@ -924,10 +924,7 @@ async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<Discover
 async fn fetch_owned_games_with_query(
     params: &[(&str, &str)],
 ) -> Result<Vec<DiscoveredGame>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = crate::launchers::build_http_client(20, "Steam")?;
 
     let resp = client
         .get("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/")

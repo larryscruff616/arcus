@@ -1,22 +1,62 @@
 import { type ReactNode } from 'react';
-import { Loader2, X } from 'lucide-react';
+import { Loader2, Search, X } from 'lucide-react';
 import type { SyncStatus } from '../../types/arcus';
 import { formatLauncherLabel } from './types';
 
-export const CLS_INPUT =
-  'rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60';
-export const CLS_INPUT_MONO =
-  'rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60';
-export const CLS_INPUT_CARD =
-  'rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60';
-export const CLS_INPUT_CARD_MONO =
-  'rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60';
+const CLS_INPUT_BASE = 'rounded-none border border-white/10 px-2.5 py-1 outline-none focus:border-[#06C8C8]/60';
+export const CLS_INPUT = `${CLS_INPUT_BASE} bg-[#0E1015] text-[12px] text-slate-100`;
+export const CLS_INPUT_MONO = `${CLS_INPUT_BASE} bg-[#0E1015] font-mono text-[11px] text-slate-200`;
+export const CLS_INPUT_CARD = `${CLS_INPUT_BASE} bg-[#161B26] text-[12px] text-slate-100`;
+export const CLS_INPUT_CARD_MONO = `${CLS_INPUT_BASE} bg-[#161B26] font-mono text-[11px] text-slate-200`;
 export const CLS_BTN =
   'inline-flex items-center gap-1.5 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:cursor-not-allowed disabled:opacity-50';
 export const CLS_BTN_PRIMARY =
   'inline-flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-2.5 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:cursor-not-allowed disabled:opacity-50';
 export const CLS_LABEL =
   'mb-1 block text-[10px] font-semibold tracking-wider text-slate-500 uppercase';
+
+export function omitKey<T>(map: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in map)) return map;
+  const copy = { ...map };
+  delete copy[key];
+  return copy;
+}
+
+export function SearchInput({
+  value,
+  onChange,
+  placeholder,
+  clearLabel,
+  className = 'bg-[#0E1015]',
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  clearLabel?: string;
+  className?: string;
+}) {
+  return (
+    <div className={`flex items-center gap-2 rounded-none border border-white/10 px-2.5 py-1 ${className}`}>
+      <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+      <input
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className="w-full bg-transparent text-[12px] text-slate-100 placeholder-slate-500 outline-none"
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={() => onChange('')}
+          aria-label={clearLabel}
+          className="text-slate-500 hover:text-slate-200"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function TabHeader({
   title,
