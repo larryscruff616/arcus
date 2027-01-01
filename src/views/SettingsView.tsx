@@ -35,7 +35,7 @@ export function SettingsView() {
 
   useEffect(() => registerBeforeExitFlush(() => flushAutoSaveRef.current()), [registerBeforeExitFlush]);
 
-  const version = appUpdate?.current_version ?? '0.14.6';
+  const version = appUpdate?.current_version ?? '0.14.7';
   const paneCls = (id: string) => (activeSettingsTab === id ? 'min-w-0 space-y-4' : 'hidden');
 
   return (
