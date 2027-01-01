@@ -5,7 +5,7 @@ import { useArcus } from '../../store/ArcusStore';
 import { arcusApi } from '../../lib/api';
 import type { AutoBackupEntry } from '../../types/arcus';
 import { formatRelativeDate } from '../../lib/format';
-import { CLS_BTN, CLS_BTN_PRIMARY, isSyncActive, SearchInput, TabHeader, useTabEscape } from './shared';
+import { CLS_BTN, CLS_BTN_ACCENT, CLS_BTN_PRIMARY, isSyncActive, SearchInput, TabHeader, useTabEscape } from './shared';
 import { formatBackupSize, formatLauncherLabel, type DataTabProps } from './types';
 
 export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
@@ -157,7 +157,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
               type="button"
               disabled={runningAutoBackup || busyIo}
               onClick={() => void handleRunAutoBackupNow()}
-              className="flex shrink-0 items-center gap-1.5 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-3 py-1.5 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
+              className={`${CLS_BTN_ACCENT} shrink-0 px-3 py-1.5 text-[12px]`}
             >
               {runningAutoBackup ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Clock className="h-3.5 w-3.5" />}
               {runningAutoBackup ? 'Backing Up…' : 'Back Up Now'}
@@ -187,7 +187,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
                       <button
                         type="button"
                         onClick={() => void arcusApi.openInstallFolder(snap.path).catch((err) => pushToast(`Could not open folder: ${String(err)}`, 'error'))}
-                        className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
+                        className={`${CLS_BTN} px-2 py-0.5 text-[10px] text-slate-300 hover:text-white`}
                         title="Open snapshot folder"
                       >
                         <FolderOpen className="h-3 w-3" />Open Folder
@@ -196,7 +196,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
                         type="button"
                         disabled={busyIo}
                         onClick={() => setPendingRestorePath(snap.path)}
-                        className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
+                        className={`${CLS_BTN_ACCENT} px-2 py-0.5 text-[10px]`}
                       >
                         <RotateCcw className="h-3 w-3" />Restore
                       </button>
@@ -243,7 +243,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
                 <p className="truncate text-[12px] font-semibold text-slate-100">{item.title}</p>
                 <p className="truncate text-[10px] text-slate-500">{formatLauncherLabel(item.source_type)} • {item.identifier}</p>
               </div>
-              <button type="button" onClick={() => void restoreBlacklistedItem(item.id)} className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20">
+              <button type="button" onClick={() => void restoreBlacklistedItem(item.id)} className={`${CLS_BTN_ACCENT} shrink-0 px-2.5 py-1 text-[12px]`}>
                 Remove from Blacklist
               </button>
             </div>

@@ -68,6 +68,9 @@ const TOOLBAR_TRIGGER_CLS = (disabled: boolean, active: boolean) =>
   }`;
 const WIN_CTRL_BTN_CLS = 'flex h-full w-10 items-center justify-center rounded-none text-slate-400 transition-colors hover:bg-white/[0.08] hover:text-white';
 const DEV_TOOL_BTN_CLS = 'flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-none border border-amber-400/30 bg-[#161B26] px-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/15';
+const DROPDOWN_PANEL_CLS = 'absolute top-full z-40 mt-1 rounded-none border border-white/10 bg-[#161B26] shadow-2xl';
+const optionLabel = <T extends string>(options: OptionItem<T>[], value: T): string =>
+  options.find((o) => o.value === value)?.label ?? value;
 
 const toggleMultiValue = <T,>(list: T[], value: T, ctrlKey: boolean): T[] =>
   ctrlKey ? (list.includes(value) ? list.filter((item) => item !== value) : [...list, value])
@@ -295,11 +298,11 @@ export function Header() {
     multiRow('generation', 'Generation', availableGenerations.map((g) => ({ value: g.id, label: g.name })), filters.generation_ids, 'All Generations',
       summarizeMulti(filters.generation_ids, (id) => availableGenerations.find((g) => g.id === id)?.name ?? id), (generation_ids) => updateFilters({ generation_ids })),
     multiRow('release_type', 'Release Type', RELEASE_TYPE_OPTIONS, filters.edition_tags, 'All',
-      filters.edition_tags.length === 0 ? 'All' : filters.edition_tags.map((t) => RELEASE_TYPE_OPTIONS.find((o) => o.value === t)?.label ?? t).join(', '),
+      filters.edition_tags.length === 0 ? 'All' : filters.edition_tags.map((t) => optionLabel(RELEASE_TYPE_OPTIONS, t)).join(', '),
       (edition_tags) => updateFilters({ edition_tags: edition_tags as EditionTag[] })),
     singleRow('controller', 'Controller', CONTROLLER_OPTIONS, filters.controller_mode, 'both', (v) => updateFilters({ controller_mode: v })),
     multiRow('completion', 'Completion', COMPLETION_OPTIONS, filters.completion_statuses, 'All',
-      summarizeMulti(filters.completion_statuses, (v) => COMPLETION_OPTIONS.find((o) => o.value === v)?.label ?? v),
+      summarizeMulti(filters.completion_statuses, (v) => optionLabel(COMPLETION_OPTIONS, v as CompletionStatus)),
       (completion_statuses) => updateFilters({ completion_statuses: completion_statuses as CompletionStatus[] })),
     multiRow('source', 'Source',
       availableSources.map((src) => ({ value: src, label: LAUNCHER_LABELS[src] ?? src, icon: <StoreIcon store={src} className="h-3.5 w-3.5 shrink-0 text-slate-400" /> })),
@@ -439,7 +442,7 @@ export function Header() {
                 </button>
               )}
               {openMenu === 'filters' && !isCollectionsActive && (
-                <div className="absolute top-full left-0 z-40 mt-1 w-60 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
+                <div className={`${DROPDOWN_PANEL_CLS} left-0 w-60 py-1`}>
                   {filterConfigs.map((row) => {
                     const isSubOpen = activeSubmenu === row.key;
                     return (
@@ -472,7 +475,7 @@ export function Header() {
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
               {openMenu === 'sort' && !isCollectionsActive && (
-                <div className="absolute top-full left-0 z-40 mt-1 w-52 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
+                <div className={`${DROPDOWN_PANEL_CLS} left-0 w-52 py-1`}>
                   {SORT_OPTIONS.map((opt) => (
                     <button key={opt.value} type="button" onClick={() => { updateFilters({ sort_by: opt.value }); setOpenMenu(null); }} className={MENU_ITEM_CLS(filters.sort_by === opt.value)}>
                       <span>{opt.label}</span>
@@ -586,7 +589,7 @@ export function Header() {
                 <Plus className="h-3.5 w-3.5 shrink-0" /><ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
               {openMenu === 'add' && (
-                <div className="absolute top-full right-0 z-40 mt-1 w-56 rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl">
+                <div className={`${DROPDOWN_PANEL_CLS} right-0 w-56 py-1`}>
                   {addMenuItems.map((item) => (
                     <button key={item.label} type="button" disabled={item.disabled} onClick={item.onClick} className="flex w-full items-center gap-2.5 rounded-none px-3 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-50">
                       {item.icon}<span>{item.label}</span>
@@ -604,7 +607,7 @@ export function Header() {
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
               {openMenu === 'sync' && (
-                <div className="absolute top-full right-0 z-40 mt-1 w-72 overflow-hidden rounded-none border border-white/10 bg-[#161B26] p-1 shadow-2xl">
+                <div className={`${DROPDOWN_PANEL_CLS} right-0 w-72 overflow-hidden p-1`}>
                   <button type="button" disabled={syncStatus.is_syncing} onClick={() => { void triggerSync('all'); setOpenMenu(null); }} className="flex w-full items-center justify-between rounded-none bg-[#06C8C8]/12 px-3 py-2 text-left text-xs font-semibold text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50">
                     <span className="flex items-center gap-2"><RefreshCw className={`h-3.5 w-3.5 ${syncStatus.is_syncing ? 'animate-spin' : ''}`} /> All Sources</span>
                   </button>

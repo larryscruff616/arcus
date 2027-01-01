@@ -1,16 +1,13 @@
-use crate::models::{GameSource, LibraryPayload, StoreSyncStatus, SyncStatus};
+use crate::models::{LibraryPayload, StoreSyncStatus, SyncStatus};
 use rusqlite::Connection;
 use std::collections::HashMap;
-use super::{get_app_settings, list_all_sources, list_blacklisted_items, list_emulators, list_games, list_series, query_all, with_tx};
+use super::{get_app_settings, group_sources_by_game, list_blacklisted_items, list_emulators, list_games, list_series, query_all, with_tx};
 
 pub fn load_library_payload(conn: &Connection) -> Result<LibraryPayload, String> {
     with_tx(conn, "BEGIN DEFERRED", "library snapshot", || {
         let series = list_series(conn)?;
         let mut games = list_games(conn, true)?;
-        let mut sources_by_game: HashMap<String, Vec<GameSource>> = HashMap::new();
-        for s in list_all_sources(conn)? {
-            sources_by_game.entry(s.game_id.clone()).or_default().push(s);
-        }
+        let mut sources_by_game = group_sources_by_game(conn)?;
         for g in &mut games {
             g.sources = Some(sources_by_game.remove(&g.id).unwrap_or_default());
         }

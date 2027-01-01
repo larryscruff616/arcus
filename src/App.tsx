@@ -65,14 +65,12 @@ function ArcusShell() {
     if (stale) setActiveModal({ type: 'none' });
   }, [activeModal, games, series, setActiveModal]);
 
-  const stateRef = useRef({
-    series, settings, activeView, activeModal, settingsModalOpen, removeConfirm, contextMenu,
-    searchQuery: filters.search_query, selectedKeysLength: selectedKeys.length, canGoBack,
-  });
-  stateRef.current = {
+  const stateSnapshot = {
     series, settings, activeView, activeModal, settingsModalOpen, removeConfirm, contextMenu,
     searchQuery: filters.search_query, selectedKeysLength: selectedKeys.length, canGoBack,
   };
+  const stateRef = useRef(stateSnapshot);
+  stateRef.current = stateSnapshot;
 
   const draggedPathsRef = useRef<string[]>([]);
   const zoomTargetRef = useRef<number>(settings.poster_zoom);

@@ -21,6 +21,9 @@ const findLastEntry = (entries: NavEntry[], endExclusive: number, match: (e: Nav
   return undefined;
 };
 
+const isMatchingSeriesHub = (entry: NavEntry | undefined, seriesId: string, parentId?: string | null): boolean =>
+  Boolean(entry?.view === 'series_hub' && (entry.selectedSeriesId === seriesId || (parentId && entry.selectedSeriesId === parentId)));
+
 export function useNavigation({
   seriesRef, filtersRef, setFilters, userMutatedFiltersRef,
   setSelectedKeys, setLastSelectedKey, lastSelectedKeyRef, lastSelectionActionRef,
@@ -177,13 +180,13 @@ export function useNavigation({
         const { entries, index } = navStateRef.current;
         const prev = findLastEntry(entries, index, (e) => e.view !== 'game_detail');
         const parentId = seriesRef.current.find((s) => s.id === seriesId)?.parent_series_id;
-        if (prev?.view === 'series_hub' && (prev.selectedSeriesId === seriesId || Boolean(parentId && prev.selectedSeriesId === parentId))) {
+        if (isMatchingSeriesHub(prev, seriesId, parentId)) {
           setPendingViewScrollRestore(
-            prev.selectedSeriesId === seriesId ? { view: 'series_hub', seriesId, scrollTop: prev.scrollTop ?? 0 } : null
+            prev?.selectedSeriesId === seriesId ? { view: 'series_hub', seriesId, scrollTop: prev.scrollTop ?? 0 } : null
           );
           pushNav({
             view: 'series_hub', selectedGameId: null, selectedSeriesId: seriesId,
-            seriesHubFilters: prev.seriesHubFilters ?? null, seriesHubShowHidden: Boolean(prev.seriesHubShowHidden), activeSettingsTab,
+            seriesHubFilters: prev?.seriesHubFilters ?? null, seriesHubShowHidden: Boolean(prev?.seriesHubShowHidden), activeSettingsTab,
           });
           return;
         }
@@ -202,11 +205,11 @@ export function useNavigation({
   const clearSeriesHubFilters = useCallback(() => patchCurrentNav({ seriesHubFilters: null }), [patchCurrentNav]);
   const setSeriesHubShowHidden = useCallback((show: boolean) => patchCurrentNav({ seriesHubShowHidden: show }), [patchCurrentNav]);
 
-  const isPreviousViewSeriesHub = useCallback((seriesId: string, parentSeriesId?: string | null) => {
-    if (navState.index <= 0) return false;
-    const prev = navState.entries[navState.index - 1];
-    return Boolean(prev?.view === 'series_hub' && (prev.selectedSeriesId === seriesId || (parentSeriesId && prev.selectedSeriesId === parentSeriesId)));
-  }, [navState]);
+  const isPreviousViewSeriesHub = useCallback(
+    (seriesId: string, parentSeriesId?: string | null) =>
+      navState.index > 0 && isMatchingSeriesHub(navState.entries[navState.index - 1], seriesId, parentSeriesId),
+    [navState]
+  );
 
   const navigateGameDetail = useCallback(
     (gameId: string) => pushNav({ view: 'game_detail', selectedGameId: gameId, selectedSeriesId, activeSettingsTab }),

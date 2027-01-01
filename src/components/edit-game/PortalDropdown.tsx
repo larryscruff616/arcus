@@ -3,14 +3,6 @@ import { createPortal } from 'react-dom';
 
 export type { CollectionPickerItem } from '../CollectionPicker';
 
-export function FallbackImg({ src, alt, className, fallback }: {
-  src?: string | null; alt: string; className?: string; fallback: ReactNode;
-}) {
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  if (!src || failedSrc === src) return <>{fallback}</>;
-  return <img src={src} alt={alt} className={className} onError={() => setFailedSrc(src)} />;
-}
-
 export function PortalDropdown({ anchorRef, open, onClose, children, maxHeight = 360 }: {
   anchorRef: RefObject<HTMLElement | null>; open: boolean; onClose: () => void; children: ReactNode; maxHeight?: number;
 }) {

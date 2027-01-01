@@ -3,7 +3,7 @@
 
 use crate::launchers::{
     build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
-    make_pc_game, read_json_id, unescape_xml_entities as unescape_html_attr,
+    make_pc_game, merge_owned_games, read_json_id, unescape_xml_entities as unescape_html_attr,
 };
 use crate::models::{DiscoveredGame, GameSource};
 use serde::Deserialize;
@@ -322,6 +322,12 @@ pub fn is_steam_non_game(app_id: &str, name: &str) -> bool {
         .any(|tok| matches!(tok, "ost" | "sdk" | "dlc" | "demo" | "playtest" | "beta"))
 }
 
+fn make_steam_game(app_id: String, title: String, is_installed: bool) -> DiscoveredGame {
+    let launch_uri = Some(format!("steam://rungameid/{app_id}"));
+    let install_uri = Some(format!("steam://install/{app_id}"));
+    make_pc_game("steam", app_id, title, is_installed, launch_uri, install_uri)
+}
+
 /// Parses a single `appmanifest_*.acf` file into a `DiscoveredGame`, skipping
 /// non-games and unparseable manifests.
 pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<DiscoveredGame> {
@@ -368,14 +374,7 @@ pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<Dis
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|&n| n > 0);
 
-    let mut game = make_pc_game(
-        "steam",
-        app_id.to_string(),
-        name.to_string(),
-        is_installed,
-        Some(format!("steam://rungameid/{app_id}")),
-        Some(format!("steam://install/{app_id}")),
-    );
+    let mut game = make_steam_game(app_id.to_string(), name.to_string(), is_installed);
     game.install_dir = install_dir;
     game.install_size_bytes = size_bytes;
     Some(game)
@@ -592,14 +591,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         }
 
         if let Some(owned) = owned_games {
-            for mut g in owned {
-                if let Some(ref id) = g.external_app_id {
-                    if !games_by_id.contains_key(id) {
-                        g.is_installed = false;
-                        games_by_id.insert(id.clone(), g);
-                    }
-                }
-            }
+            merge_owned_games(&mut games_by_id, owned);
         }
     }
 
@@ -784,9 +776,7 @@ fn extract_games_from_json_array(
         if is_steam_non_game(&app_id, &title) || !seen.insert(app_id.clone()) {
             continue;
         }
-        let launch_uri = Some(format!("steam://rungameid/{app_id}"));
-        let install_uri = Some(format!("steam://install/{app_id}"));
-        out.push(make_pc_game("steam", app_id, title, false, launch_uri, install_uri));
+        out.push(make_steam_game(app_id, title, false));
     }
 }
 
@@ -898,9 +888,7 @@ async fn fetch_owned_games_with_query(
             if is_steam_non_game(&app_id, &title) {
                 continue;
             }
-            let launch_uri = Some(format!("steam://rungameid/{app_id}"));
-            let install_uri = Some(format!("steam://install/{app_id}"));
-            out.push(make_pc_game("steam", app_id, title, false, launch_uri, install_uri));
+            out.push(make_steam_game(app_id, title, false));
         }
     }
 

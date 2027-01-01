@@ -1,13 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { observeElementRect as defaultObserveElementRect, useVirtualizer } from '@tanstack/react-virtual';
-import { ArrowUp, Cpu, Plus, RefreshCw } from 'lucide-react';
+import { Cpu, Plus, RefreshCw } from 'lucide-react';
 import { useArcusCore, useArcusContextMenu } from '../store/ArcusStore';
 import type { Game, Series, VisibilityFilterMode } from '../types/arcus';
 import {
   COVER_HEIGHT_MULTIPLIER, DEFAULT_GENERATIONS, compareNamesAZ, doesGameMatchLibraryFilters,
-  hasActiveLibraryFilters, parseDDMMYYYYToIso, shouldShowCollectionsInView,
+  hasActiveLibraryFilters, shouldShowCollectionsInView,
 } from '../lib/format';
 import { GamePosterCard, SeriesPosterCard } from '../components/PosterCard';
+import {
+  attachShiftWheel, BackToTopButton, collectSeriesGames, groupBy, parseReleaseTs, useOutsideClickClearSelection,
+} from './SeriesHubView';
 
 type GridItem =
   | { kind: 'series'; key: string; sortTitle: string; releaseTs: number | null; addedTs: number; lastPlayedTs: number; series: Series; matchingGames: Game[]; visibleMembers: Game[]; totalGames: number; hasInstalled: boolean; posters: string[] }
@@ -23,24 +26,8 @@ const ts = (iso?: string | null) => {
   const n = new Date(iso).getTime();
   return Number.isNaN(n) ? 0 : n;
 };
-const parseReleaseTs = (raw?: string | null): number | null => {
-  const iso = raw ? parseDDMMYYYYToIso(raw) : null;
-  const n = iso ? new Date(`${iso}T00:00:00Z`).getTime() : Number.NaN;
-  return Number.isFinite(n) ? n : null;
-};
 const isEditableElement = (t: EventTarget | null) =>
   t instanceof HTMLElement && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
-
-function groupBy<T>(items: T[], keyOf: (item: T) => string | null | undefined): Map<string, T[]> {
-  const map = new Map<string, T[]>();
-  for (const item of items) {
-    const key = keyOf(item);
-    if (!key) continue;
-    const list = map.get(key);
-    if (list) list.push(item); else map.set(key, [item]);
-  }
-  return map;
-}
 
 let lastMeasuredLibraryWidth = 1100;
 let lastLibraryScopeKey: string | null = null;
@@ -94,14 +81,9 @@ export function LibraryView() {
       lastMeasuredLibraryWidth = el.clientWidth;
       setContainerWidth(Math.max(320, el.clientWidth));
     });
-    const onWheel = (e: WheelEvent) => {
-      if (!e.shiftKey) return;
-      e.preventDefault();
-      el.scrollTop += (e.deltaY !== 0 ? e.deltaY : e.deltaX) * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1);
-    };
+    const detachWheel = attachShiftWheel(el);
     ro.observe(el);
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => { ro.disconnect(); el.removeEventListener('wheel', onWheel); };
+    return () => { ro.disconnect(); detachWheel(); };
   }, []);
 
   const availableGenerations = useMemo(() => (settings.generations?.length ? settings.generations : DEFAULT_GENERATIONS), [settings.generations]);
@@ -126,30 +108,17 @@ export function LibraryView() {
     const matchCtx = { isGameInstalled, availableGenerations, seriesById };
     const gameMatchesFilters = (game: Game) => doesGameMatchLibraryFilters(game, effectiveFilters, matchCtx);
 
-    const collectMembers = (rootId: string, includeSub: boolean): Game[] => {
-      if (!includeSub) return gamesBySeriesId.get(rootId) ?? [];
-      const visited = new Set<string>(), queue = [rootId], members: Game[] = [];
-      while (queue.length > 0) {
-        const cur = queue.shift()!;
-        if (visited.has(cur)) continue;
-        visited.add(cur);
-        const direct = gamesBySeriesId.get(cur); if (direct) members.push(...direct);
-        for (const c of childrenByParentId.get(cur) ?? []) if (!visited.has(c.id)) queue.push(c.id);
-      }
-      return members;
-    };
-
     const handledGameIds = new Set<string>();
     if (shouldShowCollectionsInView(settings, effectiveFilters)) {
       const minGames = Math.max(2, settings.collection_visibility?.min_games_for_collection ?? 2);
       const postersOf = (list: Game[]) => list.map((g) => g.poster_path).filter(Boolean) as string[];
       for (const s of series.filter((item) => item.parent_series_id === null)) {
-        const allMembers = collectMembers(s.id, true);
+        const allMembers = collectSeriesGames(s.id, true, gamesBySeriesId, childrenByParentId);
         const matching = allMembers.filter(matchesVisibility).filter(gameMatchesFilters);
         if (matching.length < minGames) continue;
         for (const m of allMembers) handledGameIds.add(m.id);
         const matchingSet = new Set(matching.map((g) => g.id));
-        const directPosters = postersOf(collectMembers(s.id, false).filter((g) => matchesVisibility(g) && matchingSet.has(g.id)));
+        const directPosters = postersOf(collectSeriesGames(s.id, false, gamesBySeriesId, childrenByParentId).filter((g) => matchesVisibility(g) && matchingSet.has(g.id)));
         const releaseDates = matching.map((g) => parseReleaseTs(g.release_date)).filter((n): n is number => n !== null);
         items.push({
           kind: 'series', key: `series:${s.id}`, sortTitle: s.sort_title || s.name,
@@ -286,15 +255,10 @@ export function LibraryView() {
   ]);
 
   // Clear selection on plain left-click outside cards, context menu, and bulk action bar
-  useEffect(() => {
-    if (selectedKeys.length === 0 || activeModal.type !== 'none' || settingsModalOpen || removeConfirm !== null) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      if (!(e.target instanceof Element) || !e.target.closest('[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu], [data-game-play-menu]')) clearSelection();
-    };
-    window.addEventListener('mousedown', onMouseDown);
-    return () => window.removeEventListener('mousedown', onMouseDown);
-  }, [selectedKeys.length, activeModal.type, settingsModalOpen, removeConfirm, clearSelection]);
+  useOutsideClickClearSelection(
+    selectedKeys.length > 0 && activeModal.type === 'none' && !settingsModalOpen && removeConfirm === null,
+    clearSelection
+  );
 
   // Reset scroll to top on scope change; otherwise restore exact scrollTop on Back
   useLayoutEffect(() => {
@@ -413,14 +377,11 @@ export function LibraryView() {
           </div>
         )}
 
-        {showBackToTop && (
-          <button
-            type="button" onClick={() => scrollParentRef.current?.scrollTo({ top: 0, behavior: 'smooth' })} aria-label="Back to top" title="Back to top"
-            className={`fixed bottom-5 z-30 flex h-9 w-9 items-center justify-center rounded-none border border-white/15 bg-[#161B26]/92 text-slate-200 shadow-lg backdrop-blur transition-colors hover:border-[#06C8C8] hover:text-[#2DD4BF] ${showAlphabetStrip ? 'right-10' : 'right-5'}`}
-          >
-            <ArrowUp className="h-4 w-4" />
-          </button>
-        )}
+        <BackToTopButton
+          visible={showBackToTop}
+          onClick={() => scrollParentRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+          className={`bottom-5 ${showAlphabetStrip ? 'right-10' : 'right-5'}`}
+        />
       </div>
     </div>
   );

@@ -3,14 +3,21 @@
 
 use crate::credentials;
 use crate::launchers::{
-    build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
-    make_pc_game, merge_owned_games, read_json_id, send_get_with_retry,
+    build_http_client, finalize_games, find_installed_by_id, index_games_by_id, json_non_empty_str,
+    make_pc_game, merge_owned_games, persist_oauth_token_pair, read_json_id, resolve_oauth_token,
+    send_get_with_retry,
 };
 #[cfg(target_os = "windows")]
-use crate::launchers::{spawn_uninstall_cmd, UNINSTALL_REG_PATHS};
+use crate::launchers::{read_reg_trimmed, spawn_uninstall_cmd, strip_trailing_seps, UNINSTALL_REG_PATHS};
 use crate::models::{DiscoveredGame, GameSource};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "windows")]
+const GOG_GAMES_REG_PATHS: &[&str] = &[
+    r"SOFTWARE\WOW6432Node\GOG.com\Games",
+    r"SOFTWARE\GOG.com\Games",
+];
 
 #[cfg(target_os = "windows")]
 fn detect_galaxy_exe() -> Option<PathBuf> {
@@ -59,17 +66,15 @@ fn lookup_registry_game_info(game_id: &str) -> Option<(String, Option<String>, O
 
     let read_game_info = |sub: &RegKey| -> Option<(String, Option<String>, Option<String>)> {
         let install_dir = sub.get_value::<String, _>("path").ok()?;
-        let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
+        let dir_clean = strip_trailing_seps(&install_dir).to_string();
         if dir_clean.is_empty() {
             return None;
         }
-        let get_opt = |name: &str| {
-            sub.get_value::<String, _>(name)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
-        Some((dir_clean, get_opt("exe"), get_opt("launchParam")))
+        Some((
+            dir_clean,
+            read_reg_trimmed(sub, "exe"),
+            read_reg_trimmed(sub, "launchParam"),
+        ))
     };
 
     let target = game_id.trim();
@@ -78,10 +83,7 @@ fn lookup_registry_game_info(game_id: &str) -> Option<(String, Option<String>, O
     }
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    for base in [
-        r"SOFTWARE\WOW6432Node\GOG.com\Games",
-        r"SOFTWARE\GOG.com\Games",
-    ] {
+    for base in GOG_GAMES_REG_PATHS {
         let Ok(games_key) = hklm.open_subkey(base) else {
             continue;
         };
@@ -314,29 +316,20 @@ pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Optio
         .or_else(|| tasks.iter().find(|t| !is_hidden(t)))?;
 
     if task_type_lower(selected) == "urltask" {
-        let link = selected
-            .get("link")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && is_allowed_gog_url(s))?;
+        let link = json_non_empty_str(selected, "link").filter(|s| is_allowed_gog_url(s))?;
         return Some(GogPlayTask::Url(link.to_string()));
     }
 
-    let raw_path = selected
-        .get("path")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let raw_wd = selected
-        .get("workingDir")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let raw_args = selected
-        .get("arguments")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+    let raw_path = json_non_empty_str(selected, "path")?;
+    let raw_wd = json_non_empty_str(selected, "workingDir").unwrap_or("");
+    let raw_args = json_non_empty_str(selected, "arguments").unwrap_or("");
+    let resolve = |base: &Path, raw: &str| {
+        if is_abs_path(raw) {
+            PathBuf::from(raw)
+        } else {
+            join_rel(base, raw)
+        }
+    };
 
     let norm_path = raw_path.replace('\\', "/").to_ascii_lowercase();
     let norm_wd = raw_wd
@@ -345,15 +338,12 @@ pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Optio
         .to_ascii_lowercase();
 
     let (full_exe, full_working_dir) = if !norm_wd.is_empty() {
-        let wd = if is_abs_path(raw_wd) {
-            PathBuf::from(raw_wd)
-        } else {
-            join_rel(install_dir, raw_wd)
-        };
-        let exe = if is_abs_path(raw_path) {
-            PathBuf::from(raw_path)
-        } else if norm_path == norm_wd || norm_path.starts_with(&format!("{norm_wd}/")) {
-            join_rel(install_dir, raw_path)
+        let wd = resolve(install_dir, raw_wd);
+        let exe = if is_abs_path(raw_path)
+            || norm_path == norm_wd
+            || norm_path.starts_with(&format!("{norm_wd}/"))
+        {
+            resolve(install_dir, raw_path)
         } else {
             let from_install = join_rel(install_dir, raw_path);
             let from_wd = join_rel(&wd, raw_path);
@@ -365,11 +355,7 @@ pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Optio
         };
         (exe, wd)
     } else {
-        let exe = if is_abs_path(raw_path) {
-            PathBuf::from(raw_path)
-        } else {
-            join_rel(install_dir, raw_path)
-        };
+        let exe = resolve(install_dir, raw_path);
         let wd = exe
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -610,20 +596,13 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     let mut games_by_id = index_games_by_id(scan_installed_registry());
 
     if include_owned {
-        let access_opt = get_trimmed_secret("gog_access_token");
-        let refresh_opt = get_trimmed_secret("gog_refresh_token");
-
-        let (token_to_use, effective_refresh) = match (access_opt, refresh_opt) {
-            (Some(tok), rt) => (Some(tok), rt),
-            (None, Some(rt)) => match refresh_gog_token(&rt).await {
-                Ok((new_access, new_refresh)) => (Some(new_access), Some(new_refresh)),
-                Err(e) => {
-                    eprintln!("[arcus][gog] token refresh failed during scan: {e}");
-                    (None, Some(rt))
-                }
-            },
-            (None, None) => (None, None),
-        };
+        let (token_to_use, effective_refresh) = resolve_oauth_token(
+            "gog",
+            "gog_access_token",
+            "gog_refresh_token",
+            |rt| async move { refresh_gog_token(&rt).await },
+        )
+        .await;
 
         if let Some(tok) = token_to_use {
             match fetch_owned_games(&tok, effective_refresh.as_deref()).await {
@@ -724,6 +703,7 @@ pub fn resolve_installed_gog_entry(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let is_existing_file = |p: Option<&str>| p.is_some_and(|s| Path::new(s.trim()).is_file());
     let info_path = dir_path.join(format!("goggame-{gid}.info"));
     if info_path.is_file() {
         let info_json = std::fs::read_to_string(&info_path).ok()?;
@@ -734,11 +714,7 @@ pub fn resolve_installed_gog_entry(
         if matches!(primary_task, Some(GogPlayTask::Url(_))) {
             return Some((exe_path, None));
         }
-        let exe_missing = exe_path
-            .as_deref()
-            .map(|p| !Path::new(p.trim()).is_file())
-            .unwrap_or(true);
-        if exe_missing {
+        if !is_existing_file(exe_path.as_deref()) {
             if let Some(GogPlayTask::File { path, .. }) = primary_task {
                 exe_path = Some(path.to_string_lossy().to_string());
             }
@@ -746,21 +722,11 @@ pub fn resolve_installed_gog_entry(
         // Require the resolved executable to actually exist on disk so a
         // staging/downloading folder that already has goggame-<id>.info is not
         // marked installed prematurely.
-        let has_real_exe = exe_path
-            .as_deref()
-            .map(|p| Path::new(p.trim()).is_file())
-            .unwrap_or(false);
-        if !has_real_exe {
+        if !is_existing_file(exe_path.as_deref()) {
             return None;
         }
-    } else {
-        let has_real_exe = exe_path
-            .as_deref()
-            .map(|p| Path::new(p.trim()).is_file())
-            .unwrap_or(false);
-        if !has_real_exe || is_gog_dlc_or_non_game(title, None) {
-            return None;
-        }
+    } else if !is_existing_file(exe_path.as_deref()) || is_gog_dlc_or_non_game(title, None) {
+        return None;
     }
 
     // Leave launch_args as None so it stores user-added overrides only;
@@ -855,10 +821,7 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
         };
 
     // 1) GOG.com\Games keys (WOW6432Node and native 64-bit)
-    for sub_path in [
-        r"SOFTWARE\WOW6432Node\GOG.com\Games",
-        r"SOFTWARE\GOG.com\Games",
-    ] {
+    for sub_path in GOG_GAMES_REG_PATHS {
         let Ok(games_key) = hklm.open_subkey(sub_path) else {
             continue;
         };
@@ -879,14 +842,8 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             let Ok(install_dir) = sub.get_value::<String, _>("path") else {
                 continue;
             };
-            let exe_path = sub
-                .get_value::<String, _>("exe")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            let launch_args = sub
-                .get_value::<String, _>("launchParam")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let exe_path = read_reg_trimmed(&sub, "exe");
+            let launch_args = read_reg_trimmed(&sub, "launchParam");
             consider_entry(game_id, title, install_dir, exe_path, launch_args);
         }
     }
@@ -1046,33 +1003,16 @@ async fn refresh_gog_token(refresh_token: &str) -> Result<(String, String), Stri
         .json()
         .await
         .map_err(|e| format!("Failed to parse GOG token response: {}", e.without_url()))?;
-    let new_access = body
-        .access_token
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "GOG token refresh did not return access_token".to_string())?;
-    if credentials::auth_generation("gog") != auth_gen {
-        return Err("GOG account was disconnected while refreshing token".to_string());
-    }
-    credentials::save_secret("gog_access_token", &new_access)
-        .map_err(|e| format!("Failed to persist refreshed GOG access token: {e}"))?;
-    let effective_refresh = if let Some(new_refresh) =
-        body.refresh_token.filter(|s| !s.trim().is_empty())
-    {
-        credentials::save_secret("gog_refresh_token", &new_refresh)
-            .map_err(|e| format!("Failed to persist rotated GOG refresh token: {e}"))?;
-        new_refresh
-    } else {
-        refresh_token.to_string()
-    };
-    Ok((new_access, effective_refresh))
-}
-
-async fn send_gog_get_with_retry(
-    client: &reqwest::Client,
-    url: &str,
-    bearer_token: Option<&str>,
-) -> Result<reqwest::Response, String> {
-    send_get_with_retry(client, url, bearer_token, None, "GOG").await
+    persist_oauth_token_pair(
+        "gog",
+        "GOG",
+        auth_gen,
+        "gog_access_token",
+        "gog_refresh_token",
+        body.access_token,
+        body.refresh_token,
+        refresh_token,
+    )
 }
 
 async fn fetch_owned_games(
@@ -1094,7 +1034,7 @@ async fn fetch_owned_games(
         let url = format!(
             "https://www.gog.com/account/getFilteredProducts?hiddenFlag=0&mediaType=1&page={page}&sortBy=title"
         );
-        let mut resp = send_gog_get_with_retry(&client, &url, Some(&active_token)).await?;
+        let mut resp = send_get_with_retry(&client, &url, Some(&active_token), None, "GOG").await?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_once {
             if let Some(rt) = refresh_token {
@@ -1102,7 +1042,8 @@ async fn fetch_owned_games(
                     Ok((new_tok, _)) => {
                         refreshed_once = true;
                         active_token = new_tok;
-                        resp = send_gog_get_with_retry(&client, &url, Some(&active_token)).await?;
+                        resp = send_get_with_retry(&client, &url, Some(&active_token), None, "GOG")
+                            .await?;
                     }
                     Err(e) => {
                         return Err(format!("GOG token refresh failed on page {page}: {e}"));
@@ -1133,10 +1074,12 @@ async fn fetch_owned_games(
     }
 
     // 2) Fallback: embed.gog.com/user/data/games + batched api.gog.com/products?ids=...
-    let mut resp = send_gog_get_with_retry(
+    let mut resp = send_get_with_retry(
         &client,
         "https://embed.gog.com/user/data/games",
         Some(&active_token),
+        None,
+        "GOG",
     )
     .await?;
 
@@ -1144,10 +1087,12 @@ async fn fetch_owned_games(
         if let Some(rt) = refresh_token {
             let (new_tok, _) = refresh_gog_token(rt).await?;
             active_token = new_tok;
-            resp = send_gog_get_with_retry(
+            resp = send_get_with_retry(
                 &client,
                 "https://embed.gog.com/user/data/games",
                 Some(&active_token),
+                None,
+                "GOG",
             )
             .await?;
         }
@@ -1172,7 +1117,7 @@ async fn fetch_owned_games(
             .collect::<Vec<_>>()
             .join(",");
         let batch_url = format!("https://api.gog.com/products?ids={joined}");
-        let batch_resp = send_gog_get_with_retry(&client, &batch_url, None).await?;
+        let batch_resp = send_get_with_retry(&client, &batch_url, None, None, "GOG").await?;
         if !batch_resp.status().is_success() {
             return Err(format!(
                 "GOG products batch API returned HTTP {}",

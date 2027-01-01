@@ -110,12 +110,8 @@ export function useSettingsPersistence({
     mergePendingPatch(patch);
     if (!isTauriRuntime()) return;
     clearTimer(settingsSaveTimerRef);
-    settingsSaveTimerRef.current = window.setTimeout(() => {
-      settingsSaveTimerRef.current = null;
-      const toFlush = consumePendingPatch();
-      if (toFlush !== null) void enqueueSettingsSave(toFlush);
-    }, 120);
-  }, [enqueueSettingsSave]);
+    settingsSaveTimerRef.current = window.setTimeout(flushPendingSettingsSave, 120);
+  }, [flushPendingSettingsSave]);
 
   const flushPendingSettingsSaveAsync = useCallback(async () => {
     clearTimer(settingsSaveTimerRef);

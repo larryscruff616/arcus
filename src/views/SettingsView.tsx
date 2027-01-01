@@ -36,7 +36,7 @@ export function SettingsView() {
   useEffect(() => registerBeforeExitFlush(() => flushAutoSaveRef.current()), [registerBeforeExitFlush]);
 
   const version = appUpdate?.current_version ?? '0.14.6';
-  const paneCls = (id: string) => (activeSettingsTab === id ? 'space-y-4' : 'hidden');
+  const paneCls = (id: string) => (activeSettingsTab === id ? 'min-w-0 space-y-4' : 'hidden');
 
   return (
     <ModalShell
@@ -101,8 +101,8 @@ export function SettingsView() {
       </aside>
 
       {/* Main Content — keep all 8 tabs mounted via hidden to preserve drafts and refs */}
-      <main className="flex-1 overflow-y-auto bg-[#131722] p-5">
-        <div className="mx-auto max-w-4xl space-y-4">
+      <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-[#131722] p-5">
+        <div className="mx-auto min-w-0 max-w-4xl space-y-4">
           <div className={paneCls('general')}><GeneralTab /></div>
           <div className={paneCls('appearance')}><AppearanceTab /></div>
           <div className={paneCls('stores')}><StoresTab /></div>

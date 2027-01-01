@@ -252,14 +252,13 @@ export function getGenerationRangeLabel(rule: GenerationRule, allRules: Generati
   const startLabel = formatIsoToDDMMYYYY(rule.start_date);
   if (!startLabel || !startIso) return rule.name;
 
-  const nextEntry = allRules
-    .map((r) => ({ iso: r.start_date ? parseDDMMYYYYToIso(r.start_date) : null }))
-    .filter((e): e is { iso: string } => e.iso !== null)
-    .sort((a, b) => a.iso.localeCompare(b.iso))
-    .find((e) => e.iso > startIso);
+  const nextIso = allRules
+    .map((r) => (r.start_date ? parseDDMMYYYYToIso(r.start_date) : null))
+    .filter((iso): iso is string => iso !== null && iso > startIso)
+    .sort((a, b) => a.localeCompare(b))[0];
 
-  if (!nextEntry) return `${startLabel} – Present`;
-  const nextDate = new Date(`${nextEntry.iso}T00:00:00Z`);
+  if (!nextIso) return `${startLabel} – Present`;
+  const nextDate = new Date(`${nextIso}T00:00:00Z`);
   nextDate.setUTCDate(nextDate.getUTCDate() - 1);
   const endIso = nextDate.toISOString().slice(0, 10);
   return endIso < startIso ? startLabel : `${startLabel} – ${formatIsoToDDMMYYYY(endIso)}`;

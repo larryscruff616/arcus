@@ -20,10 +20,10 @@ const numOr = (val: unknown, fallback: number, min?: number): number => {
 };
 const pickEnum = <T extends string>(val: unknown, valid: Set<T>, fallback: T): T =>
   typeof val === 'string' && valid.has(val as T) ? (val as T) : fallback;
-const filterInSet = <T extends string>(val: unknown, valid: Set<T>): T[] =>
-  Array.isArray(val) ? val.filter((x): x is T => typeof x === 'string' && valid.has(x as T)) : [];
 const filterStrings = (val: unknown, keep: (s: string) => boolean): string[] =>
   Array.isArray(val) ? val.filter((x): x is string => typeof x === 'string' && keep(x)) : [];
+const filterInSet = <T extends string>(val: unknown, valid: Set<T>): T[] =>
+  filterStrings(val, (s) => valid.has(s as T)) as T[];
 
 const EMPTY_STORE_ENTRY = { enabled: false, connected: false, last_synced_at: null, last_game_count: 0 };
 
@@ -64,10 +64,7 @@ const VALID_SORT_FIELDS = new Set<LibrarySortField>(['title', 'release_date_desc
 const VALID_LAUNCHER_TYPES = new Set<LauncherType>(['steam', 'epic', 'gog', 'ea', 'xbox', 'ubisoft', 'emulator', 'custom']);
 
 export function buildPersistedFiltersJson(f: LibraryFilterState): string {
-  const visMode: VisibilityFilterMode =
-    f.visibility_mode && VALID_VISIBILITY_MODES.has(f.visibility_mode)
-      ? f.visibility_mode
-      : f.show_hidden ? 'both' : 'visible';
+  const visMode: VisibilityFilterMode = pickEnum(f.visibility_mode, VALID_VISIBILITY_MODES, f.show_hidden ? 'both' : 'visible');
   const payload: PersistedLibraryFiltersPayload = {
     filters: {
       visibility_mode: visMode,
@@ -245,9 +242,8 @@ export const mergeSettingsPatch = (base: Partial<AppSettings>, incoming: Partial
 });
 
 /** Apply a partial settings patch onto a full AppSettings snapshot safely (CONF-01). */
-export const applySettingsPatch = (current: AppSettings, patch: Partial<AppSettings>): AppSettings => ({
-  ...current, ...patch, ...(patch.stores ? { stores: mergeStoresMap(current.stores, patch.stores) ?? current.stores } : {}),
-});
+export const applySettingsPatch = (current: AppSettings, patch: Partial<AppSettings>): AppSettings =>
+  mergeSettingsPatch(current, patch) as AppSettings;
 
 export function errMessage(err: unknown): string {
   if (typeof err === 'string') return err;

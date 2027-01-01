@@ -3,13 +3,10 @@
 use super::{
     cached_emulators_path, emit_library_updated, enrich_new_games_with_metadata, is_job_cancelled,
     make_sync_status, open_default_db, persist_and_emit_sync_status, read_emulator_definitions_json,
-    resolve_resource_path, JobGuard, PLAYNITE_EMULATORS_RAW_BASE, SYNC_CANCEL,
+    resolve_resource_path, resolve_routes_map, JobGuard, PLAYNITE_EMULATORS_RAW_BASE, SYNC_CANCEL,
 };
 use crate::{artwork, db, launchers};
-use crate::models::{
-    default_source_metadata_routes, DetectedEmulator, Emulator, EmulatorPresetDatabase,
-    RetroArchCoreInfo,
-};
+use crate::models::{DetectedEmulator, Emulator, EmulatorPresetDatabase, RetroArchCoreInfo};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -154,11 +151,7 @@ pub async fn scan_emulator_roms(app: AppHandle, emulator_id: String) -> Result<i
             let gid = row.map_err(|e| format!("Failed to decode ROM game ID row: {e}"))?;
             if seen.insert(gid.clone()) { ids_to_enrich.push(gid); }
         }
-        let routes = if settings.source_metadata_routes.is_empty() {
-            default_source_metadata_routes()
-        } else {
-            settings.source_metadata_routes
-        };
+        let routes = resolve_routes_map(settings.source_metadata_routes);
         Ok((imported, ids_to_enrich, routes, settings.generations))
     })
     .await

@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { FolderOpen, Image as ImageIcon, Link2, Search, Trash2, X } from 'lucide-react';
 import { toAssetUrl } from '../../lib/artwork';
-import { FallbackImg } from './PortalDropdown';
+import { FallbackImg } from '../MetadataSearchModal';
 
 export type SupportedArtworkKind = 'poster' | 'hero' | 'logo';
 

@@ -104,13 +104,64 @@ function computeDefaultChoices(game: Game | undefined, candidate: MetadataSearch
   return result;
 }
 
-function useMountedFlag() {
+export function useMountedFlag() {
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
   return mountedRef;
+}
+
+export function useMetadataSearch(
+  initialQuery: string,
+  initialSource: MetadataSourceId,
+  callbacks?: { onBeforeSearch?: () => void; onResults?: (items: MetadataSearchResult[]) => void }
+) {
+  const [query, setQuery] = useState(() => stripTrademarkSymbols(initialQuery));
+  const [source, setSource] = useState<MetadataSourceId>(initialSource);
+  const [results, setResults] = useState<MetadataSearchResult[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mountedRef = useMountedFlag();
+  const reqIdRef = useRef(0);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const callbacksRef = useRef(callbacks);
+  callbacksRef.current = callbacks;
+
+  useEffect(() => () => { reqIdRef.current += 1; }, []);
+
+  const runSearch = useCallback(async (searchQuery: string, searchSource: MetadataSourceId) => {
+    const trimmed = searchQuery.trim();
+    callbacksRef.current?.onBeforeSearch?.();
+    if (!trimmed) {
+      reqIdRef.current += 1;
+      setResults([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+    const reqId = ++reqIdRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const items = await arcusApi.searchMetadataBySource(trimmed, searchSource);
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      setResults(items);
+      callbacksRef.current?.onResults?.(items);
+    } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      setResults([]);
+      setError(errMessage(err));
+    } finally {
+      if (mountedRef.current && reqId === reqIdRef.current) setLoading(false);
+    }
+  }, [mountedRef]);
+
+  useEffect(() => { void runSearch(queryRef.current, source); }, [source, runSearch]);
+
+  return { query, setQuery, source, setSource, results, loading, error, runSearch, mountedRef };
 }
 
 export function SearchModalShell({
@@ -187,8 +238,8 @@ export function SearchStateView({
   return <>{children}</>;
 }
 
-function FallbackImg({
-  src, fallbackSrc, alt, className, loading, decoding, iconClassName = 'h-5 w-5',
+export function FallbackImg({
+  src, fallbackSrc, alt, className, loading, decoding, iconClassName = 'h-5 w-5', fallback,
 }: {
   src?: string | null;
   fallbackSrc?: string | null;
@@ -197,11 +248,12 @@ function FallbackImg({
   loading?: 'lazy' | 'eager';
   decoding?: 'async' | 'sync' | 'auto';
   iconClassName?: string;
+  fallback?: ReactNode;
 }) {
   const [failedSrcs, setFailedSrcs] = useState<Record<string, boolean>>({});
   const activeSrc = src && !failedSrcs[src] ? src : fallbackSrc && fallbackSrc !== src && !failedSrcs[fallbackSrc] ? fallbackSrc : null;
   if (!activeSrc) {
-    return (
+    return fallback !== undefined ? <>{fallback}</> : (
       <div className="flex h-full w-full items-center justify-center text-slate-600">
         <ImageIcon className={iconClassName} />
       </div>
@@ -485,14 +537,9 @@ export function MetadataSearchModal({ gameId, initialTitle, initialSource, onApp
   }, [games, series]);
 
   const [step, setStep] = useState<'search' | 'compare' | 'sgdb_artwork'>('search');
-  const [query, setQuery] = useState(() => stripTrademarkSymbols(initialTitle));
-  const [source, setSource] = useState<MetadataSourceId>(initialSource);
-  const [results, setResults] = useState<MetadataSearchResult[]>([]);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const [loading, setLoading] = useState(false);
   const [enriching, setEnriching] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [enrichedCandidate, setEnrichedCandidate] = useState<MetadataSearchResult | null>(null);
   const [newControllerValue, setNewControllerValue] = useState<'' | 'controller' | 'km_only'>('');
   const [newFranchiseValue, setNewFranchiseValue] = useState('');
@@ -504,6 +551,27 @@ export function MetadataSearchModal({ gameId, initialTitle, initialSource, onApp
   const [sgdbError, setSgdbError] = useState<string | null>(null);
   const [choices, setChoices] = useState<Record<CompareFieldKey, 'old' | 'new'>>(
     () => Object.fromEntries(COMPARE_FIELDS.map((f) => [f.key, 'old'])) as Record<CompareFieldKey, 'old' | 'new'>
+  );
+
+  const sgdbReqIdRef = useRef(0);
+  const enrichReqIdRef = useRef(0);
+
+  const { query, setQuery, source, setSource, results, loading, error, runSearch, mountedRef } = useMetadataSearch(
+    initialTitle,
+    initialSource,
+    {
+      onBeforeSearch: () => {
+        sgdbReqIdRef.current += 1;
+        enrichReqIdRef.current += 1;
+        setEnriching(false);
+        setSgdbGame(null);
+        setSgdbArtwork(null);
+        setSgdbSelected({});
+        setSgdbError(null);
+        setSelectedIdx(null);
+      },
+      onResults: (items) => setSelectedIdx(items.length > 0 ? 0 : null),
+    }
   );
 
   const sourceFranchiseOptions = useMemo(() => {
@@ -533,49 +601,10 @@ export function MetadataSearchModal({ gameId, initialTitle, initialSource, onApp
     [newControllerValue, newFranchiseValue]
   );
 
-  const mountedRef = useMountedFlag();
-  const reqIdRef = useRef(0);
-  const sgdbReqIdRef = useRef(0);
-  const enrichReqIdRef = useRef(0);
-  const queryRef = useRef(query);
-  queryRef.current = query;
-
   useEffect(() => () => {
-    reqIdRef.current += 1;
     sgdbReqIdRef.current += 1;
     enrichReqIdRef.current += 1;
   }, []);
-
-  const runSearch = useCallback(async (searchQuery: string, searchSource: MetadataSourceId) => {
-    const trimmed = searchQuery.trim();
-    sgdbReqIdRef.current += 1;
-    enrichReqIdRef.current += 1;
-    setEnriching(false);
-    setSgdbGame(null);
-    setSgdbArtwork(null);
-    setSgdbSelected({});
-    setSgdbError(null);
-    if (!trimmed) {
-      setResults([]); setSelectedIdx(null); setError(null); setLoading(false);
-      return;
-    }
-    const reqId = ++reqIdRef.current;
-    setLoading(true); setError(null); setSelectedIdx(null);
-    try {
-      const items = await arcusApi.searchMetadataBySource(trimmed, searchSource);
-      if (!mountedRef.current || reqId !== reqIdRef.current) return;
-      setResults(items);
-      setSelectedIdx(items.length > 0 ? 0 : null);
-    } catch (err) {
-      if (!mountedRef.current || reqId !== reqIdRef.current) return;
-      setResults([]);
-      setError(errMessage(err));
-    } finally {
-      if (mountedRef.current && reqId === reqIdRef.current) setLoading(false);
-    }
-  }, [mountedRef]);
-
-  useEffect(() => { void runSearch(queryRef.current, source); }, [source, runSearch]);
 
   const handleProceedToCompare = useCallback(
     async (item: MetadataSearchResult | undefined) => {
@@ -642,28 +671,36 @@ export function MetadataSearchModal({ gameId, initialTitle, initialSource, onApp
     [mountedRef, onApplied, onClose, pushToast, refreshLibrary]
   );
 
+  const runApply = useCallback(
+    async (candidate: MetadataSearchResult, fields: CompareFieldKey[], noun: string, sourceName: string, errLabel: string) => {
+      setApplying(true);
+      try {
+        const res = await arcusApi.applyMetadataSearchResult(gameId, candidate, fields, true);
+        if (mountedRef.current) await finishApplyResult(res, noun, sourceName);
+      } catch (err) {
+        if (mountedRef.current) pushToast(`Failed to apply ${errLabel}: ${errMessage(err)}`, 'error');
+      } finally {
+        if (mountedRef.current) setApplying(false);
+      }
+    },
+    [finishApplyResult, gameId, mountedRef, pushToast]
+  );
+
   const handleApplySgdbArtwork = useCallback(
     async (overrideSelection?: Partial<Record<SupportedArtworkKind, string>>) => {
       if (!sgdbGame || applying) return;
       const chosen = overrideSelection ?? sgdbSelected;
       const chosenKinds = (Object.keys(chosen) as SupportedArtworkKind[]).filter((k) => Boolean(chosen[k]?.trim()));
       if (chosenKinds.length === 0) return;
-      setApplying(true);
-      try {
-        const res = await arcusApi.applyMetadataSearchResult(
-          gameId,
-          { ...sgdbGame, cover_url: chosen.poster ?? null, hero_url: chosen.hero ?? null, logo_url: chosen.logo ?? null },
-          chosenKinds,
-          true
-        );
-        if (mountedRef.current) await finishApplyResult(res, 'artwork item', 'SteamGridDB');
-      } catch (err) {
-        if (mountedRef.current) pushToast(`Failed to apply artwork: ${errMessage(err)}`, 'error');
-      } finally {
-        if (mountedRef.current) setApplying(false);
-      }
+      await runApply(
+        { ...sgdbGame, cover_url: chosen.poster ?? null, hero_url: chosen.hero ?? null, logo_url: chosen.logo ?? null },
+        chosenKinds,
+        'artwork item',
+        'SteamGridDB',
+        'artwork'
+      );
     },
-    [applying, finishApplyResult, gameId, mountedRef, pushToast, sgdbGame, sgdbSelected]
+    [applying, runApply, sgdbGame, sgdbSelected]
   );
 
   const handleApplySelected = useCallback(async () => {
@@ -681,16 +718,8 @@ export function MetadataSearchModal({ gameId, initialTitle, initialSource, onApp
       controller_support: newControllerValue || enrichedCandidate.controller_support,
       franchise_name: newFranchiseValue.trim() ? toSmartTitleCase(newFranchiseValue.trim()) : enrichedCandidate.franchise_name,
     };
-    setApplying(true);
-    try {
-      const res = await arcusApi.applyMetadataSearchResult(gameId, finalCandidate, selectedFields, true);
-      if (mountedRef.current) await finishApplyResult(res, 'field', formatSourceLabel(enrichedCandidate.source));
-    } catch (err) {
-      if (mountedRef.current) pushToast(`Failed to apply metadata: ${errMessage(err)}`, 'error');
-    } finally {
-      if (mountedRef.current) setApplying(false);
-    }
-  }, [applying, choices, enrichedCandidate, finishApplyResult, gameId, getEffectiveNewRaw, mountedRef, newControllerValue, newFranchiseValue, onClose, pushToast]);
+    await runApply(finalCandidate, selectedFields, 'field', formatSourceLabel(enrichedCandidate.source), 'metadata');
+  }, [applying, choices, enrichedCandidate, getEffectiveNewRaw, newControllerValue, newFranchiseValue, onClose, pushToast, runApply]);
 
   useEffect(() => {
     if (step !== 'compare') return;

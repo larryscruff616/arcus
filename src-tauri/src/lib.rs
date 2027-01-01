@@ -194,6 +194,13 @@ pub mod playnite_yaml {
                 active_list = None;
             }
             let key_val = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            let mut parse_list = |raw_rest: &str, kind: &'static str, out: &mut Vec<String>, seen: &mut HashSet<String>, push: &dyn Fn(&str, &mut Vec<String>, &mut HashSet<String>)| {
+                let rest = strip_yaml_inline_comment(raw_rest.trim());
+                if rest.is_empty() { active_list = Some(kind); }
+                else if rest.starts_with('[') && rest.ends_with(']') {
+                    for part in rest[1..rest.len() - 1].split(',') { push(part, out, seen); }
+                }
+            };
             if let Some(v) = key_val.strip_prefix("Name:") {
                 if let Some(ref mut p) = current_profile { p.name = unquote_yaml(v); }
             } else if let Some(v) = key_val.strip_prefix("StartupExecutable:") {
@@ -205,17 +212,9 @@ pub mod playnite_yaml {
                     if let Some(ref mut p) = current_profile { p.startup_args = Some(args); }
                 }
             } else if let Some(raw_rest) = key_val.strip_prefix("Platforms:") {
-                let rest = strip_yaml_inline_comment(raw_rest.trim());
-                if rest.is_empty() { active_list = Some("platforms"); }
-                else if rest.starts_with('[') && rest.ends_with(']') {
-                    for part in rest[1..rest.len() - 1].split(',') { push_platform(&unquote_yaml(part), &mut platforms, &mut plat_seen); }
-                }
+                parse_list(raw_rest, "platforms", &mut platforms, &mut plat_seen, &|part, out, seen| push_platform(&unquote_yaml(part), out, seen));
             } else if let Some(raw_rest) = key_val.strip_prefix("ImageExtensions:") {
-                let rest = strip_yaml_inline_comment(raw_rest.trim());
-                if rest.is_empty() { active_list = Some("extensions"); }
-                else if rest.starts_with('[') && rest.ends_with(']') {
-                    for part in rest[1..rest.len() - 1].split(',') { push_ext(part, &mut extensions, &mut ext_seen); }
-                }
+                parse_list(raw_rest, "extensions", &mut extensions, &mut ext_seen, &push_ext);
             }
         }
         if let Some(p) = current_profile.take() { profiles.push(p); }
@@ -573,6 +572,30 @@ fn restore_main_window(app: &tauri::AppHandle) {
 }
 
 #[cfg(feature = "gui")]
+fn spawn_ipc_launch_game(app: &tauri::AppHandle, game_id: &str) {
+    let app_handle = app.clone();
+    let gid = game_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            commands::launch_game_from_ipc(&app_handle, &gid);
+        })
+        .await;
+    });
+}
+
+#[cfg(feature = "gui")]
+fn spawn_graceful_shutdown(app: &tauri::AppHandle) {
+    if !SHUTDOWN_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            commands::emit_flush_and_wait(&app_handle);
+            commands::request_shutdown_cleanup(&app_handle);
+            app_handle.exit(0);
+        });
+    }
+}
+
+#[cfg(feature = "gui")]
 fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
@@ -590,11 +613,7 @@ fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
     }
     let tmp_path = ipc_path.with_extension(format!("ipc.tmp.{}", std::process::id()));
     let content = format!("{}:{token}", addr.port());
-    if std::fs::write(&tmp_path, content).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return;
-    }
-    if std::fs::rename(&tmp_path, &ipc_path).is_err() {
+    if std::fs::write(&tmp_path, content).is_err() || std::fs::rename(&tmp_path, &ipc_path).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return;
     }
@@ -619,18 +638,8 @@ fn start_single_instance_ipc_listener(app: tauri::AppHandle) {
             }
             if cmd == "focus" {
                 restore_main_window(&app);
-            } else if let Some(game_id) = cmd.strip_prefix("launch:") {
-                let game_id = game_id.trim();
-                if !game_id.is_empty() {
-                    let app_handle = app.clone();
-                    let gid = game_id.to_string();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            commands::launch_game_from_ipc(&app_handle, &gid);
-                        })
-                        .await;
-                    });
-                }
+            } else if let Some(game_id) = cmd.strip_prefix("launch:").map(str::trim).filter(|s| !s.is_empty()) {
+                spawn_ipc_launch_game(&app, game_id);
             }
         }
     });
@@ -763,25 +772,9 @@ pub fn run() {
                             if id == "open" {
                                 restore_main_window(app);
                             } else if id == "quit" {
-                                if !SHUTDOWN_IN_PROGRESS
-                                    .swap(true, std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    let app_handle = app.clone();
-                                    std::thread::spawn(move || {
-                                        commands::emit_flush_and_wait(&app_handle);
-                                        commands::request_shutdown_cleanup(&app_handle);
-                                        app_handle.exit(0);
-                                    });
-                                }
+                                spawn_graceful_shutdown(app);
                             } else if let Some(game_id) = id.strip_prefix("recent:") {
-                                let app_handle = app.clone();
-                                let gid = game_id.to_string();
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        commands::launch_game_from_ipc(&app_handle, &gid);
-                                    })
-                                    .await;
-                                });
+                                spawn_ipc_launch_game(app, game_id);
                             }
                         })
                         .on_tray_icon_event(|tray, event| {
@@ -812,24 +805,11 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    let close_to_tray =
-                        CACHED_CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst);
-                    if close_to_tray {
-                        api.prevent_close();
+                    api.prevent_close();
+                    if CACHED_CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::SeqCst) {
                         let _ = window.hide();
                     } else {
-                        api.prevent_close();
-                        if !SHUTDOWN_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                            let app_handle = window.app_handle().clone();
-                            tauri::async_runtime::spawn(async move {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    commands::emit_flush_and_wait(&app_handle);
-                                    commands::request_shutdown_cleanup(&app_handle);
-                                    app_handle.exit(0);
-                                })
-                                .await;
-                            });
-                        }
+                        spawn_graceful_shutdown(window.app_handle());
                     }
                 }
             }

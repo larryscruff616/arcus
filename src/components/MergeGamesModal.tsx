@@ -4,6 +4,7 @@ import { toAssetUrl } from '../lib/artwork';
 import { LAUNCHER_LABELS } from '../lib/format';
 import { useArcusCore } from '../store/ArcusStore';
 import { StoreIcon } from './StoreIcons';
+import { FallbackImg } from './MetadataSearchModal';
 import { ModalShell } from './ui/ModalShell';
 
 export function MergeGamesModal({ gameIds, onClose }: { gameIds: string[]; onClose: () => void }) {
@@ -23,7 +24,6 @@ export function MergeGamesModal({ gameIds, onClose }: { gameIds: string[]; onClo
   );
 
   const [submitting, setSubmitting] = useState(false);
-  const [failedPosters, setFailedPosters] = useState<Set<string>>(() => new Set());
 
   // Backfill labels if new sources arrive while the modal is open
   useEffect(() => {
@@ -106,11 +106,12 @@ export function MergeGamesModal({ gameIds, onClose }: { gameIds: string[]; onClo
                   {isPrimary && <span className="h-2 w-2 rounded-none bg-[#06C8C8]" />}
                 </span>
                 <div className="aspect-[264/374] w-8 shrink-0 overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-                  {posterUrl && !failedPosters.has(game.id) ? (
-                    <img src={posterUrl} alt={game.title} onError={() => setFailedPosters((p) => new Set(p).add(game.id))} className="h-full w-full object-contain" />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-slate-600"><Gamepad2 className="h-3.5 w-3.5" /></div>
-                  )}
+                  <FallbackImg
+                    src={posterUrl}
+                    alt={game.title}
+                    className="h-full w-full object-contain"
+                    fallback={<div className="flex h-full w-full items-center justify-center text-slate-600"><Gamepad2 className="h-3.5 w-3.5" /></div>}
+                  />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">

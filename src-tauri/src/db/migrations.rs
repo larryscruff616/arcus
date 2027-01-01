@@ -1,8 +1,8 @@
 use crate::models::compute_game_generation;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::path::Path;
-use super::{get_setting_json, load_generation_rules, query_all, set_setting_json, with_immediate_tx};
+use super::{get_setting_json, load_generation_rules, query_all, query_opt, set_setting_json, with_immediate_tx};
 
 fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
@@ -88,12 +88,12 @@ pub(super) fn migrate_series_columns(conn: &Connection) -> Result<(), String> {
 }
 
 pub(super) fn has_table(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
+    query_opt(
+        conn,
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
         params![table],
         |_| Ok(()),
     )
-    .optional()
     .ok()
     .flatten()
     .is_some()
@@ -247,56 +247,57 @@ pub(super) fn migrate_v0_13_emulator_args(conn: &Connection) -> Result<(), Strin
 /// `generation_id` when not manually overridden) for emulator ROMs whose
 /// extension uniquely identifies their platform.
 pub(super) fn migrate_v0_13_repair_multi_platform_rom_labels(conn: &Connection) -> Result<(), String> {
-    let key = "migrated_v0_13_repair_multi_platform_rom_labels";
-    if !has_table(conn, "app_settings") || get_setting_json(conn, key)?.is_some() {
-        return Ok(());
-    }
-    let ready = has_table(conn, "game_sources")
-        && has_table(conn, "games")
-        && has_column(conn, "game_sources", "platform_label")
-        && has_column(conn, "game_sources", "rom_path")
-        && has_column(conn, "games", "generation_id")
-        && has_column(conn, "games", "is_generation_manual_override");
-    if !ready {
-        return set_setting_json(conn, key, "true");
-    }
-
-    let generation_rules = load_generation_rules(conn);
-    let rows: Vec<(String, String, String, String, i32)> = query_all(
+    run_once_migration(
         conn,
-        "SELECT id, game_id, platform_label, rom_path, is_default
-         FROM game_sources
-         WHERE launcher_type = 'emulator' AND rom_path IS NOT NULL AND rom_path != ''",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-
-    with_immediate_tx(conn, "v0.13 ROM label migration", || {
-        for (source_id, game_id, current_platform, rom_path, is_default) in rows {
-            let path = Path::new(&rom_path);
-            // Avoid synchronous ZIP archive disk I/O during schema initialization.
-            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-                continue;
+        "migrated_v0_13_repair_multi_platform_rom_labels",
+        Some("v0.13 ROM label migration"),
+        || {
+            let ready = has_table(conn, "game_sources")
+                && has_table(conn, "games")
+                && has_column(conn, "game_sources", "platform_label")
+                && has_column(conn, "game_sources", "rom_path")
+                && has_column(conn, "games", "generation_id")
+                && has_column(conn, "games", "is_generation_manual_override");
+            if !ready {
+                return Ok(());
             }
-            let inferred = crate::launchers::emulators::infer_platform_from_rom_path(path, &current_platform);
-            if inferred != current_platform {
-                conn.execute("UPDATE game_sources SET platform_label = ?2 WHERE id = ?1", params![source_id, inferred])
-                    .map_err(|e| format!("Failed to update platform_label for {source_id}: {e}"))?;
-                let is_sole_source: bool = conn
-                    .query_row("SELECT COUNT(*) = 1 FROM game_sources WHERE game_id = ?1", params![game_id], |r| r.get(0))
-                    .unwrap_or(false);
-                if is_default != 0 || is_sole_source {
-                    let gen_id = compute_game_generation(true, &inferred, None, &generation_rules);
-                    conn.execute(
-                        "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
-                        params![game_id, gen_id],
-                    )
-                    .map_err(|e| format!("Failed to update generation_id for {game_id}: {e}"))?;
+
+            let generation_rules = load_generation_rules(conn);
+            let rows: Vec<(String, String, String, String, i32)> = query_all(
+                conn,
+                "SELECT id, game_id, platform_label, rom_path, is_default
+                 FROM game_sources
+                 WHERE launcher_type = 'emulator' AND rom_path IS NOT NULL AND rom_path != ''",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+
+            for (source_id, game_id, current_platform, rom_path, is_default) in rows {
+                let path = Path::new(&rom_path);
+                // Avoid synchronous ZIP archive disk I/O during schema initialization.
+                if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                    continue;
+                }
+                let inferred = crate::launchers::emulators::infer_platform_from_rom_path(path, &current_platform);
+                if inferred != current_platform {
+                    conn.execute("UPDATE game_sources SET platform_label = ?2 WHERE id = ?1", params![source_id, inferred])
+                        .map_err(|e| format!("Failed to update platform_label for {source_id}: {e}"))?;
+                    let is_sole_source: bool = conn
+                        .query_row("SELECT COUNT(*) = 1 FROM game_sources WHERE game_id = ?1", params![game_id], |r| r.get(0))
+                        .unwrap_or(false);
+                    if is_default != 0 || is_sole_source {
+                        let gen_id = compute_game_generation(true, &inferred, None, &generation_rules);
+                        conn.execute(
+                            "UPDATE games SET generation_id = ?2 WHERE id = ?1 AND is_generation_manual_override = 0",
+                            params![game_id, gen_id],
+                        )
+                        .map_err(|e| format!("Failed to update generation_id for {game_id}: {e}"))?;
+                    }
                 }
             }
-        }
-        set_setting_json(conn, key, "true")
-    })
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn normalize_completion_status(raw: &str) -> String {
@@ -412,24 +413,20 @@ pub(super) fn migrate_v0_14_4_updates(conn: &Connection) -> Result<(), String> {
             if !can_backfill_gen {
                 continue;
             }
-            let needs_gen: Option<(Option<String>, i32)> = conn
-                .query_row(
-                    "SELECT generation_id, is_generation_manual_override FROM games WHERE id = ?1",
+            let needs_gen: Option<(Option<String>, i32)> = query_opt(
+                conn,
+                "SELECT generation_id, is_generation_manual_override FROM games WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if let Some((None, 0)) = needs_gen {
+                let primary_src: Option<(String, String)> = query_opt(
+                    conn,
+                    "SELECT launcher_type, platform_label FROM game_sources
+                     WHERE game_id = ?1 ORDER BY is_default DESC, id ASC LIMIT 1",
                     params![id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some((None, 0)) = needs_gen {
-                let primary_src: Option<(String, String)> = conn
-                    .query_row(
-                        "SELECT launcher_type, platform_label FROM game_sources
-                         WHERE game_id = ?1 ORDER BY is_default DESC, id ASC LIMIT 1",
-                        params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
+                )?;
                 if let Some((launcher, platform_label)) = primary_src {
                     if launcher != "emulator" {
                         if let Some(gen_id) = compute_game_generation(false, &platform_label, Some(&norm), &generation_rules) {

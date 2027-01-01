@@ -200,19 +200,78 @@ pub fn launch_rom(source: &GameSource, emulator: Option<&Emulator>) -> Result<Op
     );
 
     let mut cmd = Command::new(exe_path);
-    if let Some(wd) = resolve_working_dir(emu.working_dir.as_deref(), exe_path) {
-        cmd.current_dir(wd);
+    let wd = resolve_working_dir(emu.working_dir.as_deref(), exe_path);
+    if let Some(dir) = wd {
+        cmd.current_dir(dir);
     }
 
-    cmd.args(normalize_launch_args_for_os(
-        split_args(&expanded),
-        cfg!(windows),
-    ));
+    let is_retroarch = emu.preset_id.as_deref() == Some("retroarch")
+        || emu.name.to_ascii_lowercase().contains("retroarch")
+        || exe_path.to_ascii_lowercase().ends_with("retroarch.exe");
+    let args = normalize_launch_args_for_os(split_args(&expanded), cfg!(windows));
+    if is_retroarch || args.iter().any(|a| a == "--libretro" || a.starts_with("--libretro=")) {
+        validate_libretro_core_path(&args, wd)?;
+    }
+    cmd.args(args);
 
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch emulator '{}': {e}", emu.executable_path))?;
     Ok(Some(child.id()))
+}
+
+/// Validates that any explicit RetroArch libretro core path argument (`-L <path>`,
+/// `--libretro <path>`, `--libretro=<path>`) exists before spawning. Bare core names
+/// without path separators or library extensions are left for RetroArch to resolve.
+pub(super) fn validate_libretro_core_path(
+    args: &[String],
+    working_dir: Option<&Path>,
+) -> Result<(), String> {
+    let mut check_next = false;
+    for arg in args {
+        let raw = if check_next {
+            check_next = false;
+            arg.as_str()
+        } else if arg == "-L" || arg == "--libretro" {
+            check_next = true;
+            continue;
+        } else if let Some(rest) = arg.strip_prefix("--libretro=") {
+            rest
+        } else {
+            continue;
+        };
+
+        if !looks_like_core_path(raw) {
+            continue;
+        }
+
+        let is_abs = Path::new(raw).is_absolute()
+            || raw.starts_with(r"\\")
+            || matches!(raw.as_bytes(), [drive, b':', sep, ..] if drive.is_ascii_alphabetic() && (*sep == b'\\' || *sep == b'/'));
+        let resolved = if is_abs {
+            PathBuf::from(raw)
+        } else if let Some(dir) = working_dir {
+            dir.join(raw)
+        } else {
+            PathBuf::from(raw)
+        };
+
+        if !resolved.is_file() {
+            return Err(format!(
+                "RetroArch core not found: '{raw}'. Download it in RetroArch's Online Updater or choose an installed core in Settings → Emulators."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn looks_like_core_path(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    raw.contains('/')
+        || raw.contains('\\')
+        || lower.ends_with(".dll")
+        || lower.ends_with(".so")
+        || lower.ends_with(".dylib")
 }
 
 /// Normalizes RetroArch libretro core path arguments (`-L <path>`, `--libretro <path>`,

@@ -1,9 +1,18 @@
 import { useMemo, useState } from 'react';
 import { Check, Loader2, Plus, Search } from 'lucide-react';
-import { toSmartTitleCase } from '../lib/format';
+import type { Series } from '../types/arcus';
+import { sortSeriesFlatAZ, toSmartTitleCase } from '../lib/format';
 
 export interface CollectionPickerItem {
   id: string; label: string; isSub?: boolean; parentLabel?: string; disabled?: boolean; badge?: string;
+}
+
+export function buildSeriesPickerItems(series: Series[]): CollectionPickerItem[] {
+  const byId = new Map(series.map((s) => [s.id, s]));
+  return sortSeriesFlatAZ(series).map((s) => ({
+    id: s.id, label: s.name, isSub: Boolean(s.parent_series_id),
+    parentLabel: s.parent_series_id ? byId.get(s.parent_series_id)?.name : undefined,
+  }));
 }
 
 export interface CollectionPickerProps {

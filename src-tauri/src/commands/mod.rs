@@ -238,6 +238,15 @@ pub(super) fn is_blank(opt: &Option<String>) -> bool {
 pub(super) fn emit_sync_progress(app: &AppHandle, status: &StoreSyncStatus) { let _ = app.emit("sync-progress", status); }
 pub(super) fn emit_library_updated(app: &AppHandle) { let _ = app.emit("library-updated", ()); }
 
+pub(super) fn emit_sync_error(app: &AppHandle, status_key: String, err: &str) {
+    let failed = make_sync_status(status_key, "error", false, 0, 0, 0, None, Some(err.to_string()), None);
+    persist_and_emit_sync_status(app, &failed);
+}
+
+pub(super) fn resolve_routes_map(routes: HashMap<String, SourceMetadataRoute>) -> HashMap<String, SourceMetadataRoute> {
+    if routes.is_empty() { default_source_metadata_routes() } else { routes }
+}
+
 pub(super) fn schedule_shell_refresh(app: AppHandle) {
     std::thread::spawn(move || {
         if let Ok(conn) = open_default_db() { let _ = crate::jump_list::update_jump_list(&conn); }

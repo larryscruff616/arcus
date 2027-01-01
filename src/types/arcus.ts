@@ -6,11 +6,11 @@
 export type LauncherType = 'steam' | 'epic' | 'gog' | 'ea' | 'xbox' | 'ubisoft' | 'emulator' | 'custom';
 export type StoreLauncherType = Exclude<LauncherType, 'emulator' | 'custom'>;
 export type MetadataRoutingKey = StoreLauncherType | 'emulator' | 'custom';
-export type BlacklistSourceType = 'steam' | 'epic' | 'gog' | 'ea' | 'xbox' | 'ubisoft' | 'rom';
+export type BlacklistSourceType = StoreLauncherType | 'rom';
 /** Simplified controller support: controller-enabled vs Keyboard & Mouse only. */
 export type ControllerSupport = 'controller' | 'km_only';
 /** Filter option for the Library toolbar Controller dropdown (single-select). */
-export type ControllerFilterMode = 'both' | 'controller' | 'km_only';
+export type ControllerFilterMode = 'both' | ControllerSupport;
 export type CompletionStatus = 'unplayed' | 'playing' | 'completed';
 export type VisibilityFilterMode = 'visible' | 'hidden' | 'both';
 export type MetadataDevFilter = 'all' | 'missing_cover' | 'missing_metadata';
@@ -22,7 +22,7 @@ export type OnGameLaunchBehavior = 'minimize_to_tray' | 'minimize' | 'stay_open'
 export type CoverFitMode = 'auto' | 'cover' | 'contain' | 'fill';
 export type LibrarySortField = 'title' | 'release_date_desc' | 'release_date_asc' | 'recently_added' | 'recently_played';
 export type MetadataProviderId = 'steam' | 'igdb' | 'launchbox' | 'gog';
-export type MetadataSourceId = 'steam' | 'igdb' | 'launchbox' | 'gog' | 'steamgriddb';
+export type MetadataSourceId = MetadataProviderId | 'steamgriddb';
 export type ArtworkProviderId = 'same' | MetadataSourceId;
 
 export interface MetadataSourceConfig {
@@ -226,11 +226,8 @@ export interface BlacklistedItem {
   added_at: string;
 }
 
-export interface BlacklistGameEntry {
+export interface BlacklistGameEntry extends Omit<BlacklistedItem, 'id' | 'added_at'> {
   game_id: string;
-  source_type: BlacklistSourceType;
-  identifier: string;
-  title: string;
 }
 
 export interface StoreConnectionSettings {

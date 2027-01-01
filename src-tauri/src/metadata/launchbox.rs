@@ -3,7 +3,7 @@ use super::{
     normalize_non_empty, normalize_release_date_iso, percent_encode, pick_best_by_year_rule,
     strip_html_tags, MAX_METADATA_BODY_BYTES,
 };
-use crate::models::{ArtworkCandidate, ArtworkCandidates, FetchedMetadata};
+use crate::models::{ArtworkCandidates, FetchedMetadata};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -156,29 +156,16 @@ pub fn parse_launchbox_detail_page(html: &str, page_url: &str) -> (FetchedMetada
             .split_once(" - ")
             .map(|(_, rest)| rest)
             .unwrap_or(alt_full.as_str());
-        let cand = ArtworkCandidate {
-            url,
-            thumb_url: None,
-            width: None,
-            height: None,
-            source: "launchbox".to_string(),
-        };
         if alt.contains("clear logo") || alt.contains("logo") {
-            if !art.logos.iter().any(|c| c.url == cand.url) {
-                art.logos.push(cand);
-            }
+            super::push_artwork_candidate(&mut art.logos, url, "launchbox", false);
         } else if (alt.contains("box - front") || alt.contains("box front") || alt.contains("cover"))
             && !alt.contains("back cover")
             && !alt.contains("box - back")
             && !alt.contains("box back")
         {
-            if !art.posters.iter().any(|c| c.url == cand.url) {
-                art.posters.push(cand);
-            }
+            super::push_artwork_candidate(&mut art.posters, url, "launchbox", false);
         } else if alt.contains("fanart") || alt.contains("background") {
-            if !art.heroes.iter().any(|c| c.url == cand.url) {
-                art.heroes.push(cand);
-            }
+            super::push_artwork_candidate(&mut art.heroes, url, "launchbox", false);
         }
     }
 

@@ -666,6 +666,91 @@ pub(crate) fn read_json_id(val: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Extracts a trimmed, non-empty `&str` field from a JSON object.
+pub(crate) fn json_non_empty_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Trims whitespace and trailing path separators (`\` or `/`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn strip_trailing_seps(s: &str) -> &str {
+    s.trim().trim_end_matches(['\\', '/'])
+}
+
+/// Persists a credential secret with a contextual error message.
+pub(crate) fn save_secret_ctx(key: &str, value: &str, what: &str) -> Result<(), String> {
+    crate::credentials::save_secret(key, value)
+        .map_err(|e| format!("Failed to persist {what}: {e}"))
+}
+
+/// Validates and persists a refreshed OAuth `(access_token, refresh_token)` pair,
+/// guarding against concurrent account disconnect via `auth_generation`.
+pub(crate) fn persist_oauth_token_pair(
+    store: &str,
+    label: &str,
+    auth_gen: u64,
+    access_key: &str,
+    refresh_key: &str,
+    new_access: Option<String>,
+    new_refresh: Option<String>,
+    fallback_refresh: &str,
+) -> Result<(String, String), String> {
+    let access = new_access
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{label} token refresh did not return access_token"))?;
+    if crate::credentials::auth_generation(store) != auth_gen {
+        return Err(format!(
+            "{label} account was disconnected while refreshing token"
+        ));
+    }
+    save_secret_ctx(access_key, &access, &format!("refreshed {label} access token"))?;
+    let effective_refresh = match new_refresh.filter(|s| !s.trim().is_empty()) {
+        Some(rt) => {
+            save_secret_ctx(refresh_key, &rt, &format!("rotated {label} refresh token"))?;
+            rt
+        }
+        None => fallback_refresh.to_string(),
+    };
+    Ok((access, effective_refresh))
+}
+
+/// Resolves an OAuth access token from credentials, attempting a refresh when
+/// only a refresh token is present.
+pub(crate) async fn resolve_oauth_token<F, Fut>(
+    store: &str,
+    access_key: &str,
+    refresh_key: &str,
+    refresh: F,
+) -> (Option<String>, Option<String>)
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, String), String>>,
+{
+    match (get_trimmed_secret(access_key), get_trimmed_secret(refresh_key)) {
+        (Some(tok), rt) => (Some(tok), rt),
+        (None, Some(rt)) => match refresh(rt.clone()).await {
+            Ok((new_access, new_refresh)) => (Some(new_access), Some(new_refresh)),
+            Err(e) => {
+                eprintln!("[arcus][{store}] token refresh failed during scan: {e}");
+                (None, Some(rt))
+            }
+        },
+        (None, None) => (None, None),
+    }
+}
+
+/// Reads a trimmed, non-empty string value from a Windows registry key.
+#[cfg(target_os = "windows")]
+pub(crate) fn read_reg_trimmed(key: &winreg::RegKey, name: &str) -> Option<String> {
+    key.get_value::<String, _>(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Sends an HTTP GET with up to 3 attempts, retrying on `429` or `5xx` with `Retry-After` backoff.
 pub(crate) async fn send_get_with_retry(
     client: &reqwest::Client,

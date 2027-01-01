@@ -356,17 +356,23 @@ pub fn has_disc_marker(stem: &str) -> bool {
     disc_paren_re().is_match(&s) || disc_delimited_re().is_match(&s)
 }
 
-fn strip_disc_markers_only(stem: &str) -> String {
-    static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
-    let multi_space_re = MULTI_SPACE_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
-    let mut s = stem.replace('_', " ");
-    s = disc_paren_re().replace_all(&s, " ").to_string();
-    s = disc_delimited_re().replace_all(&s, " ").to_string();
-    s = multi_space_re.replace_all(&s, " ").to_string();
+fn multi_space_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap())
+}
+
+fn trim_cleaned_stem(s: &str) -> &str {
     s.trim()
         .trim_end_matches(|c: char| c == '-' || c == ':' || c == ',')
         .trim()
-        .to_ascii_lowercase()
+}
+
+fn strip_disc_markers_only(stem: &str) -> String {
+    let s = stem.replace('_', " ");
+    let s = disc_paren_re().replace_all(&s, " ");
+    let s = disc_delimited_re().replace_all(&s, " ");
+    let s = multi_space_re().replace_all(&s, " ");
+    trim_cleaned_stem(&s).to_ascii_lowercase()
 }
 
 /// Cleans a ROM filename stem by stripping region/revision/dump tags and
@@ -374,7 +380,6 @@ fn strip_disc_markers_only(stem: &str) -> String {
 pub fn clean_rom_title(stem: &str) -> String {
     static BRACKET_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static PAREN_META_RE: OnceLock<Regex> = OnceLock::new();
-    static MULTI_SPACE_RE: OnceLock<Regex> = OnceLock::new();
 
     let bracket_re = BRACKET_TAG_RE.get_or_init(|| Regex::new(r"\[[^\]]*\]").unwrap());
     let paren_meta_re = PAREN_META_RE.get_or_init(|| {
@@ -392,23 +397,18 @@ pub fn clean_rom_title(stem: &str) -> String {
         ))
         .unwrap()
     });
-    let multi_space_re = MULTI_SPACE_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
 
-    let mut s = stem.replace('_', " ");
-    s = disc_paren_re().replace_all(&s, " ").to_string();
-    s = bracket_re.replace_all(&s, " ").to_string();
-    s = paren_meta_re.replace_all(&s, " ").to_string();
-    s = disc_delimited_re().replace_all(&s, " ").to_string();
-    s = multi_space_re.replace_all(&s, " ").to_string();
-    let cleaned = s
-        .trim()
-        .trim_end_matches(|c: char| c == '-' || c == ':' || c == ',')
-        .trim()
-        .to_string();
+    let s = stem.replace('_', " ");
+    let s = disc_paren_re().replace_all(&s, " ");
+    let s = bracket_re.replace_all(&s, " ");
+    let s = paren_meta_re.replace_all(&s, " ");
+    let s = disc_delimited_re().replace_all(&s, " ");
+    let s = multi_space_re().replace_all(&s, " ");
+    let cleaned = trim_cleaned_stem(&s);
     if cleaned.is_empty() {
         stem.replace('_', " ").trim().to_string()
     } else {
-        cleaned
+        cleaned.to_string()
     }
 }
 
@@ -736,11 +736,7 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
 /// (or the first matching entry extension inside a `.zip` archive).
 /// Falls back to `fallback_platform` for ambiguous or unknown extensions.
 pub fn infer_platform_from_rom_path(path: &Path, fallback_platform: &str) -> String {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(normalize_ext)
-        .unwrap_or_default();
+    let ext = file_ext_norm(path);
 
     if let Some(platform) = unambiguous_platform_for_ext(&ext) {
         return platform.to_string();

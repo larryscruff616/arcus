@@ -2,7 +2,6 @@ use super::{
     clean_game_title, get_with_429_retry, http_client, is_ascii_digits, is_title_match,
     percent_encode, pick_best_by_year_rule, MAX_METADATA_BODY_BYTES,
 };
-use crate::credentials;
 use crate::models::{ArtworkCandidate, ArtworkCandidates};
 use chrono::{DateTime, Datelike, Utc};
 use serde::Deserialize;
@@ -167,11 +166,9 @@ pub async fn fetch_steamgriddb_artwork_by_game_id(
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("Invalid SteamGridDB game ID '{game_id}'"));
     }
-    let api_key = credentials::get_secret("steamgriddb_api_key")?
-        .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| "SteamGridDB API key not configured in Settings -> Metadata".to_string())?;
+    let api_key = super::get_sgdb_api_key()?;
     let client = http_client()?;
-    fetch_sgdb_assets_for_game_id(&client, api_key.trim(), trimmed).await
+    fetch_sgdb_assets_for_game_id(&client, &api_key, trimmed).await
 }
 
 pub(super) fn select_sgdb_match_id_with_rule(

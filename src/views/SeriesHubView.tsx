@@ -16,7 +16,7 @@ const HERO_BTN = 'flex h-8 items-center gap-1.5 rounded-none border border-white
 const ICON_BTN = 'rounded-none border border-white/10 bg-[#161B26] p-1 text-slate-300 hover:border-[#06C8C8]/50 hover:text-[#2DD4BF] disabled:cursor-not-allowed disabled:opacity-35';
 const FILTER_PILL_BTN = 'rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/15 text-[11px] font-medium text-[#2DD4BF] transition-colors hover:bg-[#06C8C8]/25';
 
-function groupBy<T>(items: T[], keyOf: (item: T) => string | null | undefined): Map<string, T[]> {
+export function groupBy<T>(items: T[], keyOf: (item: T) => string | null | undefined): Map<string, T[]> {
   const map = new Map<string, T[]>();
   for (const item of items) {
     const key = keyOf(item);
@@ -25,6 +25,53 @@ function groupBy<T>(items: T[], keyOf: (item: T) => string | null | undefined): 
     if (list) list.push(item); else map.set(key, [item]);
   }
   return map;
+}
+
+export function collectSeriesGames(
+  rootId: string,
+  includeSub: boolean,
+  gamesBySeriesId: Map<string, Game[]>,
+  childrenByParentId: Map<string, Series[]>
+): Game[] {
+  if (!includeSub) return gamesBySeriesId.get(rootId) ?? [];
+  const visited = new Set<string>(), queue = [rootId], out: Game[] = [];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const direct = gamesBySeriesId.get(cur);
+    if (direct) out.push(...direct);
+    for (const c of childrenByParentId.get(cur) ?? []) if (!visited.has(c.id)) queue.push(c.id);
+  }
+  return out;
+}
+
+export function parseReleaseTs(raw?: string | null): number | null {
+  const iso = raw ? parseDDMMYYYYToIso(raw) : null;
+  const n = iso ? new Date(`${iso}T00:00:00Z`).getTime() : Number.NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+export function attachShiftWheel(el: HTMLDivElement): () => void {
+  const onWheel = (e: WheelEvent) => {
+    if (!e.shiftKey) return;
+    e.preventDefault();
+    el.scrollTop += (e.deltaY !== 0 ? e.deltaY : e.deltaX) * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1);
+  };
+  el.addEventListener('wheel', onWheel, { passive: false });
+  return () => el.removeEventListener('wheel', onWheel);
+}
+
+export function useOutsideClickClearSelection(active: boolean, clearSelection: () => void) {
+  useEffect(() => {
+    if (!active) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (!(e.target instanceof Element) || !e.target.closest('[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu], [data-game-play-menu]')) clearSelection();
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    return () => window.removeEventListener('mousedown', onMouseDown);
+  }, [active, clearSelection]);
 }
 
 const sortSubSeriesList = (list: Series[], customOrder: boolean) =>
@@ -85,14 +132,7 @@ function useScrollRestoreAndShiftWheel({
 
   useEffect(() => {
     const el = scrollContainerRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!e.shiftKey) return;
-      e.preventDefault();
-      el.scrollTop += (e.deltaY !== 0 ? e.deltaY : e.deltaX) * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1);
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    return el ? attachShiftWheel(el) : undefined;
   }, [shiftWheelDep]);
 
   return { showBackToTop, onScroll: syncTop };
@@ -121,23 +161,15 @@ function useSelectionInteractions({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [enabled, modalOpen, contextMenuOpen, selectedKeys.length, removableGameIds, visibleKeys, selectAllKeys, clearSelection, requestRemoveGames]);
 
-  useEffect(() => {
-    if (!enabled || selectedKeys.length === 0 || modalOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      if (!(e.target instanceof Element) || !e.target.closest('[data-bulk-action-bar], [data-context-menu], [data-selectable-card], [data-collection-play-menu], [data-game-play-menu]')) clearSelection();
-    };
-    window.addEventListener('mousedown', onMouseDown);
-    return () => window.removeEventListener('mousedown', onMouseDown);
-  }, [enabled, selectedKeys.length, modalOpen, clearSelection]);
+  useOutsideClickClearSelection(enabled && selectedKeys.length > 0 && !modalOpen, clearSelection);
 }
 
-function BackToTopButton({ visible, onClick }: { visible: boolean; onClick: () => void }) {
+export function BackToTopButton({ visible, onClick, className = 'right-6 bottom-6' }: { visible: boolean; onClick: () => void; className?: string }) {
   if (!visible) return null;
   return (
     <button
       type="button" onClick={(e) => { e.stopPropagation(); onClick(); }} title="Back to top" aria-label="Back to top"
-      className="fixed right-6 bottom-6 z-30 flex h-9 w-9 items-center justify-center rounded-none border border-white/15 bg-[#161B26]/90 text-slate-200 shadow-xl backdrop-blur-sm transition-colors hover:border-[#06C8C8]/60 hover:bg-[#1E2534] hover:text-[#2DD4BF]"
+      className={`fixed z-30 flex h-9 w-9 items-center justify-center rounded-none border border-white/15 bg-[#161B26]/90 text-slate-200 shadow-xl backdrop-blur-sm transition-colors hover:border-[#06C8C8]/60 hover:bg-[#1E2534] hover:text-[#2DD4BF] ${className}`}
     >
       <ArrowUp className="h-4 w-4" />
     </button>
@@ -263,26 +295,14 @@ export function SeriesListView() {
   const topSeriesCount = useMemo(() => series.filter((s) => s.parent_series_id === null).length, [series]);
 
   const visibleSeriesEntries = useMemo(() => {
-    const collect = (rootId: string, includeSub: boolean): Game[] => {
-      if (!includeSub) return gamesBySeriesId.get(rootId) ?? [];
-      const visited = new Set<string>(), queue = [rootId], out: Game[] = [];
-      while (queue.length > 0) {
-        const cur = queue.shift()!;
-        if (visited.has(cur)) continue;
-        visited.add(cur);
-        const direct = gamesBySeriesId.get(cur); if (direct) out.push(...direct);
-        for (const c of childrenByParentId.get(cur) ?? []) if (!visited.has(c.id)) queue.push(c.id);
-      }
-      return out;
-    };
     const postersOf = (list: Game[]) => list.map((g) => g.poster_path).filter(Boolean) as string[];
     return series
       .filter((s) => s.parent_series_id === null)
       .sort((a, b) => compareNamesAZ(a.name, b.name))
       .map((s) => {
-        const raw = collect(s.id, true);
+        const raw = collectSeriesGames(s.id, true, gamesBySeriesId, childrenByParentId);
         const visibleMembers = showHidden ? raw : raw.filter((g) => !g.is_hidden);
-        const directPosters = postersOf(collect(s.id, false).filter((g) => showHidden || !g.is_hidden));
+        const directPosters = postersOf(collectSeriesGames(s.id, false, gamesBySeriesId, childrenByParentId).filter((g) => showHidden || !g.is_hidden));
         return { s, visibleMembers, posters: directPosters.length > 0 ? directPosters : postersOf(visibleMembers), allHidden: raw.length > 0 && raw.every((g) => g.is_hidden) };
       })
       .filter((entry) => showHidden || !entry.allHidden);
@@ -470,10 +490,7 @@ export function SeriesHubView({ seriesId, libraryFilters }: { seriesId: string; 
       if (activeSort === 'custom') return copy.sort((a, b) => a.series_position - b.series_position);
       if (activeSort === 'recently_played' || activeSort === 'release_date') {
         const isRecent = activeSort === 'recently_played';
-        const parseTs = (g: Game) => {
-          const raw = isRecent ? g.last_played_at : parseDDMMYYYYToIso(g.release_date ?? '');
-          return raw ? new Date(isRecent ? raw : `${raw}T00:00:00Z`).getTime() : Number.NaN;
-        };
+        const parseTs = (g: Game) => (isRecent ? (g.last_played_at ? new Date(g.last_played_at).getTime() : Number.NaN) : (parseReleaseTs(g.release_date) ?? Number.NaN));
         return copy.sort((a, b) => {
           const ta = parseTs(a), tb = parseTs(b);
           if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return isRecent ? tb - ta : ta - tb;

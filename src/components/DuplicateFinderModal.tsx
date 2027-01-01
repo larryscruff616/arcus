@@ -4,6 +4,7 @@ import { toAssetUrl, toThumbAssetUrl } from '../lib/artwork';
 import { compareNamesAZ, EDITION_TAG_LABELS, extractYear, LAUNCHER_LABELS } from '../lib/format';
 import { useArcusCore } from '../store/ArcusStore';
 import type { Game } from '../types/arcus';
+import { FallbackImg } from './MetadataSearchModal';
 import { ModalShell } from './ui/ModalShell';
 
 const PC_LAUNCHERS = new Set(['steam', 'epic', 'gog', 'ea', 'xbox', 'ubisoft']);
@@ -43,13 +44,11 @@ const Badge = ({ label, className }: { label: string; className: string }) => (
   <span className={`rounded-none px-1.5 py-0.5 text-[10px] ${className}`}>{label}</span>
 );
 
-function DuplicateRow({ game, stage, hideBusy, onFallback, onToggleHide, onRemove }: {
-  game: Game; stage?: 'full' | 'none'; hideBusy: boolean;
-  onFallback: (next: 'full' | 'none') => void; onToggleHide: () => void; onRemove: () => void;
+function DuplicateRow({ game, hideBusy, onToggleHide, onRemove }: {
+  game: Game; hideBusy: boolean; onToggleHide: () => void; onRemove: () => void;
 }) {
   const thumbUrl = toThumbAssetUrl(game.poster_path);
   const fullUrl = toAssetUrl(game.poster_path);
-  const posterUrl = stage === 'none' ? undefined : stage === 'full' ? fullUrl : thumbUrl ?? fullUrl;
   const year = extractYear(game.release_date);
   const sources = game.sources ?? [];
   const editionTagLabel = game.edition_tag ? EDITION_TAG_LABELS[game.edition_tag] ?? game.edition_tag : null;
@@ -61,11 +60,13 @@ function DuplicateRow({ game, stage, hideBusy, onFallback, onToggleHide, onRemov
     <div className="flex items-center justify-between gap-3 px-3 py-2">
       <div className="flex min-w-0 items-center gap-3">
         <div className="aspect-[264/374] w-9 shrink-0 overflow-hidden rounded-none border border-white/10 bg-[#0E1015]">
-          {posterUrl ? (
-            <img src={posterUrl} alt={game.title} onError={() => onFallback(!stage && fullUrl && thumbUrl && thumbUrl !== fullUrl ? 'full' : 'none')} className="h-full w-full object-contain" />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center text-slate-600"><Gamepad2 className="h-3.5 w-3.5" /></div>
-          )}
+          <FallbackImg
+            src={thumbUrl ?? fullUrl}
+            fallbackSrc={fullUrl}
+            alt={game.title}
+            className="h-full w-full object-contain"
+            fallback={<div className="flex h-full w-full items-center justify-center text-slate-600"><Gamepad2 className="h-3.5 w-3.5" /></div>}
+          />
         </div>
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -96,7 +97,6 @@ function DuplicateRow({ game, stage, hideBusy, onFallback, onToggleHide, onRemov
 
 export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
   const { games, setActiveModal, toggleHideGame, requestRemoveGames, removeConfirm } = useArcusCore();
-  const [posterFallbackStage, setPosterFallbackStage] = useState<Record<string, 'full' | 'none'>>({});
   const [busyHideIds, setBusyHideIds] = useState<Set<string>>(() => new Set());
 
   const duplicateGroups = useMemo<DuplicateGroup[]>(() => {
@@ -203,8 +203,7 @@ export function DuplicateFinderModal({ onClose }: { onClose: () => void }) {
               <div className="divide-y divide-white/[0.06]">
                 {group.games.map((game) => (
                   <DuplicateRow
-                    key={game.id} game={game} stage={posterFallbackStage[game.id]} hideBusy={busyHideIds.has(game.id)}
-                    onFallback={(next) => setPosterFallbackStage((p) => ({ ...p, [game.id]: next }))}
+                    key={game.id} game={game} hideBusy={busyHideIds.has(game.id)}
                     onToggleHide={() => void handleToggleHide(game)} onRemove={() => requestRemoveGames([game.id])}
                   />
                 ))}

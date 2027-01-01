@@ -1594,3 +1594,62 @@ fn normalize_launch_args_for_os_fixes_libretro_paths_on_windows_only() {
     ];
     assert_eq!(normalize_launch_args_for_os(args_other.clone(), true), args_other);
 }
+
+#[test]
+fn validate_libretro_core_path_guards_missing_cores() {
+    let temp = std::env::temp_dir().join(format!(
+        "arcus-core-guard-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cores_dir = temp.join("cores");
+    std::fs::create_dir_all(&cores_dir).unwrap();
+    let existing_core = cores_dir.join("mgba_libretro.dll");
+    std::fs::write(&existing_core, b"").unwrap();
+    let missing_abs = cores_dir.join("missing_libretro.dll");
+    let missing_abs_str = missing_abs.to_string_lossy().into_owned();
+
+    // Missing absolute path returns Err mentioning the path
+    let err = validate_libretro_core_path(
+        &["-L".into(), missing_abs_str.clone()],
+        Some(&temp),
+    )
+    .unwrap_err();
+    assert!(err.contains(&missing_abs_str), "unexpected error: {err}");
+
+    // Missing relative path resolved against working_dir returns Err
+    let err = validate_libretro_core_path(
+        &["--libretro".into(), "cores/nope_libretro.so".into()],
+        Some(&temp),
+    )
+    .unwrap_err();
+    assert!(err.contains("cores/nope_libretro.so"), "unexpected error: {err}");
+
+    // Existing core file returns Ok (both absolute and relative)
+    assert!(validate_libretro_core_path(
+        &["-L".into(), existing_core.to_string_lossy().into_owned()],
+        None,
+    )
+    .is_ok());
+    assert!(validate_libretro_core_path(
+        &["-L".into(), "cores/mgba_libretro.dll".into()],
+        Some(&temp),
+    )
+    .is_ok());
+
+    // Bare core name (-L mgba) returns Ok
+    assert!(validate_libretro_core_path(&["-L".into(), "mgba".into()], Some(&temp)).is_ok());
+
+    // --libretro=<missing> returns Err
+    let err = validate_libretro_core_path(
+        &[format!("--libretro={missing_abs_str}")],
+        Some(&temp),
+    )
+    .unwrap_err();
+    assert!(err.contains(&missing_abs_str), "unexpected error: {err}");
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
