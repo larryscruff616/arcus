@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   AlertTriangle, ArrowUpDown, ChevronDown, ChevronRight, Copy, CopyCheck, Filter,
@@ -22,6 +22,11 @@ type FilterSubmenuKey =
   | 'visibility' | 'platform' | 'generation' | 'release_type' | 'controller' | 'completion' | 'source' | 'metadata';
 type MenuKey = 'filters' | 'sort' | 'add' | 'sync';
 interface OptionItem<T extends string> { value: T; label: string; icon?: ReactNode }
+interface FilterRowConfig {
+  key: FilterSubmenuKey; label: string; summary: string; active: boolean; options: OptionItem<string>[];
+  selectedValues: string[]; multiSelect?: boolean; allOption?: { label: string; onClear: () => void };
+  emptyMessage?: string; onSelect: (value: string, ctrlKey: boolean) => void;
+}
 
 const SORT_OPTIONS: OptionItem<LibrarySortField>[] = [
   { value: 'title', label: 'Title (A–Z)' },
@@ -74,25 +79,30 @@ const summarizeMulti = (values: string[], labelFor: (v: string) => string = (v) 
   return values.length === 1 ? first : `${first} +${values.length - 1}`;
 };
 
+function groupPush<T>(map: Map<string, T[]>, key: string | null | undefined, val: T) {
+  if (!key) return;
+  const list = map.get(key);
+  if (list) list.push(val); else map.set(key, [val]);
+}
+
 function FilterFlyoutPanel({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState({ flipLeft: false, topOffset: 0, maxHeight: 320 });
   useLayoutEffect(() => {
-    const el = ref.current;
-    const parent = el?.parentElement;
+    const el = ref.current, parent = el?.parentElement;
     if (!el || !parent) return;
-    const margin = 8;
-    const rect = parent.getBoundingClientRect();
-    const elW = el.offsetWidth || 224;
-    const flipLeft = rect.right + 1 + elW > window.innerWidth - margin && rect.left - 1 - elW >= margin;
+    const margin = 8, rect = parent.getBoundingClientRect(), elW = el.offsetWidth || 224;
     const maxHeight = Math.max(120, Math.min(320, window.innerHeight - margin * 2));
     const overflowBottom = rect.top + Math.min(el.scrollHeight, maxHeight) - (window.innerHeight - margin);
-    setLayout({ flipLeft, topOffset: overflowBottom > 0 ? Math.max(-rect.top + margin, -overflowBottom) : 0, maxHeight });
+    setLayout({
+      flipLeft: rect.right + 1 + elW > window.innerWidth - margin && rect.left - 1 - elW >= margin,
+      topOffset: overflowBottom > 0 ? Math.max(-rect.top + margin, -overflowBottom) : 0,
+      maxHeight,
+    });
   }, []);
   return (
     <div
-      ref={ref}
-      style={{ top: `${layout.topOffset}px`, maxHeight: `${layout.maxHeight}px` }}
+      ref={ref} style={{ top: `${layout.topOffset}px`, maxHeight: `${layout.maxHeight}px` }}
       className={`absolute ${layout.flipLeft ? 'right-full mr-px' : 'left-full ml-px'} z-50 w-56 overflow-y-auto rounded-none border border-white/10 bg-[#161B26] py-1 shadow-2xl`}
     >
       {children}
@@ -121,15 +131,10 @@ function FilterOptionList<T extends string>({
         const selected = selectedValues.includes(opt.value);
         return (
           <button
-            key={opt.value}
-            type="button"
-            title={multiSelect ? 'Click to select, Ctrl+Click for multi-select' : undefined}
-            onClick={(e) => onSelect(opt.value, e.ctrlKey || e.metaKey)}
-            className={MENU_ITEM_CLS(selected)}
+            key={opt.value} type="button" title={multiSelect ? 'Click to select, Ctrl+Click for multi-select' : undefined}
+            onClick={(e) => onSelect(opt.value, e.ctrlKey || e.metaKey)} className={MENU_ITEM_CLS(selected)}
           >
-            {opt.icon ? (
-              <span className="flex items-center gap-2 truncate">{opt.icon}<span className="truncate">{opt.label}</span></span>
-            ) : <span className="truncate">{opt.label}</span>}
+            {opt.icon ? <span className="flex items-center gap-2 truncate">{opt.icon}<span className="truncate">{opt.label}</span></span> : <span className="truncate">{opt.label}</span>}
             {selected && <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />}
           </button>
         );
@@ -144,9 +149,7 @@ function SyncSourceRow({ store, label, subtitle, isRunning, disabled, iconClassN
 }) {
   return (
     <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
+      type="button" disabled={disabled} onClick={onClick}
       className="flex w-full items-center justify-between rounded-none px-2.5 py-1.5 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-50"
     >
       <div className="flex min-w-0 items-center gap-2.5">
@@ -178,11 +181,8 @@ export function Header() {
   const [failedSearchThumbs, setFailedSearchThumbs] = useState<Set<string>>(() => new Set());
   const [isMaximized, setIsMaximized] = useState(false);
 
-  const filtersRef = useRef<HTMLDivElement>(null);
-  const sortRef = useRef<HTMLDivElement>(null);
-  const addRef = useRef<HTMLDivElement>(null);
-  const syncRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLDivElement>(null);
+  const filtersRef = useRef<HTMLDivElement>(null), sortRef = useRef<HTMLDivElement>(null);
+  const addRef = useRef<HTMLDivElement>(null), syncRef = useRef<HTMLDivElement>(null), searchRef = useRef<HTMLDivElement>(null);
   const addBusyRef = useRef(false);
   const activeModalRef = useRef(activeModal); activeModalRef.current = activeModal;
   const settingsModalOpenRef = useRef(settingsModalOpen); settingsModalOpenRef.current = settingsModalOpen;
@@ -199,7 +199,7 @@ export function Header() {
   useEffect(() => {
     const onClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
-      const refs: Record<MenuKey, React.RefObject<HTMLDivElement | null>> = { filters: filtersRef, sort: sortRef, add: addRef, sync: syncRef };
+      const refs: Record<MenuKey, RefObject<HTMLDivElement | null>> = { filters: filtersRef, sort: sortRef, add: addRef, sync: syncRef };
       setOpenMenu((curr) => {
         if (curr && refs[curr].current && !refs[curr].current!.contains(target)) {
           if (curr === 'filters') setActiveSubmenu(null);
@@ -242,9 +242,7 @@ export function Header() {
     emptyLevel: 'warning' | 'info'
   ) => {
     if (addBusyRef.current) return;
-    setOpenMenu(null);
-    addBusyRef.current = true;
-    setAddBusy(true);
+    setOpenMenu(null); addBusyRef.current = true; setAddBusy(true);
     try {
       const items = await action();
       if (items === null || activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return;
@@ -253,8 +251,7 @@ export function Header() {
     } catch (err) {
       pushToast(`Failed to ${label}: ${String(err)}`, 'error');
     } finally {
-      addBusyRef.current = false;
-      setAddBusy(false);
+      addBusyRef.current = false; setAddBusy(false);
     }
   };
 
@@ -276,68 +273,39 @@ export function Header() {
   const visibilityMode: VisibilityFilterMode = filters.visibility_mode ?? (filters.show_hidden ? 'both' : 'visible');
   const metadataFilter: MetadataDevFilter = filters.metadata_filter ?? 'all';
 
+  const singleRow = <T extends string>(
+    key: FilterSubmenuKey, label: string, options: OptionItem<T>[], value: T, defaultValue: T, onSet: (v: T) => void
+  ): FilterRowConfig => ({
+    key, label, summary: options.find((o) => o.value === value)?.label ?? options[0].label,
+    active: value !== defaultValue, options, selectedValues: [value], onSelect: (v) => onSet(v as T),
+  });
+  const multiRow = (
+    key: FilterSubmenuKey, label: string, options: OptionItem<string>[], selectedValues: string[], allLabel: string,
+    summary: string, onUpdate: (next: string[]) => void, emptyMessage?: string
+  ): FilterRowConfig => ({
+    key, label, summary, active: selectedValues.length > 0, options, selectedValues, multiSelect: true, emptyMessage,
+    allOption: { label: allLabel, onClear: () => onUpdate([]) }, onSelect: (v, ctrl) => onUpdate(toggleMultiValue(selectedValues, v, ctrl)),
+  });
+
   // Exact required filter order: Visibility -> Platform -> Generation -> Release Type -> Controller -> Completion -> Source (+ Dev Mode Metadata)
-  const filterConfigs: {
-    key: FilterSubmenuKey; label: string; summary: string; active: boolean; options: OptionItem<string>[];
-    selectedValues: string[]; multiSelect?: boolean; allOption?: { label: string; onClear: () => void };
-    emptyMessage?: string; onSelect: (value: string, ctrlKey: boolean) => void;
-  }[] = [
-    {
-      key: 'visibility', label: 'Visibility',
-      summary: VISIBILITY_OPTIONS.find((o) => o.value === visibilityMode)?.label ?? 'Visible',
-      active: visibilityMode !== 'visible', options: VISIBILITY_OPTIONS, selectedValues: [visibilityMode],
-      onSelect: (v) => updateFilters({ visibility_mode: v as VisibilityFilterMode }),
-    },
-    {
-      key: 'platform', label: 'Platform', summary: summarizeMulti(filters.platforms),
-      active: filters.platforms.length > 0, options: availablePlatforms.map((p) => ({ value: p, label: p })),
-      selectedValues: filters.platforms, multiSelect: true, emptyMessage: 'No platforms found',
-      allOption: { label: 'All Platforms', onClear: () => updateFilters({ platforms: [] }) },
-      onSelect: (p, ctrl) => updateFilters({ platforms: toggleMultiValue(filters.platforms, p, ctrl) }),
-    },
-    {
-      key: 'generation', label: 'Generation',
-      summary: summarizeMulti(filters.generation_ids, (id) => availableGenerations.find((g) => g.id === id)?.name ?? id),
-      active: filters.generation_ids.length > 0, options: availableGenerations.map((g) => ({ value: g.id, label: g.name })),
-      selectedValues: filters.generation_ids, multiSelect: true,
-      allOption: { label: 'All Generations', onClear: () => updateFilters({ generation_ids: [] }) },
-      onSelect: (id, ctrl) => updateFilters({ generation_ids: toggleMultiValue(filters.generation_ids, id, ctrl) }),
-    },
-    {
-      key: 'release_type', label: 'Release Type',
-      summary: filters.edition_tags.length === 0 ? 'All' : filters.edition_tags.map((t) => RELEASE_TYPE_OPTIONS.find((o) => o.value === t)?.label ?? t).join(', '),
-      active: filters.edition_tags.length > 0, options: RELEASE_TYPE_OPTIONS, selectedValues: filters.edition_tags, multiSelect: true,
-      allOption: { label: 'All', onClear: () => updateFilters({ edition_tags: [] }) },
-      onSelect: (t, ctrl) => updateFilters({ edition_tags: toggleMultiValue(filters.edition_tags, t as EditionTag, ctrl) }),
-    },
-    {
-      key: 'controller', label: 'Controller',
-      summary: CONTROLLER_OPTIONS.find((o) => o.value === filters.controller_mode)?.label ?? 'Both',
-      active: filters.controller_mode !== 'both', options: CONTROLLER_OPTIONS, selectedValues: [filters.controller_mode],
-      onSelect: (v) => updateFilters({ controller_mode: v as ControllerFilterMode }),
-    },
-    {
-      key: 'completion', label: 'Completion',
-      summary: summarizeMulti(filters.completion_statuses, (v) => COMPLETION_OPTIONS.find((o) => o.value === v)?.label ?? v),
-      active: filters.completion_statuses.length > 0, options: COMPLETION_OPTIONS, selectedValues: filters.completion_statuses, multiSelect: true,
-      allOption: { label: 'All', onClear: () => updateFilters({ completion_statuses: [] }) },
-      onSelect: (s, ctrl) => updateFilters({ completion_statuses: toggleMultiValue(filters.completion_statuses, s as CompletionStatus, ctrl) }),
-    },
-    {
-      key: 'source', label: 'Source',
-      summary: summarizeMulti(filters.sources, (s) => LAUNCHER_LABELS[s as LauncherType] ?? s),
-      active: filters.sources.length > 0,
-      options: availableSources.map((src) => ({ value: src, label: LAUNCHER_LABELS[src] ?? src, icon: <StoreIcon store={src} className="h-3.5 w-3.5 shrink-0 text-slate-400" /> })),
-      selectedValues: filters.sources, multiSelect: true,
-      allOption: { label: 'All Sources', onClear: () => updateFilters({ sources: [] }) },
-      onSelect: (src, ctrl) => updateFilters({ sources: toggleMultiValue(filters.sources, src as LauncherType, ctrl) }),
-    },
-    ...(devMode ? [{
-      key: 'metadata' as const, label: 'Metadata',
-      summary: METADATA_OPTIONS.find((o) => o.value === metadataFilter)?.label ?? 'All',
-      active: metadataFilter !== 'all', options: METADATA_OPTIONS, selectedValues: [metadataFilter],
-      onSelect: (v: string) => updateFilters({ metadata_filter: v as MetadataDevFilter }),
-    }] : []),
+  const filterConfigs: FilterRowConfig[] = [
+    singleRow('visibility', 'Visibility', VISIBILITY_OPTIONS, visibilityMode, 'visible', (v) => updateFilters({ visibility_mode: v })),
+    multiRow('platform', 'Platform', availablePlatforms.map((p) => ({ value: p, label: p })), filters.platforms, 'All Platforms',
+      summarizeMulti(filters.platforms), (platforms) => updateFilters({ platforms }), 'No platforms found'),
+    multiRow('generation', 'Generation', availableGenerations.map((g) => ({ value: g.id, label: g.name })), filters.generation_ids, 'All Generations',
+      summarizeMulti(filters.generation_ids, (id) => availableGenerations.find((g) => g.id === id)?.name ?? id), (generation_ids) => updateFilters({ generation_ids })),
+    multiRow('release_type', 'Release Type', RELEASE_TYPE_OPTIONS, filters.edition_tags, 'All',
+      filters.edition_tags.length === 0 ? 'All' : filters.edition_tags.map((t) => RELEASE_TYPE_OPTIONS.find((o) => o.value === t)?.label ?? t).join(', '),
+      (edition_tags) => updateFilters({ edition_tags: edition_tags as EditionTag[] })),
+    singleRow('controller', 'Controller', CONTROLLER_OPTIONS, filters.controller_mode, 'both', (v) => updateFilters({ controller_mode: v })),
+    multiRow('completion', 'Completion', COMPLETION_OPTIONS, filters.completion_statuses, 'All',
+      summarizeMulti(filters.completion_statuses, (v) => COMPLETION_OPTIONS.find((o) => o.value === v)?.label ?? v),
+      (completion_statuses) => updateFilters({ completion_statuses: completion_statuses as CompletionStatus[] })),
+    multiRow('source', 'Source',
+      availableSources.map((src) => ({ value: src, label: LAUNCHER_LABELS[src] ?? src, icon: <StoreIcon store={src} className="h-3.5 w-3.5 shrink-0 text-slate-400" /> })),
+      filters.sources, 'All Sources', summarizeMulti(filters.sources, (s) => LAUNCHER_LABELS[s as LauncherType] ?? s),
+      (sources) => updateFilters({ sources: sources as LauncherType[] })),
+    ...(devMode ? [singleRow('metadata', 'Metadata', METADATA_OPTIONS, metadataFilter, 'all', (v) => updateFilters({ metadata_filter: v }))] : []),
   ];
 
   const activeFilterCount = filterConfigs.reduce((n, row) => n + (row.active ? 1 : 0), 0);
@@ -346,22 +314,11 @@ export function Header() {
   const searchResults = useMemo(() => {
     const q = foldDiacritics(filters.search_query.trim());
     if (!q) return { matchedSeries: [], matchedGames: [] };
-    const childrenByParent = new Map<string, string[]>();
-    for (const s of series) {
-      if (!s.parent_series_id) continue;
-      const list = childrenByParent.get(s.parent_series_id);
-      if (list) list.push(s.id); else childrenByParent.set(s.parent_series_id, [s.id]);
-    }
-    const gamesBySeries = new Map<string, typeof games>();
-    for (const g of games) {
-      if (!g.series_id) continue;
-      const list = gamesBySeries.get(g.series_id);
-      if (list) list.push(g); else gamesBySeries.set(g.series_id, [g]);
-    }
+    const childrenByParent = new Map<string, string[]>(), gamesBySeries = new Map<string, typeof games>();
+    for (const s of series) groupPush(childrenByParent, s.parent_series_id, s.id);
+    for (const g of games) groupPush(gamesBySeries, g.series_id, g);
     const collectSeriesGames = (rootId: string) => {
-      const visited = new Set<string>();
-      const stack = [rootId];
-      const members: typeof games = [];
+      const visited = new Set<string>(), stack = [rootId], members: typeof games = [];
       while (stack.length > 0) {
         const id = stack.pop()!;
         if (visited.has(id)) continue;
@@ -399,21 +356,17 @@ export function Header() {
     if (syncStatus.active_store && syncStatus.active_store !== 'all') return syncStatus.stores[syncStatus.active_store] ?? null;
     return Object.values(syncStatus.stores).find((s) => s.is_running) ?? null;
   }, [syncStatus]);
-  const activeSyncTitle = (() => {
-    const store = activeStoreStatus?.store ?? syncStatus.active_store;
-    if (!store || store === 'all') return 'Syncing Library';
-    return store === 'emulator' ? 'Scanning ROMs' : `Syncing ${(LAUNCHER_LABELS as Record<string, string>)[store] ?? store}`;
-  })();
-  const syncCurrent = activeStoreStatus?.progress_current ?? 0;
-  const syncTotal = activeStoreStatus?.progress_total ?? 0;
+  const activeSyncStore = activeStoreStatus?.store ?? syncStatus.active_store;
+  const activeSyncTitle = !activeSyncStore || activeSyncStore === 'all' ? 'Syncing Library'
+    : activeSyncStore === 'emulator' ? 'Scanning ROMs' : `Syncing ${(LAUNCHER_LABELS as Record<string, string>)[activeSyncStore] ?? activeSyncStore}`;
+  const syncCurrent = activeStoreStatus?.progress_current ?? 0, syncTotal = activeStoreStatus?.progress_total ?? 0;
   const syncPercent = syncTotal > 0 ? Math.min(100, Math.round((syncCurrent / syncTotal) * 100)) : null;
   const isCollectionsActive = activeView === 'series' || activeView === 'series_hub';
 
   const selectSearchResult = (kind: 'series' | 'game', id: string) => {
     if (kind === 'series') navigateSeriesHub(id, undefined, visibilityMode !== 'visible');
     else navigateGameDetail(id);
-    setSearchFocused(false);
-    setActiveResultIndex(-1);
+    setSearchFocused(false); setActiveResultIndex(-1);
   };
 
   const addMenuItems = [
@@ -422,16 +375,14 @@ export function Header() {
       label: 'Import Shortcut(s)', icon: <Link2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />, disabled: addBusy,
       onClick: () => void runAddAction('import shortcut', async () => {
         const picked = await arcusApi.pickFiles('Select Shortcut(s) or Executable(s)', ['lnk', 'url', 'exe']);
-        if (!picked.length || activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return null;
-        return arcusApi.parseShortcuts(picked);
+        return !picked.length || activeModalRef.current.type !== 'none' || settingsModalOpenRef.current ? null : arcusApi.parseShortcuts(picked);
       }, 'No importable shortcuts or executables found.', 'warning'),
     },
     {
       label: 'Scan Folder for PC Games', icon: <FolderSearch className="h-3.5 w-3.5 shrink-0 text-slate-400" />, disabled: addBusy,
       onClick: () => void runAddAction('scan folder', async () => {
         const folder = await arcusApi.pickFolder('Select Folder to Scan for PC Games');
-        if (!folder || activeModalRef.current.type !== 'none' || settingsModalOpenRef.current) return null;
-        return arcusApi.scanCustomGamesFolder(folder);
+        return !folder || activeModalRef.current.type !== 'none' || settingsModalOpenRef.current ? null : arcusApi.scanCustomGamesFolder(folder);
       }, 'No game executables found in that folder.', 'info'),
     },
   ];
@@ -494,8 +445,7 @@ export function Header() {
                     return (
                       <div key={row.key} className="relative" onMouseEnter={() => setActiveSubmenu(row.key)}>
                         <button
-                          type="button"
-                          onClick={(e) => setActiveSubmenu((curr) => (e.detail === 0 && curr === row.key ? null : row.key))}
+                          type="button" onClick={(e) => setActiveSubmenu((curr) => (e.detail === 0 && curr === row.key ? null : row.key))}
                           className={`flex w-full items-center justify-between gap-2 rounded-none px-3 py-1.5 text-left text-xs transition-colors ${isSubOpen ? 'bg-white/[0.08] text-white' : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'}`}
                         >
                           <span className="flex min-w-0 items-center gap-2">
@@ -503,8 +453,7 @@ export function Header() {
                             {row.active && <span className="h-1.5 w-1.5 shrink-0 rounded-none bg-[#06C8C8]" />}
                           </span>
                           <span className="flex min-w-0 items-center gap-1 text-[11px] text-slate-400">
-                            <span className="max-w-[92px] truncate">{row.summary}</span>
-                            <ChevronRight className="h-3 w-3 shrink-0" />
+                            <span className="max-w-[92px] truncate">{row.summary}</span><ChevronRight className="h-3 w-3 shrink-0" />
                           </span>
                         </button>
                         {isSubOpen && <FilterOptionList options={row.options} selectedValues={row.selectedValues} multiSelect={row.multiSelect} allOption={row.allOption} emptyMessage={row.emptyMessage} onSelect={row.onSelect} />}
@@ -519,8 +468,7 @@ export function Header() {
             <div ref={sortRef} className="relative shrink-0">
               <button type="button" disabled={isCollectionsActive} title={isCollectionsActive ? 'Sort applies to Library view' : undefined} onClick={() => toggleMenu('sort')} className={TOOLBAR_TRIGGER_CLS(isCollectionsActive, openMenu === 'sort')}>
                 <ArrowUpDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                <span className="hidden xl:inline">{currentSortLabel}</span>
-                <span className="xl:hidden">Sort</span>
+                <span className="hidden xl:inline">{currentSortLabel}</span><span className="xl:hidden">Sort</span>
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
               </button>
               {openMenu === 'sort' && !isCollectionsActive && (
@@ -535,12 +483,10 @@ export function Header() {
               )}
             </div>
 
-            {/* Cover Zoom Slider */}
             <div className="flex shrink-0 items-center gap-1.5 px-1" title="Cover zoom (Ctrl + Wheel)">
               <input type="range" min={76} max={300} step={4} value={settings.poster_zoom} onChange={(e) => void updateSettings({ poster_zoom: Number(e.target.value) })} className="arcus-slider w-20" aria-label="Cover zoom" />
             </div>
 
-            {/* Dev Mode Tools */}
             {devMode && (
               <div className="flex shrink-0 items-center gap-1.5">
                 <div className="h-4 w-px shrink-0 bg-white/10" />
@@ -561,35 +507,25 @@ export function Header() {
               <div className="flex h-7 w-full items-center gap-1.5 rounded-none border border-white/10 bg-[#0B0D12] px-2 transition-colors focus-within:border-[#06C8C8]/60">
                 <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 <input
-                  type="text"
-                  data-search-input="true"
-                  role="combobox"
-                  aria-expanded={showSearchDropdown}
-                  aria-controls="header-search-listbox"
-                  aria-autocomplete="list"
+                  type="text" data-search-input="true" role="combobox" aria-expanded={showSearchDropdown} aria-controls="header-search-listbox" aria-autocomplete="list"
                   aria-activedescendant={showSearchDropdown && activeResultIndex >= 0 && flatSearchResults[activeResultIndex] ? `header-search-opt-${flatSearchResults[activeResultIndex].kind}-${flatSearchResults[activeResultIndex].id}` : undefined}
-                  value={filters.search_query}
-                  onFocus={() => setSearchFocused(true)}
+                  value={filters.search_query} onFocus={() => setSearchFocused(true)}
                   onChange={(e) => { setSearchFocused(true); updateFilters({ search_query: e.target.value }); }}
                   onKeyDown={(e) => {
                     if (!showSearchDropdown || flatSearchResults.length === 0) return;
                     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                       e.preventDefault();
-                      const delta = e.key === 'ArrowDown' ? 1 : -1;
-                      const len = flatSearchResults.length;
+                      const delta = e.key === 'ArrowDown' ? 1 : -1, len = flatSearchResults.length;
                       setActiveResultIndex((prev) => (prev === -1 ? (delta === 1 ? 0 : len - 1) : (prev + delta + len) % len));
                     } else if (e.key === 'Enter' && activeResultIndex >= 0) {
                       const chosen = flatSearchResults[activeResultIndex];
                       if (chosen) { e.preventDefault(); selectSearchResult(chosen.kind, chosen.id); }
                     }
                   }}
-                  placeholder="Search..."
-                  className="w-full min-w-0 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                  placeholder="Search..." className="w-full min-w-0 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
                 />
                 {filters.search_query && (
-                  <button type="button" onClick={() => updateFilters({ search_query: '' })} className="rounded-none p-0.5 text-slate-500 hover:text-slate-200" aria-label="Clear search">
-                    <X className="h-3 w-3" />
-                  </button>
+                  <button type="button" onClick={() => updateFilters({ search_query: '' })} className="rounded-none p-0.5 text-slate-500 hover:text-slate-200" aria-label="Clear search"><X className="h-3 w-3" /></button>
                 )}
               </div>
 
@@ -685,18 +621,15 @@ export function Header() {
                       return <SyncSourceRow key={store} store={store} label={LAUNCHER_LABELS[store]} subtitle={subtitle} isRunning={Boolean(syncStatus.stores[store]?.is_running)} disabled={syncStatus.is_syncing} onClick={() => { void triggerSync(store); setOpenMenu(null); }} />;
                     })}
                     <SyncSourceRow
-                      store="emulator" label="Emulator ROMs"
-                      subtitle={`${emulatorRomCount} ROM${emulatorRomCount === 1 ? '' : 's'} • ${formatRelativeDate(syncStatus.stores.emulator?.last_synced_at)}`}
+                      store="emulator" label="Emulator ROMs" subtitle={`${emulatorRomCount} ROM${emulatorRomCount === 1 ? '' : 's'} • ${formatRelativeDate(syncStatus.stores.emulator?.last_synced_at)}`}
                       isRunning={Boolean(syncStatus.stores.emulator?.is_running)} disabled={syncStatus.is_syncing}
-                      iconClassName="h-3.5 w-3.5 shrink-0 text-[#06C8C8]"
-                      onClick={() => { void triggerSync('emulator'); setOpenMenu(null); }}
+                      iconClassName="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" onClick={() => { void triggerSync('emulator'); setOpenMenu(null); }}
                     />
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Settings button */}
             <button
               type="button" onClick={() => openSettingsModal()} aria-label="Settings" title="Settings (Ctrl+,)"
               className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-none border transition-colors ${settingsModalOpen ? 'border-[#06C8C8]/60 bg-[#06C8C8]/15 text-[#06C8C8]' : 'border-white/10 bg-[#161B26] text-slate-300 hover:border-[#06C8C8]/45 hover:text-white'}`}

@@ -1,18 +1,28 @@
 //! EA App adapter: reads local EA Desktop / Origin `InstallerData.xml` manifests
 //! and registry entries, with optional EA web-auth owned entitlements fetch.
 
-use crate::credentials;
+use crate::launchers::{
+    build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
+    make_pc_game, merge_owned_games, strip_trademarks_and_collapse_ws, strip_xml_comments,
+    unescape_xml_entities,
+};
+#[cfg(test)]
+use crate::launchers::decode_xml_bytes;
+#[cfg(target_os = "windows")]
+use crate::launchers::{read_xml_file, spawn_uninstall_cmd, UNINSTALL_REG_PATHS};
 use crate::models::DiscoveredGame;
 use regex::Regex;
-use std::collections::HashMap;
 use std::sync::OnceLock;
-
-use crate::launchers::{strip_xml_comments, unescape_xml_entities};
 
 /// Parses basic fields from an EA `InstallerData.xml` file.
 pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Option<DiscoveredGame> {
     fn tag_re(tag: &'static str) -> Regex {
         Regex::new(&format!(r"(?is)<{tag}(?:\s[^>]*)?>(.*?)</{tag}>")).unwrap()
+    }
+    fn has_true_tag(re: &Regex, xml: &str) -> bool {
+        re.captures(xml)
+            .and_then(|c| c.get(1))
+            .is_some_and(|m| matches!(m.as_str().trim().to_ascii_lowercase().as_str(), "1" | "true"))
     }
 
     static CONTENT_ID_RE: OnceLock<Regex> = OnceLock::new();
@@ -25,73 +35,45 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
     let cleaned_xml = strip_xml_comments(xml);
     let xml = cleaned_xml.as_str();
 
-    let content_id_re = CONTENT_ID_RE.get_or_init(|| tag_re("contentID"));
-    let game_title_re = GAME_TITLE_RE.get_or_init(|| tag_re("gameTitle"));
-    let locale_title_re = LOCALE_TITLE_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<gameTitle[^>]*\blocale\s*=\s*["']en[_-]US["'][^>]*>(.*?)</gameTitle>"#)
-            .unwrap()
-    });
-    let package_type_re = PACKAGE_TYPE_RE.get_or_init(|| tag_re("packageType"));
-    let is_trial_re = IS_TRIAL_RE.get_or_init(|| tag_re("isTrial"));
-    let is_dlc_re = IS_DLC_RE.get_or_init(|| tag_re("isDLC"));
-
-    if let Some(pkg) = package_type_re
+    let pkg_is_excluded = PACKAGE_TYPE_RE
+        .get_or_init(|| tag_re("packageType"))
         .captures(xml)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_ascii_lowercase())
-    {
-        if matches!(pkg.as_str(), "dlc" | "pd" | "patch" | "bonus") {
-            return None;
-        }
-    }
-    if is_dlc_re
-        .captures(xml)
-        .and_then(|c| c.get(1))
-        .is_some_and(|m| matches!(m.as_str().trim().to_ascii_lowercase().as_str(), "1" | "true"))
-    {
-        return None;
-    }
-    if is_trial_re
-        .captures(xml)
-        .and_then(|c| c.get(1))
-        .is_some_and(|m| matches!(m.as_str().trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        .is_some_and(|m| {
+            matches!(
+                m.as_str().trim().to_ascii_lowercase().as_str(),
+                "dlc" | "pd" | "patch" | "bonus"
+            )
+        });
+    if pkg_is_excluded
+        || has_true_tag(IS_DLC_RE.get_or_init(|| tag_re("isDLC")), xml)
+        || has_true_tag(IS_TRIAL_RE.get_or_init(|| tag_re("isTrial")), xml)
     {
         return None;
     }
 
-    let content_id = content_id_re
+    let content_id = CONTENT_ID_RE
+        .get_or_init(|| tag_re("contentID"))
         .captures(xml)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
         .filter(|s| !s.is_empty())?;
 
+    let locale_title_re = LOCALE_TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<gameTitle[^>]*\blocale\s*=\s*["']en[_-]US["'][^>]*>(.*?)</gameTitle>"#)
+            .unwrap()
+    });
     let title = locale_title_re
         .captures(xml)
-        .or_else(|| game_title_re.captures(xml))
+        .or_else(|| GAME_TITLE_RE.get_or_init(|| tag_re("gameTitle")).captures(xml))
         .and_then(|c| c.get(1))
         .map(|m| unescape_xml_entities(m.as_str().trim()))
         .filter(|s| !s.is_empty())?;
 
-    Some(DiscoveredGame {
-        title,
-        launcher_type: "ea".to_string(),
-        external_app_id: Some(content_id.clone()),
-        edition_label: None,
-        platform_label: "PC".to_string(),
-        emulator_id: None,
-        emulator_profile_id: None,
-        multi_disc_group_key: None,
-        rom_path: None,
-        install_dir,
-        executable_path: None,
-        launch_uri: Some(format!("origin2://game/launch?offerIds={content_id}")),
-        install_uri: Some(format!("origin2://game/launch?offerIds={content_id}")),
-        launch_args: None,
-        is_installed: true,
-        install_size_bytes: None,
-        release_date: None,
-        controller_support: None,
-    })
+    let uri = format!("origin2://game/launch?offerIds={content_id}");
+    let mut game = make_pc_game("ea", content_id, title, true, Some(uri.clone()), Some(uri));
+    game.install_dir = install_dir;
+    Some(game)
 }
 
 /// Triggers uninstallation of an EA App / Origin game by scanning Windows
@@ -100,7 +82,6 @@ pub fn parse_installer_data_xml(xml: &str, install_dir: Option<String>) -> Optio
 pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::process::Command;
         use winreg::enums::HKEY_LOCAL_MACHINE;
         use winreg::RegKey;
 
@@ -113,10 +94,7 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
 
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let mut fallback_cmd: Option<String> = None;
-        for base in [
-            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        ] {
+        for base in UNINSTALL_REG_PATHS {
             let Ok(root) = hklm.open_subkey(base) else {
                 continue;
             };
@@ -138,30 +116,24 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
                     .trim()
                     .trim_end_matches(['\\', '/'])
                     .to_ascii_lowercase();
-                let display_name = sub
-                    .get_value::<String, _>("DisplayName")
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let publisher = sub
-                    .get_value::<String, _>("Publisher")
-                    .unwrap_or_default();
-                let key_lower = subkey_name.to_ascii_lowercase();
-                let cmd_lower = cmd.to_ascii_lowercase();
-
-                let dir_match = dir_norm
+                if dir_norm
                     .as_deref()
-                    .is_some_and(|d| !install_loc.is_empty() && install_loc == d);
-                if dir_match {
-                    if let Some((exe, args)) = crate::launchers::parse_command_string(cmd) {
-                        Command::new(&exe)
-                            .args(&args)
-                            .spawn()
-                            .map_err(|e| format!("Failed to run EA uninstaller '{exe}': {e}"))?;
-                        return Ok(());
-                    }
+                    .is_some_and(|d| !install_loc.is_empty() && install_loc == d)
+                    && spawn_uninstall_cmd(cmd, "EA")?
+                {
+                    return Ok(());
                 }
 
                 if fallback_cmd.is_none() {
+                    let display_name = sub
+                        .get_value::<String, _>("DisplayName")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let publisher = sub
+                        .get_value::<String, _>("Publisher")
+                        .unwrap_or_default();
+                    let key_lower = subkey_name.to_ascii_lowercase();
+                    let cmd_lower = cmd.to_ascii_lowercase();
                     let exact_key_match = gid_norm.as_deref().is_some_and(|g| key_lower == g);
                     let gid_match = exact_key_match
                         || (is_ea_publisher(&publisher)
@@ -181,11 +153,7 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
         }
 
         if let Some(cmd) = fallback_cmd {
-            if let Some((exe, args)) = crate::launchers::parse_command_string(&cmd) {
-                Command::new(&exe)
-                    .args(&args)
-                    .spawn()
-                    .map_err(|e| format!("Failed to run EA uninstaller '{exe}': {e}"))?;
+            if spawn_uninstall_cmd(&cmd, "EA")? {
                 return Ok(());
             }
         }
@@ -204,54 +172,31 @@ pub fn scan_installed_local() -> Vec<DiscoveredGame> {
 
 /// Checks whether a specific EA content ID is currently installed locally.
 pub fn check_installed_game(content_id: &str) -> Option<DiscoveredGame> {
-    let target = content_id.trim();
-    if target.is_empty() {
-        return None;
-    }
-    scan_installed_local()
-        .into_iter()
-        .find(|g| g.external_app_id.as_deref() == Some(target))
+    find_installed_by_id(scan_installed_local(), content_id)
 }
 
 /// Scans installed EA Desktop games and optionally fetches owned entitlements.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
-    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
-
-    for game in scan_installed_local() {
-        if let Some(ref id) = game.external_app_id {
-            games_by_id.insert(id.clone(), game);
-        }
-    }
+    let mut games_by_id = index_games_by_id(scan_installed_local());
 
     if include_owned {
-        if let Ok(Some(token)) = credentials::get_secret("ea_access_token") {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                match fetch_owned_games(trimmed).await {
-                    Ok(owned) => {
-                        for g in owned {
-                            if let Some(ref id) = g.external_app_id {
-                                games_by_id.entry(id.clone()).or_insert(g);
-                            }
-                        }
+        if let Some(token) = get_trimmed_secret("ea_access_token") {
+            match fetch_owned_games(&token).await {
+                Ok(owned) => merge_owned_games(&mut games_by_id, owned),
+                Err(e) => {
+                    let auth_err = e.contains("401") || e.contains("403");
+                    if auth_err || games_by_id.is_empty() {
+                        return Err(format!(
+                            "EA owned-library sync failed: {e}. Try signing in again in Settings → Stores."
+                        ));
                     }
-                    Err(e) => {
-                        let auth_err = e.contains("401") || e.contains("403");
-                        if auth_err || games_by_id.is_empty() {
-                            return Err(format!(
-                                "EA owned-library sync failed: {e}. Try signing in again in Settings → Stores."
-                            ));
-                        }
-                        eprintln!("[arcus][ea] owned-library sync failed (keeping installed games): {e}");
-                    }
+                    eprintln!("[arcus][ea] owned-library sync failed (keeping installed games): {e}");
                 }
             }
         }
     }
 
-    let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by_key(|a| a.title.to_lowercase());
-    Ok(out)
+    Ok(finalize_games(games_by_id))
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -260,38 +205,9 @@ fn is_ea_publisher(publisher: &str) -> bool {
     p == "ea" || p.starts_with("ea ") || p.starts_with("ea,") || p.contains("electronic arts")
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn decode_xml_bytes(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if bytes.len() >= 4 && bytes[0] == b'<' && bytes[1] == 0 {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    String::from_utf8_lossy(bytes)
-        .trim_start_matches('\u{feff}')
-        .to_string()
-}
-
 #[cfg(target_os = "windows")]
 fn read_installer_data_xml(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(decode_xml_bytes(&bytes))
+    read_xml_file(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -386,10 +302,7 @@ const EA_OWNED_GAMES_HASH: &str =
     "779f1cd1355699752e20c0b3877847f4e3010ef5de131c248e98f8eff84f0718";
 
 fn clean_ea_title(raw: &str) -> String {
-    raw.replace(['™', '®', '©'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    strip_trademarks_and_collapse_ws(raw)
 }
 
 /// Parses one page of EA's `getPreloadedOwnedGames` GraphQL response into
@@ -438,9 +351,7 @@ pub fn parse_ea_owned_games_json(
                 .get("isUngatedTrial")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let has_trial_details = item
-                .get("trialDetails")
-                .is_some_and(|v| !v.is_null());
+            let has_trial_details = item.get("trialDetails").is_some_and(|v| !v.is_null());
             if is_ungated_trial || has_trial_details {
                 continue;
             }
@@ -455,13 +366,13 @@ pub fn parse_ea_owned_games_json(
                 continue;
             }
 
-            let offer_id = item
+            let Some(offer_id) = item
                 .get("originOfferId")
                 .or_else(|| product.and_then(|p| p.get("originOfferId")))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let Some(offer_id) = offer_id else {
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
 
@@ -475,27 +386,15 @@ pub fn parse_ea_owned_games_json(
                 continue;
             }
 
-            let offer = offer_id.to_string();
-            out.push(DiscoveredGame {
+            let uri = format!("origin2://game/launch?offerIds={offer_id}");
+            out.push(make_pc_game(
+                "ea",
+                offer_id.to_string(),
                 title,
-                launcher_type: "ea".to_string(),
-                external_app_id: Some(offer.clone()),
-                edition_label: None,
-                platform_label: "PC".to_string(),
-                emulator_id: None,
-                emulator_profile_id: None,
-                multi_disc_group_key: None,
-                rom_path: None,
-                install_dir: None,
-                executable_path: None,
-                launch_uri: Some(format!("origin2://game/launch?offerIds={offer}")),
-                install_uri: Some(format!("origin2://game/launch?offerIds={offer}")),
-                launch_args: None,
-                is_installed: false,
-                install_size_bytes: None,
-                release_date: None,
-                controller_support: None,
-            });
+                false,
+                Some(uri.clone()),
+                Some(uri),
+            ));
         }
     }
 
@@ -507,10 +406,7 @@ async fn fetch_owned_games(token: &str) -> Result<Vec<DiscoveredGame>, String> {
 
     const MAX_EA_PAGES: usize = 20;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = build_http_client(20, "EA")?;
 
     let extensions = serde_json::json!({
         "persistedQuery": {

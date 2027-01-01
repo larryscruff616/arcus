@@ -9,7 +9,7 @@
 
 use crate::models::{normalize_controller_support, Game, GameSource, Series};
 use chrono::Utc;
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,6 +43,81 @@ use games::is_primary_or_sole_source;
 use games::normalize_external_app_id_for_lookup;
 #[cfg(test)]
 use backup::{append_path_suffix, is_auto_backup_filename};
+
+pub(super) fn with_tx<T>(
+    conn: &Connection,
+    begin_sql: &str,
+    label: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    conn.execute_batch(begin_sql)
+        .map_err(|e| format!("Failed to begin {label} transaction: {e}"))?;
+    match f() {
+        Ok(val) => {
+            if let Err(e) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("Failed to commit {label} transaction: {e}"));
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn with_immediate_tx<T>(
+    conn: &Connection,
+    label: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    with_tx(conn, "BEGIN IMMEDIATE", label, f)
+}
+
+pub(super) fn query_all<T, P, F>(
+    conn: &Connection,
+    sql: &str,
+    p: P,
+    f: F,
+) -> Result<Vec<T>, String>
+where
+    P: rusqlite::Params,
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(p, f).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn get_setting_json(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value_json FROM app_settings WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub(super) fn set_setting_json(conn: &Connection, key: &str, value_json: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value_json) VALUES (?1, ?2)",
+        params![key, value_json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn next_series_position(conn: &Connection, series_id: &str) -> i32 {
+    conn.query_row(
+        "SELECT COALESCE(MAX(series_position), -1) + 1 FROM games WHERE series_id = ?1",
+        params![series_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
 
 pub(super) const GAME_COLS: &str = "id, series_id, series_position, title, sort_title, description, \
     release_date, developer, publisher, controller_support, completion_status, is_favorite, is_hidden, \

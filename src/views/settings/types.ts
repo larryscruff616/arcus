@@ -1,30 +1,15 @@
 import {
-  CalendarRange,
-  Cpu,
-  Database,
-  HardDrive,
-  Layers,
-  Palette,
-  Sparkles,
-  Store,
+  CalendarRange, Cpu, Database, HardDrive, Layers, Palette, Sparkles, Store,
 } from 'lucide-react';
 import type { SettingsTab } from '../../store/ArcusStore';
 import type {
-  ArtworkProviderId,
-  CollectionVisibilitySettings,
-  Emulator,
-  EmulatorPlatform,
-  MetadataProviderId,
-  MetadataRoutingKey,
-  PlatformBannerEntry,
-  RetroArchCoreInfo,
+  ArtworkProviderId, CollectionVisibilitySettings, Emulator, EmulatorPlatform,
+  EmulatorPreset, GenerationRule, MetadataProviderId, MetadataRoutingKey,
+  PlatformBannerEntry, RetroArchCoreInfo,
 } from '../../types/arcus';
 import { LAUNCHER_LABELS } from '../../lib/format';
 
-export type CollectionVisibilityToggleKey = Exclude<
-  keyof CollectionVisibilitySettings,
-  'min_games_for_collection'
->;
+export type CollectionVisibilityToggleKey = Exclude<keyof CollectionVisibilitySettings, 'min_games_for_collection'>;
 
 export const COLLECTION_VISIBILITY_OPTIONS: { key: CollectionVisibilityToggleKey; label: string }[] = [
   { key: 'show_in_library', label: 'All Games Library' },
@@ -37,10 +22,7 @@ export const COLLECTION_VISIBILITY_OPTIONS: { key: CollectionVisibilityToggleKey
   { key: 'show_in_search', label: 'Search Results' },
 ];
 
-export function parseJsonStringArray(
-  raw: string | null | undefined,
-  keepEmpty = false
-): string[] {
+export function parseJsonStringArray(raw: string | null | undefined, keepEmpty = false): string[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
@@ -86,16 +68,18 @@ export function parseExcludePatternsInput(raw: string): string[] {
   return out;
 }
 
-export function cloneEmulatorDraft(emu: Emulator): Emulator {
-  return {
-    ...emu,
-    platforms: (emu.platforms ?? []).map((p) => ({ ...p })),
-  };
+export function collectPlatformSuggestions(generations: GenerationRule[], presets: EmulatorPreset[]): string[] {
+  const set = new Set<string>();
+  for (const g of generations) for (const p of g.platforms) if (p.trim()) set.add(p.trim());
+  for (const preset of presets) for (const p of preset.platforms) if (p.trim()) set.add(p.trim());
+  return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
-export function isRetroArchEmulator(
-  emu: Pick<Emulator, 'preset_id' | 'name' | 'executable_path'>
-): boolean {
+export function cloneEmulatorDraft(emu: Emulator): Emulator {
+  return { ...emu, platforms: (emu.platforms ?? []).map((p) => ({ ...p })) };
+}
+
+export function isRetroArchEmulator(emu: Pick<Emulator, 'preset_id' | 'name' | 'executable_path'>): boolean {
   return (
     emu.preset_id === 'retroarch' ||
     emu.name.toLowerCase().includes('retroarch') ||
@@ -103,22 +87,15 @@ export function isRetroArchEmulator(
   );
 }
 
-export function findMatchingRetroArchCore(
-  plat: EmulatorPlatform,
-  cores: RetroArchCoreInfo[]
-): RetroArchCoreInfo | null {
-  if (plat.profile_name === null) {
-    return null;
-  }
+export function findMatchingRetroArchCore(plat: EmulatorPlatform, cores: RetroArchCoreInfo[]): RetroArchCoreInfo | null {
+  if (plat.profile_name === null) return null;
   if (plat.profile_name) {
     const byName = cores.find((c) => c.name === plat.profile_name);
     if (byName) return byName;
   }
   const argsLower = (plat.launch_args_template ?? '').toLowerCase();
   if (argsLower) {
-    const byFile = cores.find(
-      (c) => c.core_file && argsLower.includes(c.core_file.toLowerCase())
-    );
+    const byFile = cores.find((c) => c.core_file && argsLower.includes(c.core_file.toLowerCase()));
     if (byFile) return byFile;
   }
   return null;
@@ -142,14 +119,8 @@ export const NAV_TABS: NavTabDef[] = [
 ];
 
 export const ROUTING_SOURCE_LABELS: Record<MetadataRoutingKey, string> = {
-  gog: 'GOG',
-  steam: 'Steam',
-  epic: 'Epic Games',
-  ea: 'EA App',
-  xbox: 'Xbox',
-  ubisoft: 'Ubisoft Connect',
-  emulator: 'ROMs / Emulators',
-  custom: 'Manual / Custom',
+  gog: 'GOG', steam: 'Steam', epic: 'Epic Games', ea: 'EA App',
+  xbox: 'Xbox', ubisoft: 'Ubisoft Connect', emulator: 'ROMs / Emulators', custom: 'Manual / Custom',
 };
 
 export const METADATA_PROVIDER_OPTIONS: { value: MetadataProviderId; label: string }[] = [
@@ -161,45 +132,26 @@ export const METADATA_PROVIDER_OPTIONS: { value: MetadataProviderId; label: stri
 
 export const ARTWORK_PROVIDER_OPTIONS: { value: ArtworkProviderId; label: string }[] = [
   { value: 'same', label: 'Same as Metadata' },
-  { value: 'igdb', label: 'IGDB' },
-  { value: 'gog', label: 'GOG' },
-  { value: 'steam', label: 'Steam' },
-  { value: 'launchbox', label: 'LaunchBox' },
+  ...METADATA_PROVIDER_OPTIONS,
   { value: 'steamgriddb', label: 'SteamGridDB' },
 ];
 
 export const BANNER_GROUP_ORDER = [
-  'PC Storefronts',
-  'Collections',
-  'Nintendo',
-  'PlayStation',
-  'Sega',
-  'Xbox',
-  'Classics & Arcade',
+  'PC Storefronts', 'Collections', 'Nintendo', 'PlayStation', 'Sega', 'Xbox', 'Classics & Arcade',
 ] as const;
 
 export type BannerGroupName = (typeof BANNER_GROUP_ORDER)[number];
 
 export const PC_STOREFRONT_BANNER_IDS = [
-  'gog',
-  'steam',
-  'epic-games',
-  'ea-app',
-  'xbox-pc',
-  'ubisoft-connect',
-  'pc',
+  'gog', 'steam', 'epic-games', 'ea-app', 'xbox-pc', 'ubisoft-connect', 'pc',
 ] as const;
 
-export const PC_STOREFRONT_ORDER_MAP = new Map<string, number>(
-  PC_STOREFRONT_BANNER_IDS.map((id, idx) => [id, idx])
-);
+export const PC_STOREFRONT_ORDER_MAP = new Map<string, number>(PC_STOREFRONT_BANNER_IDS.map((id, idx) => [id, idx]));
 
-export function getBannerGroup(plat: PlatformBannerEntry): BannerGroupName {
-  if (plat.id === 'multi-system' || (plat.category ?? '').toLowerCase() === 'collections') {
-    return 'Collections';
-  }
-  if (PC_STOREFRONT_ORDER_MAP.has(plat.id)) return 'PC Storefronts';
+function getBannerGroup(plat: PlatformBannerEntry): BannerGroupName {
   const cat = (plat.category ?? '').toLowerCase();
+  if (plat.id === 'multi-system' || cat === 'collections') return 'Collections';
+  if (PC_STOREFRONT_ORDER_MAP.has(plat.id)) return 'PC Storefronts';
   if (cat === 'nintendo') return 'Nintendo';
   if (cat === 'playstation') return 'PlayStation';
   if (cat === 'sega') return 'Sega';
@@ -212,19 +164,13 @@ export function groupBannerPlatforms(
 ): { group: BannerGroupName; platforms: PlatformBannerEntry[] }[] {
   const buckets = new Map<BannerGroupName, PlatformBannerEntry[]>();
   for (const name of BANNER_GROUP_ORDER) buckets.set(name, []);
-  for (const plat of platforms) {
-    buckets.get(getBannerGroup(plat))!.push(plat);
-  }
+  for (const plat of platforms) buckets.get(getBannerGroup(plat))!.push(plat);
   const result: { group: BannerGroupName; platforms: PlatformBannerEntry[] }[] = [];
   for (const group of BANNER_GROUP_ORDER) {
     const items = buckets.get(group)!;
     if (items.length === 0) continue;
     if (group === 'PC Storefronts') {
-      items.sort(
-        (a, b) =>
-          (PC_STOREFRONT_ORDER_MAP.get(a.id) ?? 999) -
-          (PC_STOREFRONT_ORDER_MAP.get(b.id) ?? 999)
-      );
+      items.sort((a, b) => (PC_STOREFRONT_ORDER_MAP.get(a.id) ?? 999) - (PC_STOREFRONT_ORDER_MAP.get(b.id) ?? 999));
     } else {
       items.sort((a, b) => a.name.localeCompare(b.name));
     }

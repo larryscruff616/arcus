@@ -7,15 +7,10 @@ export function RemoveConfirmModal() {
   if (!removeConfirm || removeConfirm.gameIds.length === 0) return null;
 
   const ids = removeConfirm.gameIds;
-  const matchingGames = games.filter((g) => ids.includes(g.id));
   const isSingle = ids.length === 1;
-  const singleTitle = matchingGames[0]?.title ?? 'this game';
+  const singleTitle = games.find((g) => ids.includes(g.id))?.title ?? 'this game';
   const heading = isSingle ? `Remove "${singleTitle}"?` : `Remove ${ids.length} games?`;
-
-  const handleAction = (blacklist: boolean) => {
-    void removeOrBlacklistGames(ids, blacklist);
-    closeRemoveConfirm();
-  };
+  const handleAction = (blacklist: boolean) => { void removeOrBlacklistGames(ids, blacklist); closeRemoveConfirm(); };
 
   return (
     <ModalShell
@@ -33,27 +28,9 @@ export function RemoveConfirmModal() {
       title={heading}
       footer={
         <>
-          <button
-            type="button"
-            onClick={closeRemoveConfirm}
-            className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={() => handleAction(false)}
-            className="rounded-none border border-white/12 bg-[#1F2738] px-3 py-1 text-[12px] font-semibold text-slate-100 transition-colors hover:bg-[#283248]"
-          >
-            Remove
-          </button>
-          <button
-            type="button"
-            onClick={() => handleAction(true)}
-            className="rounded-none border border-rose-500/40 bg-rose-500/20 px-3 py-1 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/30"
-          >
-            Blacklist
-          </button>
+          <button type="button" onClick={closeRemoveConfirm} className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white">Cancel</button>
+          <button type="button" onClick={() => handleAction(false)} className="rounded-none border border-white/12 bg-[#1F2738] px-3 py-1 text-[12px] font-semibold text-slate-100 transition-colors hover:bg-[#283248]">Remove</button>
+          <button type="button" onClick={() => handleAction(true)} className="rounded-none border border-rose-500/40 bg-rose-500/20 px-3 py-1 text-[12px] font-semibold text-rose-200 transition-colors hover:bg-rose-500/30">Blacklist</button>
         </>
       }
     >
@@ -62,14 +39,11 @@ export function RemoveConfirmModal() {
           Arcus will never delete game files or ROMs from your disk.
         </p>
         <p>
-          <strong className="text-slate-100">Remove</strong> takes{' '}
-          {isSingle ? 'this game' : 'these games'} out of your Arcus library.{' '}
+          <strong className="text-slate-100">Remove</strong> takes {isSingle ? 'this game' : 'these games'} out of your Arcus library.{' '}
           {isSingle ? 'It' : 'They'} will re-appear on the next sync.
         </p>
         <p>
-          <strong className="text-slate-100">Blacklist</strong> removes{' '}
-          {isSingle ? 'it' : 'them'} and prevents future syncs from re-importing{' '}
-          {isSingle ? 'it' : 'them'}. You can restore blacklisted items anytime in{' '}
+          <strong className="text-slate-100">Blacklist</strong> removes {isSingle ? 'it' : 'them'} and prevents future syncs from re-importing {isSingle ? 'it' : 'them'}. You can restore blacklisted items anytime in{' '}
           <span className="text-slate-100">Settings → Data → Blacklist</span>.
         </p>
       </div>

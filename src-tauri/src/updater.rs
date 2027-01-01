@@ -712,108 +712,92 @@ pub async fn download_and_launch_update(download_url: &str) -> Result<(), String
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
-        let mut resp = client
-            .get(download_url)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to download update installer: {}", e))?;
+    let mut resp = client
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download update installer: {}", e))?;
 
-        if !resp.status().is_success() {
-            return Err(format!(
-                "Update download failed with HTTP {}",
-                resp.status()
-            ));
-        }
+    if !resp.status().is_success() {
+        return Err(format!("Update download failed with HTTP {}", resp.status()));
+    }
+    if resp.content_length().is_some_and(|len| len > MAX_UPDATER_BYTES as u64) {
+        return Err(format!(
+            "Update installer exceeds maximum allowed size of {} MB.",
+            MAX_UPDATER_BYTES / (1024 * 1024)
+        ));
+    }
 
-        if let Some(len) = resp.content_length() {
-            if len > MAX_UPDATER_BYTES as u64 {
-                return Err(format!(
-                    "Update installer exceeds maximum allowed size of {} MB.",
-                    MAX_UPDATER_BYTES / (1024 * 1024)
-                ));
+    struct TempFileGuard {
+        path: std::path::PathBuf,
+        armed: bool,
+    }
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
             }
         }
+    }
 
-        let unique_name = format!("{}-{}", uuid::Uuid::new_v4(), filename);
-        let dest_path = std::env::temp_dir().join(&unique_name);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest_path)
-            .map_err(|e| format!("Failed to create temp file for update installer: {}", e))?;
+    let dest_path = std::env::temp_dir().join(format!("{}-{}", uuid::Uuid::new_v4(), filename));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_path)
+        .map_err(|e| format!("Failed to create temp file for update installer: {}", e))?;
+    let mut temp_guard = TempFileGuard { path: dest_path.clone(), armed: true };
 
-        let mut hasher = Sha256::new();
-        let mut total_bytes: usize = 0;
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    total_bytes = total_bytes.saturating_add(chunk.len());
-                    if total_bytes > MAX_UPDATER_BYTES {
-                        drop(file);
-                        let _ = std::fs::remove_file(&dest_path);
-                        return Err(format!(
-                            "Update installer exceeds maximum allowed size of {} MB.",
-                            MAX_UPDATER_BYTES / (1024 * 1024)
-                        ));
-                    }
-                    hasher.update(&chunk);
-                    if let Err(e) = file.write_all(&chunk) {
-                        drop(file);
-                        let _ = std::fs::remove_file(&dest_path);
-                        return Err(format!("Failed to write update installer bytes: {}", e));
-                    }
+    let mut hasher = Sha256::new();
+    let mut total_bytes: usize = 0;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > MAX_UPDATER_BYTES {
+                    return Err(format!(
+                        "Update installer exceeds maximum allowed size of {} MB.",
+                        MAX_UPDATER_BYTES / (1024 * 1024)
+                    ));
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&dest_path);
-                    return Err(format!("Failed to read update installer bytes: {}", e));
-                }
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .map_err(|e| format!("Failed to write update installer bytes: {}", e))?;
             }
+            Ok(None) => break,
+            Err(e) => return Err(format!("Failed to read update installer bytes: {}", e)),
         }
-        if let Err(e) = file.flush() {
-            drop(file);
-            let _ = std::fs::remove_file(&dest_path);
-            return Err(format!("Failed to flush update installer file: {}", e));
-        }
-        drop(file);
+    }
+    file.flush()
+        .map_err(|e| format!("Failed to flush update installer file: {}", e))?;
+    drop(file);
 
-        if total_bytes == 0 {
-            let _ = std::fs::remove_file(&dest_path);
-            return Err("Downloaded update installer is empty.".to_string());
-        }
+    if total_bytes == 0 {
+        return Err("Downloaded update installer is empty.".to_string());
+    }
 
-        let actual_sha256 = hasher.finalize_hex();
-        let expected_sha256 = match fetch_expected_installer_sha256(&client, download_url, &filename).await {
-            Ok(hash) => hash,
-            Err(e) => {
-                let _ = std::fs::remove_file(&dest_path);
-                return Err(e);
-            }
-        };
-        if let Err(e) = verify_sha256_digest(&actual_sha256, &expected_sha256) {
-            let _ = std::fs::remove_file(&dest_path);
-            return Err(e);
-        }
+    let actual_sha256 = hasher.finalize_hex();
+    let expected_sha256 = fetch_expected_installer_sha256(&client, download_url, &filename).await?;
+    verify_sha256_digest(&actual_sha256, &expected_sha256)?;
 
-        let lower = filename.to_ascii_lowercase();
-        if lower.ends_with(".exe") {
-            std::process::Command::new(&dest_path)
-                .args(["/P", "/UPDATE", "/R"])
-                .spawn()
-                .map_err(|e| format!("Failed to launch NSIS installer: {}", e))?;
-        } else if lower.ends_with(".msi") {
-            let path_str = dest_path.to_string_lossy().to_string();
-            std::process::Command::new("msiexec")
-                .args(["/i", &path_str, "/passive"])
-                .spawn()
-                .map_err(|e| format!("Failed to launch MSI installer: {}", e))?;
-        } else {
-            let _ = std::fs::remove_file(&dest_path);
-            return Err(format!("Unsupported installer file type: {}", filename));
-        }
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        std::process::Command::new(&dest_path)
+            .args(["/P", "/UPDATE", "/R"])
+            .spawn()
+            .map_err(|e| format!("Failed to launch NSIS installer: {}", e))?;
+    } else if lower.ends_with(".msi") {
+        let path_str = dest_path.to_string_lossy().to_string();
+        std::process::Command::new("msiexec")
+            .args(["/i", &path_str, "/passive"])
+            .spawn()
+            .map_err(|e| format!("Failed to launch MSI installer: {}", e))?;
+    } else {
+        return Err(format!("Unsupported installer file type: {}", filename));
+    }
 
-        Ok(())
+    temp_guard.armed = false;
+    Ok(())
     }
 }
 

@@ -18,31 +18,26 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
+    return () => { mountedRef.current = false; };
   }, []);
 
   const runCheck = useCallback(async () => {
     const reqId = ++reqIdRef.current;
-    setLoading(true);
-    setError(null);
+    setLoading(true); setError(null);
     try {
       const result = await arcusApi.checkMissingFiles();
-      if (!mountedRef.current || reqId !== reqIdRef.current) return;
-      setEntries(Array.isArray(result) ? result : []);
+      if (mountedRef.current && reqId === reqIdRef.current) setEntries(Array.isArray(result) ? result : []);
     } catch (err) {
-      if (!mountedRef.current || reqId !== reqIdRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-      setEntries([]);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+        setEntries([]);
+      }
     } finally {
       if (mountedRef.current && reqId === reqIdRef.current) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    void runCheck();
-  }, [runCheck]);
+  useEffect(() => { void runCheck(); }, [runCheck]);
 
   // Prune rows whose source has already been removed from the library.
   useEffect(() => {
@@ -60,16 +55,11 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
       setEntries((prev) => prev.filter((item) => item.source_id !== entry.source_id));
       return;
     }
-    if (sources.length <= 1) {
-      requestRemoveGames([entry.game_id]);
-      return;
-    }
+    if (sources.length <= 1) { requestRemoveGames([entry.game_id]); return; }
     setRemovingSourceId(entry.source_id);
     try {
       await arcusApi.unlinkGameSource(entry.source_id);
-      if (mountedRef.current) {
-        setEntries((prev) => prev.filter((item) => item.source_id !== entry.source_id));
-      }
+      if (mountedRef.current) setEntries((prev) => prev.filter((item) => item.source_id !== entry.source_id));
       pushToast(`Removed broken source from "${entry.game_title}".`, 'success');
       await refreshLibrary();
     } catch (err) {
@@ -103,27 +93,16 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
       }
       headerExtra={
         <button
-          type="button"
-          disabled={loading}
-          onClick={() => void runCheck()}
+          type="button" disabled={loading} onClick={() => void runCheck()}
           className="inline-flex items-center gap-1.5 rounded-none border border-white/10 bg-[#161B26] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:opacity-50"
         >
-          <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-          Re-check
+          <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} /> Re-check
         </button>
       }
       footer={
         <>
-          <span className="text-[11px] text-slate-400">
-            Arcus never deletes files from disk when removing entries.
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-none border border-white/10 bg-[#161B26] px-3 py-1 text-[12px] font-medium text-slate-200 transition-colors hover:bg-white/6 hover:text-white"
-          >
-            Close
-          </button>
+          <span className="text-[11px] text-slate-400">Arcus never deletes files from disk when removing entries.</span>
+          <button type="button" onClick={onClose} className="rounded-none border border-white/10 bg-[#161B26] px-3 py-1 text-[12px] font-medium text-slate-200 transition-colors hover:bg-white/6 hover:text-white">Close</button>
         </>
       }
     >
@@ -141,9 +120,7 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
         <div className="flex h-48 flex-col items-center justify-center gap-2 text-center">
           <CheckCircle2 className="h-6 w-6 text-[#06C8C8]" />
           <p className="text-[13px] font-semibold text-slate-100">All game files look good.</p>
-          <p className="text-[11px] text-slate-400">
-            No missing executables or broken ROM paths were detected.
-          </p>
+          <p className="text-[11px] text-slate-400">No missing executables or broken ROM paths were detected.</p>
         </div>
       ) : (
         <div className="overflow-x-auto border border-white/10 bg-[#131722]">
@@ -161,20 +138,11 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
               {entries.map((entry) => (
                 <tr key={entry.source_id} className="transition-colors hover:bg-white/[0.03]">
                   <td className="px-3 py-2 font-medium text-slate-100">{entry.game_title}</td>
-                  <td className="px-3 py-2 text-[11px] whitespace-nowrap text-slate-300 uppercase">
-                    {entry.source_type}
-                  </td>
+                  <td className="px-3 py-2 text-[11px] whitespace-nowrap text-slate-300 uppercase">{entry.source_type}</td>
                   <td className="px-3 py-2 whitespace-nowrap">
-                    <span className="rounded-none border border-white/10 bg-[#0E1015] px-1.5 py-0.5 text-[10px] text-slate-300">
-                      {entry.platform}
-                    </span>
+                    <span className="rounded-none border border-white/10 bg-[#0E1015] px-1.5 py-0.5 text-[10px] text-slate-300">{entry.platform}</span>
                   </td>
-                  <td
-                    className="max-w-[300px] truncate px-3 py-2 font-mono text-[11px] text-rose-300/90"
-                    title={entry.executable_path}
-                  >
-                    {entry.executable_path}
-                  </td>
+                  <td className="max-w-[300px] truncate px-3 py-2 font-mono text-[11px] text-rose-300/90" title={entry.executable_path}>{entry.executable_path}</td>
                   <td className="px-3 py-2 text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1.5">
                       <button
@@ -182,20 +150,14 @@ export function MissingFilesModal({ onClose }: { onClose: () => void }) {
                         onClick={() => setActiveModal({ type: 'edit_game', gameId: entry.game_id })}
                         className="inline-flex items-center gap-1 rounded-none border border-white/10 bg-[#161B26] px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white"
                       >
-                        <Edit3 className="h-3 w-3" />
-                        Edit Game
+                        <Edit3 className="h-3 w-3" /> Edit Game
                       </button>
                       <button
-                        type="button"
-                        disabled={removingSourceId !== null}
+                        type="button" disabled={removingSourceId !== null}
                         onClick={() => void handleRemoveEntry(entry)}
                         className="inline-flex items-center gap-1 rounded-none border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
                       >
-                        {removingSourceId === entry.source_id ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-3 w-3" />
-                        )}
+                        {removingSourceId === entry.source_id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
                         Remove
                       </button>
                     </div>

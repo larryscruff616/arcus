@@ -1,76 +1,26 @@
-import React, {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type {
-  AppSettings,
-  AppUpdateInfo,
-  BannerManifest,
-  BlacklistedItem,
-  BlacklistGameEntry,
-  BlacklistSourceType,
-  BulkSelectedMetadataRequest,
-  BulkUpdateGamesRequest,
-  CompletionStatus,
-  Emulator,
-  Game,
-  LauncherType,
-  LibraryFilterState,
-  Series,
-  StoreLauncherType,
-  StoreSyncStatus,
+  AppSettings, AppUpdateInfo, BannerManifest, BlacklistedItem, BlacklistGameEntry,
+  BlacklistSourceType, BulkSelectedMetadataRequest, BulkUpdateGamesRequest, CompletionStatus,
+  Emulator, Game, LauncherType, LibraryFilterState, Series, StoreLauncherType, StoreSyncStatus,
   SyncStatus,
 } from '../types/arcus';
 import { arcusApi, isTauriRuntime } from '../lib/api';
+import { compareNamesAZ, ensureCollectionSuffix, LAUNCHER_LABELS, STORE_LAUNCHERS, toSmartTitleCase } from '../lib/format';
 import {
-  compareNamesAZ,
-  ensureCollectionSuffix,
-  LAUNCHER_LABELS,
-  STORE_LAUNCHERS,
-  toSmartTitleCase,
-} from '../lib/format';
-import {
-  collectSeriesSubtreeIds,
-  DEFAULT_FILTERS,
-  DEFAULT_SETTINGS,
-  EMPTY_BANNER_MAP,
-  EMPTY_SYNC_STATUS,
-  errMessage,
-  normalizeGame,
-  normalizeSettings,
-  parsePersistedFilters,
-  readStartupCache,
-  writeStartupCache,
+  collectSeriesSubtreeIds, DEFAULT_FILTERS, DEFAULT_SETTINGS, EMPTY_BANNER_MAP, EMPTY_SYNC_STATUS,
+  errMessage, normalizeGame, normalizeSettings, parsePersistedFilters, readStartupCache, writeStartupCache,
 } from './defaults';
 import type {
-  ArcusContextValue,
-  ArcusCoreContextValue,
-  BannerSettingsContextValue,
-  CollectionDropHoverContextValue,
-  ContextMenuContextValue,
-  ContextMenuState,
-  StartupCacheSnapshot,
-  SyncContextValue,
-  ToastMessage,
-  ToastsContextValue,
+  ArcusContextValue, ArcusCoreContextValue, BannerSettingsContextValue,
+  CollectionDropHoverContextValue, ContextMenuContextValue, ContextMenuState,
+  StartupCacheSnapshot, SyncContextValue, ToastMessage, ToastsContextValue,
 } from './types';
 import { useNavigation } from './useNavigation';
 import { useSettingsPersistence } from './useSettingsPersistence';
 
-export type {
-  ActiveModal,
-  ActiveView,
-  ContextMenuState,
-  PendingViewScrollRestore,
-  SettingsTab,
-  ToastMessage,
-} from './types';
+export type { ActiveModal, ActiveView, ContextMenuState, PendingViewScrollRestore, SettingsTab, ToastMessage } from './types';
 
 const ArcusCoreContext = createContext<ArcusCoreContextValue | null>(null);
 const SyncContext = createContext<SyncContextValue | null>(null);
@@ -81,48 +31,95 @@ const CollectionDropHoverContext = createContext<CollectionDropHoverContextValue
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-function resetRunningStores(
-  stores: Record<string, StoreSyncStatus>,
-  fallbackPhase: StoreSyncStatus['phase']
-): Record<string, StoreSyncStatus> {
+function resetRunningStores(stores: Record<string, StoreSyncStatus>, fallbackPhase: StoreSyncStatus['phase']): Record<string, StoreSyncStatus> {
   const next: Record<string, StoreSyncStatus> = {};
   for (const [key, entry] of Object.entries(stores)) {
-    next[key] =
-      entry.is_running || entry.phase === 'cancelling'
-        ? { ...entry, is_running: false, phase: fallbackPhase }
-        : entry;
+    next[key] = entry.is_running || entry.phase === 'cancelling' ? { ...entry, is_running: false, phase: fallbackPhase } : entry;
   }
   return next;
 }
 
+const finishSyncState = (prev: SyncStatus, phase: StoreSyncStatus['phase']): SyncStatus => ({
+  ...prev, is_syncing: false, active_store: null, stores: resetRunningStores(prev.stores, phase),
+});
+
+function mergeIncomingSettings(current: AppSettings, normSettings: AppSettings): AppSettings {
+  const mergedStores = { ...current.stores };
+  for (const key of STORE_LAUNCHERS) {
+    if (normSettings.stores?.[key]) {
+      mergedStores[key] = {
+        ...(mergedStores[key] ?? normSettings.stores[key]!),
+        connected: normSettings.stores[key]!.connected,
+        last_synced_at: normSettings.stores[key]!.last_synced_at,
+        last_game_count: normSettings.stores[key]!.last_game_count,
+      };
+    }
+  }
+  return {
+    ...current,
+    stores: mergedStores,
+    has_igdb_credentials: normSettings.has_igdb_credentials,
+    has_steamgriddb_key: normSettings.has_steamgriddb_key,
+  };
+}
+
+function mergeIncomingSyncStatus(prev: SyncStatus, incoming: SyncStatus): SyncStatus {
+  const mergedStores: Record<string, StoreSyncStatus> = { ...incoming.stores };
+  let hasCancelling = false;
+  for (const [storeKey, prevEntry] of Object.entries(prev.stores)) {
+    const nextEntry = mergedStores[storeKey];
+    if (
+      prevEntry.phase === 'cancelling' && prevEntry.is_running &&
+      nextEntry?.is_running && nextEntry.phase !== 'cancelled' &&
+      nextEntry.phase !== 'complete' && nextEntry.phase !== 'error'
+    ) {
+      mergedStores[storeKey] = { ...nextEntry, phase: 'cancelling', is_running: true };
+      hasCancelling = true;
+    }
+  }
+  return hasCancelling
+    ? { ...incoming, is_syncing: true, active_store: incoming.active_store ?? prev.active_store, stores: mergedStores }
+    : incoming;
+}
+
+function buildBlacklistEntries(gameIds: string[], games: Game[]): { entries: BlacklistGameEntry[]; removeOnlyGameIds: string[] } {
+  const entries: BlacklistGameEntry[] = [];
+  const removeOnlyGameIds: string[] = [];
+  for (const id of gameIds) {
+    const game = games.find((g) => g.id === id);
+    const nonCustomSources = (game?.sources ?? []).filter((s) => s.launcher_type !== 'custom');
+    const gameEntries = nonCustomSources.flatMap((src): BlacklistGameEntry[] => {
+      if (src.launcher_type === 'custom') return [];
+      const sourceType: BlacklistSourceType = src.launcher_type === 'emulator' ? 'rom' : src.launcher_type;
+      const identifier = src.external_app_id?.trim() || src.rom_path?.trim() || src.executable_path?.trim() || '';
+      return identifier ? [{ game_id: id, source_type: sourceType, identifier, title: game?.title ?? id }] : [];
+    });
+    if (gameEntries.length === 0) removeOnlyGameIds.push(id);
+    else entries.push(...gameEntries);
+  }
+  return { entries, removeOnlyGameIds };
+}
+
 export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const initialCacheRef = useRef<StartupCacheSnapshot | null | undefined>(undefined);
-  if (initialCacheRef.current === undefined) {
-    initialCacheRef.current = readStartupCache();
-  }
+  if (initialCacheRef.current === undefined) initialCacheRef.current = readStartupCache();
   const initialCache = initialCacheRef.current;
 
   const [isLoading, setIsLoading] = useState(initialCache === null);
   const [loadError, setLoadError] = useState<string | null>(null);
-
-  // Real SQLite-backed state (seeded synchronously from startup cache when available)
   const [games, setGames] = useState<Game[]>(() => initialCache?.games ?? []);
   const [series, setSeries] = useState<Series[]>(() => initialCache?.series ?? []);
   const [emulators, setEmulators] = useState<Emulator[]>([]);
   const [blacklist, setBlacklist] = useState<BlacklistedItem[]>([]);
   const [settings, setSettings] = useState<AppSettings>(() => initialCache?.settings ?? DEFAULT_SETTINGS);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(EMPTY_SYNC_STATUS);
-  const [bannerManifest, setBannerManifest] = useState<BannerManifest | null>(
-    () => initialCache?.bannerManifest ?? null
-  );
-
+  const [bannerManifest, setBannerManifest] = useState<BannerManifest | null>(() => initialCache?.bannerManifest ?? null);
   const [filters, setFilters] = useState<LibraryFilterState>(() => {
     if (!initialCache) return DEFAULT_FILTERS;
     const base: LibraryFilterState = { ...DEFAULT_FILTERS, view_mode: initialCache.settings.library_view_mode };
-    const validGenIds = new Set(initialCache.settings.generations.map((g) => g.id));
     const restored = parsePersistedFilters(
       initialCache.settings.saved_library_filters_json,
-      validGenIds,
+      new Set(initialCache.settings.generations.map((g) => g.id)),
       initialCache.settings.library_view_mode
     );
     return restored ? { ...base, ...restored } : base;
@@ -139,136 +136,60 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const [settingsLoadedFromBackend, setSettingsLoadedFromBackend] = useState(false);
 
   // Refs kept in sync every render so hot-path callbacks stay referentially stable
-  const gamesRef = useRef<Game[]>(games); gamesRef.current = games;
-  const seriesRef = useRef<Series[]>(series); seriesRef.current = series;
-  const settingsRef = useRef<AppSettings>(settings); settingsRef.current = settings;
-  const bannerManifestRef = useRef<BannerManifest | null>(bannerManifest); bannerManifestRef.current = bannerManifest;
-  const selectedKeysRef = useRef<string[]>(selectedKeys); selectedKeysRef.current = selectedKeys;
-  const lastSelectedKeyRef = useRef<string | null>(lastSelectedKey); lastSelectedKeyRef.current = lastSelectedKey;
+  const gamesRef = useRef(games); gamesRef.current = games;
+  const seriesRef = useRef(series); seriesRef.current = series;
+  const settingsRef = useRef(settings); settingsRef.current = settings;
+  const bannerManifestRef = useRef(bannerManifest); bannerManifestRef.current = bannerManifest;
+  const selectedKeysRef = useRef(selectedKeys); selectedKeysRef.current = selectedKeys;
+  const lastSelectedKeyRef = useRef(lastSelectedKey); lastSelectedKeyRef.current = lastSelectedKey;
   const lastSelectionActionRef = useRef<'select' | 'deselect'>('select');
-  const filtersRef = useRef<LibraryFilterState>(filters); filtersRef.current = filters;
-  const syncStatusRef = useRef<SyncStatus>(syncStatus); syncStatusRef.current = syncStatus;
+  const filtersRef = useRef(filters); filtersRef.current = filters;
+  const syncStatusRef = useRef(syncStatus); syncStatusRef.current = syncStatus;
   const hasHydratedFiltersRef = useRef(false);
   const userMutatedFiltersRef = useRef(false);
-  const lastSavedFiltersJsonRef = useRef<string | null>(
-    initialCache?.settings.saved_library_filters_json ?? null
-  );
-  const mutationVersionRef = useRef<number>(0);
-  const inFlightMutationsRef = useRef<number>(0);
-  const lastReconcileRef = useRef<number>(0);
-
+  const lastSavedFiltersJsonRef = useRef<string | null>(initialCache?.settings.saved_library_filters_json ?? null);
+  const mutationVersionRef = useRef(0);
+  const inFlightMutationsRef = useRef(0);
+  const lastReconcileRef = useRef(0);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshQueuedRef = useRef(false);
 
-  const pushToast = useCallback(
-    (
-      message: string,
-      tone: ToastMessage['tone'] = 'info',
-      options?: { silent?: boolean }
-    ) => {
-      if (options?.silent) return;
-      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, tone === 'error' ? 5500 : 3200);
-    },
-    []
-  );
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'info', options?: { silent?: boolean }) => {
+    if (options?.silent) return;
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    window.setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), tone === 'error' ? 5500 : 3200);
   }, []);
+  const dismissToast = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
-  const {
-    activeView,
-    selectedGameId,
-    selectedSeriesId,
-    seriesHubFilters,
-    seriesHubShowHidden,
-    setSeriesHubShowHidden,
-    seriesListShowHidden,
-    setSeriesListShowHidden,
-    isPreviousViewSeriesHub,
-    activeSettingsTab,
-    setActiveSettingsTab,
-    settingsModalOpen,
-    openSettingsModal,
-    closeSettingsModal,
-    activeModal,
-    setActiveModal,
-    removeConfirm,
-    setRemoveConfirm,
-    requestRemoveGames,
-    closeRemoveConfirm,
-    hasOpenModal,
-    canGoBack,
-    goBack,
-    libraryScrollTopRef,
-    pendingLibraryScrollRestore,
-    clearPendingLibraryScrollRestore,
-    viewScrollTopRef,
-    pendingViewScrollRestore,
-    clearPendingViewScrollRestore,
-    navigateLibrary,
-    navigateSeriesList,
-    navigateSeriesHub,
-    clearSeriesHubFilters,
-    navigateGameDetail,
-    navigateSettings,
-    activeViewRef,
-    selectedGameIdRef,
-    selectedSeriesIdRef,
-    navigateLibraryRef,
-    navigateSeriesListRef,
-  } = useNavigation({
-    seriesRef,
-    filtersRef,
-    setFilters,
-    userMutatedFiltersRef,
-    setSelectedKeys,
-    setLastSelectedKey,
-    lastSelectedKeyRef,
-    lastSelectionActionRef,
+  const nav = useNavigation({
+    seriesRef, filtersRef, setFilters, userMutatedFiltersRef,
+    setSelectedKeys, setLastSelectedKey, lastSelectedKeyRef, lastSelectionActionRef,
   });
+  const {
+    activeView, selectedGameId, selectedSeriesId, seriesHubFilters, seriesHubShowHidden,
+    setSeriesHubShowHidden, seriesListShowHidden, setSeriesListShowHidden, isPreviousViewSeriesHub,
+    activeSettingsTab, setActiveSettingsTab, settingsModalOpen, openSettingsModal, closeSettingsModal,
+    activeModal, setActiveModal, removeConfirm, setRemoveConfirm, requestRemoveGames, closeRemoveConfirm,
+    hasOpenModal, canGoBack, goBack, libraryScrollTopRef, pendingLibraryScrollRestore,
+    clearPendingLibraryScrollRestore, viewScrollTopRef, pendingViewScrollRestore, clearPendingViewScrollRestore,
+    navigateLibrary, navigateSeriesList, navigateSeriesHub, clearSeriesHubFilters, navigateGameDetail,
+    navigateSettings, activeViewRef, selectedGameIdRef, selectedSeriesIdRef, navigateLibraryRef, navigateSeriesListRef,
+  } = nav;
 
   const {
-    settingsSaveTimerRef,
-    pendingSettingsPatchRef,
-    settingsSaveInFlightRef,
-    flushPendingSettingsSaveAsync,
-    cancelPendingSaves,
-    registerBeforeExitFlush,
-    updateSettings,
-    updateSettingsNow,
+    settingsSaveTimerRef, pendingSettingsPatchRef, settingsSaveInFlightRef,
+    flushPendingSettingsSaveAsync, cancelPendingSaves, registerBeforeExitFlush, updateSettings, updateSettingsNow,
   } = useSettingsPersistence({
-    settings,
-    setSettings,
-    settingsRef,
-    settingsLoadedFromBackend,
-    filters,
-    setFilters,
-    filtersRef,
-    hasHydratedFiltersRef,
-    userMutatedFiltersRef,
-    lastSavedFiltersJsonRef,
-    pushToast,
+    settings, setSettings, settingsRef, settingsLoadedFromBackend, filters, setFilters,
+    filtersRef, hasHydratedFiltersRef, userMutatedFiltersRef, lastSavedFiltersJsonRef, pushToast,
   });
 
-  useEffect(() => {
-    if (hasOpenModal) setContextMenu(null);
-  }, [hasOpenModal]);
+  useEffect(() => { if (hasOpenModal) setContextMenu(null); }, [hasOpenModal]);
 
   const refreshLibrary = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      setSettingsLoadedFromBackend(true);
-      setIsLoading(false);
-      return;
-    }
-    if (refreshInFlightRef.current) {
-      refreshQueuedRef.current = true;
-      return refreshInFlightRef.current;
-    }
+    if (!isTauriRuntime()) { setSettingsLoadedFromBackend(true); setIsLoading(false); return; }
+    if (refreshInFlightRef.current) { refreshQueuedRef.current = true; return refreshInFlightRef.current; }
     const run = async () => {
       try {
         do {
@@ -277,9 +198,7 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           const payload = await arcusApi.loadLibrary();
           // Discard stale snapshot if an optimistic local mutation is in flight or committed mid-flight (CONF-14, FE-05)
           if (inFlightMutationsRef.current > 0 || mutationVersionRef.current !== startVersion) {
-            if (inFlightMutationsRef.current > 0) {
-              await new Promise<void>((resolve) => window.setTimeout(resolve, 50));
-            }
+            if (inFlightMutationsRef.current > 0) await new Promise<void>((r) => window.setTimeout(r, 50));
             refreshQueuedRef.current = true;
             continue;
           }
@@ -290,75 +209,20 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
           setEmulators(payload.emulators ?? []);
           setBlacklist(payload.blacklist ?? []);
           const normSettings = normalizeSettings(payload.settings);
-          const hasLocalSettingsSaveActive =
+          const hasLocalSave =
             settingsSaveTimerRef.current !== null ||
             settingsSaveInFlightRef.current !== null ||
             pendingSettingsPatchRef.current !== null;
-          let mergedSettings: AppSettings;
-          if (hasLocalSettingsSaveActive) {
-            const current = settingsRef.current;
-            const mergedStores = { ...current.stores };
-            for (const key of STORE_LAUNCHERS) {
-              if (normSettings.stores?.[key]) {
-                mergedStores[key] = {
-                  ...(mergedStores[key] ?? normSettings.stores[key]!),
-                  connected: normSettings.stores[key]!.connected,
-                  last_synced_at: normSettings.stores[key]!.last_synced_at,
-                  last_game_count: normSettings.stores[key]!.last_game_count,
-                };
-              }
-            }
-            mergedSettings = {
-              ...current,
-              stores: mergedStores,
-              has_igdb_credentials: normSettings.has_igdb_credentials,
-              has_steamgriddb_key: normSettings.has_steamgriddb_key,
-            };
-          } else {
-            mergedSettings = normSettings;
-          }
+          const mergedSettings = hasLocalSave ? mergeIncomingSettings(settingsRef.current, normSettings) : normSettings;
           setSettings(mergedSettings);
           settingsRef.current = mergedSettings;
           if (!hasHydratedFiltersRef.current && !mergedSettings.saved_library_filters_json) {
             setFilters((f) => ({ ...f, view_mode: mergedSettings.library_view_mode }));
           }
           setSettingsLoadedFromBackend(true);
-          if (payload.sync_status) {
-            const incoming = payload.sync_status;
-            setSyncStatus((prev) => {
-              const mergedStores: Record<string, StoreSyncStatus> = { ...incoming.stores };
-              let hasCancelling = false;
-              for (const [storeKey, prevEntry] of Object.entries(prev.stores)) {
-                const nextEntry = mergedStores[storeKey];
-                if (
-                  prevEntry.phase === 'cancelling' &&
-                  prevEntry.is_running &&
-                  nextEntry?.is_running &&
-                  nextEntry.phase !== 'cancelled' &&
-                  nextEntry.phase !== 'complete' &&
-                  nextEntry.phase !== 'error'
-                ) {
-                  mergedStores[storeKey] = { ...nextEntry, phase: 'cancelling', is_running: true };
-                  hasCancelling = true;
-                }
-              }
-              return hasCancelling
-                ? {
-                    ...incoming,
-                    is_syncing: true,
-                    active_store: incoming.active_store ?? prev.active_store,
-                    stores: mergedStores,
-                  }
-                : incoming;
-            });
-          }
+          if (payload.sync_status) setSyncStatus((prev) => mergeIncomingSyncStatus(prev, payload.sync_status));
           setLoadError(null);
-          writeStartupCache({
-            games: normGames,
-            series: nextSeries,
-            settings: mergedSettings,
-            bannerManifest: bannerManifestRef.current,
-          });
+          writeStartupCache({ games: normGames, series: nextSeries, settings: mergedSettings, bannerManifest: bannerManifestRef.current });
         } while (refreshQueuedRef.current);
       } catch (err) {
         const msg = errMessage(err);
@@ -382,44 +246,33 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       bannerManifestRef.current = manifest;
       setBannerManifest(manifest);
       const cached = readStartupCache();
-      if (cached) {
-        writeStartupCache({ ...cached, bannerManifest: manifest });
-      }
+      if (cached) writeStartupCache({ ...cached, bannerManifest: manifest });
     } catch (err) {
       console.warn('[Arcus] Banner manifest load failed:', err);
     }
   }, []);
 
-  const checkForUpdates = useCallback(
-    async (silent = false) => {
-      if (!isTauriRuntime()) return;
-      setCheckingUpdate(true);
-      try {
-        const info = await arcusApi.checkAppUpdate();
-        setAppUpdate(info);
-        if (!silent) {
-          if (info.update_available && info.latest_version) {
-            pushToast(`Arcus ${info.latest_version} is available!`, 'info');
-          } else {
-            pushToast(`You're up to date (v${info.current_version})`, 'success');
-          }
-        }
-      } catch (err) {
-        if (!silent) {
-          pushToast(`Update check failed: ${errMessage(err)}`, 'error');
-        }
-      } finally {
-        setCheckingUpdate(false);
+  const checkForUpdates = useCallback(async (silent = false) => {
+    if (!isTauriRuntime()) return;
+    setCheckingUpdate(true);
+    try {
+      const info = await arcusApi.checkAppUpdate();
+      setAppUpdate(info);
+      if (!silent) {
+        pushToast(
+          info.update_available && info.latest_version ? `Arcus ${info.latest_version} is available!` : `You're up to date (v${info.current_version})`,
+          info.update_available && info.latest_version ? 'info' : 'success'
+        );
       }
-    },
-    [pushToast]
-  );
+    } catch (err) {
+      if (!silent) pushToast(`Update check failed: ${errMessage(err)}`, 'error');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [pushToast]);
 
   const installAppUpdate = useCallback(async () => {
-    if (!appUpdate?.installer_download_url) {
-      pushToast('No installer download URL available for this release', 'warning');
-      return;
-    }
+    if (!appUpdate?.installer_download_url) { pushToast('No installer download URL available for this release', 'warning'); return; }
     setInstallingUpdate(true);
     try {
       await arcusApi.installAppUpdate(appUpdate.installer_download_url);
@@ -431,16 +284,11 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     }
   }, [appUpdate, pushToast]);
 
-  useEffect(() => {
-    void refreshLibrary();
-    void refreshBannerManifest();
-  }, [refreshLibrary, refreshBannerManifest]);
+  useEffect(() => { void refreshLibrary(); void refreshBannerManifest(); }, [refreshLibrary, refreshBannerManifest]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const timer = window.setTimeout(() => {
-      void checkForUpdates(true);
-    }, 3000);
+    const timer = window.setTimeout(() => void checkForUpdates(true), 3000);
     return () => window.clearTimeout(timer);
   }, [checkForUpdates]);
 
@@ -449,7 +297,6 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     const unlisteners: Array<() => void> = [];
     let libraryDebounce: number | undefined;
-
     const sub = <T,>(eventName: string, handler: (payload: T) => void) => {
       void listen<T>(eventName, (event) => handler(event.payload))
         .then((fn) => (active ? unlisteners.push(fn) : fn()))
@@ -461,33 +308,21 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
       void refreshLibrary();
       pushToast(connected ? `Connected to ${label}` : `Signed out of ${label}`, connected ? 'success' : 'info');
     });
-
     sub<{ store: string; error: string }>('store-auth-error', ({ store, error }) => {
-      const label = LAUNCHER_LABELS[store as LauncherType] ?? store;
-      pushToast(`${label} sign-in failed: ${error}`, 'error');
+      pushToast(`${LAUNCHER_LABELS[store as LauncherType] ?? store} sign-in failed: ${error}`, 'error');
     });
-
     sub<StoreSyncStatus>('sync-progress', (payload) => {
       setSyncStatus((prev) => {
         const nextStores = { ...prev.stores, [payload.store]: payload };
         const runningEntry = Object.values(nextStores).find((s) => s.is_running || s.phase === 'cancelling');
         const isSyncing = Boolean(runningEntry);
-        return {
-          is_syncing: isSyncing,
-          active_store: runningEntry ? runningEntry.store : isSyncing ? prev.active_store : null,
-          stores: nextStores,
-        };
+        return { is_syncing: isSyncing, active_store: runningEntry ? runningEntry.store : isSyncing ? prev.active_store : null, stores: nextStores };
       });
     });
-
     sub('library-updated', () => {
       if (libraryDebounce !== undefined) window.clearTimeout(libraryDebounce);
-      libraryDebounce = window.setTimeout(() => {
-        libraryDebounce = undefined;
-        void refreshLibrary();
-      }, 500);
+      libraryDebounce = window.setTimeout(() => { libraryDebounce = undefined; void refreshLibrary(); }, 500);
     });
-
     return () => {
       active = false;
       if (libraryDebounce !== undefined) window.clearTimeout(libraryDebounce);
@@ -509,15 +344,8 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
 
   const toggleDevMode = useCallback(() => {
     setDevMode((prev) => {
-      const next = !prev;
-      if (!next) {
-        setFilters((f) =>
-          f.metadata_filter && f.metadata_filter !== 'all'
-            ? { ...f, metadata_filter: 'all' }
-            : f
-        );
-      }
-      return next;
+      if (prev) setFilters((f) => (f.metadata_filter && f.metadata_filter !== 'all' ? { ...f, metadata_filter: 'all' } : f));
+      return !prev;
     });
   }, []);
 
@@ -526,14 +354,9 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     setFilters((prev) => {
       const next: LibraryFilterState = { ...prev, ...patch };
       if (patch.visibility_mode !== undefined) {
-        next.show_hidden =
-          patch.visibility_mode === 'hidden' || patch.visibility_mode === 'both';
+        next.show_hidden = patch.visibility_mode === 'hidden' || patch.visibility_mode === 'both';
       } else if (patch.show_hidden !== undefined) {
-        if (patch.show_hidden) {
-          next.visibility_mode = prev.visibility_mode === 'hidden' ? 'hidden' : 'both';
-        } else {
-          next.visibility_mode = 'visible';
-        }
+        next.visibility_mode = patch.show_hidden ? (prev.visibility_mode === 'hidden' ? 'hidden' : 'both') : 'visible';
       }
       return next;
     });
@@ -542,669 +365,372 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
   const resetFilters = useCallback((opts?: { includeSearch?: boolean }) => {
     userMutatedFiltersRef.current = true;
     setFilters((prev) => ({
-      ...DEFAULT_FILTERS,
-      view_mode: prev.view_mode,
-      sort_by: prev.sort_by,
+      ...DEFAULT_FILTERS, view_mode: prev.view_mode, sort_by: prev.sort_by,
       search_query: opts?.includeSearch ? '' : prev.search_query,
     }));
   }, []);
 
-  // Derived helpers
   const isGameInstalled = useCallback((game: Game): boolean => {
     const sources = game.sources ?? [];
     return sources.length > 0 && sources.some((s) => s.is_installed);
   }, []);
 
   const getSubSeries = useCallback(
-    (parentId: string) =>
-      series
-        .filter((s) => s.parent_series_id === parentId)
-        .sort((a, b) => compareNamesAZ(a.name, b.name)),
+    (parentId: string) => series.filter((s) => s.parent_series_id === parentId).sort((a, b) => compareNamesAZ(a.name, b.name)),
     [series]
   );
 
-  const getSeriesMembers = useCallback(
-    (seriesId: string, includeSubSeries = true): Game[] => {
-      const ids = includeSubSeries
-        ? collectSeriesSubtreeIds(seriesId, series)
-        : new Set<string>([seriesId]);
-      return games
-        .filter((g) => g.series_id && ids.has(g.series_id))
-        .sort((a, b) => a.series_position - b.series_position || a.sort_title.localeCompare(b.sort_title));
-    },
-    [games, series]
-  );
+  const getSeriesMembers = useCallback((seriesId: string, includeSubSeries = true): Game[] => {
+    const ids = includeSubSeries ? collectSeriesSubtreeIds(seriesId, series) : new Set([seriesId]);
+    return games
+      .filter((g) => g.series_id && ids.has(g.series_id))
+      .sort((a, b) => a.series_position - b.series_position || a.sort_title.localeCompare(b.sort_title));
+  }, [games, series]);
 
-  // Multi-select supporting both 'game:<id>' and 'series:<id>'
-  const toggleSelectKey = useCallback(
-    (key: string, opts?: { ctrl?: boolean; shift?: boolean; visibleKeys?: string[] }) => {
-      const { ctrl = false, shift = false, visibleKeys = [] } = opts ?? {};
-      const lastKey = lastSelectedKeyRef.current;
-      if (shift && lastKey && visibleKeys.length > 0) {
-        const start = visibleKeys.indexOf(lastKey);
-        const end = visibleKeys.indexOf(key);
-        if (start !== -1 && end !== -1) {
-          const [lo, hi] = start < end ? [start, end] : [end, start];
-          const range = visibleKeys.slice(lo, hi + 1);
-          const current = selectedKeysRef.current;
-          const shouldDeselect =
-            current.includes(key) &&
-            (lastSelectionActionRef.current === 'deselect' ||
-              range.every((k) => current.includes(k)));
-          if (shouldDeselect) {
-            const removeSet = new Set(range);
-            setSelectedKeys((prev) => prev.filter((k) => !removeSet.has(k)));
-            lastSelectionActionRef.current = 'deselect';
-          } else {
-            setSelectedKeys((prev) => Array.from(new Set([...prev, ...range])));
-            lastSelectionActionRef.current = 'select';
-          }
-          setLastSelectedKey(key);
-          lastSelectedKeyRef.current = key;
-          return;
+  const commitLastSelected = useCallback((key: string | null, action: 'select' | 'deselect') => {
+    lastSelectionActionRef.current = action;
+    setLastSelectedKey(key);
+    lastSelectedKeyRef.current = key;
+  }, []);
+
+  const toggleSelectKey = useCallback((key: string, opts?: { ctrl?: boolean; shift?: boolean; visibleKeys?: string[] }) => {
+    const { ctrl = false, shift = false, visibleKeys = [] } = opts ?? {};
+    const lastKey = lastSelectedKeyRef.current;
+    if (shift && lastKey && visibleKeys.length > 0) {
+      const [start, end] = [visibleKeys.indexOf(lastKey), visibleKeys.indexOf(key)];
+      if (start !== -1 && end !== -1) {
+        const range = visibleKeys.slice(Math.min(start, end), Math.max(start, end) + 1);
+        const current = selectedKeysRef.current;
+        const shouldDeselect = current.includes(key) && (lastSelectionActionRef.current === 'deselect' || range.every((k) => current.includes(k)));
+        if (shouldDeselect) {
+          const removeSet = new Set(range);
+          setSelectedKeys((prev) => prev.filter((k) => !removeSet.has(k)));
+        } else {
+          setSelectedKeys((prev) => Array.from(new Set([...prev, ...range])));
         }
-      }
-      if (ctrl) {
-        const wasSelected = selectedKeysRef.current.includes(key);
-        setSelectedKeys((prev) =>
-          prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
-        );
-        lastSelectionActionRef.current = wasSelected ? 'deselect' : 'select';
-        setLastSelectedKey(key);
-        lastSelectedKeyRef.current = key;
+        commitLastSelected(key, shouldDeselect ? 'deselect' : 'select');
         return;
       }
-      setSelectedKeys([key]);
-      lastSelectionActionRef.current = 'select';
-      setLastSelectedKey(key);
-      lastSelectedKeyRef.current = key;
-    },
-    []
-  );
+    }
+    if (ctrl) {
+      const wasSelected = selectedKeysRef.current.includes(key);
+      setSelectedKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+      commitLastSelected(key, wasSelected ? 'deselect' : 'select');
+      return;
+    }
+    setSelectedKeys([key]);
+    commitLastSelected(key, 'select');
+  }, [commitLastSelected]);
 
   const selectAllKeys = useCallback((keys: string[]) => {
     const unique = Array.from(new Set(keys));
     setSelectedKeys(unique);
-    lastSelectionActionRef.current = 'select';
-    const last = unique[unique.length - 1] ?? null;
-    setLastSelectedKey(last);
-    lastSelectedKeyRef.current = last;
-  }, []);
+    commitLastSelected(unique[unique.length - 1] ?? null, 'select');
+  }, [commitLastSelected]);
 
   const clearSelection = useCallback(() => {
     setSelectedKeys([]);
-    lastSelectionActionRef.current = 'select';
-    setLastSelectedKey(null);
-    lastSelectedKeyRef.current = null;
-  }, []);
+    commitLastSelected(null, 'select');
+  }, [commitLastSelected]);
 
-  // Expand selected keys (including merged collections) into unique game IDs, optionally scoped to visible/matching games
-  const expandSelectedGameIds = useCallback(
-    (keys?: string[], scopedGameIds?: string[]): string[] => {
-      const targetKeys = keys ?? selectedKeysRef.current;
-      const scopeSet = scopedGameIds ? new Set(scopedGameIds) : null;
-      const out = new Set<string>();
-      for (const key of targetKeys) {
-        if (key.startsWith('game:')) {
-          const id = key.slice(5);
-          if (!scopeSet || scopeSet.has(id)) {
-            out.add(id);
-          }
-        } else if (key.startsWith('series:')) {
-          const sid = key.slice(7);
-          for (const m of getSeriesMembers(sid, true)) {
-            if (!scopeSet || scopeSet.has(m.id)) {
-              out.add(m.id);
-            }
-          }
-        }
-      }
-      return Array.from(out);
-    },
-    [getSeriesMembers]
-  );
+  const expandSelectedGameIds = useCallback((keys?: string[], scopedGameIds?: string[]): string[] => {
+    const scopeSet = scopedGameIds ? new Set(scopedGameIds) : null;
+    const out = new Set<string>();
+    const addIfInScope = (id: string) => { if (!scopeSet || scopeSet.has(id)) out.add(id); };
+    for (const key of keys ?? selectedKeysRef.current) {
+      if (key.startsWith('game:')) addIfInScope(key.slice(5));
+      else if (key.startsWith('series:')) for (const m of getSeriesMembers(key.slice(7), true)) addIfInScope(m.id);
+    }
+    return Array.from(out);
+  }, [getSeriesMembers]);
 
-  // Expand selected keys (including merged collections) into unique game IDs
-  const selectedGameIds = useMemo(
-    () => expandSelectedGameIds(selectedKeys),
-    [selectedKeys, expandSelectedGameIds]
-  );
-
-  const openContextMenu = useCallback((x: number, y: number, gameId: string) => {
-    setContextMenu({ kind: 'game', x, y, gameId });
-  }, []);
-
-  const openSeriesContextMenu = useCallback((x: number, y: number, seriesId: string) => {
-    setContextMenu({ kind: 'series', x, y, seriesId });
-  }, []);
-
+  const selectedGameIds = useMemo(() => expandSelectedGameIds(selectedKeys), [selectedKeys, expandSelectedGameIds]);
+  const openContextMenu = useCallback((x: number, y: number, gameId: string) => setContextMenu({ kind: 'game', x, y, gameId }), []);
+  const openSeriesContextMenu = useCallback((x: number, y: number, seriesId: string) => setContextMenu({ kind: 'series', x, y, seriesId }), []);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
 
   // ── Real IPC Mutations ─────────────────────────────────────────────
-  const runLibraryMutation = useCallback(
-    async <T, F = T>(
-      fn: () => Promise<T>,
-      opts: {
-        errorPrefix: string;
-        successToast?: (res: T) => string | { message: string; tone?: ToastMessage['tone'] } | null;
-        rethrow?: boolean;
-        fallback?: F;
-      }
-    ): Promise<T | F> => {
-      try {
-        const res = await fn();
-        await refreshLibrary();
-        const toast = opts.successToast?.(res);
-        if (toast) {
-          if (typeof toast === 'string') pushToast(toast, 'success');
-          else pushToast(toast.message, toast.tone ?? 'success');
-        }
-        return res;
-      } catch (err) {
-        pushToast(`${opts.errorPrefix}: ${errMessage(err)}`, 'error');
-        if (opts.rethrow) throw err;
-        return opts.fallback as F;
-      }
-    },
-    [refreshLibrary, pushToast]
-  );
+  const runLibraryMutation = useCallback(async <T, F = T>(
+    fn: () => Promise<T>,
+    opts: {
+      errorPrefix: string;
+      successToast?: (res: T) => string | { message: string; tone?: ToastMessage['tone'] } | null;
+      rethrow?: boolean;
+      fallback?: F;
+    }
+  ): Promise<T | F> => {
+    try {
+      const res = await fn();
+      await refreshLibrary();
+      const toast = opts.successToast?.(res);
+      if (toast) pushToast(typeof toast === 'string' ? toast : toast.message, typeof toast === 'string' ? 'success' : (toast.tone ?? 'success'));
+      return res;
+    } catch (err) {
+      pushToast(`${opts.errorPrefix}: ${errMessage(err)}`, 'error');
+      if (opts.rethrow) throw err;
+      return opts.fallback as F;
+    }
+  }, [refreshLibrary, pushToast]);
 
-  const runOptimisticMutation = useCallback(
-    async (
-      fn: () => Promise<void>,
-      errorPrefix: string,
-      alwaysRefresh = false
-    ) => {
-      let mutationError: unknown = null;
-      inFlightMutationsRef.current += 1;
-      try {
-        await fn();
-      } catch (err) {
-        mutationError = err;
-      } finally {
-        inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
-      }
-      if (mutationError !== null) {
-        if (!alwaysRefresh) await refreshLibrary();
-        pushToast(`${errorPrefix}: ${errMessage(mutationError)}`, 'error');
-      }
-      if (alwaysRefresh) await refreshLibrary();
-    },
-    [refreshLibrary, pushToast]
-  );
+  const runOptimisticMutation = useCallback(async (fn: () => Promise<void>, errorPrefix: string, alwaysRefresh = false) => {
+    let mutationError: unknown = null;
+    inFlightMutationsRef.current += 1;
+    try { await fn(); } catch (err) { mutationError = err; }
+    finally { inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1); }
+    if (mutationError !== null) {
+      if (!alwaysRefresh) await refreshLibrary();
+      pushToast(`${errorPrefix}: ${errMessage(mutationError)}`, 'error');
+    }
+    if (alwaysRefresh) await refreshLibrary();
+  }, [refreshLibrary, pushToast]);
 
   const addManualGame = useCallback(
     (input: { title: string; executablePath: string; launchArgs: string; platform: string }) =>
       runLibraryMutation(() => arcusApi.createManualGame(input), {
-        successToast: () => `Added "${input.title}" to library`,
-        errorPrefix: 'Failed to add game',
-        rethrow: true,
+        successToast: () => `Added "${input.title}" to library`, errorPrefix: 'Failed to add game', rethrow: true,
       }).then(() => undefined),
     [runLibraryMutation]
   );
-
   const updateGame = useCallback(
     (updated: Game) =>
       runLibraryMutation(() => arcusApi.updateGame(normalizeGame(updated)), {
-        successToast: () => `Saved "${updated.title}"`,
-        errorPrefix: 'Failed to save game',
-        rethrow: true,
+        successToast: () => `Saved "${updated.title}"`, errorPrefix: 'Failed to save game', rethrow: true,
       }),
     [runLibraryMutation]
   );
-
   const bulkUpdateGames = useCallback(
     (req: BulkUpdateGamesRequest): Promise<boolean> =>
-      runLibraryMutation(
-        async () => {
-          await arcusApi.bulkUpdateGames(req);
-          return true;
-        },
-        {
-          successToast: () => `Updated ${plural(req.game_ids.length, 'game')}`,
-          errorPrefix: 'Bulk update failed',
-          fallback: false,
-        }
-      ),
-    [runLibraryMutation]
-  );
-
-  const mergeGames = useCallback(
-    (
-      primaryGameId: string,
-      secondaryGameIds: string[],
-      sourceLabels?: Record<string, string>
-    ): Promise<boolean> =>
-      runLibraryMutation(
-        async () => {
-          await arcusApi.mergeGames(primaryGameId, secondaryGameIds, sourceLabels);
-          clearSelection();
-          if (
-            activeViewRef.current === 'game_detail' &&
-            selectedGameIdRef.current &&
-            secondaryGameIds.includes(selectedGameIdRef.current)
-          ) {
-            navigateGameDetail(primaryGameId);
-          }
-          return true;
-        },
-        { errorPrefix: 'Failed to merge games', fallback: false }
-      ),
-    [activeViewRef, clearSelection, navigateGameDetail, runLibraryMutation, selectedGameIdRef]
-  );
-
-  const splitGameSource = useCallback(
-    (sourceId: string): Promise<string | null> =>
-      runLibraryMutation(() => arcusApi.splitGameSource(sourceId), {
-        errorPrefix: 'Failed to split game source',
-        fallback: null,
+      runLibraryMutation(async () => { await arcusApi.bulkUpdateGames(req); return true; }, {
+        successToast: () => `Updated ${plural(req.game_ids.length, 'game')}`, errorPrefix: 'Bulk update failed', fallback: false,
       }),
     [runLibraryMutation]
   );
-
-  const bulkUpdateMetadata = useCallback(
-    (targetKind: 'store' | 'platform', targetValue: string, overwriteArtwork: boolean) =>
-      runLibraryMutation(
-        () => arcusApi.bulkUpdateMetadata(targetKind, targetValue, overwriteArtwork),
-        {
-          successToast: () => `Metadata update complete for ${targetValue}`,
-          errorPrefix: 'Metadata update failed',
+  const mergeGames = useCallback(
+    (primaryGameId: string, secondaryGameIds: string[], sourceLabels?: Record<string, string>): Promise<boolean> =>
+      runLibraryMutation(async () => {
+        await arcusApi.mergeGames(primaryGameId, secondaryGameIds, sourceLabels);
+        clearSelection();
+        if (activeViewRef.current === 'game_detail' && selectedGameIdRef.current && secondaryGameIds.includes(selectedGameIdRef.current)) {
+          navigateGameDetail(primaryGameId);
         }
-      ).then(() => undefined),
+        return true;
+      }, { errorPrefix: 'Failed to merge games', fallback: false }),
+    [activeViewRef, clearSelection, navigateGameDetail, runLibraryMutation, selectedGameIdRef]
+  );
+  const splitGameSource = useCallback(
+    (sourceId: string): Promise<string | null> =>
+      runLibraryMutation(() => arcusApi.splitGameSource(sourceId), { errorPrefix: 'Failed to split game source', fallback: null }),
     [runLibraryMutation]
   );
-
+  const bulkUpdateMetadata = useCallback(
+    (targetKind: 'store' | 'platform', targetValue: string, overwriteArtwork: boolean) =>
+      runLibraryMutation(() => arcusApi.bulkUpdateMetadata(targetKind, targetValue, overwriteArtwork), {
+        successToast: () => `Metadata update complete for ${targetValue}`, errorPrefix: 'Metadata update failed',
+      }).then(() => undefined),
+    [runLibraryMutation]
+  );
   const bulkUpdateSelectedMetadata = useCallback(
     (request: BulkSelectedMetadataRequest): Promise<StoreSyncStatus | null> =>
       runLibraryMutation(() => arcusApi.bulkUpdateSelectedMetadata(request), {
         errorPrefix: 'Bulk metadata update failed',
         fallback: null,
-        successToast: (status) => {
-          if (status.phase === 'cancelled') {
-            return { message: 'Bulk metadata update cancelled', tone: 'info' };
-          }
-          if (status.phase === 'error') {
-            return {
-              message: `Bulk metadata update failed: ${status.error_message ?? 'Unknown error'}`,
-              tone: 'error',
-            };
-          }
-          return {
-            message: `Updated metadata for ${status.game_count} game${status.game_count === 1 ? '' : 's'}`,
-            tone: 'success',
-          };
-        },
+        successToast: (s) =>
+          s.phase === 'cancelled'
+            ? { message: 'Bulk metadata update cancelled', tone: 'info' }
+            : s.phase === 'error'
+              ? { message: `Bulk metadata update failed: ${s.error_message ?? 'Unknown error'}`, tone: 'error' }
+              : { message: `Updated metadata for ${plural(s.game_count, 'game')}`, tone: 'success' },
       }),
     [runLibraryMutation]
   );
 
-  const setGameStatus = useCallback(
-    async (gameId: string, status: CompletionStatus) => {
-      if (!gamesRef.current.find((g) => g.id === gameId)) return;
-      mutationVersionRef.current += 1;
-      setGames((prev) =>
-        prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g))
-      );
-      await runOptimisticMutation(
-        () => arcusApi.setGamesCompletionStatus([gameId], status),
-        'Failed to update status'
-      );
-    },
-    [runOptimisticMutation]
-  );
+  const setGameStatus = useCallback(async (gameId: string, status: CompletionStatus) => {
+    if (!gamesRef.current.find((g) => g.id === gameId)) return;
+    mutationVersionRef.current += 1;
+    setGames((prev) => prev.map((g) => (g.id === gameId ? { ...g, completion_status: status } : g)));
+    await runOptimisticMutation(() => arcusApi.setGamesCompletionStatus([gameId], status), 'Failed to update status');
+  }, [runOptimisticMutation]);
 
-  const toggleHideGame = useCallback(
-    async (gameIds: string[], hidden: boolean) => {
-      if (gameIds.length === 0) return;
-      const idSet = new Set(gameIds);
-      mutationVersionRef.current += 1;
-      setGames((prev) =>
-        prev.map((g) => (idSet.has(g.id) ? { ...g, is_hidden: hidden } : g))
-      );
-      clearSelection();
-      pushToast(
-        `${hidden ? 'Hidden' : 'Unhidden'} ${gameIds.length} game${gameIds.length === 1 ? '' : 's'}`,
-        'info'
-      );
-      await runOptimisticMutation(
-        () => arcusApi.setGamesHidden(gameIds, hidden),
-        'Failed to update visibility'
-      );
-    },
-    [runOptimisticMutation, clearSelection, pushToast]
-  );
+  const toggleHideGame = useCallback(async (gameIds: string[], hidden: boolean) => {
+    if (gameIds.length === 0) return;
+    const idSet = new Set(gameIds);
+    mutationVersionRef.current += 1;
+    setGames((prev) => prev.map((g) => (idSet.has(g.id) ? { ...g, is_hidden: hidden } : g)));
+    clearSelection();
+    pushToast(`${hidden ? 'Hidden' : 'Unhidden'} ${plural(gameIds.length, 'game')}`, 'info');
+    await runOptimisticMutation(() => arcusApi.setGamesHidden(gameIds, hidden), 'Failed to update visibility');
+  }, [runOptimisticMutation, clearSelection, pushToast]);
 
-  const hideSeries = useCallback(
-    async (seriesId: string, hidden: boolean) => {
-      const ids = collectSeriesSubtreeIds(seriesId, seriesRef.current);
-      const memberIds = gamesRef.current
-        .filter((g) => g.series_id && ids.has(g.series_id))
-        .map((g) => g.id);
-      if (memberIds.length === 0) return;
-      await toggleHideGame(memberIds, hidden);
-    },
-    [toggleHideGame]
-  );
+  const hideSeries = useCallback(async (seriesId: string, hidden: boolean) => {
+    const ids = collectSeriesSubtreeIds(seriesId, seriesRef.current);
+    const memberIds = gamesRef.current.filter((g) => g.series_id && ids.has(g.series_id)).map((g) => g.id);
+    if (memberIds.length > 0) await toggleHideGame(memberIds, hidden);
+  }, [toggleHideGame]);
 
-  const removeOrBlacklistGames = useCallback(
-    async (gameIds: string[], shouldBlacklist: boolean) => {
-      if (gameIds.length === 0) return;
-      const idSet = new Set(gameIds);
+  const removeOrBlacklistGames = useCallback(async (gameIds: string[], shouldBlacklist: boolean) => {
+    if (gameIds.length === 0) return;
+    const idSet = new Set(gameIds);
+    // Build blacklist entries from current gamesRef BEFORE clearing local state
+    const { entries, removeOnlyGameIds } = shouldBlacklist
+      ? buildBlacklistEntries(gameIds, gamesRef.current)
+      : { entries: [], removeOnlyGameIds: [] };
 
-      // Build blacklist entries from current gamesRef BEFORE clearing local state
-      const entries: BlacklistGameEntry[] = [];
-      const removeOnlyGameIds: string[] = [];
+    mutationVersionRef.current += 1;
+    setRemoveConfirm(null);
+    clearSelection();
+    setGames((prev) => prev.filter((g) => !idSet.has(g.id)));
+    if (selectedGameIdRef.current && idSet.has(selectedGameIdRef.current)) navigateLibraryRef.current();
+    pushToast(
+      shouldBlacklist && entries.length > 0
+        ? removeOnlyGameIds.length > 0
+          ? `Removed & blacklisted store/ROM sources; removed ${plural(removeOnlyGameIds.length, 'manual game')} (files untouched)`
+          : `Removed & blacklisted ${plural(gameIds.length, 'game')} (files untouched)`
+        : `Removed ${plural(gameIds.length, 'game')} from Arcus`,
+      'warning'
+    );
+
+    await runOptimisticMutation(async () => {
       if (shouldBlacklist) {
-        for (const id of gameIds) {
-          const game = gamesRef.current.find((g) => g.id === id);
-          const nonCustomSources = (game?.sources ?? []).filter(
-            (s) => s.launcher_type !== 'custom'
-          );
-          if (nonCustomSources.length === 0) {
-            removeOnlyGameIds.push(id);
-            continue;
-          }
-          const gameEntries = nonCustomSources.flatMap((src): BlacklistGameEntry[] => {
-            if (src.launcher_type === 'custom') return [];
-            const sourceType: BlacklistSourceType =
-              src.launcher_type === 'emulator' ? 'rom' : src.launcher_type;
-            const identifier =
-              src.external_app_id?.trim() ||
-              src.rom_path?.trim() ||
-              src.executable_path?.trim() ||
-              '';
-            if (!identifier) return [];
-            return [
-              {
-                game_id: id,
-                source_type: sourceType,
-                identifier,
-                title: game?.title ?? id,
-              },
-            ];
-          });
-          if (gameEntries.length === 0) {
-            removeOnlyGameIds.push(id);
-          } else {
-            entries.push(...gameEntries);
-          }
+        if (entries.length > 0) {
+          const added = await arcusApi.blacklistGamesBatch(entries);
+          if (added.length > 0) setBlacklist((prev) => [...prev, ...added]);
         }
+        if (removeOnlyGameIds.length > 0) await arcusApi.removeGamesBatch(removeOnlyGameIds);
+      } else {
+        await arcusApi.removeGamesBatch(gameIds);
       }
-
-      // Immediate optimistic UI update
-      mutationVersionRef.current += 1;
-      setRemoveConfirm(null);
-      clearSelection();
-      setGames((prev) => prev.filter((g) => !idSet.has(g.id)));
-      if (selectedGameIdRef.current && idSet.has(selectedGameIdRef.current)) {
-        navigateLibraryRef.current();
-      }
-      pushToast(
-        shouldBlacklist && entries.length > 0
-          ? removeOnlyGameIds.length > 0
-            ? `Removed & blacklisted store/ROM sources; removed ${removeOnlyGameIds.length} manual game${removeOnlyGameIds.length === 1 ? '' : 's'} (files untouched)`
-            : `Removed & blacklisted ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} (files untouched)`
-          : `Removed ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} from Arcus`,
-        'warning'
-      );
-
-      await runOptimisticMutation(async () => {
-        if (shouldBlacklist) {
-          if (entries.length > 0) {
-            const added = await arcusApi.blacklistGamesBatch(entries);
-            if (added.length > 0) {
-              setBlacklist((prev) => [...prev, ...added]);
-            }
-          }
-          if (removeOnlyGameIds.length > 0) {
-            await arcusApi.removeGamesBatch(removeOnlyGameIds);
-          }
-        } else {
-          await arcusApi.removeGamesBatch(gameIds);
-        }
-      }, 'Failed to remove game(s)');
-    },
-    [clearSelection, navigateLibraryRef, pushToast, runOptimisticMutation, selectedGameIdRef, setRemoveConfirm]
-  );
+    }, 'Failed to remove game(s)');
+  }, [clearSelection, navigateLibraryRef, pushToast, runOptimisticMutation, selectedGameIdRef, setRemoveConfirm]);
 
   const restoreBlacklistedItem = useCallback(
     (itemId: string) =>
       runLibraryMutation(() => arcusApi.removeBlacklistedItem(itemId), {
-        successToast: () => 'Removed from blacklist — will reappear on next sync',
-        errorPrefix: 'Failed to restore item',
+        successToast: () => 'Removed from blacklist — will reappear on next sync', errorPrefix: 'Failed to restore item',
       }),
     [runLibraryMutation]
   );
-
   const clearBlacklist = useCallback(
     () =>
       runLibraryMutation(() => arcusApi.clearBlacklist(), {
-        successToast: (removed) =>
-          removed > 0
-            ? `Cleared ${removed} blacklisted item${removed === 1 ? '' : 's'}`
-            : 'Blacklist is already empty',
+        successToast: (n) => (n > 0 ? `Cleared ${plural(n, 'blacklisted item')}` : 'Blacklist is already empty'),
         errorPrefix: 'Failed to clear blacklist',
       }).then(() => undefined),
     [runLibraryMutation]
   );
-
   const recomputeGenerations = useCallback(
     () =>
       runLibraryMutation(() => arcusApi.recomputeGenerations(), {
-        successToast: (updated) =>
-          `Recomputed generations (${updated} game${updated === 1 ? '' : 's'} updated)`,
-        errorPrefix: 'Failed to recompute generations',
-        fallback: 0,
+        successToast: (n) => `Recomputed generations (${plural(n, 'game')} updated)`,
+        errorPrefix: 'Failed to recompute generations', fallback: 0,
       }),
     [runLibraryMutation]
   );
 
-  const createSeries = useCallback(
-    async (name: string, parentSeriesId: string | null = null): Promise<Series | null> => {
-      try {
-        const trimmed = name.trim();
-        const formattedName = parentSeriesId
-          ? toSmartTitleCase(trimmed)
-          : ensureCollectionSuffix(toSmartTitleCase(trimmed));
-        const created = await arcusApi.createSeries(formattedName, parentSeriesId);
-        setSeries((prev) =>
-          [...prev, created].sort((a, b) => compareNamesAZ(a.name, b.name))
-        );
-        pushToast(`Created "${formattedName}"`, 'success');
-        return created;
-      } catch (err) {
-        pushToast(`Failed to create collection: ${errMessage(err)}`, 'error');
-        return null;
-      }
-    },
-    [pushToast]
-  );
+  const createSeries = useCallback(async (name: string, parentSeriesId: string | null = null): Promise<Series | null> => {
+    try {
+      const titled = toSmartTitleCase(name.trim());
+      const formattedName = parentSeriesId ? titled : ensureCollectionSuffix(titled);
+      const created = await arcusApi.createSeries(formattedName, parentSeriesId);
+      setSeries((prev) => [...prev, created].sort((a, b) => compareNamesAZ(a.name, b.name)));
+      pushToast(`Created "${formattedName}"`, 'success');
+      return created;
+    } catch (err) {
+      pushToast(`Failed to create collection: ${errMessage(err)}`, 'error');
+      return null;
+    }
+  }, [pushToast]);
 
-  const updateSeries = useCallback(
-    async (updated: Series, opts?: { markManualOverride?: boolean }) => {
-      const nextSeries: Series = {
-        ...updated,
-        name: toSmartTitleCase(updated.name),
-        is_manual_override: opts?.markManualOverride ?? updated.is_manual_override,
-      };
-      mutationVersionRef.current += 1;
-      setSeries((prev) =>
-        prev
-          .map((s) => (s.id === updated.id ? nextSeries : s))
-          .sort((a, b) => compareNamesAZ(a.name, b.name))
-      );
-      pushToast(`Updated "${nextSeries.name}"`, 'success');
-      await runOptimisticMutation(
-        () => arcusApi.updateSeries(nextSeries),
-        'Failed to update collection'
-      );
-    },
-    [runOptimisticMutation, pushToast]
-  );
+  const updateSeries = useCallback(async (updated: Series, opts?: { markManualOverride?: boolean }) => {
+    const nextSeries: Series = { ...updated, name: toSmartTitleCase(updated.name), is_manual_override: opts?.markManualOverride ?? updated.is_manual_override };
+    mutationVersionRef.current += 1;
+    setSeries((prev) => prev.map((s) => (s.id === updated.id ? nextSeries : s)).sort((a, b) => compareNamesAZ(a.name, b.name)));
+    pushToast(`Updated "${nextSeries.name}"`, 'success');
+    await runOptimisticMutation(() => arcusApi.updateSeries(nextSeries), 'Failed to update collection');
+  }, [runOptimisticMutation, pushToast]);
 
-  const deleteSeries = useCallback(
-    async (seriesId: string) => {
-      const targetParentId =
-        seriesRef.current.find((s) => s.id === seriesId)?.parent_series_id ?? null;
-      mutationVersionRef.current += 1;
-      setSeries((prev) =>
-        prev
-          .filter((s) => s.id !== seriesId)
-          .map((s) =>
-            s.parent_series_id === seriesId
-              ? { ...s, parent_series_id: targetParentId }
-              : s
-          )
-      );
-      setGames((prev) =>
-        prev.map((g) => (g.series_id === seriesId ? { ...g, series_id: null } : g))
-      );
-      if (selectedSeriesIdRef.current === seriesId) {
-        navigateSeriesListRef.current();
-      }
-      pushToast('Deleted collection', 'info');
-      await runOptimisticMutation(
-        () => arcusApi.deleteSeries(seriesId),
-        'Failed to delete collection'
-      );
-    },
-    [navigateSeriesListRef, pushToast, runOptimisticMutation, selectedSeriesIdRef]
-  );
+  const deleteSeries = useCallback(async (seriesId: string) => {
+    const targetParentId = seriesRef.current.find((s) => s.id === seriesId)?.parent_series_id ?? null;
+    mutationVersionRef.current += 1;
+    setSeries((prev) => prev.filter((s) => s.id !== seriesId).map((s) => (s.parent_series_id === seriesId ? { ...s, parent_series_id: targetParentId } : s)));
+    setGames((prev) => prev.map((g) => (g.series_id === seriesId ? { ...g, series_id: null } : g)));
+    if (selectedSeriesIdRef.current === seriesId) navigateSeriesListRef.current();
+    pushToast('Deleted collection', 'info');
+    await runOptimisticMutation(() => arcusApi.deleteSeries(seriesId), 'Failed to delete collection');
+  }, [navigateSeriesListRef, pushToast, runOptimisticMutation, selectedSeriesIdRef]);
 
   const deleteUnusedSeries = useCallback(
     (): Promise<number> =>
       runLibraryMutation(() => arcusApi.deleteUnusedSeries(), {
-        successToast: (removed) =>
-          removed > 0
-            ? {
-                message: `Removed ${removed} unused collection${removed === 1 ? '' : 's'}`,
-                tone: 'success',
-              }
-            : { message: 'No unused collections to remove', tone: 'info' },
-        errorPrefix: 'Failed to remove unused collections',
-        fallback: 0,
+        successToast: (n) =>
+          n > 0 ? { message: `Removed ${plural(n, 'unused collection')}`, tone: 'success' } : { message: 'No unused collections to remove', tone: 'info' },
+        errorPrefix: 'Failed to remove unused collections', fallback: 0,
       }),
     [runLibraryMutation]
   );
 
-  const unmergeSubSeries = useCallback(
-    (seriesId: string) => {
-      const target = seriesRef.current.find((s) => s.id === seriesId);
-      return runLibraryMutation(() => arcusApi.unmergeSubSeries(seriesId), {
-        successToast: () =>
-          `Unmerged "${target?.name ?? 'Sub-Collection'}" to top-level Collection`,
-        errorPrefix: 'Failed to unmerge sub-collection',
-      });
-    },
-    [runLibraryMutation]
-  );
+  const unmergeSubSeries = useCallback((seriesId: string) => {
+    const target = seriesRef.current.find((s) => s.id === seriesId);
+    return runLibraryMutation(() => arcusApi.unmergeSubSeries(seriesId), {
+      successToast: () => `Unmerged "${target?.name ?? 'Sub-Collection'}" to top-level Collection`,
+      errorPrefix: 'Failed to unmerge sub-collection',
+    });
+  }, [runLibraryMutation]);
 
-  const moveGamesToSeries = useCallback(
-    async (gameIds: string[], targetSeriesId: string | null) => {
-      if (gameIds.length === 0) return;
-      const idSet = new Set(gameIds);
-      const dest = targetSeriesId
-        ? seriesRef.current.find((s) => s.id === targetSeriesId)?.name ?? 'Collection'
-        : 'Standalone';
-      mutationVersionRef.current += 1;
-      setGames((prev) =>
-        prev.map((g) =>
-          idSet.has(g.id)
-            ? { ...g, series_id: targetSeriesId, is_series_manual_override: true }
-            : g
-        )
-      );
-      clearSelection();
-      pushToast(`Moved ${gameIds.length} game${gameIds.length === 1 ? '' : 's'} to ${dest}`, 'success');
-      await runOptimisticMutation(
-        () => arcusApi.moveGamesToSeriesBatch(gameIds, targetSeriesId, true),
-        'Failed to move game(s)'
-      );
-    },
-    [runOptimisticMutation, clearSelection, pushToast]
-  );
+  const moveGamesToSeries = useCallback(async (gameIds: string[], targetSeriesId: string | null) => {
+    if (gameIds.length === 0) return;
+    const idSet = new Set(gameIds);
+    const dest = targetSeriesId ? (seriesRef.current.find((s) => s.id === targetSeriesId)?.name ?? 'Collection') : 'Standalone';
+    mutationVersionRef.current += 1;
+    setGames((prev) => prev.map((g) => (idSet.has(g.id) ? { ...g, series_id: targetSeriesId, is_series_manual_override: true } : g)));
+    clearSelection();
+    pushToast(`Moved ${plural(gameIds.length, 'game')} to ${dest}`, 'success');
+    await runOptimisticMutation(() => arcusApi.moveGamesToSeriesBatch(gameIds, targetSeriesId, true), 'Failed to move game(s)');
+  }, [runOptimisticMutation, clearSelection, pushToast]);
 
-  const reorderGameInSeries = useCallback(
-    async (
-      seriesId: string,
-      draggedId: string,
-      targetId: string,
-      displayedOrderIds?: string[]
-    ) => {
-      const members =
-        displayedOrderIds && displayedOrderIds.length > 0
-          ? displayedOrderIds
-          : gamesRef.current
-              .filter((g) => g.series_id === seriesId)
-              .sort((a, b) => a.series_position - b.series_position)
-              .map((g) => g.id);
-      const fromIdx = members.indexOf(draggedId);
-      const toIdx = members.indexOf(targetId);
-      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
-      const reordered = [...members];
-      const [moved] = reordered.splice(fromIdx, 1);
-      reordered.splice(toIdx, 0, moved);
-      await runLibraryMutation(
-        async () => {
-          const targetSeries = seriesRef.current.find((s) => s.id === seriesId);
-          if (targetSeries && targetSeries.sort_mode !== 'custom') {
-            await updateSeries({ ...targetSeries, sort_mode: 'custom' });
-          }
-          await arcusApi.reorderGamesInSeries(reordered);
-        },
-        { errorPrefix: 'Failed to reorder' }
-      );
-    },
-    [updateSeries, runLibraryMutation]
-  );
+  const reorderGameInSeries = useCallback(async (seriesId: string, draggedId: string, targetId: string, displayedOrderIds?: string[]) => {
+    const members = displayedOrderIds && displayedOrderIds.length > 0
+      ? displayedOrderIds
+      : gamesRef.current.filter((g) => g.series_id === seriesId).sort((a, b) => a.series_position - b.series_position).map((g) => g.id);
+    const [fromIdx, toIdx] = [members.indexOf(draggedId), members.indexOf(targetId)];
+    if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+    const reordered = [...members];
+    reordered.splice(toIdx, 0, reordered.splice(fromIdx, 1)[0]);
+    await runLibraryMutation(async () => {
+      const targetSeries = seriesRef.current.find((s) => s.id === seriesId);
+      if (targetSeries && targetSeries.sort_mode !== 'custom') await updateSeries({ ...targetSeries, sort_mode: 'custom' });
+      await arcusApi.reorderGamesInSeries(reordered);
+    }, { errorPrefix: 'Failed to reorder' });
+  }, [updateSeries, runLibraryMutation]);
 
-  const reorderSubSeries = useCallback(
-    async (parentSeriesId: string, orderedSubIds: string[]) => {
-      if (orderedSubIds.length === 0) return;
-      const posMap = new Map<string, number>();
-      orderedSubIds.forEach((id, idx) => posMap.set(id, idx));
-      mutationVersionRef.current += 1;
-      setSeries((prev) =>
-        prev.map((s) => {
-          const nextPos = posMap.get(s.id);
-          if (nextPos !== undefined) {
-            return { ...s, sort_position: nextPos };
-          }
-          if (s.id === parentSeriesId && !s.custom_sub_order) {
-            return { ...s, custom_sub_order: true };
-          }
-          return s;
-        })
-      );
-      await runOptimisticMutation(
-        () => arcusApi.reorderSubSeries(orderedSubIds),
-        'Failed to reorder sub-collections',
-        true
-      );
-    },
-    [runOptimisticMutation]
-  );
+  const reorderSubSeries = useCallback(async (parentSeriesId: string, orderedSubIds: string[]) => {
+    if (orderedSubIds.length === 0) return;
+    const posMap = new Map(orderedSubIds.map((id, idx) => [id, idx]));
+    mutationVersionRef.current += 1;
+    setSeries((prev) =>
+      prev.map((s) => {
+        const nextPos = posMap.get(s.id);
+        if (nextPos !== undefined) return { ...s, sort_position: nextPos };
+        return s.id === parentSeriesId && !s.custom_sub_order ? { ...s, custom_sub_order: true } : s;
+      })
+    );
+    await runOptimisticMutation(() => arcusApi.reorderSubSeries(orderedSubIds), 'Failed to reorder sub-collections', true);
+  }, [runOptimisticMutation]);
 
   const toggleStoreEnabled = useCallback(
     async (store: StoreLauncherType, enabled: boolean) => {
-      await updateSettings({
-        stores: { [store]: { enabled } } as unknown as AppSettings['stores'],
-      });
+      await updateSettings({ stores: { [store]: { enabled } } as unknown as AppSettings['stores'] });
     },
     [updateSettings]
   );
 
-  const connectStore = useCallback(
-    async (store: StoreLauncherType) => {
-      try {
-        await arcusApi.openStoreLogin(store);
-        pushToast(`Opened ${LAUNCHER_LABELS[store]} sign-in window`, 'info');
-      } catch (err) {
-        pushToast(`Failed to connect ${LAUNCHER_LABELS[store]}: ${errMessage(err)}`, 'error');
-      }
-    },
-    [pushToast]
-  );
+  const connectStore = useCallback(async (store: StoreLauncherType) => {
+    try {
+      await arcusApi.openStoreLogin(store);
+      pushToast(`Opened ${LAUNCHER_LABELS[store]} sign-in window`, 'info');
+    } catch (err) {
+      pushToast(`Failed to connect ${LAUNCHER_LABELS[store]}: ${errMessage(err)}`, 'error');
+    }
+  }, [pushToast]);
 
   const disconnectStore = useCallback(
     (store: StoreLauncherType) =>
@@ -1215,63 +741,33 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
     [runLibraryMutation]
   );
 
-  const triggerSync = useCallback(
-    async (target: LauncherType | 'all', includeOwned = true) => {
-      if (syncStatusRef.current.is_syncing) return;
-      setSyncStatus((prev) => ({
-        ...prev,
-        is_syncing: true,
-        active_store: target,
-        stores:
-          target === 'all'
-            ? prev.stores
-            : {
-                ...prev.stores,
-                [target]: {
-                  store: target,
-                  phase: 'scanning_installed',
-                  is_running: true,
-                  progress_current: 0,
-                  progress_total: 0,
-                  last_synced_at: prev.stores[target]?.last_synced_at ?? null,
-                  game_count: prev.stores[target]?.game_count ?? 0,
-                  error_message: null,
-                },
-              },
-      }));
-      try {
-        await flushPendingSettingsSaveAsync();
-        const result = await arcusApi.syncStore(target, includeOwned);
-        await refreshLibrary();
-        const wasCancelled = Array.isArray(result)
-          ? result.some((s) => s.phase === 'cancelled')
-          : result?.phase === 'cancelled';
-        setSyncStatus((prev) => ({
-          ...prev,
-          is_syncing: false,
-          active_store: null,
-          stores: resetRunningStores(prev.stores, wasCancelled ? 'cancelled' : 'complete'),
-        }));
-        pushToast(
-          wasCancelled
-            ? 'Sync cancelled'
-            : target === 'all'
-              ? 'Library sync complete'
-              : `${LAUNCHER_LABELS[target]} sync complete`,
-          wasCancelled ? 'info' : 'success'
-        );
-      } catch (err) {
-        setSyncStatus((prev) => ({
-          ...prev,
-          is_syncing: false,
-          active_store: null,
-          stores: resetRunningStores(prev.stores, 'error'),
-        }));
-        pushToast(`Sync failed: ${errMessage(err)}`, 'error');
-      }
-    },
-    [flushPendingSettingsSaveAsync, refreshLibrary, pushToast]
-  );
+  const triggerSync = useCallback(async (target: LauncherType | 'all', includeOwned = true) => {
+    if (syncStatusRef.current.is_syncing) return;
+    setSyncStatus((prev) => ({
+      ...prev, is_syncing: true, active_store: target,
+      stores: target === 'all' ? prev.stores : {
+        ...prev.stores,
+        [target]: {
+          store: target, phase: 'scanning_installed', is_running: true, progress_current: 0, progress_total: 0,
+          last_synced_at: prev.stores[target]?.last_synced_at ?? null, game_count: prev.stores[target]?.game_count ?? 0, error_message: null,
+        },
+      },
+    }));
+    try {
+      await flushPendingSettingsSaveAsync();
+      const result = await arcusApi.syncStore(target, includeOwned);
+      await refreshLibrary();
+      const wasCancelled = Array.isArray(result) ? result.some((s) => s.phase === 'cancelled') : result?.phase === 'cancelled';
+      setSyncStatus((prev) => finishSyncState(prev, wasCancelled ? 'cancelled' : 'complete'));
+      pushToast(
+        wasCancelled ? 'Sync cancelled' : target === 'all' ? 'Library sync complete' : `${LAUNCHER_LABELS[target]} sync complete`,
+        wasCancelled ? 'info' : 'success'
+      );
+    } catch (err) {
+      setSyncStatus((prev) => finishSyncState(prev, 'error'));
+      pushToast(`Sync failed: ${errMessage(err)}`, 'error');
+    }
+  }, [flushPendingSettingsSaveAsync, refreshLibrary, pushToast]);
 
   const cancelSync = useCallback(async () => {
     try {
@@ -1281,234 +777,145 @@ export function ArcusProvider({ children }: { children: React.ReactNode }) {
         if (!prev.is_syncing) return prev;
         const nextStores = { ...prev.stores };
         for (const key of Object.keys(nextStores)) {
-          if (nextStores[key].is_running) {
-            nextStores[key] = { ...nextStores[key], phase: 'cancelling', is_running: true };
-          }
+          if (nextStores[key].is_running) nextStores[key] = { ...nextStores[key], phase: 'cancelling', is_running: true };
         }
         return { ...prev, is_syncing: true, stores: nextStores };
       });
       pushToast('Cancelling sync…', 'info');
     } catch (err) {
-      setSyncStatus((prev) => ({
-        ...prev,
-        is_syncing: false,
-        active_store: null,
-        stores: resetRunningStores(prev.stores, 'error'),
-      }));
+      setSyncStatus((prev) => finishSyncState(prev, 'error'));
       pushToast(`Failed to cancel sync: ${errMessage(err)}`, 'error');
     }
   }, [pushToast]);
 
-  const runGameAction = useCallback(
-    async (
-      gameId: string,
-      action: () => Promise<unknown>,
-      opts: { okPrefix: string; okTone: ToastMessage['tone']; errPrefix: string; flush?: boolean }
-    ) => {
-      const game = gamesRef.current.find((g) => g.id === gameId);
-      try {
-        if (opts.flush) await flushPendingSettingsSaveAsync();
-        await action();
-        pushToast(`${opts.okPrefix} ${game?.title ?? 'game'}`, opts.okTone);
-      } catch (err) {
-        pushToast(`${opts.errPrefix}: ${errMessage(err)}`, 'error');
-      }
-    },
-    [flushPendingSettingsSaveAsync, pushToast]
-  );
+  const runGameAction = useCallback(async (
+    gameId: string,
+    action: () => Promise<unknown>,
+    opts: { okPrefix: string; okTone: ToastMessage['tone']; errPrefix: string; flush?: boolean }
+  ) => {
+    const game = gamesRef.current.find((g) => g.id === gameId);
+    try {
+      if (opts.flush) await flushPendingSettingsSaveAsync();
+      await action();
+      pushToast(`${opts.okPrefix} ${game?.title ?? 'game'}`, opts.okTone);
+    } catch (err) {
+      pushToast(`${opts.errPrefix}: ${errMessage(err)}`, 'error');
+    }
+  }, [flushPendingSettingsSaveAsync, pushToast]);
 
   const launchGame = useCallback(
     (gameId: string, sourceId?: string) =>
-      runGameAction(gameId, () => arcusApi.launchGame(gameId, sourceId), {
-        okPrefix: 'Launching', okTone: 'success', errPrefix: 'Launch failed', flush: true,
-      }),
+      runGameAction(gameId, () => arcusApi.launchGame(gameId, sourceId), { okPrefix: 'Launching', okTone: 'success', errPrefix: 'Launch failed', flush: true }),
     [runGameAction]
   );
-
   const installGame = useCallback(
     (gameId: string, sourceId?: string) =>
-      runGameAction(gameId, () => arcusApi.installGame(gameId, sourceId), {
-        okPrefix: 'Opening installer for', okTone: 'info', errPrefix: 'Install failed',
-      }),
+      runGameAction(gameId, () => arcusApi.installGame(gameId, sourceId), { okPrefix: 'Opening installer for', okTone: 'info', errPrefix: 'Install failed' }),
     [runGameAction]
   );
-
   const uninstallGame = useCallback(
     (gameId: string, sourceId?: string) =>
-      runGameAction(gameId, () => arcusApi.uninstallGame(gameId, sourceId), {
-        okPrefix: 'Opening uninstaller for', okTone: 'info', errPrefix: 'Uninstall failed',
-      }),
+      runGameAction(gameId, () => arcusApi.uninstallGame(gameId, sourceId), { okPrefix: 'Opening uninstaller for', okTone: 'info', errPrefix: 'Uninstall failed' }),
     [runGameAction]
   );
 
-  const openInstallFolder = useCallback(
-    async (gameId: string, sourceId?: string) => {
-      const game = gamesRef.current.find((g) => g.id === gameId);
-      const sources = game?.sources ?? [];
-      const targetSource = sourceId
-        ? sources.find((s) => s.id === sourceId)
-        : undefined;
-      const candidate =
-        targetSource ??
-        sources.find((s) =>
-          Boolean(s.install_dir?.trim() || s.executable_path?.trim() || s.rom_path?.trim())
-        );
-      const path =
-        candidate?.install_dir?.trim() ||
-        candidate?.executable_path?.trim() ||
-        candidate?.rom_path?.trim() ||
-        '';
-      if (!path) {
-        pushToast('No local install folder recorded for this game', 'warning');
-        return;
-      }
-      try {
-        await arcusApi.openInstallFolder(path);
-      } catch (err) {
-        pushToast(`Failed to open folder: ${errMessage(err)}`, 'error');
-      }
-    },
-    [pushToast]
-  );
+  const openInstallFolder = useCallback(async (gameId: string, sourceId?: string) => {
+    const sources = gamesRef.current.find((g) => g.id === gameId)?.sources ?? [];
+    const candidate =
+      (sourceId ? sources.find((s) => s.id === sourceId) : undefined) ??
+      sources.find((s) => Boolean(s.install_dir?.trim() || s.executable_path?.trim() || s.rom_path?.trim()));
+    const path = candidate?.install_dir?.trim() || candidate?.executable_path?.trim() || candidate?.rom_path?.trim() || '';
+    if (!path) { pushToast('No local install folder recorded for this game', 'warning'); return; }
+    try { await arcusApi.openInstallFolder(path); } catch (err) { pushToast(`Failed to open folder: ${errMessage(err)}`, 'error'); }
+  }, [pushToast]);
 
   const saveEmulator = useCallback(
     (emu: Emulator) =>
       runLibraryMutation(() => arcusApi.saveEmulator(emu), {
-        successToast: () => `Saved emulator "${emu.name}"`,
-        errorPrefix: 'Failed to save emulator',
-        rethrow: true,
+        successToast: () => `Saved emulator "${emu.name}"`, errorPrefix: 'Failed to save emulator', rethrow: true,
       }).then(() => undefined),
     [runLibraryMutation]
   );
-
   const deleteEmulator = useCallback(
     (emuId: string) =>
       runLibraryMutation(() => arcusApi.deleteEmulator(emuId), {
-        successToast: () => ({ message: 'Removed emulator profile', tone: 'info' }),
-        errorPrefix: 'Failed to delete emulator',
+        successToast: () => ({ message: 'Removed emulator profile', tone: 'info' }), errorPrefix: 'Failed to delete emulator',
       }),
     [runLibraryMutation]
   );
-
   const scanEmulatorRoms = useCallback(
     (emuId: string) =>
       runLibraryMutation(() => arcusApi.scanEmulatorRoms(emuId), {
-        successToast: (count) => `Found ${count} ROM${count === 1 ? '' : 's'}`,
-        errorPrefix: 'ROM scan failed',
-        fallback: 0,
+        successToast: (count) => `Found ${plural(count, 'ROM')}`, errorPrefix: 'ROM scan failed', fallback: 0,
       }),
     [runLibraryMutation]
   );
 
-  const syncValue = useMemo<SyncContextValue>(
-    () => ({
-      syncStatus,
-      triggerSync,
-      cancelSync,
-    }),
-    [syncStatus, triggerSync, cancelSync]
-  );
-
+  const syncValue = useMemo<SyncContextValue>(() => ({ syncStatus, triggerSync, cancelSync }), [syncStatus, triggerSync, cancelSync]);
   const contextMenuValue = useMemo<ContextMenuContextValue>(
-    () => ({
-      contextMenu,
-      openContextMenu,
-      openSeriesContextMenu,
-      closeContextMenu,
-    }),
-    [
-      contextMenu,
-      openContextMenu,
-      openSeriesContextMenu,
-      closeContextMenu,
-    ]
+    () => ({ contextMenu, openContextMenu, openSeriesContextMenu, closeContextMenu }),
+    [contextMenu, openContextMenu, openSeriesContextMenu, closeContextMenu]
   );
-
-  const bannerSettingsValue = useMemo<BannerSettingsContextValue>(
-    () => ({
-      showPlatformBanners: settings.show_platform_banners,
-      bannerManifest,
-      selectedPlatformBanners: settings.selected_platform_banners,
-      customPlatformBanners: settings.custom_platform_banners ?? EMPTY_BANNER_MAP,
-      coverFitMode: settings.cover_fit_mode,
-      dimUninstalledGames: settings.dim_uninstalled_games,
-      showCollectionStackEdge: settings.show_collection_stack_edge !== false,
-      showCollectionGameCount: settings.show_collection_game_count !== false,
-    }),
-    [
-      settings.show_platform_banners,
-      bannerManifest,
-      settings.selected_platform_banners,
-      settings.custom_platform_banners,
-      settings.cover_fit_mode,
-      settings.dim_uninstalled_games,
-      settings.show_collection_stack_edge,
-      settings.show_collection_game_count,
-    ]
-  );
-
-  const toastsValue = useMemo<ToastsContextValue>(
-    () => ({
-      toasts,
-      pushToast,
-      dismissToast,
-    }),
-    [toasts, pushToast, dismissToast]
-  );
-
+  const bannerSettingsValue = useMemo<BannerSettingsContextValue>(() => ({
+    showPlatformBanners: settings.show_platform_banners, bannerManifest,
+    selectedPlatformBanners: settings.selected_platform_banners,
+    customPlatformBanners: settings.custom_platform_banners ?? EMPTY_BANNER_MAP,
+    coverFitMode: settings.cover_fit_mode, dimUninstalledGames: settings.dim_uninstalled_games,
+    showCollectionStackEdge: settings.show_collection_stack_edge !== false,
+    showCollectionGameCount: settings.show_collection_game_count !== false,
+  }), [
+    settings.show_platform_banners, bannerManifest, settings.selected_platform_banners,
+    settings.custom_platform_banners, settings.cover_fit_mode, settings.dim_uninstalled_games,
+    settings.show_collection_stack_edge, settings.show_collection_game_count,
+  ]);
+  const toastsValue = useMemo<ToastsContextValue>(() => ({ toasts, pushToast, dismissToast }), [toasts, pushToast, dismissToast]);
   const collectionDropHoverValue = useMemo<CollectionDropHoverContextValue>(
-    () => ({
-      hoveredCollectionDropId,
-      setHoveredCollectionDropId,
-    }),
+    () => ({ hoveredCollectionDropId, setHoveredCollectionDropId }),
     [hoveredCollectionDropId]
   );
 
-  const coreValue = useMemo<ArcusCoreContextValue>(
-    () => ({
-      isLoading, loadError, activeView, selectedGameId, selectedSeriesId, seriesHubFilters,
-      seriesHubShowHidden, setSeriesHubShowHidden, seriesListShowHidden, setSeriesListShowHidden,
-      isPreviousViewSeriesHub, activeSettingsTab, setActiveSettingsTab, settingsModalOpen,
-      openSettingsModal, closeSettingsModal, devMode, toggleDevMode, canGoBack, goBack,
-      libraryScrollTopRef, pendingLibraryScrollRestore, clearPendingLibraryScrollRestore,
-      viewScrollTopRef, pendingViewScrollRestore, clearPendingViewScrollRestore,
-      navigateLibrary, navigateSeriesList, navigateSeriesHub, clearSeriesHubFilters,
-      navigateGameDetail, navigateSettings, games, series, emulators, blacklist, settings,
-      bannerManifest, refreshLibrary, reloadLibrary: refreshLibrary, refreshBannerManifest,
-      filters, updateFilters, resetFilters, selectedKeys, selectedGameIds, expandSelectedGameIds,
-      toggleSelectKey, selectAllKeys, clearSelection, activeModal, setActiveModal, removeConfirm,
-      requestRemoveGames, closeRemoveConfirm, appUpdate, checkingUpdate, installingUpdate,
-      checkForUpdates, installAppUpdate, getSeriesMembers, getSubSeries, isGameInstalled,
-      addManualGame, updateGame, bulkUpdateGames, mergeGames, splitGameSource, bulkUpdateMetadata,
-      bulkUpdateSelectedMetadata, setGameStatus, toggleHideGame, hideSeries, removeOrBlacklistGames,
-      restoreBlacklistedItem, clearBlacklist, recomputeGenerations, createSeries, updateSeries,
-      deleteSeries, deleteUnusedSeries, unmergeSubSeries, moveGamesToSeries, reorderGameInSeries,
-      reorderSubSeries, updateSettings, updateSettingsNow, cancelPendingSaves, registerBeforeExitFlush,
-      toggleStoreEnabled, connectStore, disconnectStore, launchGame, installGame, uninstallGame,
-      openInstallFolder, saveEmulator, deleteEmulator, scanEmulatorRoms,
-    }),
-    [
-      isLoading, loadError, activeView, selectedGameId, selectedSeriesId, seriesHubFilters,
-      seriesHubShowHidden, setSeriesHubShowHidden, seriesListShowHidden, isPreviousViewSeriesHub,
-      activeSettingsTab, setActiveSettingsTab, settingsModalOpen, openSettingsModal,
-      closeSettingsModal, devMode, toggleDevMode, canGoBack, goBack, pendingLibraryScrollRestore,
-      clearPendingLibraryScrollRestore, pendingViewScrollRestore, clearPendingViewScrollRestore,
-      navigateLibrary, navigateSeriesList, navigateSeriesHub, clearSeriesHubFilters,
-      navigateGameDetail, navigateSettings, games, series, emulators, blacklist, settings,
-      bannerManifest, refreshLibrary, refreshBannerManifest, filters, updateFilters, resetFilters,
-      selectedKeys, selectedGameIds, expandSelectedGameIds, toggleSelectKey, selectAllKeys,
-      clearSelection, activeModal, removeConfirm, requestRemoveGames, closeRemoveConfirm,
-      appUpdate, checkingUpdate, installingUpdate, checkForUpdates, installAppUpdate,
-      getSeriesMembers, getSubSeries, isGameInstalled, addManualGame, updateGame, bulkUpdateGames,
-      mergeGames, splitGameSource, bulkUpdateMetadata, bulkUpdateSelectedMetadata, setGameStatus,
-      toggleHideGame, hideSeries, removeOrBlacklistGames, restoreBlacklistedItem, clearBlacklist,
-      recomputeGenerations, createSeries, updateSeries, deleteSeries, deleteUnusedSeries,
-      unmergeSubSeries, moveGamesToSeries, reorderGameInSeries, reorderSubSeries, updateSettings,
-      updateSettingsNow, cancelPendingSaves, registerBeforeExitFlush, toggleStoreEnabled,
-      connectStore, disconnectStore, launchGame, installGame, uninstallGame, openInstallFolder,
-      saveEmulator, deleteEmulator, scanEmulatorRoms,
-    ]
-  );
+  const coreValue = useMemo<ArcusCoreContextValue>(() => ({
+    isLoading, loadError, activeView, selectedGameId, selectedSeriesId, seriesHubFilters,
+    seriesHubShowHidden, setSeriesHubShowHidden, seriesListShowHidden, setSeriesListShowHidden,
+    isPreviousViewSeriesHub, activeSettingsTab, setActiveSettingsTab, settingsModalOpen,
+    openSettingsModal, closeSettingsModal, devMode, toggleDevMode, canGoBack, goBack,
+    libraryScrollTopRef, pendingLibraryScrollRestore, clearPendingLibraryScrollRestore,
+    viewScrollTopRef, pendingViewScrollRestore, clearPendingViewScrollRestore,
+    navigateLibrary, navigateSeriesList, navigateSeriesHub, clearSeriesHubFilters,
+    navigateGameDetail, navigateSettings, games, series, emulators, blacklist, settings,
+    bannerManifest, refreshLibrary, reloadLibrary: refreshLibrary, refreshBannerManifest,
+    filters, updateFilters, resetFilters, selectedKeys, selectedGameIds, expandSelectedGameIds,
+    toggleSelectKey, selectAllKeys, clearSelection, activeModal, setActiveModal, removeConfirm,
+    requestRemoveGames, closeRemoveConfirm, appUpdate, checkingUpdate, installingUpdate,
+    checkForUpdates, installAppUpdate, getSeriesMembers, getSubSeries, isGameInstalled,
+    addManualGame, updateGame, bulkUpdateGames, mergeGames, splitGameSource, bulkUpdateMetadata,
+    bulkUpdateSelectedMetadata, setGameStatus, toggleHideGame, hideSeries, removeOrBlacklistGames,
+    restoreBlacklistedItem, clearBlacklist, recomputeGenerations, createSeries, updateSeries,
+    deleteSeries, deleteUnusedSeries, unmergeSubSeries, moveGamesToSeries, reorderGameInSeries,
+    reorderSubSeries, updateSettings, updateSettingsNow, cancelPendingSaves, registerBeforeExitFlush,
+    toggleStoreEnabled, connectStore, disconnectStore, launchGame, installGame, uninstallGame,
+    openInstallFolder, saveEmulator, deleteEmulator, scanEmulatorRoms,
+  }), [
+    isLoading, loadError, activeView, selectedGameId, selectedSeriesId, seriesHubFilters,
+    seriesHubShowHidden, setSeriesHubShowHidden, seriesListShowHidden, isPreviousViewSeriesHub,
+    activeSettingsTab, setActiveSettingsTab, settingsModalOpen, openSettingsModal,
+    closeSettingsModal, devMode, toggleDevMode, canGoBack, goBack, pendingLibraryScrollRestore,
+    clearPendingLibraryScrollRestore, pendingViewScrollRestore, clearPendingViewScrollRestore,
+    navigateLibrary, navigateSeriesList, navigateSeriesHub, clearSeriesHubFilters,
+    navigateGameDetail, navigateSettings, games, series, emulators, blacklist, settings,
+    bannerManifest, refreshLibrary, refreshBannerManifest, filters, updateFilters, resetFilters,
+    selectedKeys, selectedGameIds, expandSelectedGameIds, toggleSelectKey, selectAllKeys,
+    clearSelection, activeModal, removeConfirm, requestRemoveGames, closeRemoveConfirm,
+    appUpdate, checkingUpdate, installingUpdate, checkForUpdates, installAppUpdate,
+    getSeriesMembers, getSubSeries, isGameInstalled, addManualGame, updateGame, bulkUpdateGames,
+    mergeGames, splitGameSource, bulkUpdateMetadata, bulkUpdateSelectedMetadata, setGameStatus,
+    toggleHideGame, hideSeries, removeOrBlacklistGames, restoreBlacklistedItem, clearBlacklist,
+    recomputeGenerations, createSeries, updateSeries, deleteSeries, deleteUnusedSeries,
+    unmergeSubSeries, moveGamesToSeries, reorderGameInSeries, reorderSubSeries, updateSettings,
+    updateSettingsNow, cancelPendingSaves, registerBeforeExitFlush, toggleStoreEnabled,
+    connectStore, disconnectStore, launchGame, installGame, uninstallGame, openInstallFolder,
+    saveEmulator, deleteEmulator, scanEmulatorRoms,
+  ]);
 
   return (
     <ArcusCoreContext.Provider value={coreValue}>
@@ -1545,8 +952,6 @@ export function useArcus(): ArcusContextValue {
   const sync = useRequiredContext(SyncContext, 'useArcus');
   const ctxMenu = useRequiredContext(ContextMenuContext, 'useArcus');
   const toasts = useRequiredContext(ToastsContext, 'useArcus');
-  return useMemo<ArcusContextValue>(
-    () => ({ ...core, ...sync, ...ctxMenu, ...toasts }),
-    [core, sync, ctxMenu, toasts]
-  );
+  return useMemo<ArcusContextValue>(() => ({ ...core, ...sync, ...ctxMenu, ...toasts }), [core, sync, ctxMenu, toasts]);
 }
+

@@ -1,16 +1,13 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
-/// Normalizes controller support to the two canonical v0.2.0 values:
-/// `"controller"` (full/partial/any controller support) or `"km_only"` (Keyboard & Mouse default).
+/// Normalizes controller support to `"controller"` or `"km_only"`.
 pub fn normalize_controller_support(raw: Option<&str>) -> String {
     let Some(s) = raw.map(|v| v.trim().to_ascii_lowercase()) else {
         return "km_only".to_string();
     };
     if s.is_empty()
-        || s == "km_only"
-        || s == "none"
-        || s == "no"
+        || matches!(s.as_str(), "km_only" | "none" | "no")
         || s.contains("no controller")
         || s.contains("no gamepad")
         || s.contains("unsupported")
@@ -26,15 +23,8 @@ pub fn normalize_controller_support(raw: Option<&str>) -> String {
     "km_only".to_string()
 }
 
-/// Helper so `Option<Option<T>>` distinguishes:
-/// - omitted field -> `None`
-/// - explicit JSON `null` -> `Some(None)`
-/// - explicit value `v` -> `Some(Some(v))`
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
+/// Distinguishes omitted field (`None`), explicit `null` (`Some(None)`), and value (`Some(Some(v))`).
+fn deserialize_double_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
@@ -262,192 +252,96 @@ pub fn default_generations() -> Vec<GenerationRule> {
     ]
 }
 
-fn is_leap_year(y: i32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
-}
-
 fn is_valid_ymd(y: i32, m: u32, d: u32) -> bool {
-    if y < 1 || !(1..=12).contains(&m) || d < 1 {
-        return false;
-    }
-    let max_day = match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(y) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return false,
-    };
+    if y < 1 || !(1..=12).contains(&m) || d < 1 { return false; }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_day = match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => if leap { 29 } else { 28 }, _ => return false };
     d <= max_day
 }
 
 fn parse_ascii_uint<T: std::str::FromStr>(slice: &str) -> Option<T> {
-    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    slice.parse().ok()
+    (!slice.is_empty() && slice.bytes().all(|b| b.is_ascii_digit())).then(|| slice.parse().ok()).flatten()
 }
 
-/// Parses a date string into `(year, month, day)`.
-/// Supports:
-/// - `YYYY-MM-DD` (including ISO timestamps prefix like `2020-11-10T12:00:00Z`)
-/// - `DD/MM/YYYY`
-/// - `YYYY` (defaults to `01-01`)
+/// Parses `YYYY-MM-DD` (including ISO timestamp prefixes), `DD/MM/YYYY`, or `YYYY` into `(year, month, day)`.
 pub fn parse_date_to_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    // YYYY-MM-DD (or ISO timestamp prefix)
+    if s.is_empty() { return None; }
     if s.len() >= 10 {
         let bytes = s.as_bytes();
         if bytes[4] == b'-' && bytes[7] == b'-' {
-            // Allow exact date or ISO/SQL timestamp separator at index 10.
             if s.len() == 10 || matches!(bytes[10], b'T' | b't' | b' ') {
-                let y: i32 = parse_ascii_uint(s.get(0..4)?)?;
-                let m: u32 = parse_ascii_uint(s.get(5..7)?)?;
-                let d: u32 = parse_ascii_uint(s.get(8..10)?)?;
-                if is_valid_ymd(y, m, d) {
-                    return Some((y, m, d));
-                }
+                let (y, m, d) = (parse_ascii_uint(s.get(0..4)?)?, parse_ascii_uint(s.get(5..7)?)?, parse_ascii_uint(s.get(8..10)?)?);
+                if is_valid_ymd(y, m, d) { return Some((y, m, d)); }
             }
             return None;
         }
-        // DD/MM/YYYY (exact 10 chars)
         if bytes[2] == b'/' && bytes[5] == b'/' {
             if s.len() == 10 {
-                let d: u32 = parse_ascii_uint(s.get(0..2)?)?;
-                let m: u32 = parse_ascii_uint(s.get(3..5)?)?;
-                let y: i32 = parse_ascii_uint(s.get(6..10)?)?;
-                if is_valid_ymd(y, m, d) {
-                    return Some((y, m, d));
-                }
+                let (d, m, y) = (parse_ascii_uint(s.get(0..2)?)?, parse_ascii_uint(s.get(3..5)?)?, parse_ascii_uint(s.get(6..10)?)?);
+                if is_valid_ymd(y, m, d) { return Some((y, m, d)); }
             }
             return None;
         }
     }
-
-    // YYYY (year-only)
     if s.len() == 4 {
         let y: i32 = parse_ascii_uint(s)?;
-        if is_valid_ymd(y, 1, 1) {
-            return Some((y, 1, 1));
-        }
+        if is_valid_ymd(y, 1, 1) { return Some((y, 1, 1)); }
     }
-
     None
 }
 
 fn contains_word_boundary(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
+    if needle.is_empty() || needle.len() > haystack.len() { return false; }
     let mut start = 0;
     while let Some(rel) = haystack[start..].find(needle) {
         let idx = start + rel;
         let end = idx + needle.len();
-        let before_ok = haystack[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = haystack[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if before_ok && after_ok {
+        if haystack[..idx].chars().next_back().is_none_or(|c| !c.is_alphanumeric())
+            && haystack[end..].chars().next().is_none_or(|c| !c.is_alphanumeric())
+        {
             return true;
         }
-        let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
-        start = idx + step;
+        start = idx + haystack[idx..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
 
-/// Computes the console generation ID for a game.
-/// - For ROMs (`is_rom == true`): matches `platform_label` case-insensitively against each rule's `platforms`
-///   (exact match first, then word-boundary substring fallback when length >= 3; forward matches rank
-///   longest rule name first, reverse matches rank shortest rule name first).
-/// - For non-ROMs (`is_rom == false`): parses `release_date` to `(y, m, d)` and returns the ID of the rule
-///   whose `start_date` is the greatest date `<= (y, m, d)`.
+/// Computes the console generation ID for a game (platform match for ROMs, release date otherwise).
 pub fn compute_game_generation(
     is_rom: bool,
     platform_label: &str,
     release_date: Option<&str>,
     rules: &[GenerationRule],
 ) -> Option<String> {
-    if is_rom {
-        let target = platform_label.trim().to_ascii_lowercase();
-        if target.is_empty() {
-            return None;
-        }
-        // 1. Exact match first
-        for rule in rules {
-            for p in &rule.platforms {
-                if p.trim().to_ascii_lowercase() == target {
-                    return Some(rule.id.clone());
-                }
-            }
-        }
-        // 2. Word-boundary forward match (target contains rule platform); pick longest match so
-        // "PlayStation 2" beats "PlayStation", "Game Boy Advance" beats "Game Boy", etc.
-        let mut best_fwd: Option<(usize, &str)> = None;
-        // 3. Word-boundary reverse match (rule platform contains target); pick shortest/closest p_lower.
-        let mut best_rev: Option<(usize, &str)> = None;
-        for rule in rules {
-            for p in &rule.platforms {
-                let p_lower = p.trim().to_ascii_lowercase();
-                if p_lower.len() >= 3 && contains_word_boundary(&target, &p_lower) {
-                    let score = p_lower.len();
-                    if best_fwd.is_none_or(|(best_len, _)| score > best_len) {
-                        best_fwd = Some((score, rule.id.as_str()));
-                    }
-                } else if target.len() >= 3
-                    && p_lower.len() >= 3
-                    && contains_word_boundary(&p_lower, &target)
-                {
-                    let len = p_lower.len();
-                    if best_rev.is_none_or(|(best_len, _)| len < best_len) {
-                        best_rev = Some((len, rule.id.as_str()));
-                    }
-                }
-            }
-        }
-        best_fwd
-            .or(best_rev)
-            .map(|(_, id)| id.to_string())
-    } else {
+    if !is_rom {
         let date = parse_date_to_ymd(release_date?)?;
-        rules
+        return rules
             .iter()
-            .filter_map(|rule| {
-                let start = parse_date_to_ymd(&rule.start_date)?;
-                if start <= date {
-                    Some((start, rule.id.as_str()))
-                } else {
-                    None
-                }
-            })
+            .filter_map(|rule| parse_date_to_ymd(&rule.start_date).filter(|s| *s <= date).map(|s| (s, rule.id.as_str())))
             .max_by_key(|(start, _)| *start)
-            .map(|(_, id)| id.to_string())
+            .map(|(_, id)| id.to_string());
     }
+    let target = platform_label.trim().to_ascii_lowercase();
+    if target.is_empty() { return None; }
+    let (mut best_fwd, mut best_rev): (Option<(usize, &str)>, Option<(usize, &str)>) = (None, None);
+    for rule in rules {
+        for p in &rule.platforms {
+            let p_lower = p.trim().to_ascii_lowercase();
+            if p_lower == target { return Some(rule.id.clone()); }
+            if p_lower.len() >= 3 && contains_word_boundary(&target, &p_lower) {
+                if best_fwd.is_none_or(|(b, _)| p_lower.len() > b) { best_fwd = Some((p_lower.len(), rule.id.as_str())); }
+            } else if target.len() >= 3 && p_lower.len() >= 3 && contains_word_boundary(&p_lower, &target) {
+                if best_rev.is_none_or(|(b, _)| p_lower.len() < b) { best_rev = Some((p_lower.len(), rule.id.as_str())); }
+            }
+        }
+    }
+    best_fwd.or(best_rev).map(|(_, id)| id.to_string())
 }
 
-fn default_logo_artwork() -> Option<String> {
-    Some("steamgriddb".to_string())
-}
-
-fn default_metadata_route_primary() -> String {
-    "steam".to_string()
-}
-
-fn default_metadata_route_artwork() -> String {
-    "same".to_string()
-}
+fn default_logo_artwork() -> Option<String> { Some("steamgriddb".to_string()) }
+fn default_metadata_route_primary() -> String { "steam".to_string() }
+fn default_metadata_route_artwork() -> String { "same".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceMetadataRoute {
@@ -494,29 +388,12 @@ pub struct AppUpdateInfo {
     pub release_notes: Option<String>,
 }
 
-fn default_library_view_mode() -> String {
-    "series_merged".to_string()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_on_game_launch() -> String {
-    "minimize_to_tray".to_string()
-}
-
-fn default_poster_zoom() -> i32 {
-    165
-}
-
-fn default_cover_fit_mode() -> String {
-    "auto".to_string()
-}
-
-fn default_min_games_for_collection() -> u32 {
-    2
-}
+fn default_library_view_mode() -> String { "series_merged".to_string() }
+fn default_true() -> bool { true }
+fn default_on_game_launch() -> String { "minimize_to_tray".to_string() }
+fn default_poster_zoom() -> i32 { 165 }
+fn default_cover_fit_mode() -> String { "auto".to_string() }
+fn default_min_games_for_collection() -> u32 { 2 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CollectionVisibilitySettings {

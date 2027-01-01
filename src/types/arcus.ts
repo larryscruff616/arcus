@@ -3,69 +3,26 @@
  * Mirrors the local SQLite schema and Tauri v2 IPC payloads 1:1.
  */
 
-export type LauncherType =
-  | 'steam'
-  | 'epic'
-  | 'gog'
-  | 'ea'
-  | 'xbox'
-  | 'ubisoft'
-  | 'emulator'
-  | 'custom';
-
+export type LauncherType = 'steam' | 'epic' | 'gog' | 'ea' | 'xbox' | 'ubisoft' | 'emulator' | 'custom';
 export type StoreLauncherType = Exclude<LauncherType, 'emulator' | 'custom'>;
-
 export type MetadataRoutingKey = StoreLauncherType | 'emulator' | 'custom';
-
-export type BlacklistSourceType =
-  | 'steam'
-  | 'epic'
-  | 'gog'
-  | 'ea'
-  | 'xbox'
-  | 'ubisoft'
-  | 'rom';
-
+export type BlacklistSourceType = 'steam' | 'epic' | 'gog' | 'ea' | 'xbox' | 'ubisoft' | 'rom';
 /** Simplified controller support: controller-enabled vs Keyboard & Mouse only. */
 export type ControllerSupport = 'controller' | 'km_only';
-
 /** Filter option for the Library toolbar Controller dropdown (single-select). */
 export type ControllerFilterMode = 'both' | 'controller' | 'km_only';
-
 export type CompletionStatus = 'unplayed' | 'playing' | 'completed';
-
 export type VisibilityFilterMode = 'visible' | 'hidden' | 'both';
-
 export type MetadataDevFilter = 'all' | 'missing_cover' | 'missing_metadata';
-
 export type EditionTag = 'remaster' | 'remake';
-
 export type SeriesDisplayMode = 'cards' | 'sections';
-
 export type SeriesSortMode = 'release_date' | 'chronological' | 'custom';
-
 export type LibraryViewMode = 'series_merged' | 'flat';
-
 export type OnGameLaunchBehavior = 'minimize_to_tray' | 'minimize' | 'stay_open';
-
 export type CoverFitMode = 'auto' | 'cover' | 'contain' | 'fill';
-
-export type LibrarySortField =
-  | 'title'
-  | 'release_date_desc'
-  | 'release_date_asc'
-  | 'recently_added'
-  | 'recently_played';
-
+export type LibrarySortField = 'title' | 'release_date_desc' | 'release_date_asc' | 'recently_added' | 'recently_played';
 export type MetadataProviderId = 'steam' | 'igdb' | 'launchbox' | 'gog';
-
-export type MetadataSourceId =
-  | 'steam'
-  | 'igdb'
-  | 'launchbox'
-  | 'gog'
-  | 'steamgriddb';
-
+export type MetadataSourceId = 'steam' | 'igdb' | 'launchbox' | 'gog' | 'steamgriddb';
 export type ArtworkProviderId = 'same' | MetadataSourceId;
 
 export interface MetadataSourceConfig {
@@ -315,15 +272,7 @@ export interface AppSettings {
 
 export type SyncTargetKey = LauncherType | 'all' | 'bulk_selected' | (string & {});
 
-export type SyncPhase =
-  | 'idle'
-  | 'scanning_installed'
-  | 'syncing_owned'
-  | 'fetching_metadata'
-  | 'cancelling'
-  | 'complete'
-  | 'error'
-  | 'cancelled';
+export type SyncPhase = 'idle' | 'scanning_installed' | 'syncing_owned' | 'fetching_metadata' | 'cancelling' | 'complete' | 'error' | 'cancelled';
 
 export interface StoreSyncStatus {
   store: SyncTargetKey;
@@ -484,17 +433,7 @@ export interface MetadataSearchResult {
   franchise_options?: string[];
 }
 
-export type BulkSelectedMetadataField =
-  | 'title'
-  | 'release_date'
-  | 'developer'
-  | 'publisher'
-  | 'franchise'
-  | 'controller_support'
-  | 'description'
-  | 'poster'
-  | 'hero'
-  | 'logo';
+export type BulkSelectedMetadataField = 'title' | 'release_date' | 'developer' | 'publisher' | 'franchise' | 'controller_support' | 'description' | 'poster' | 'hero' | 'logo';
 
 export interface ApplyMetadataResult {
   game: Game;

@@ -5,10 +5,9 @@ import { arcusApi } from '../lib/api';
 import { toSmartTitleCase } from '../lib/format';
 import { ModalShell } from './ui/ModalShell';
 
-const INPUT_CLS =
-  'w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50';
-const QUICK_BTN_CLS =
-  'flex items-center justify-center gap-1.5 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-2 text-[12px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:opacity-50';
+const INPUT_CLS = 'w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:opacity-50';
+const QUICK_BTN_CLS = 'flex items-center justify-center gap-1.5 rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-2 text-[12px] font-medium text-slate-200 transition-colors hover:border-[#06C8C8]/50 hover:text-white disabled:opacity-50';
+const LABEL_CLS = 'mb-1 block text-[11px] font-medium text-slate-400';
 
 export function AddManualGameModal({ onClose }: { onClose: () => void }) {
   const { addManualGame, setActiveModal, pushToast } = useArcus();
@@ -44,10 +43,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
       if (picked.length === 0) return;
       setImportingShortcuts(true);
       const parsed = await arcusApi.parseShortcuts(picked);
-      if (!parsed?.length) {
-        pushToast('No importable shortcuts were found in that selection.', 'warning');
-        return;
-      }
+      if (!parsed?.length) { pushToast('No importable shortcuts were found in that selection.', 'warning'); return; }
       setActiveModal({ type: 'shortcut_import', items: parsed });
     } catch (err) {
       pushToast(`Shortcut import failed: ${String(err)}`, 'error');
@@ -63,10 +59,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
       if (!folder) return;
       setScanningFolder(true);
       const parsed = await arcusApi.scanCustomGamesFolder(folder);
-      if (!parsed?.length) {
-        pushToast('No PC game executables or shortcuts were found in that folder.', 'info');
-        return;
-      }
+      if (!parsed?.length) { pushToast('No PC game executables or shortcuts were found in that folder.', 'info'); return; }
       setActiveModal({ type: 'shortcut_import', items: parsed });
     } catch (err) {
       pushToast(`Folder scan failed: ${String(err)}`, 'error');
@@ -79,10 +72,7 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
     if (busy) return;
     const formattedTitle = toSmartTitleCase(title);
     if (!formattedTitle) return;
-    if (!executablePath.trim()) {
-      pushToast('Please select or enter an executable path.', 'warning');
-      return;
-    }
+    if (!executablePath.trim()) { pushToast('Please select or enter an executable path.', 'warning'); return; }
     setSaving(true);
     try {
       await addManualGame({
@@ -117,123 +107,49 @@ export function AddManualGameModal({ onClose }: { onClose: () => void }) {
       canClose={!busy}
       footer={
         <>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onClose}
-            className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:opacity-40"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            form={formId}
-            disabled={busy}
-            className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50"
-          >
+          <button type="button" disabled={busy} onClick={onClose} className="rounded-none border border-white/10 bg-[#1A202E] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-[#232B3D] disabled:opacity-40">Cancel</button>
+          <button type="submit" form={formId} disabled={busy} className="flex items-center gap-1.5 rounded-none bg-[#06C8C8] px-3 py-1 text-[12px] font-semibold text-[#081214] hover:bg-[#1ADADA] disabled:opacity-50">
             <Plus className="h-3.5 w-3.5" />
             {saving ? 'Adding...' : 'Add to Library'}
           </button>
         </>
       }
     >
-      <form
-        id={formId}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submitManualGame();
-        }}
-        className="space-y-3 p-4"
-      >
+      <form id={formId} onSubmit={(e) => { e.preventDefault(); void submitManualGame(); }} className="space-y-3 p-4">
         <div className="grid grid-cols-2 gap-2 border-b border-white/[0.07] pb-3">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleImportShortcut()}
-            className={QUICK_BTN_CLS}
-          >
-            {importingShortcuts ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" />
-            ) : (
-              <FileUp className="h-3.5 w-3.5 text-[#06C8C8]" />
-            )}
+          <button type="button" disabled={busy} onClick={() => void handleImportShortcut()} className={QUICK_BTN_CLS}>
+            {importingShortcuts ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" /> : <FileUp className="h-3.5 w-3.5 text-[#06C8C8]" />}
             Import Shortcut(s)
           </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleScanFolder()}
-            className={QUICK_BTN_CLS}
-          >
-            {scanningFolder ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" />
-            ) : (
-              <FolderSearch className="h-3.5 w-3.5 text-[#06C8C8]" />
-            )}
+          <button type="button" disabled={busy} onClick={() => void handleScanFolder()} className={QUICK_BTN_CLS}>
+            {scanningFolder ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" /> : <FolderSearch className="h-3.5 w-3.5 text-[#06C8C8]" />}
             Scan Folder for PC Games
           </button>
         </div>
 
         <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">
-            Executable (.exe)
-          </span>
+          <span className={LABEL_CLS}>Executable (.exe)</span>
           <div className="flex gap-2">
-            <input
-              required
-              disabled={busy}
-              value={executablePath}
-              onChange={(e) => setExecutablePath(e.target.value)}
-              placeholder="C:\Games\MyGame\MyGame.exe"
-              className={`${INPUT_CLS} flex-1 font-mono text-slate-200`}
-            />
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleBrowse()}
-              className="flex shrink-0 items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50"
-            >
-              <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" />
-              Browse
+            <input required disabled={busy} value={executablePath} onChange={(e) => setExecutablePath(e.target.value)} placeholder="C:\Games\MyGame\MyGame.exe" className={`${INPUT_CLS} flex-1 font-mono text-slate-200`} />
+            <button type="button" disabled={busy} onClick={() => void handleBrowse()} className="flex shrink-0 items-center gap-1.5 rounded-none border border-white/10 bg-[#1A202E] px-2.5 py-1 text-[12px] text-slate-200 hover:border-[#06C8C8]/50 disabled:opacity-50">
+              <FolderOpen className="h-3.5 w-3.5 text-[#06C8C8]" /> Browse
             </button>
           </div>
         </label>
 
         <label className="block">
-          <span className="mb-1 block text-[11px] font-medium text-slate-400">Game Title</span>
-          <input
-            required
-            disabled={busy}
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            onBlur={() => setTitle((prev) => toSmartTitleCase(prev))}
-            placeholder="Enter game title"
-            className={INPUT_CLS}
-          />
+          <span className={LABEL_CLS}>Game Title</span>
+          <input required disabled={busy} value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => setTitle((p) => toSmartTitleCase(p))} placeholder="Enter game title" className={INPUT_CLS} />
         </label>
 
         <div className="grid grid-cols-2 gap-3">
           <label className="block">
-            <span className="mb-1 block text-[11px] font-medium text-slate-400">Platform</span>
-            <input
-              disabled={busy}
-              value={platform}
-              onChange={(e) => setPlatform(e.target.value)}
-              onBlur={() => setPlatform((prev) => toSmartTitleCase(prev))}
-              className={INPUT_CLS}
-            />
+            <span className={LABEL_CLS}>Platform</span>
+            <input disabled={busy} value={platform} onChange={(e) => setPlatform(e.target.value)} onBlur={() => setPlatform((p) => toSmartTitleCase(p))} className={INPUT_CLS} />
           </label>
           <label className="block">
-            <span className="mb-1 block text-[11px] font-medium text-slate-400">
-              Launch Args (Optional)
-            </span>
-            <input
-              disabled={busy}
-              value={launchArgs}
-              onChange={(e) => setLaunchArgs(e.target.value)}
-              placeholder="-fullscreen"
-              className={`${INPUT_CLS} font-mono text-slate-200`}
-            />
+            <span className={LABEL_CLS}>Launch Args (Optional)</span>
+            <input disabled={busy} value={launchArgs} onChange={(e) => setLaunchArgs(e.target.value)} placeholder="-fullscreen" className={`${INPUT_CLS} font-mono text-slate-200`} />
           </label>
         </div>
       </form>

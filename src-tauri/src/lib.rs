@@ -14,8 +14,7 @@ pub mod commands;
 #[cfg(feature = "gui")]
 pub mod store_auth;
 
-/// Lightweight parser for Playnite's `Platforms.yaml` and `Emulators/*/emulator.yaml`
-/// used by `commands::refresh_emulator_definitions` so refreshing never wipes rich metadata.
+/// Lightweight parser for Playnite's `Platforms.yaml` and `Emulators/*/emulator.yaml`.
 pub mod playnite_yaml {
     use std::collections::{HashMap, HashSet};
 
@@ -23,8 +22,7 @@ pub mod playnite_yaml {
         let trimmed = s.trim();
         if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
             let inner = &trimmed[1..trimmed.len() - 1];
-            let mut out = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
+            let (mut out, mut chars) = (String::with_capacity(inner.len()), inner.chars());
             while let Some(ch) = chars.next() {
                 if ch == '\\' {
                     match chars.next() {
@@ -33,10 +31,7 @@ pub mod playnite_yaml {
                         Some('n') => out.push('\n'),
                         Some('r') => out.push('\r'),
                         Some('t') => out.push('\t'),
-                        Some(other) => {
-                            out.push('\\');
-                            out.push(other);
-                        }
+                        Some(other) => { out.push('\\'); out.push(other); }
                         None => out.push('\\'),
                     }
                 } else {
@@ -52,104 +47,57 @@ pub mod playnite_yaml {
     }
 
     pub fn normalize_playnite_args(raw: &str) -> String {
-        raw.replace("{ImagePath}", "{rom_path}")
-            .replace("{ImageDir}", "{rom_dir}")
-            .replace("{ImageNameNoExt}", "{rom_name}")
+        raw.replace("{ImagePath}", "{rom_path}").replace("{ImageDir}", "{rom_dir}").replace("{ImageNameNoExt}", "{rom_name}")
     }
 
     pub fn normalize_ext(raw: &str) -> Option<String> {
         let clean = unquote_yaml(raw).trim().to_ascii_lowercase();
-        if clean.is_empty() {
-            return None;
-        }
-        if clean.starts_with('.') {
-            Some(clean)
-        } else {
-            Some(format!(".{}", clean))
-        }
+        (!clean.is_empty()).then(|| if clean.starts_with('.') { clean } else { format!(".{clean}") })
     }
 
     /// Parses Playnite's `Platforms.yaml` into a map of `id -> display Name`.
     pub fn parse_platforms_yaml(yaml_text: &str) -> HashMap<String, String> {
         let mut map = HashMap::new();
-        let mut current_id: Option<String> = None;
-        let mut current_name: Option<String> = None;
-
+        let (mut current_id, mut current_name) = (None, None);
         for line in yaml_text.lines() {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if trimmed.starts_with("- ") {
-                if let (Some(id), Some(name)) = (current_id.take(), current_name.take()) {
-                    map.insert(id, name);
-                }
-                let rest = trimmed[2..].trim();
-                if let Some(v) = rest.strip_prefix("Id:") {
-                    current_id = Some(unquote_yaml(v));
-                } else if let Some(v) = rest.strip_prefix("Name:") {
-                    current_name = Some(unquote_yaml(v));
-                }
-            } else if let Some(v) = trimmed.strip_prefix("Id:") {
+            if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+            let rest = if let Some(after) = trimmed.strip_prefix("- ") {
+                if let (Some(id), Some(name)) = (current_id.take(), current_name.take()) { map.insert(id, name); }
+                after.trim()
+            } else {
+                trimmed
+            };
+            if let Some(v) = rest.strip_prefix("Id:") {
                 current_id = Some(unquote_yaml(v));
-            } else if let Some(v) = trimmed.strip_prefix("Name:") {
+            } else if let Some(v) = rest.strip_prefix("Name:") {
                 current_name = Some(unquote_yaml(v));
             }
         }
-        if let (Some(id), Some(name)) = (current_id, current_name) {
-            map.insert(id, name);
-        }
+        if let (Some(id), Some(name)) = (current_id, current_name) { map.insert(id, name); }
         map
     }
 
     /// Extracts known `id -> update_repo` mappings from bundled `resources/emulators.json`.
     pub fn extract_update_repos(emulators_json: &str) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(emulators_json) else {
-            return out;
-        };
-        let list = val
-            .get("emulators")
-            .and_then(|v| v.as_array())
-            .or_else(|| val.as_array());
-        if let Some(items) = list {
-            for item in items {
-                if let (Some(id), Some(repo)) = (
-                    item.get("id").and_then(|v| v.as_str()),
-                    item.get("update_repo").and_then(|v| v.as_str()),
-                ) {
-                    if !repo.trim().is_empty() {
-                        out.insert(id.to_string(), repo.to_string());
-                    }
-                }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(emulators_json) else { return out; };
+        for item in val.get("emulators").and_then(|v| v.as_array()).or_else(|| val.as_array()).into_iter().flatten() {
+            if let (Some(id), Some(repo)) = (item.get("id").and_then(|v| v.as_str()), item.get("update_repo").and_then(|v| v.as_str())) {
+                if !repo.trim().is_empty() { out.insert(id.to_string(), repo.to_string()); }
             }
         }
         out
     }
 
     fn strip_yaml_inline_comment(s: &str) -> &str {
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut prev_escaped = false;
-        let mut prev_ws = true;
+        let (mut in_single, mut in_double, mut prev_escaped, mut prev_ws) = (false, false, false, true);
         for (idx, ch) in s.char_indices() {
             if in_double {
-                if prev_escaped {
-                    prev_escaped = false;
-                } else if ch == '\\' {
-                    prev_escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                }
+                if prev_escaped { prev_escaped = false; } else if ch == '\\' { prev_escaped = true; } else if ch == '"' { in_double = false; }
             } else if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                }
-            } else if ch == '"' {
-                in_double = true;
-            } else if ch == '\'' {
-                in_single = true;
-            } else if ch == '#' && prev_ws {
+                if ch == '\'' { in_single = false; }
+            } else if ch == '"' { in_double = true; } else if ch == '\'' { in_single = true; } else if ch == '#' && prev_ws {
                 return s[..idx].trim_end();
             }
             prev_ws = ch.is_whitespace();
@@ -158,156 +106,81 @@ pub mod playnite_yaml {
     }
 
     fn is_yaml_mapping_item(trimmed: &str) -> bool {
-        let Some(rest) = trimmed.strip_prefix("- ") else {
-            return false;
-        };
-        let Some((key, after)) = rest.split_once(':') else {
-            return false;
-        };
+        let Some((key, after)) = trimmed.strip_prefix("- ").and_then(|r| r.split_once(':')) else { return false };
         let key = key.trim();
-        !key.is_empty()
-            && !key.starts_with('"')
-            && !key.starts_with('\'')
+        !key.is_empty() && !key.starts_with('"') && !key.starts_with('\'')
             && (after.is_empty() || after.starts_with(char::is_whitespace))
-            && key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     }
 
-    struct ProfileEntry {
-        name: String,
-        startup_args: Option<String>,
-    }
+    struct ProfileEntry { name: String, startup_args: Option<String> }
 
     fn profile_rank(profile: &ProfileEntry) -> i32 {
-        let name = profile.name.to_ascii_lowercase();
-        let args = profile
-            .startup_args
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let (name, args) = (profile.name.to_ascii_lowercase(), profile.startup_args.as_deref().unwrap_or("").to_ascii_lowercase());
         let mut score = 0;
-
-        if name.contains("qt") || name.contains("avalonia") {
-            score += 100;
-        }
-        if name.contains("default") {
-            score += 30;
-        }
-        if name.contains("64bit") || name.contains("64-bit") || name.contains("x64") {
-            score += 20;
-        }
-        if name.contains("32bit") || name.contains("32-bit") || name.contains("x86") {
-            score -= 50;
-        }
-        if args.contains("--nogui") {
-            score -= 100;
-        }
-
+        if name.contains("qt") || name.contains("avalonia") { score += 100; }
+        if name.contains("default") { score += 30; }
+        if name.contains("64bit") || name.contains("64-bit") || name.contains("x64") { score += 20; }
+        if name.contains("32bit") || name.contains("32-bit") || name.contains("x86") { score -= 50; }
+        if args.contains("--nogui") { score -= 100; }
         score
     }
 
-    /// Parses a Playnite `Emulators/<id>/emulator.yaml` preserving profiles, executable patterns,
-    /// normalized launch args (ranked to prefer modern Qt/64bit/non-`--nogui` profiles over legacy
-    /// 32bit/`--nogui` ones), mapped platform names, normalized file extensions, and `update_repo`.
     pub fn parse_emulator_yaml(
         id: &str,
         yaml_text: &str,
         platform_names: &HashMap<String, String>,
         known_update_repos: &HashMap<String, String>,
     ) -> Option<serde_json::Value> {
-        let mut name = String::new();
-        let mut website: Option<String> = None;
-        let mut in_profiles = false;
-        let mut active_list: Option<&'static str> = None; // "platforms" | "extensions"
-        let mut profile_indent: Option<usize> = None;
-
-        let mut exe_patterns: Vec<String> = Vec::new();
-        let mut exe_seen: HashSet<String> = HashSet::new();
-        let mut platforms: Vec<String> = Vec::new();
-        let mut plat_seen: HashSet<String> = HashSet::new();
-        let mut extensions: Vec<String> = Vec::new();
-        let mut ext_seen: HashSet<String> = HashSet::new();
-
-        let mut profiles: Vec<ProfileEntry> = Vec::new();
-        let mut current_profile: Option<ProfileEntry> = None;
+        let (mut name, mut website, mut in_profiles, mut active_list, mut profile_indent) = (String::new(), None, false, None::<&'static str>, None::<usize>);
+        let (mut exe_patterns, mut exe_seen) = (Vec::new(), HashSet::new());
+        let (mut platforms, mut plat_seen) = (Vec::new(), HashSet::new());
+        let (mut extensions, mut ext_seen) = (Vec::new(), HashSet::new());
+        let (mut profiles, mut current_profile) = (Vec::new(), None::<ProfileEntry>);
 
         let push_platform = |pid: &str, platforms: &mut Vec<String>, seen: &mut HashSet<String>| {
             if !pid.is_empty() {
                 let mapped = platform_names.get(pid).cloned().unwrap_or_else(|| pid.to_string());
-                if seen.insert(mapped.clone()) {
-                    platforms.push(mapped);
-                }
+                if seen.insert(mapped.clone()) { platforms.push(mapped); }
             }
         };
         let push_ext = |raw: &str, extensions: &mut Vec<String>, seen: &mut HashSet<String>| {
             if let Some(ext) = normalize_ext(raw) {
-                if seen.insert(ext.clone()) {
-                    extensions.push(ext);
-                }
+                if seen.insert(ext.clone()) { extensions.push(ext); }
             }
         };
 
         for line in yaml_text.lines() {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
+            if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
             let indent = line.chars().take_while(|c| c.is_whitespace()).count();
-
-            if indent == 0 {
-                if in_profiles && trimmed.starts_with("- ") {
-                    // Keep `in_profiles` (and any active_list) active for 0-indented YAML sequence items.
+            if indent == 0 && !(in_profiles && trimmed.starts_with("- ")) {
+                active_list = None;
+                if in_profiles {
+                    if let Some(p) = current_profile.take() { profiles.push(p); }
+                }
+                if trimmed == "Profiles:" {
+                    in_profiles = true;
+                    profile_indent = None;
                 } else {
-                    active_list = None;
-                    if in_profiles {
-                        if let Some(p) = current_profile.take() {
-                            profiles.push(p);
-                        }
-                    }
-                    if trimmed == "Profiles:" {
-                        in_profiles = true;
-                        profile_indent = None;
-                        continue;
-                    } else if trimmed.starts_with("Name:") && name.is_empty() {
-                        in_profiles = false;
-                        name = unquote_yaml(&trimmed["Name:".len()..]);
-                        continue;
-                    } else if trimmed.starts_with("Website:") && website.is_none() {
-                        in_profiles = false;
-                        let w = unquote_yaml(&trimmed["Website:".len()..]);
-                        if !w.is_empty() {
-                            website = Some(w);
-                        }
-                        continue;
-                    } else {
-                        in_profiles = false;
-                        continue;
+                    in_profiles = false;
+                    if let Some(rest) = trimmed.strip_prefix("Name:").filter(|_| name.is_empty()) {
+                        name = unquote_yaml(rest);
+                    } else if let Some(rest) = trimmed.strip_prefix("Website:").filter(|_| website.is_none()) {
+                        let w = unquote_yaml(rest);
+                        if !w.is_empty() { website = Some(w); }
                     }
                 }
-            }
-
-            if !in_profiles {
                 continue;
             }
+            if !in_profiles { continue; }
 
-            let at_profile_level = profile_indent.is_none_or(|pi| indent <= pi);
-            let is_new_profile = trimmed.starts_with("- ")
-                && at_profile_level
-                && (active_list.is_none() || is_yaml_mapping_item(trimmed));
-
-            if is_new_profile {
+            if trimmed.starts_with("- ") && profile_indent.is_none_or(|pi| indent <= pi) && (active_list.is_none() || is_yaml_mapping_item(trimmed)) {
                 active_list = None;
                 profile_indent.get_or_insert(indent);
-                if let Some(p) = current_profile.take() {
-                    profiles.push(p);
-                }
-                current_profile = Some(ProfileEntry {
-                    name: String::new(),
-                    startup_args: None,
-                });
+                if let Some(p) = current_profile.take() { profiles.push(p); }
+                current_profile = Some(ProfileEntry { name: String::new(), startup_args: None });
             }
-
             if let Some(list_kind) = active_list {
                 if let Some(item) = trimmed.strip_prefix("- ") {
                     let val = unquote_yaml(item);
@@ -317,81 +190,45 @@ pub mod playnite_yaml {
                         _ => {}
                     }
                     continue;
-                } else {
-                    active_list = None;
                 }
+                active_list = None;
             }
-
             let key_val = trimmed.strip_prefix("- ").unwrap_or(trimmed);
             if let Some(v) = key_val.strip_prefix("Name:") {
-                if let Some(ref mut p) = current_profile {
-                    p.name = unquote_yaml(v);
-                }
+                if let Some(ref mut p) = current_profile { p.name = unquote_yaml(v); }
             } else if let Some(v) = key_val.strip_prefix("StartupExecutable:") {
                 let pat = unquote_yaml(v);
-                if !pat.is_empty() && exe_seen.insert(pat.clone()) {
-                    exe_patterns.push(pat);
-                }
+                if !pat.is_empty() && exe_seen.insert(pat.clone()) { exe_patterns.push(pat); }
             } else if let Some(v) = key_val.strip_prefix("StartupArguments:") {
                 let args = normalize_playnite_args(&unquote_yaml(v));
                 if !args.is_empty() {
-                    if let Some(ref mut p) = current_profile {
-                        p.startup_args = Some(args);
-                    }
+                    if let Some(ref mut p) = current_profile { p.startup_args = Some(args); }
                 }
             } else if let Some(raw_rest) = key_val.strip_prefix("Platforms:") {
                 let rest = strip_yaml_inline_comment(raw_rest.trim());
-                if rest.is_empty() {
-                    active_list = Some("platforms");
-                } else if rest.starts_with('[') && rest.ends_with(']') {
-                    for part in rest[1..rest.len() - 1].split(',') {
-                        push_platform(&unquote_yaml(part), &mut platforms, &mut plat_seen);
-                    }
+                if rest.is_empty() { active_list = Some("platforms"); }
+                else if rest.starts_with('[') && rest.ends_with(']') {
+                    for part in rest[1..rest.len() - 1].split(',') { push_platform(&unquote_yaml(part), &mut platforms, &mut plat_seen); }
                 }
             } else if let Some(raw_rest) = key_val.strip_prefix("ImageExtensions:") {
                 let rest = strip_yaml_inline_comment(raw_rest.trim());
-                if rest.is_empty() {
-                    active_list = Some("extensions");
-                } else if rest.starts_with('[') && rest.ends_with(']') {
-                    for part in rest[1..rest.len() - 1].split(',') {
-                        push_ext(part, &mut extensions, &mut ext_seen);
-                    }
+                if rest.is_empty() { active_list = Some("extensions"); }
+                else if rest.starts_with('[') && rest.ends_with(']') {
+                    for part in rest[1..rest.len() - 1].split(',') { push_ext(part, &mut extensions, &mut ext_seen); }
                 }
             }
         }
+        if let Some(p) = current_profile.take() { profiles.push(p); }
+        if name.is_empty() { return None; }
 
-        if let Some(p) = current_profile.take() {
-            profiles.push(p);
-        }
-
-        if name.is_empty() {
-            return None;
-        }
-
-        let default_args = profiles
-            .iter()
-            .filter(|p| p.startup_args.is_some())
-            .enumerate()
-            .max_by(|(idx_a, a), (idx_b, b)| {
-                profile_rank(a)
-                    .cmp(&profile_rank(b))
-                    .then_with(|| idx_b.cmp(idx_a))
-            })
+        let default_args = profiles.iter().filter(|p| p.startup_args.is_some()).enumerate()
+            .max_by(|(ia, a), (ib, b)| profile_rank(a).cmp(&profile_rank(b)).then_with(|| ib.cmp(ia)))
             .and_then(|(_, p)| p.startup_args.clone())
             .unwrap_or_else(|| "\"{rom_path}\"".to_string());
-
-        let update_repo = known_update_repos.get(id).cloned();
-
         Some(serde_json::json!({
-            "id": id,
-            "name": name,
-            "website": website,
-            "exe_patterns": exe_patterns,
-            "product_name_hints": [name],
-            "default_args": default_args,
-            "platforms": platforms,
-            "file_extensions": extensions,
-            "update_repo": update_repo,
+            "id": id, "name": name, "website": website, "exe_patterns": exe_patterns,
+            "product_name_hints": [name], "default_args": default_args, "platforms": platforms,
+            "file_extensions": extensions, "update_repo": known_update_repos.get(id).cloned(),
         }))
     }
 

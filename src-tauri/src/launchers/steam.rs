@@ -1,7 +1,10 @@
 //! Steam launcher adapter: pure-Rust VDF/ACF parser, non-game filtering,
 //! local library scanning, and optional Steam Web API owned-library sync.
 
-use crate::credentials;
+use crate::launchers::{
+    build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
+    make_pc_game, read_json_id, unescape_xml_entities as unescape_html_attr,
+};
 use crate::models::{DiscoveredGame, GameSource};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -365,26 +368,17 @@ pub fn parse_app_manifest(acf_content: &str, steamapps_dir: &Path) -> Option<Dis
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|&n| n > 0);
 
-    Some(DiscoveredGame {
-        title: name.to_string(),
-        launcher_type: "steam".to_string(),
-        external_app_id: Some(app_id.to_string()),
-        edition_label: None,
-        platform_label: "PC".to_string(),
-        emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-        rom_path: None,
-        install_dir,
-        executable_path: None,
-        launch_uri: Some(format!("steam://rungameid/{app_id}")),
-        install_uri: Some(format!("steam://install/{app_id}")),
-        launch_args: None,
+    let mut game = make_pc_game(
+        "steam",
+        app_id.to_string(),
+        name.to_string(),
         is_installed,
-        install_size_bytes: size_bytes,
-        release_date: None,
-        controller_support: None,
-    })
+        Some(format!("steam://rungameid/{app_id}")),
+        Some(format!("steam://install/{app_id}")),
+    );
+    game.install_dir = install_dir;
+    game.install_size_bytes = size_bytes;
+    Some(game)
 }
 
 /// Scans local Steam libraries without any network requests.
@@ -450,13 +444,7 @@ pub fn scan_installed_local() -> Vec<DiscoveredGame> {
 
 /// Checks whether a specific Steam app ID is currently installed locally.
 pub fn check_installed_game(app_id: &str) -> Option<DiscoveredGame> {
-    let target = app_id.trim();
-    if target.is_empty() {
-        return None;
-    }
-    scan_installed_local()
-        .into_iter()
-        .find(|g| g.external_app_id.as_deref() == Some(target))
+    find_installed_by_id(scan_installed_local(), app_id)
 }
 
 /// Detects the Steam executable path on Windows.
@@ -559,49 +547,32 @@ pub fn launch_game(source: &GameSource, skip_launchers: bool) -> Result<Option<u
 
 /// Scans local Steam libraries and optionally merges owned games from the Steam Web API.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
-    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
-
-    for game in scan_installed_local() {
-        if let Some(ref id) = game.external_app_id {
-            games_by_id.insert(id.clone(), game);
-        }
-    }
+    let mut games_by_id = index_games_by_id(scan_installed_local());
 
     if include_owned {
         let mut owned_games: Option<Vec<DiscoveredGame>> = None;
 
         // 1) Preferred: Steam Web JWT access token + account ID (no API key required)
-        if let (Ok(Some(web_token)), Ok(Some(account_id))) = (
-            credentials::get_secret("steam_web_token"),
-            credentials::get_secret("steam_account_id"),
+        if let (Some(jwt), Some(sid)) = (
+            get_trimmed_secret("steam_web_token"),
+            get_trimmed_secret("steam_account_id"),
         ) {
-            let jwt = web_token.trim();
-            let sid = account_id.trim();
-            if !jwt.is_empty() && !sid.is_empty() {
-                if let Ok(owned) = fetch_owned_games_with_token(jwt, sid).await {
-                    if !owned.is_empty() {
-                        owned_games = Some(owned);
-                    }
+            if let Ok(owned) = fetch_owned_games_with_token(&jwt, &sid).await {
+                if !owned.is_empty() {
+                    owned_games = Some(owned);
                 }
             }
         }
 
         // 2) Fallback: steamLoginSecure cookie -> community games HTML
         if owned_games.is_none() {
-            if let Ok(Some(cookie_raw)) = credentials::get_secret("steam_login_secure") {
-                let cookie = cookie_raw.trim();
-                let acct_opt = credentials::get_secret("steam_account_id")
-                    .ok()
-                    .flatten()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| parse_steam_login_secure(cookie).map(|(id, _)| id));
-                if !cookie.is_empty() {
-                    if let Some(sid) = acct_opt {
-                        if let Ok(owned) = fetch_owned_games_with_cookie(cookie, &sid).await {
-                            if !owned.is_empty() {
-                                owned_games = Some(owned);
-                            }
+            if let Some(cookie) = get_trimmed_secret("steam_login_secure") {
+                let acct_opt = get_trimmed_secret("steam_account_id")
+                    .or_else(|| parse_steam_login_secure(&cookie).map(|(id, _)| id));
+                if let Some(sid) = acct_opt {
+                    if let Ok(owned) = fetch_owned_games_with_cookie(&cookie, &sid).await {
+                        if !owned.is_empty() {
+                            owned_games = Some(owned);
                         }
                     }
                 }
@@ -610,14 +581,12 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
         // 3) Legacy fallback: Steam Web API key + steam_id
         if owned_games.is_none() {
-            if let (Ok(Some(api_key)), Ok(Some(steam_id))) = (
-                credentials::get_secret("steam_api_key"),
-                credentials::get_secret("steam_id"),
+            if let (Some(api_key), Some(steam_id)) = (
+                get_trimmed_secret("steam_api_key"),
+                get_trimmed_secret("steam_id"),
             ) {
-                if !api_key.trim().is_empty() && !steam_id.trim().is_empty() {
-                    if let Ok(owned) = fetch_owned_games(api_key.trim(), steam_id.trim()).await {
-                        owned_games = Some(owned);
-                    }
+                if let Ok(owned) = fetch_owned_games(&api_key, &steam_id).await {
+                    owned_games = Some(owned);
                 }
             }
         }
@@ -634,9 +603,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         }
     }
 
-    let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by_key(|a| a.title.to_lowercase());
-    Ok(out)
+    Ok(finalize_games(games_by_id))
 }
 
 #[cfg(target_os = "windows")]
@@ -723,10 +690,6 @@ pub fn parse_steam_login_secure(raw: &str) -> Option<(String, String)> {
     Some((sid.to_string(), token.to_string()))
 }
 
-fn unescape_html_attr(s: &str) -> String {
-    crate::launchers::unescape_xml_entities(s)
-}
-
 fn extract_json_array_slice(slice: &str) -> Option<&str> {
     let mut chars = slice.char_indices();
     if !matches!(chars.next(), Some((_, '['))) {
@@ -805,15 +768,10 @@ fn extract_games_from_json_array(
     seen: &mut HashSet<String>,
 ) {
     for item in arr {
-        let app_id_opt = item.get("appid").and_then(|v| {
-            if let Some(n) = v.as_u64() {
-                Some(n.to_string())
-            } else {
-                v.as_str().map(|s| s.trim().to_string())
-            }
-        });
-        let Some(app_id) =
-            app_id_opt.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        let Some(app_id) = item
+            .get("appid")
+            .and_then(read_json_id)
+            .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
         else {
             continue;
         };
@@ -826,26 +784,9 @@ fn extract_games_from_json_array(
         if is_steam_non_game(&app_id, &title) || !seen.insert(app_id.clone()) {
             continue;
         }
-        out.push(DiscoveredGame {
-            title,
-            launcher_type: "steam".to_string(),
-            external_app_id: Some(app_id.clone()),
-            edition_label: None,
-            platform_label: "PC".to_string(),
-            emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-            rom_path: None,
-            install_dir: None,
-            executable_path: None,
-            launch_uri: Some(format!("steam://rungameid/{app_id}")),
-            install_uri: Some(format!("steam://install/{app_id}")),
-            launch_args: None,
-            is_installed: false,
-            install_size_bytes: None,
-            release_date: None,
-            controller_support: None,
-        });
+        let launch_uri = Some(format!("steam://rungameid/{app_id}"));
+        let install_uri = Some(format!("steam://install/{app_id}"));
+        out.push(make_pc_game("steam", app_id, title, false, launch_uri, install_uri));
     }
 }
 
@@ -924,7 +865,7 @@ async fn fetch_owned_games(api_key: &str, steam_id: &str) -> Result<Vec<Discover
 async fn fetch_owned_games_with_query(
     params: &[(&str, &str)],
 ) -> Result<Vec<DiscoveredGame>, String> {
-    let client = crate::launchers::build_http_client(20, "Steam")?;
+    let client = build_http_client(20, "Steam")?;
 
     let resp = client
         .get("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/")
@@ -957,26 +898,9 @@ async fn fetch_owned_games_with_query(
             if is_steam_non_game(&app_id, &title) {
                 continue;
             }
-            out.push(DiscoveredGame {
-                title,
-                launcher_type: "steam".to_string(),
-                external_app_id: Some(app_id.clone()),
-                edition_label: None,
-                platform_label: "PC".to_string(),
-                emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-                rom_path: None,
-                install_dir: None,
-                executable_path: None,
-                launch_uri: Some(format!("steam://rungameid/{app_id}")),
-                install_uri: Some(format!("steam://install/{app_id}")),
-                launch_args: None,
-                is_installed: false,
-                install_size_bytes: None,
-                release_date: None,
-                controller_support: None,
-            });
+            let launch_uri = Some(format!("steam://rungameid/{app_id}"));
+            let install_uri = Some(format!("steam://install/{app_id}"));
+            out.push(make_pc_game("steam", app_id, title, false, launch_uri, install_uri));
         }
     }
 

@@ -4,6 +4,10 @@
 //! console-only titles, and system/runtime packages.
 
 use crate::credentials;
+use crate::launchers::{
+    build_http_client, finalize_games, get_trimmed_secret, make_pc_game, read_json_id,
+    read_xml_file, strip_trademarks_and_collapse_ws, strip_xml_comments, unescape_xml_entities,
+};
 use crate::models::DiscoveredGame;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -57,31 +61,11 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
     let installed = scan_installed_local();
 
-    let mut xsts_opt = credentials::get_secret("xbox_xsts_token")
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut uhs_opt = credentials::get_secret("xbox_uhs")
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut xuid_opt = credentials::get_secret("xbox_xuid")
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut msa_opt = credentials::get_secret("xbox_msa_token")
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut refresh_opt = credentials::get_secret("xbox_refresh_token")
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let mut xsts_opt = get_trimmed_secret("xbox_xsts_token");
+    let mut uhs_opt = get_trimmed_secret("xbox_uhs");
+    let mut xuid_opt = get_trimmed_secret("xbox_xuid");
+    let mut msa_opt = get_trimmed_secret("xbox_msa_token");
+    let mut refresh_opt = get_trimmed_secret("xbox_refresh_token");
 
     // Best-effort fetch of PC Game Pass exclusion sets so installed Game Pass
     // games don't leak into an owned-only library when online.
@@ -142,6 +126,13 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     };
     let _ = (&xuid_opt, &msa_opt, &refresh_opt);
 
+    let is_gp_excluded = |pfn_lower: &str| {
+        mygames_ok
+            && !gp_pfns.is_empty()
+            && gp_pfns.contains(pfn_lower)
+            && !explicitly_owned_ids.contains(pfn_lower)
+    };
+
     let mut installed_by_pfn_lower: HashMap<String, DiscoveredGame> = HashMap::new();
     for game in installed {
         if let Some(ref pfn) = game.external_app_id {
@@ -149,12 +140,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
             installed_by_pfn_lower.insert(pfn_lower.clone(), game.clone());
             // Only subtract Game Pass titles from locally installed games when
             // pcgafd/mygames succeeded so owned titles are not falsely dropped offline.
-            if include_owned
-                && mygames_ok
-                && !gp_pfns.is_empty()
-                && gp_pfns.contains(&pfn_lower)
-                && !explicitly_owned_ids.contains(&pfn_lower)
-            {
+            if include_owned && is_gp_excluded(&pfn_lower) {
                 continue;
             }
             games_by_id.insert(pfn_lower, game);
@@ -173,11 +159,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                         continue;
                     }
                     if let Some(th) = titlehistory_pc_by_pfn.get(&pfn_lower) {
-                        if mygames_ok
-                            && !gp_pfns.is_empty()
-                            && gp_pfns.contains(&pfn_lower)
-                            && !explicitly_owned_ids.contains(&pfn_lower)
-                        {
+                        if is_gp_excluded(&pfn_lower) {
                             continue;
                         }
                         let mut g = th.clone();
@@ -201,11 +183,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
                     let batch_games =
                         fetch_titlehub_batch_games(xsts, uhs, &pfn_list).await.unwrap_or_default();
                     for (pfn_lower, entry) in missing_pfns {
-                        if mygames_ok
-                            && !gp_pfns.is_empty()
-                            && gp_pfns.contains(&pfn_lower)
-                            && !explicitly_owned_ids.contains(&pfn_lower)
-                        {
+                        if is_gp_excluded(&pfn_lower) {
                             continue;
                         }
                         if let Some(mut g) = batch_games.get(&pfn_lower).cloned() {
@@ -241,9 +219,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         }
     }
 
-    let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by_key(|a| a.title.to_lowercase());
-    Ok(out)
+    Ok(finalize_games(games_by_id))
 }
 
 /// Returns `true` if a package name or PackageFamilyName corresponds to a
@@ -307,36 +283,6 @@ pub fn is_xbox_system_or_runtime_package(name: &str, pfn: &str) -> bool {
         .any(|m| name_l.contains(m) || pfn_l.contains(m))
 }
 
-use crate::launchers::{strip_xml_comments, unescape_xml_entities};
-
-fn read_xml_file(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return Some(String::from_utf16_lossy(&units));
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return Some(String::from_utf16_lossy(&units));
-    }
-    // Heuristic for BOM-less UTF-16LE (every second byte is 0x00 in ASCII XML header).
-    if bytes.len() >= 4 && bytes[0] == b'<' && bytes[1] == 0 {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return Some(String::from_utf16_lossy(&units));
-    }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Some(text.trim_start_matches('\u{feff}').to_string())
-}
-
 /// Parses `<ShellVisuals DefaultDisplayName="...">` from a `MicrosoftGame.config`
 /// XML string, ignoring `ms-resource:` placeholders and unescaping XML entities.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -396,11 +342,7 @@ pub fn parse_appx_manifest_app_id(xml: &str) -> Option<String> {
 /// Cleans trademark/copyright symbols and trailing PC/Windows platform suffixes
 /// from Xbox / Microsoft Store titles.
 pub fn clean_xbox_title(raw: &str) -> String {
-    let mut s = raw
-        .replace(['™', '®', '©'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut s = strip_trademarks_and_collapse_ws(raw);
 
     const TRAILING_SUFFIXES: &[&str] = &[
         "(windows 11)",
@@ -566,26 +508,16 @@ pub fn scan_installed_appx_checked() -> Result<Vec<DiscoveredGame>, String> {
             fallback.replace('.', " ").trim().to_string()
         }));
 
-        out.push(DiscoveredGame {
+        let mut game = make_pc_game(
+            "xbox",
+            pfn.clone(),
             title,
-            launcher_type: "xbox".to_string(),
-            external_app_id: Some(pfn.clone()),
-            edition_label: None,
-            platform_label: "PC".to_string(),
-            emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-            rom_path: None,
-            install_dir: Some(entry.install_location),
-            executable_path: None,
-            launch_uri: Some(format!(r"shell:AppsFolder\{pfn}!{app_id}")),
-            install_uri: Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
-            launch_args: None,
-            is_installed: true,
-            install_size_bytes: None,
-            release_date: None,
-            controller_support: None,
-        });
+            true,
+            Some(format!(r"shell:AppsFolder\{pfn}!{app_id}")),
+            Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
+        );
+        game.install_dir = Some(entry.install_location);
+        out.push(game);
     }
 
     Ok(out)
@@ -720,26 +652,16 @@ pub fn filter_owned_pc_titles_with_gp_mode(
             None
         };
 
-        out.push(DiscoveredGame {
-            title: clean_xbox_title(&name),
-            launcher_type: "xbox".to_string(),
-            external_app_id: Some(external_id),
-            edition_label: None,
-            platform_label: "PC".to_string(),
-            emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-            rom_path: None,
-            install_dir: None,
-            executable_path: None,
+        let mut game = make_pc_game(
+            "xbox",
+            external_id,
+            clean_xbox_title(&name),
+            false,
             launch_uri,
             install_uri,
-            launch_args: None,
-            is_installed: false,
-            install_size_bytes: None,
-            release_date: normalize_xbox_release_date(t.release_date.as_deref()),
-            controller_support: None,
-        });
+        );
+        game.release_date = normalize_xbox_release_date(t.release_date.as_deref());
+        out.push(game);
     }
 
     out
@@ -749,10 +671,7 @@ async fn fetch_gamepass_pc_exclusions() -> (HashSet<String>, HashSet<String>) {
     let mut gp_pfns = HashSet::new();
     let mut gp_product_ids = HashSet::new();
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-    else {
+    let Ok(client) = build_http_client(15, "Xbox GamePass") else {
         return (gp_pfns, gp_product_ids);
     };
 
@@ -998,7 +917,7 @@ async fn fetch_titlehub_batch_games(
     uhs: &str,
     pfns: &[String],
 ) -> Result<HashMap<String, DiscoveredGame>, String> {
-    let client = crate::launchers::build_http_client(20, "Xbox")?;
+    let client = build_http_client(20, "Xbox")?;
     let auth = format!("XBL3.0 x={uhs};{xsts_token}");
     let mut out: HashMap<String, DiscoveredGame> = HashMap::new();
 
@@ -1070,29 +989,16 @@ async fn fetch_titlehub_batch_games(
                     .and_then(|d| d.get("releaseDate"))
                     .and_then(|v| v.as_str()),
             );
-            out.insert(
-                pfn.to_ascii_lowercase(),
-                DiscoveredGame {
-                    title: name,
-                    launcher_type: "xbox".to_string(),
-                    external_app_id: Some(pfn.to_string()),
-                    edition_label: None,
-                    platform_label: "PC".to_string(),
-                    emulator_id: None,
-                    emulator_profile_id: None,
-                    multi_disc_group_key: None,
-                    rom_path: None,
-                    install_dir: None,
-                    executable_path: None,
-                    launch_uri: Some(format!(r"shell:AppsFolder\{pfn}!App")),
-                    install_uri: Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
-                    launch_args: None,
-                    is_installed: true,
-                    install_size_bytes: None,
-                    release_date,
-                    controller_support: None,
-                },
+            let mut game = make_pc_game(
+                "xbox",
+                pfn.to_string(),
+                name,
+                true,
+                Some(format!(r"shell:AppsFolder\{pfn}!App")),
+                Some(format!("ms-windows-store://pdp/?PFN={pfn}")),
             );
+            game.release_date = release_date;
+            out.insert(pfn.to_ascii_lowercase(), game);
         }
     }
 
@@ -1155,7 +1061,7 @@ async fn fetch_owned_games(
     mygames_ok: &mut bool,
     titlehistory_pc_by_pfn: &mut HashMap<String, DiscoveredGame>,
 ) -> Result<Vec<DiscoveredGame>, String> {
-    let client = crate::launchers::build_http_client(20, "Xbox")?;
+    let client = build_http_client(20, "Xbox")?;
 
     let active_xuid_check = ctx.xuid.trim().to_string();
     if active_xuid_check.is_empty() || !active_xuid_check.chars().all(|c| c.is_ascii_digit()) {
@@ -1264,9 +1170,7 @@ async fn fetch_owned_games(
         for item in titles {
             let name = item.get("name").and_then(|v| v.as_str()).map(String::from);
             let pfn = item.get("pfn").and_then(|v| v.as_str()).map(String::from);
-            let title_id = item
-                .get("titleId")
-                .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())));
+            let title_id = item.get("titleId").and_then(read_json_id);
             let title_type = item.get("type").and_then(|v| v.as_str()).map(String::from);
             let devices = item.get("devices").and_then(|v| v.as_array()).map(|arr| {
                 arr.iter()

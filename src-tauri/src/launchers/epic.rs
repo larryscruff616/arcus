@@ -2,54 +2,50 @@
 //! optional Epic OAuth owned-library import.
 
 use crate::credentials;
+use crate::launchers::{
+    build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
+    make_pc_game, merge_owned_games, percent_encode_uri_component as encode_query_component,
+    send_get_with_retry, strip_trademarks_and_collapse_ws,
+};
 use crate::models::DiscoveredGame;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::launchers::percent_encode_uri_component;
+fn f64_to_pos_i64(f: f64) -> Option<i64> {
+    (f.is_finite() && f > 0.0).then_some(if f >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        f as i64
+    })
+}
 
 fn deserialize_flexible_size<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(v) = val else {
+    let Some(v) = Option::<serde_json::Value>::deserialize(deserializer)? else {
         return Ok(None);
     };
     let parsed = match v {
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                (i > 0).then_some(i)
-            } else if let Some(u) = n.as_u64() {
-                Some(i64::try_from(u).unwrap_or(i64::MAX))
-            } else {
-                n.as_f64()
-                    .filter(|f| f.is_finite() && *f > 0.0)
-                    .map(|f| {
-                        if f >= i64::MAX as f64 {
-                            i64::MAX
-                        } else {
-                            f as i64
-                        }
-                    })
-            }
-        }
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .and_then(|i| (i > 0).then_some(i))
+            .or_else(|| n.as_u64().map(|u| i64::try_from(u).unwrap_or(i64::MAX)))
+            .or_else(|| n.as_f64().and_then(f64_to_pos_i64)),
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
-            if let Ok(i) = trimmed.parse::<i64>() {
-                (i > 0).then_some(i)
-            } else if let Ok(u) = trimmed.parse::<u64>() {
-                Some(i64::try_from(u).unwrap_or(i64::MAX))
-            } else if let Ok(f) = trimmed.parse::<f64>() {
-                (f.is_finite() && f > 0.0).then_some(if f >= i64::MAX as f64 {
-                    i64::MAX
-                } else {
-                    f as i64
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .and_then(|i| (i > 0).then_some(i))
+                .or_else(|| {
+                    trimmed
+                        .parse::<u64>()
+                        .ok()
+                        .map(|u| i64::try_from(u).unwrap_or(i64::MAX))
                 })
-            } else {
-                None
-            }
+                .or_else(|| trimmed.parse::<f64>().ok().and_then(f64_to_pos_i64))
         }
         _ => None,
     };
@@ -78,8 +74,7 @@ struct EpicManifest {
 
 /// Cleans trademark/copyright symbols and collapses repeated whitespace in Epic titles.
 pub fn clean_epic_title(raw: &str) -> String {
-    let stripped = raw.replace(['™', '®', '©'], " ");
-    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+    strip_trademarks_and_collapse_ws(raw)
 }
 
 /// Returns `true` if an Epic library record represents a launchable base game
@@ -127,10 +122,10 @@ pub fn is_epic_library_game(
 }
 
 fn build_epic_launch_uri(namespace: &str, catalog_item: &str, app_name: &str) -> String {
-    let app_enc = percent_encode_uri_component(app_name);
+    let app_enc = encode_query_component(app_name);
     if !namespace.is_empty() && !catalog_item.is_empty() {
-        let ns_enc = percent_encode_uri_component(namespace);
-        let cat_enc = percent_encode_uri_component(catalog_item);
+        let ns_enc = encode_query_component(namespace);
+        let cat_enc = encode_query_component(catalog_item);
         format!("com.epicgames.launcher://apps/{ns_enc}%3A{cat_enc}%3A{app_enc}?action=launch")
     } else {
         format!("com.epicgames.launcher://apps/{app_enc}?action=launch")
@@ -140,7 +135,7 @@ fn build_epic_launch_uri(namespace: &str, catalog_item: &str, app_name: &str) ->
 fn build_epic_install_uri(app_name: &str) -> String {
     format!(
         "com.epicgames.launcher://apps/{}?action=install",
-        percent_encode_uri_component(app_name)
+        encode_query_component(app_name)
     )
 }
 
@@ -209,26 +204,18 @@ pub fn parse_epic_manifest(json_str: &str) -> Option<DiscoveredGame> {
         _ => None,
     };
 
-    Some(DiscoveredGame {
+    let mut game = make_pc_game(
+        "epic",
+        app_name,
         title,
-        launcher_type: "epic".to_string(),
-        external_app_id: Some(app_name),
-        edition_label: None,
-        platform_label: "PC".to_string(),
-        emulator_id: None,
-        emulator_profile_id: None,
-        multi_disc_group_key: None,
-        rom_path: None,
-        install_dir,
-        executable_path,
-        launch_uri: Some(launch_uri),
-        install_uri: Some(install_uri),
-        launch_args: None,
-        is_installed: true,
-        install_size_bytes: manifest.install_size.filter(|&n| n > 0),
-        release_date: None,
-        controller_support: None,
-    })
+        true,
+        Some(launch_uri),
+        Some(install_uri),
+    );
+    game.install_dir = install_dir;
+    game.executable_path = executable_path;
+    game.install_size_bytes = manifest.install_size.filter(|&n| n > 0);
+    Some(game)
 }
 
 /// Scans installed Epic Games Store manifests locally without any network requests.
@@ -277,41 +264,17 @@ pub fn scan_installed_local() -> Vec<DiscoveredGame> {
 
 /// Checks whether a specific Epic app name is currently installed locally.
 pub fn check_installed_game(app_name: &str) -> Option<DiscoveredGame> {
-    let target = app_name.trim();
-    if target.is_empty() {
-        return None;
-    }
-    scan_installed_local()
-        .into_iter()
-        .find(|g| g.external_app_id.as_deref() == Some(target))
+    find_installed_by_id(scan_installed_local(), app_name)
 }
 
 /// Scans installed Epic manifests and optionally fetches owned entitlements.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
-    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
-
-    for game in scan_installed_local() {
-        if let Some(ref id) = game.external_app_id {
-            games_by_id.insert(id.clone(), game);
-        }
-    }
+    let mut games_by_id = index_games_by_id(scan_installed_local());
 
     if include_owned {
-        let access_opt = credentials::get_secret("epic_access_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let refresh_opt = credentials::get_secret("epic_refresh_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let account_id = credentials::get_secret("epic_account_id")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let access_opt = get_trimmed_secret("epic_access_token");
+        let refresh_opt = get_trimmed_secret("epic_refresh_token");
+        let account_id = get_trimmed_secret("epic_account_id").unwrap_or_default();
 
         let (token_to_use, effective_refresh) = match (access_opt, refresh_opt) {
             (Some(tok), rt) => (Some(tok), rt),
@@ -327,13 +290,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
         if let Some(tok) = token_to_use {
             match fetch_owned_games(&tok, effective_refresh.as_deref(), &account_id).await {
-                Ok(owned) => {
-                    for g in owned {
-                        if let Some(ref id) = g.external_app_id {
-                            games_by_id.entry(id.clone()).or_insert(g);
-                        }
-                    }
-                }
+                Ok(owned) => merge_owned_games(&mut games_by_id, owned),
                 Err(e) => {
                     eprintln!("[arcus][epic] owned library sync failed (keeping installed games): {e}");
                 }
@@ -341,9 +298,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         }
     }
 
-    let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by_key(|a| a.title.to_lowercase());
-    Ok(out)
+    Ok(finalize_games(games_by_id))
 }
 
 #[cfg(target_os = "windows")]
@@ -376,10 +331,7 @@ struct EpicTokenResponse {
 
 async fn refresh_epic_token(refresh_token: &str) -> Result<(String, String), String> {
     let auth_gen = credentials::auth_generation("epic");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = build_http_client(20, "Epic")?;
 
     let resp = client
         .post("https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token")
@@ -482,10 +434,6 @@ struct EpicAsset {
     catalog_item_id: Option<String>,
 }
 
-fn encode_query_component(s: &str) -> String {
-    percent_encode_uri_component(s)
-}
-
 fn is_hex_uuid_like(s: &str) -> bool {
     let t = s.trim();
     if t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -534,27 +482,7 @@ async fn send_epic_get_with_retry(
     url: &str,
     bearer_token: &str,
 ) -> Result<reqwest::Response, String> {
-    const MAX_ATTEMPTS: u32 = 3;
-    for attempt in 0..MAX_ATTEMPTS {
-        let resp = client
-            .get(url)
-            .header("User-Agent", EPIC_USER_AGENT)
-            .bearer_auth(bearer_token)
-            .send()
-            .await
-            .map_err(|e| format!("Epic API request failed: {e}"))?;
-        let status = resp.status();
-        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            && attempt + 1 < MAX_ATTEMPTS
-        {
-            let delay_secs = crate::launchers::parse_retry_after_secs(resp.headers())
-                .unwrap_or(1u64 << attempt);
-            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-            continue;
-        }
-        return Ok(resp);
-    }
-    Err("Epic API request exhausted retry attempts".to_string())
+    send_get_with_retry(client, url, Some(bearer_token), Some(EPIC_USER_AGENT), "Epic").await
 }
 
 async fn fetch_owned_games(
@@ -566,10 +494,7 @@ async fn fetch_owned_games(
 
     const MAX_EPIC_LIBRARY_PAGES: usize = 50;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let client = build_http_client(20, "Epic")?;
 
     let mut active_token = token.to_string();
     let mut refreshed_once = false;
@@ -663,26 +588,14 @@ async fn fetch_owned_games(
                 .unwrap_or_else(|| clean_epic_title(&app_name));
             let launch_uri = build_epic_launch_uri(&ns, &cat, &app_name);
             let install_uri = build_epic_install_uri(&app_name);
-            lib_out.push(DiscoveredGame {
+            lib_out.push(make_pc_game(
+                "epic",
+                app_name,
                 title,
-                launcher_type: "epic".to_string(),
-                external_app_id: Some(app_name),
-                edition_label: None,
-                platform_label: "PC".to_string(),
-                emulator_id: None,
-                emulator_profile_id: None,
-                multi_disc_group_key: None,
-                rom_path: None,
-                install_dir: None,
-                executable_path: None,
-                launch_uri: Some(launch_uri),
-                install_uri: Some(install_uri),
-                launch_args: None,
-                is_installed: false,
-                install_size_bytes: None,
-                release_date: None,
-                controller_support: None,
-            });
+                false,
+                Some(launch_uri),
+                Some(install_uri),
+            ));
         }
 
         let next = body
@@ -732,26 +645,14 @@ async fn fetch_owned_games(
         let launch_uri = build_epic_launch_uri(&ns, &cat, &app_name);
         let install_uri = build_epic_install_uri(&app_name);
 
-        out.push(DiscoveredGame {
-            title: clean_epic_title(&app_name),
-            launcher_type: "epic".to_string(),
-            external_app_id: Some(app_name),
-            edition_label: None,
-            platform_label: "PC".to_string(),
-            emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-            rom_path: None,
-            install_dir: None,
-            executable_path: None,
-            launch_uri: Some(launch_uri),
-            install_uri: Some(install_uri),
-            launch_args: None,
-            is_installed: false,
-            install_size_bytes: None,
-            release_date: None,
-            controller_support: None,
-        });
+        out.push(make_pc_game(
+            "epic",
+            app_name.clone(),
+            clean_epic_title(&app_name),
+            false,
+            Some(launch_uri),
+            Some(install_uri),
+        ));
     }
 
     Ok(out)

@@ -3,34 +3,15 @@ import { Check, Loader2, Plus, Search } from 'lucide-react';
 import { toSmartTitleCase } from '../lib/format';
 
 export interface CollectionPickerItem {
-  id: string;
-  label: string;
-  isSub?: boolean;
-  parentLabel?: string;
-  disabled?: boolean;
-  badge?: string;
+  id: string; label: string; isSub?: boolean; parentLabel?: string; disabled?: boolean; badge?: string;
 }
 
 export interface CollectionPickerProps {
-  items: CollectionPickerItem[];
-  placeholder: string;
-  selectedId?: string | null;
-  selectedIds?: string[];
-  multiSelect?: boolean;
-  showStandalone?: boolean;
-  standaloneLabel?: string;
-  onSelectStandalone?: () => void;
-  standaloneActive?: boolean;
-  showUnchanged?: boolean;
-  unchangedLabel?: string;
-  onSelectUnchanged?: () => void;
-  unchangedActive?: boolean;
-  onSelect: (id: string) => void;
-  onCreate?: (name: string) => void | Promise<void>;
-  emptyLabel?: string;
-  autoFocusSearch?: boolean;
-  className?: string;
-  listClassName?: string;
+  items: CollectionPickerItem[]; placeholder: string; selectedId?: string | null; selectedIds?: string[]; multiSelect?: boolean;
+  showStandalone?: boolean; standaloneLabel?: string; onSelectStandalone?: () => void; standaloneActive?: boolean;
+  showUnchanged?: boolean; unchangedLabel?: string; onSelectUnchanged?: () => void; unchangedActive?: boolean;
+  onSelect: (id: string) => void; onCreate?: (name: string) => void | Promise<void>; emptyLabel?: string;
+  autoFocusSearch?: boolean; className?: string; listClassName?: string;
 }
 
 function SpecialOptionRow({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
@@ -71,7 +52,6 @@ export function CollectionPicker({
 
   const canCreate = Boolean(onCreate && trimmed && !exactMatch && !creating);
   const isSelected = (id: string) => (selectedIds ? selectedIds.includes(id) : selectedId != null && selectedId === id);
-
   const handleCreate = async () => {
     if (!canCreate || !onCreate) return;
     setCreating(true);
@@ -114,14 +94,12 @@ export function CollectionPicker({
       <div className={`overflow-y-auto ${listClassName}`}>
         {showUnchanged && onSelectUnchanged && <SpecialOptionRow label={unchangedLabel} active={unchangedActive} onClick={onSelectUnchanged} />}
         {showStandalone && onSelectStandalone && <SpecialOptionRow label={standaloneLabel} active={standaloneActive} onClick={onSelectStandalone} />}
-
         {filteredItems.length === 0 ? (
           <div className="px-2.5 py-2 text-center text-[11px] text-slate-500">
             {trimmed && onCreate && !exactMatch ? `Press + or Enter to create "${formattedCreateName}"` : emptyLabel}
           </div>
         ) : filteredItems.map((item) => {
-          const active = isSelected(item.id);
-          const disabled = Boolean(item.disabled);
+          const active = isSelected(item.id), disabled = Boolean(item.disabled);
           return (
             <button
               key={item.id} type="button" disabled={disabled} onClick={() => !disabled && onSelect(item.id)}

@@ -1,11 +1,5 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
-import type {
-  BannerManifest,
-  BannerVariant,
-  Game,
-  PlatformBannerEntry,
-  StoreLauncherType,
-} from '../types/arcus';
+import type { BannerManifest, BannerVariant, Game, PlatformBannerEntry, StoreLauncherType } from '../types/arcus';
 
 const STORE_BANNER_IDS: Record<StoreLauncherType, string> = {
   gog: 'gog',
@@ -17,30 +11,22 @@ const STORE_BANNER_IDS: Record<StoreLauncherType, string> = {
 };
 
 const STORE_BANNER_ID_SET = new Set<string>(Object.values(STORE_BANNER_IDS));
+const EXTERNAL_URL_RE = /^(?:https?:\/\/|asset:\/\/|tauri:\/\/|data:|blob:)/i;
+const isExternalOrAssetUrl = (value: string): boolean => EXTERNAL_URL_RE.test(value);
+const isAbsoluteOrUrl = (value: string): boolean =>
+  isExternalOrAssetUrl(value) || value.startsWith('/') || value.startsWith('\\\\') || /^[a-zA-Z]:[/\\]/.test(value);
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-function isExternalOrAssetUrl(value: string): boolean {
-  const lower = value.toLowerCase();
-  return (
-    lower.startsWith('http://') ||
-    lower.startsWith('https://') ||
-    lower.startsWith('asset://') ||
-    lower.startsWith('tauri://') ||
-    lower.startsWith('data:') ||
-    lower.startsWith('blob:')
-  );
+function matchesWithWordBoundary(haystack: string, candidate: string): boolean {
+  if (!candidate) return false;
+  return haystack === candidate || new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(candidate)}(?:$|[^a-z0-9])`, 'i').test(haystack);
 }
 
-/**
- * Convert a local disk path into a Tauri asset URL safe for WebView2 <img> tags.
- * Leaves HTTP(S) URLs and data/blob/asset/tauri URLs untouched.
- */
+/** Convert a local disk path into a Tauri asset URL safe for WebView2 <img> tags. */
 export function toAssetUrl(path: string | null | undefined): string | undefined {
-  if (!path) return undefined;
-  const trimmed = path.trim();
+  const trimmed = path?.trim();
   if (!trimmed) return undefined;
-  if (isExternalOrAssetUrl(trimmed)) {
-    return trimmed;
-  }
+  if (isExternalOrAssetUrl(trimmed)) return trimmed;
   let normalized = trimmed;
   if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(normalized)) {
     normalized = '//' + normalized.slice(8).replace(/\\/g, '/');
@@ -54,59 +40,21 @@ export function toAssetUrl(path: string | null | undefined): string | undefined 
   }
 }
 
-/**
- * Derive the cached thumbnail path from a full artwork cache path
- * (`.../artwork/full/...` or `...\artwork\full\...`).
- * Returns `undefined` if `path` is empty, a URL, or does not match that pattern.
- */
+/** Derive the cached thumbnail path from a full artwork cache path (`.../artwork/full/...`). */
 function deriveThumbPath(path: string | null | undefined): string | undefined {
-  if (!path) return undefined;
-  const trimmed = path.trim();
+  const trimmed = path?.trim();
   if (!trimmed || isExternalOrAssetUrl(trimmed)) return undefined;
-
   const regex = /([/\\])artwork([/\\])full([/\\])/gi;
   let lastMatch: RegExpExecArray | null = null;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(trimmed)) !== null) {
-    lastMatch = match;
-  }
+  for (let m = regex.exec(trimmed); m !== null; m = regex.exec(trimmed)) lastMatch = m;
   if (!lastMatch) return undefined;
-
   const [, sep1, sep2, sep3] = lastMatch;
-  const replacement = `${sep1}artwork${sep2}thumb${sep3}`;
-  return (
-    trimmed.slice(0, lastMatch.index) +
-    replacement +
-    trimmed.slice(lastMatch.index + lastMatch[0].length)
-  );
+  return `${trimmed.slice(0, lastMatch.index)}${sep1}artwork${sep2}thumb${sep3}${trimmed.slice(lastMatch.index + lastMatch[0].length)}`;
 }
 
-/**
- * Convert a local artwork path to a Tauri asset URL, preferring the cached
- * thumbnail path when `path` points under `artwork/full/`.
- */
-export function toThumbAssetUrl(path: string | null | undefined): string | undefined {
-  return toAssetUrl(deriveThumbPath(path) ?? path);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function matchesWithWordBoundary(haystack: string, candidate: string): boolean {
-  if (!candidate) return false;
-  if (haystack === candidate) return true;
-  const pattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(candidate)}(?:$|[^a-z0-9])`, 'i');
-  return pattern.test(haystack);
-}
-
-function isAbsoluteOrUrl(value: string): boolean {
-  if (isExternalOrAssetUrl(value)) return true;
-  if (value.startsWith('/')) return true;
-  if (/^[a-zA-Z]:[/\\]/.test(value)) return true;
-  if (value.startsWith('\\\\')) return true;
-  return false;
-}
+/** Convert a local artwork path to a Tauri asset URL, preferring the cached thumbnail when available. */
+export const toThumbAssetUrl = (path: string | null | undefined): string | undefined =>
+  toAssetUrl(deriveThumbPath(path) ?? path);
 
 const BANNER_SYNONYMS: Record<string, string[]> = {
   pc: ['windows', 'pc', 'steam', 'microsoft windows'],
@@ -139,31 +87,20 @@ const BANNER_SYNONYMS: Record<string, string[]> = {
   'wonderswan-color': ['wonderswan color', 'wsc'],
 };
 
-const SORTED_BANNER_SYNONYMS: Array<{ key: string; term: string; list: string[] }> = Object.entries(
-  BANNER_SYNONYMS
-)
+const SORTED_BANNER_SYNONYMS = Object.entries(BANNER_SYNONYMS)
   .flatMap(([key, list]) => list.map((term) => ({ key, term, list })))
   .sort((a, b) => b.term.length - a.term.length);
 
-/**
- * Case-insensitive lookup for a platform's Banner Depot entry by id, name, or alias.
- */
-function findBannerEntry(
-  manifest: BannerManifest | null,
-  platformLabel: string | null | undefined
-): PlatformBannerEntry | null {
-  if (!manifest || !platformLabel) return null;
-  const needle = platformLabel.trim().toLowerCase();
-  if (!needle) return null;
+/** Case-insensitive lookup for a platform's Banner Depot entry by id, name, or alias. */
+function findBannerEntry(manifest: BannerManifest | null, platformLabel: string | null | undefined): PlatformBannerEntry | null {
+  const needle = platformLabel?.trim().toLowerCase();
+  if (!manifest || !needle) return null;
 
-  // Exact match on id, name, or alias first
-  for (const entry of manifest.platforms) {
-    if (entry.id.toLowerCase() === needle) return entry;
-    if (entry.name.toLowerCase() === needle) return entry;
-    if (entry.aliases.some((a) => a.toLowerCase() === needle)) return entry;
+  for (const e of manifest.platforms) {
+    if (e.id.toLowerCase() === needle || e.name.toLowerCase() === needle || e.aliases.some((a) => a.toLowerCase() === needle)) {
+      return e;
+    }
   }
-
-  // Soft alias/common synonym normalization sorted longest/most-specific first
   for (const { key, term, list } of SORTED_BANNER_SYNONYMS) {
     if (!matchesWithWordBoundary(needle, term)) continue;
     const found =
@@ -173,56 +110,51 @@ function findBannerEntry(
       manifest.platforms.find((e) => matchesWithWordBoundary(e.id.toLowerCase(), key));
     if (found) return found;
   }
-
-  // Longest word-boundary fallback on name/id
-  let bestFallback: { entry: PlatformBannerEntry; len: number } | null = null;
+  let best: { entry: PlatformBannerEntry; len: number } | null = null;
   for (const entry of manifest.platforms) {
-    const nameLower = entry.name.toLowerCase();
-    const idLower = entry.id.toLowerCase();
-    if (nameLower.length >= 3 && matchesWithWordBoundary(needle, nameLower)) {
-      if (!bestFallback || nameLower.length > bestFallback.len) {
-        bestFallback = { entry, len: nameLower.length };
-      }
-    }
-    if (idLower.length >= 3 && matchesWithWordBoundary(needle, idLower)) {
-      if (!bestFallback || idLower.length > bestFallback.len) {
-        bestFallback = { entry, len: idLower.length };
+    for (const field of [entry.name.toLowerCase(), entry.id.toLowerCase()]) {
+      if (field.length >= 3 && matchesWithWordBoundary(needle, field) && (!best || field.length > best.len)) {
+        best = { entry, len: field.length };
       }
     }
   }
-  return bestFallback?.entry ?? null;
+  return best?.entry ?? null;
 }
 
-/**
- * For PC storefront banner entries (gog, steam, epic-games, ea-app, xbox-pc, ubisoft-connect),
- * merge in the generic PC entry's variants (deduplicated by `file`) so Settings shows both
- * store-specific and PC banners under every storefront.
- */
-export function getStorefrontBannerVariants(
-  manifest: BannerManifest | null,
-  entry: PlatformBannerEntry
-): BannerVariant[] {
-  if (!STORE_BANNER_ID_SET.has(entry.id.toLowerCase())) {
-    return entry.variants;
-  }
+/** Merge generic PC variants into PC storefront banner entries (deduplicated by `file`). */
+export function getStorefrontBannerVariants(manifest: BannerManifest | null, entry: PlatformBannerEntry): BannerVariant[] {
+  if (!STORE_BANNER_ID_SET.has(entry.id.toLowerCase())) return entry.variants;
   const pcEntry = findBannerEntry(manifest, 'pc');
-  if (!pcEntry || pcEntry.id === entry.id) {
-    return entry.variants;
-  }
+  if (!pcEntry || pcEntry.id === entry.id) return entry.variants;
   const seen = new Set<string>();
-  const merged: BannerVariant[] = [];
-  for (const variant of [...entry.variants, ...pcEntry.variants]) {
-    if (!seen.has(variant.file)) {
-      seen.add(variant.file);
-      merged.push(variant);
-    }
-  }
-  return merged;
+  return [...entry.variants, ...pcEntry.variants].filter((v) => !seen.has(v.file) && Boolean(seen.add(v.file)));
 }
 
-/**
- * Resolve the active banner URL (custom upload, selected variant, or EU default) for a platform label.
- */
+function resolveEntryBannerUrl(
+  entry: PlatformBannerEntry,
+  selectedMap: Record<string, string>,
+  customMap: Record<string, string>,
+  extraVariants?: BannerVariant[]
+): string | undefined {
+  const customPath = customMap[entry.id]?.trim();
+  if (customPath) return toAssetUrl(customPath);
+
+  const selectedFile = selectedMap[entry.id]?.trim();
+  if (selectedFile) {
+    const variant =
+      entry.variants.find((v) => v.file === selectedFile) ??
+      extraVariants?.find((v) => v.file === selectedFile);
+    if (variant?.resolved_file_path) return toAssetUrl(variant.resolved_file_path);
+    if (isAbsoluteOrUrl(selectedFile)) return toAssetUrl(selectedFile);
+  }
+
+  if (entry.resolved_default_path) return toAssetUrl(entry.resolved_default_path);
+  const def = entry.variants.find((v) => v.file === entry.default_banner) ?? entry.variants[0];
+  if (def?.resolved_file_path) return toAssetUrl(def.resolved_file_path);
+  return def?.file && isAbsoluteOrUrl(def.file) ? toAssetUrl(def.file) : undefined;
+}
+
+/** Resolve the active banner URL (custom upload, selected variant, or EU default) for a platform label. */
 function resolvePlatformBannerUrl(
   manifest: BannerManifest | null,
   platformLabel: string | null | undefined,
@@ -230,29 +162,23 @@ function resolvePlatformBannerUrl(
   customMap: Record<string, string> = {}
 ): string | undefined {
   const entry = findBannerEntry(manifest, platformLabel);
-  if (!entry) return undefined;
-
-  const customPath = customMap[entry.id]?.trim();
-  if (customPath) return toAssetUrl(customPath);
-
-  const selectedFile = selectedMap[entry.id]?.trim();
-  if (selectedFile) {
-    const variant = entry.variants.find((v) => v.file === selectedFile);
-    if (variant?.resolved_file_path) return toAssetUrl(variant.resolved_file_path);
-    if (isAbsoluteOrUrl(selectedFile)) return toAssetUrl(selectedFile);
-  }
-
-  if (entry.resolved_default_path) return toAssetUrl(entry.resolved_default_path);
-  const defVariant = entry.variants.find((v) => v.file === entry.default_banner) ?? entry.variants[0];
-  if (defVariant?.resolved_file_path) return toAssetUrl(defVariant.resolved_file_path);
-  if (defVariant?.file && isAbsoluteOrUrl(defVariant.file)) return toAssetUrl(defVariant.file);
-  return undefined;
+  return entry ? resolveEntryBannerUrl(entry, selectedMap, customMap) : undefined;
 }
 
-/**
- * Resolve the active banner URL for a specific game, respecting per-storefront banner selections
- * (including PC banner variants assigned to a storefront).
- */
+function resolvePlatformOrPcBanner(
+  manifest: BannerManifest | null,
+  platformLabel: string | undefined,
+  selectedMap: Record<string, string>,
+  customMap: Record<string, string>
+): string | undefined {
+  if (platformLabel && platformLabel.toLowerCase() !== 'pc') {
+    const specific = resolvePlatformBannerUrl(manifest, platformLabel, selectedMap, customMap);
+    if (specific) return specific;
+  }
+  return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);
+}
+
+/** Resolve the active banner URL for a specific game, respecting per-storefront selections. */
 export function resolveGameBannerUrl(
   manifest: BannerManifest | null,
   game: Game,
@@ -262,54 +188,21 @@ export function resolveGameBannerUrl(
   const src = game.sources?.find((s) => s.is_default) ?? game.sources?.[0];
   const platformLabel = src?.platform_label?.trim();
   if (!src || src.launcher_type === 'custom') {
-    if (platformLabel && platformLabel.toLowerCase() !== 'pc') {
-      const specific = resolvePlatformBannerUrl(manifest, platformLabel, selectedMap, customMap);
-      if (specific) return specific;
-    }
-    return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);
+    return resolvePlatformOrPcBanner(manifest, platformLabel, selectedMap, customMap);
   }
   if (src.launcher_type === 'emulator') {
     return resolvePlatformBannerUrl(manifest, platformLabel, selectedMap, customMap);
   }
-
-  const storeBannerId = STORE_BANNER_IDS[src.launcher_type];
-  const storeEntry = findBannerEntry(manifest, storeBannerId);
-  const pcEntry = findBannerEntry(manifest, 'pc');
-
+  const storeEntry = findBannerEntry(manifest, STORE_BANNER_IDS[src.launcher_type]);
   if (storeEntry) {
-    const customPath = customMap[storeEntry.id]?.trim();
-    if (customPath) return toAssetUrl(customPath);
-
-    const selectedFile = selectedMap[storeEntry.id]?.trim();
-    if (selectedFile) {
-      const storeVariant = storeEntry.variants.find((v) => v.file === selectedFile);
-      if (storeVariant?.resolved_file_path) return toAssetUrl(storeVariant.resolved_file_path);
-      const pcVariant = pcEntry?.variants.find((v) => v.file === selectedFile);
-      if (pcVariant?.resolved_file_path) return toAssetUrl(pcVariant.resolved_file_path);
-      if (isAbsoluteOrUrl(selectedFile)) return toAssetUrl(selectedFile);
-    }
-
-    if (storeEntry.resolved_default_path) return toAssetUrl(storeEntry.resolved_default_path);
-    const defVariant =
-      storeEntry.variants.find((v) => v.file === storeEntry.default_banner) ??
-      storeEntry.variants[0];
-    if (defVariant?.resolved_file_path) return toAssetUrl(defVariant.resolved_file_path);
-    if (defVariant?.file && isAbsoluteOrUrl(defVariant.file)) return toAssetUrl(defVariant.file);
+    const pcEntry = findBannerEntry(manifest, 'pc');
+    const url = resolveEntryBannerUrl(storeEntry, selectedMap, customMap, pcEntry?.variants);
+    if (url) return url;
   }
-
-  if (platformLabel && platformLabel.toLowerCase() !== 'pc') {
-    const specific = resolvePlatformBannerUrl(manifest, platformLabel, selectedMap, customMap);
-    if (specific) return specific;
-  }
-
-  return resolvePlatformBannerUrl(manifest, 'pc', selectedMap, customMap);
+  return resolvePlatformOrPcBanner(manifest, platformLabel, selectedMap, customMap);
 }
 
-/**
- * Resolve the banner URL for a collection based on its member games.
- * Returns the shared platform/storefront banner when all resolved games match,
- * or the `multi-system` banner when 2+ distinct banners are represented.
- */
+/** Resolve the banner URL for a collection: shared banner if uniform, or `multi-system` when 2+ differ. */
 export function resolveCollectionBannerUrl(
   manifest: BannerManifest | null,
   memberGames: Game[],
@@ -317,18 +210,14 @@ export function resolveCollectionBannerUrl(
   customMap: Record<string, string> = {}
 ): string | undefined {
   if (!manifest || memberGames.length === 0) return undefined;
-
   const uniqueUrls = new Set<string>();
   for (const game of memberGames) {
     const url = resolveGameBannerUrl(manifest, game, selectedMap, customMap);
     if (url) uniqueUrls.add(url);
   }
-
-  if (uniqueUrls.size === 1) {
-    return uniqueUrls.values().next().value;
-  }
-  if (uniqueUrls.size >= 2) {
-    return resolvePlatformBannerUrl(manifest, 'multi-system', selectedMap, customMap);
-  }
-  return undefined;
+  if (uniqueUrls.size === 1) return uniqueUrls.values().next().value;
+  return uniqueUrls.size >= 2
+    ? resolvePlatformBannerUrl(manifest, 'multi-system', selectedMap, customMap)
+    : undefined;
 }
+

@@ -1,10 +1,5 @@
-//! Arcus Artwork Pipeline
-//!
-//! - Two-tier local WebP cache under `%LOCALAPPDATA%\Arcus\cache\artwork\`
-//!   (`thumb/` 300x450 WebP + `full/` 600x900 poster / 16:9 hero / transparent logo WebP).
-//! - Plex-style 2x2 collage compositor for Series, Sub-Series, and Categories.
-//! - Custom artwork import from local file or HTTP/HTTPS URL (max 15 MB, decoded & re-encoded as WebP).
-//! - Banner Depot manifest loader & non-blocking GitHub commit update check.
+//! Arcus Artwork Pipeline: two-tier WebP cache (`full/` + `thumb/`), 2x2 collage compositor,
+//! local/HTTP artwork import (max 15 MB, SSRF-guarded), and Banner Depot manifest loader.
 
 use crate::db::app_data_dir;
 use crate::models::{
@@ -23,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use uuid::Uuid;
 
-pub const MAX_ARTWORK_BYTES: usize = 15 * 1024 * 1024; // 15 MB
+pub const MAX_ARTWORK_BYTES: usize = 15 * 1024 * 1024;
 pub const POSTER_FULL_W: u32 = 600;
 pub const POSTER_FULL_H: u32 = 900;
 pub const POSTER_THUMB_W: u32 = 300;
@@ -33,18 +28,15 @@ pub const HERO_MAX_H: u32 = 1080;
 const LOGO_BANNER_MAX_DIM: u32 = 4096;
 const WEBP_MAX_DIM: u32 = 16383;
 const MAX_IMAGE_DIM: u32 = 8192;
-const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024; // 64 MB
+const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
-pub fn artwork_cache_dir() -> PathBuf {
-    app_data_dir().join("cache").join("artwork")
-}
+pub fn artwork_cache_dir() -> PathBuf { app_data_dir().join("cache").join("artwork") }
 
 pub fn ensure_cache_dirs() -> Result<(PathBuf, PathBuf), String> {
     let base = artwork_cache_dir();
-    let full = base.join("full");
-    let thumb = base.join("thumb");
-    std::fs::create_dir_all(&full).map_err(|e| format!("Failed to create full artwork dir: {}", e))?;
-    std::fs::create_dir_all(&thumb).map_err(|e| format!("Failed to create thumb artwork dir: {}", e))?;
+    let (full, thumb) = (base.join("full"), base.join("thumb"));
+    std::fs::create_dir_all(&full).map_err(|e| format!("Failed to create full artwork dir: {e}"))?;
+    std::fs::create_dir_all(&thumb).map_err(|e| format!("Failed to create thumb artwork dir: {e}"))?;
     Ok((full, thumb))
 }
 
@@ -62,37 +54,23 @@ fn normalize_for_webp(img: &DynamicImage) -> Cow<'_, DynamicImage> {
 }
 
 fn encode_webp(img: &DynamicImage, path: &Path) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("Invalid artwork output path: {}", path.display()))?;
+    let parent = path.parent().ok_or_else(|| format!("Invalid artwork output path: {}", path.display()))?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artwork.webp");
-    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
-    let webp_ready = normalize_for_webp(img);
-    if let Err(e) = webp_ready.save_with_format(&tmp_path, image::ImageFormat::WebP) {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("artwork.webp");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    let res = normalize_for_webp(img)
+        .save_with_format(&tmp_path, image::ImageFormat::WebP)
+        .map_err(|e| format!("Failed to save WebP image to {}: {e}", path.display()))
+        .and_then(|()| std::fs::rename(&tmp_path, path).map_err(|e| format!("Failed to atomically move WebP image to {}: {e}", path.display())));
+    if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed to save WebP image to {}: {}", path.display(), e));
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to atomically move WebP image to {}: {}",
-            path.display(),
-            e
-        ));
+        return Err(e);
     }
     Ok(())
 }
 
 fn clamp_max(img: DynamicImage, max_w: u32, max_h: u32) -> DynamicImage {
-    if img.width() > max_w || img.height() > max_h {
-        img.resize(max_w, max_h, FilterType::Lanczos3)
-    } else {
-        img
-    }
+    if img.width() > max_w || img.height() > max_h { img.resize(max_w, max_h, FilterType::Lanczos3) } else { img }
 }
 
 fn unique_stem(entity_id: &str) -> String {
@@ -100,17 +78,15 @@ fn unique_stem(entity_id: &str) -> String {
 }
 
 fn read_local_image_bounded(path: &Path) -> Result<DynamicImage, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("Failed to stat local image {}: {}", path.display(), e))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to stat local image {}: {e}", path.display()))?;
     if meta.len() as usize > MAX_ARTWORK_BYTES {
         return Err("Image exceeds maximum allowed size of 15 MB".to_string());
     }
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("Failed to read local image {}: {}", path.display(), e))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read local image {}: {e}", path.display()))?;
     if bytes.len() > MAX_ARTWORK_BYTES {
         return Err("Image exceeds maximum allowed size of 15 MB".to_string());
     }
-    decode_image_with_limits(&bytes).map_err(|e| format!("Failed to decode image file: {}", e))
+    decode_image_with_limits(&bytes).map_err(|e| format!("Failed to decode image file: {e}"))
 }
 
 fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPaths, String> {
@@ -118,9 +94,7 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
         return Err(format!("Invalid artwork kind: {kind}"));
     }
     let (full_dir, thumb_dir) = ensure_cache_dirs()?;
-    let full_path = full_dir.join(format!("{}-{}.webp", kind, stem));
-    let thumb_path = thumb_dir.join(format!("{}-{}.webp", kind, stem));
-
+    let (full_path, thumb_path) = (full_dir.join(format!("{kind}-{stem}.webp")), thumb_dir.join(format!("{kind}-{stem}.webp")));
     let (full_img, thumb_img) = match kind {
         "poster" => {
             let full = clamp_max(img, POSTER_FULL_H, POSTER_FULL_H);
@@ -141,13 +115,8 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
             let thumb = full.resize(640, 360, FilterType::Triangle);
             (full, thumb)
         }
-        "icon" => {
-            let full = img.resize(256, 256, FilterType::Lanczos3);
-            let thumb = full.resize(96, 96, FilterType::Triangle);
-            (full, thumb)
-        }
+        "icon" => (img.resize(256, 256, FilterType::Lanczos3), img.resize(96, 96, FilterType::Triangle)),
         _ => {
-            // logos / banners: preserve aspect ratio and alpha channel, clamped to safe WebP bounds
             let full = clamp_max(img, LOGO_BANNER_MAX_DIM, LOGO_BANNER_MAX_DIM);
             let thumb = full.resize(480, 240, FilterType::Triangle);
             (full, thumb)
@@ -155,7 +124,6 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
     };
     encode_webp(&full_img, &full_path)?;
     encode_webp(&thumb_img, &thumb_path)?;
-
     Ok(ArtworkPaths {
         full_path: full_path.to_string_lossy().to_string(),
         thumb_path: thumb_path.to_string_lossy().to_string(),
@@ -163,78 +131,46 @@ fn save_two_tier(img: DynamicImage, kind: &str, stem: &str) -> Result<ArtworkPat
 }
 
 /// Imports artwork from a local file path, validates decoding, and caches as WebP (full + thumb).
-pub fn import_artwork_from_local_file(
-    source_path: &Path,
-    kind: &str,
-    entity_id: &str,
-) -> Result<ArtworkPaths, String> {
-    let img = read_local_image_bounded(source_path)?;
-    save_two_tier(img, kind, &unique_stem(entity_id))
+pub fn import_artwork_from_local_file(source_path: &Path, kind: &str, entity_id: &str) -> Result<ArtworkPaths, String> {
+    save_two_tier(read_local_image_bounded(source_path)?, kind, &unique_stem(entity_id))
 }
 
 fn decode_image_with_limits(bytes: &[u8]) -> Result<DynamicImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| format!("Failed to detect image format: {}", e))?;
+        .map_err(|e| format!("Failed to detect image format: {e}"))?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
     reader.limits(limits);
-
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|e| format!("Failed to initialize image decoder: {}", e))?;
+    let mut decoder = reader.into_decoder().map_err(|e| format!("Failed to initialize image decoder: {e}"))?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
-        return Err(format!(
-            "Image dimensions {}x{} exceed maximum allowed {}x{}",
-            w, h, MAX_IMAGE_DIM, MAX_IMAGE_DIM
-        ));
+        return Err(format!("Image dimensions {w}x{h} exceed maximum allowed {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}"));
     }
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder)
-        .map_err(|e| format!("Failed to decode image: {}", e))?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| format!("Failed to decode image: {e}"))?;
     img.apply_orientation(orientation);
     Ok(img)
 }
 
 fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
-    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || is_cgnat
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        || ip.is_broadcast() || ip.is_multicast() || (a == 100 && (b & 0b1100_0000) == 64)
 }
 
 fn is_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_disallowed_ipv4(v4),
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                if is_disallowed_ipv4(mapped) {
-                    return true;
-                }
-            }
-            if let Some(compat) = v6.to_ipv4() {
-                if is_disallowed_ipv4(compat) {
-                    return true;
-                }
+            if v6.to_ipv4_mapped().is_some_and(is_disallowed_ipv4) || v6.to_ipv4().is_some_and(is_disallowed_ipv4) {
+                return true;
             }
             let seg0 = v6.segments()[0];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_unique_local
-                || is_link_local
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
         }
     }
 }
@@ -245,32 +181,18 @@ impl reqwest::dns::Resolve for SafeArtworkDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
+            let io_err = |kind, msg: String| -> Box<dyn std::error::Error + Send + Sync> { Box::new(std::io::Error::new(kind, msg)) };
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("Failed to resolve artwork host '{host}': {e}"),
-                    ))
-                })?
+                .map_err(|e| io_err(std::io::ErrorKind::NotFound, format!("Failed to resolve artwork host '{host}': {e}")))?
                 .collect();
             if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("Artwork host '{host}' resolved to no addresses"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                return Err(io_err(std::io::ErrorKind::NotFound, format!("Artwork host '{host}' resolved to no addresses")));
             }
             if let Some(blocked) = addrs.iter().find(|addr| is_disallowed_ip(addr.ip())) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to connect to disallowed IP {} for artwork host '{host}'",
-                        blocked.ip()
-                    ),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                return Err(io_err(std::io::ErrorKind::PermissionDenied, format!("Refusing to connect to disallowed IP {} for artwork host '{host}'", blocked.ip())));
             }
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
@@ -279,35 +201,25 @@ fn validate_parsed_artwork_url(parsed: &reqwest::Url) -> Result<(), String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http:// and https:// artwork URLs are allowed".to_string());
     }
-    let Some(host) = parsed.host_str() else {
-        return Err("Artwork URL is missing a host".to_string());
-    };
+    let Some(host) = parsed.host_str() else { return Err("Artwork URL is missing a host".to_string()); };
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     if host_lower == "localhost" || host_lower.ends_with(".localhost") {
         return Err("Refusing to download artwork from localhost".to_string());
     }
-    let bare_host = host_lower
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&host_lower);
-    if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        if is_disallowed_ip(ip) {
-            return Err(format!(
-                "Refusing to download artwork from private or loopback IP: {ip}"
-            ));
-        }
+    let bare = host_lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&host_lower);
+    if bare.parse::<IpAddr>().is_ok_and(is_disallowed_ip) {
+        return Err(format!("Refusing to download artwork from private or loopback IP: {bare}"));
     }
     Ok(())
 }
 
 fn validate_artwork_url(url: &str) -> Result<reqwest::Url, String> {
     let trimmed = url.trim();
-    let scheme_lower = trimmed.to_ascii_lowercase();
-    if !scheme_lower.starts_with("http://") && !scheme_lower.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return Err("Only http:// and https:// artwork URLs are allowed".to_string());
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid artwork URL: {}", e))?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid artwork URL: {e}"))?;
     validate_parsed_artwork_url(&parsed)?;
     Ok(parsed)
 }
@@ -331,29 +243,14 @@ fn build_artwork_http_client() -> Result<reqwest::Client, String> {
 }
 
 /// Reads an HTTP response body into memory with a strict maximum byte cap (SEC-06).
-async fn read_response_bytes_limited(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            return Err(format!(
-                "Response body exceeds maximum allowed size of {} bytes",
-                max_bytes
-            ));
-        }
+async fn read_response_bytes_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return Err(format!("Response body exceeds maximum allowed size of {max_bytes} bytes"));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e.without_url()))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Failed to read response body: {}", e.without_url()))? {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!(
-                "Response body exceeds maximum allowed size of {} bytes",
-                max_bytes
-            ));
+            return Err(format!("Response body exceeds maximum allowed size of {max_bytes} bytes"));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -361,105 +258,62 @@ async fn read_response_bytes_limited(
 }
 
 /// Reads an HTTP response body as UTF-8 text with a strict maximum byte cap (SEC-06).
-pub(crate) async fn read_response_text_limited(
-    resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<String, String> {
-    let bytes = read_response_bytes_limited(resp, max_bytes).await?;
-    String::from_utf8(bytes).map_err(|e| format!("Response body is not valid UTF-8: {}", e))
+pub(crate) async fn read_response_text_limited(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    String::from_utf8(read_response_bytes_limited(resp, max_bytes).await?)
+        .map_err(|e| format!("Response body is not valid UTF-8: {e}"))
 }
 
 /// Reads and deserializes a JSON HTTP response body with a strict maximum byte cap (SEC-06).
-pub(crate) async fn read_response_json_limited<T: serde::de::DeserializeOwned>(
-    resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<T, String> {
+pub(crate) async fn read_response_json_limited<T: serde::de::DeserializeOwned>(resp: reqwest::Response, max_bytes: usize) -> Result<T, String> {
     let bytes = read_response_bytes_limited(resp, max_bytes).await?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse JSON response: {}", e))
+    serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse JSON response: {e}"))
 }
 
 async fn download_artwork_image(url: &str, label: &str) -> Result<DynamicImage, String> {
-    let parsed = validate_artwork_url(url)?;
-    let client = build_artwork_http_client()?;
-    let resp = client
-        .get(parsed)
+    let resp = build_artwork_http_client()?
+        .get(validate_artwork_url(url)?)
         .send()
         .await
-        .map_err(|e| format!("Failed to download {label}: {}", e))?;
+        .map_err(|e| format!("Failed to download {label}: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("{} returned HTTP {}", label, resp.status()));
+        return Err(format!("{label} returned HTTP {}", resp.status()));
     }
-    let bytes = read_response_bytes_limited(resp, MAX_ARTWORK_BYTES)
-        .await
-        .map_err(|e| {
-            if e.contains("exceeds maximum") {
-                "Remote image exceeds maximum allowed size of 15 MB".to_string()
-            } else {
-                e
-            }
-        })?;
-    decode_image_with_limits(&bytes)
-        .map_err(|e| format!("Downloaded data is not a valid image: {}", e))
+    let bytes = read_response_bytes_limited(resp, MAX_ARTWORK_BYTES).await.map_err(|e| {
+        if e.contains("exceeds maximum") { "Remote image exceeds maximum allowed size of 15 MB".to_string() } else { e }
+    })?;
+    decode_image_with_limits(&bytes).map_err(|e| format!("Downloaded data is not a valid image: {e}"))
 }
 
-/// Downloads artwork from an HTTP/HTTPS URL (max 15 MB), verifies image decoding,
-/// and saves to the two-tier local WebP cache.
-pub async fn import_artwork_from_url(
-    url: &str,
-    kind: &str,
-    entity_id: &str,
-) -> Result<ArtworkPaths, String> {
-    let img = download_artwork_image(url, "artwork").await?;
-    save_two_tier(img, kind, &unique_stem(entity_id))
+/// Downloads artwork from an HTTP/HTTPS URL (max 15 MB) and saves to the two-tier WebP cache.
+pub async fn import_artwork_from_url(url: &str, kind: &str, entity_id: &str) -> Result<ArtworkPaths, String> {
+    save_two_tier(download_artwork_image(url, "artwork").await?, kind, &unique_stem(entity_id))
 }
 
-/// Validates that an auto-fetched poster image is genuinely vertical box art
-/// rather than a tiny or square/landscape store icon.
+/// Validates that an auto-fetched poster image is genuinely vertical box art.
 pub fn is_valid_vertical_poster_dimensions(width: u32, height: u32) -> bool {
     width >= 150 && height >= 200 && (width as f32 / height as f32) <= 0.92
 }
 
-/// Downloads a poster from an HTTP/HTTPS URL for automatic caching (sync / re-fetch),
-/// rejecting square, landscape, or tiny icon images before saving.
-pub async fn import_auto_poster_from_url(
-    url: &str,
-    entity_id: &str,
-) -> Result<ArtworkPaths, String> {
+/// Downloads a poster for automatic caching, rejecting square, landscape, or tiny images.
+pub async fn import_auto_poster_from_url(url: &str, entity_id: &str) -> Result<ArtworkPaths, String> {
     let img = download_artwork_image(url, "poster").await?;
     if !is_valid_vertical_poster_dimensions(img.width(), img.height()) {
-        return Err(format!(
-            "Rejected non-vertical or tiny poster image ({}x{})",
-            img.width(),
-            img.height()
-        ));
+        return Err(format!("Rejected non-vertical or tiny poster image ({}x{})", img.width(), img.height()));
     }
     save_two_tier(img, "poster", &unique_stem(entity_id))
 }
 
 /// Plex-style 2x2 collage compositor for Series, Sub-Series, and Categories.
-/// Composites up to 4 member poster image paths into a crisp 600x900 WebP (and 300x450 thumb).
-pub fn composite_collage_poster(
-    poster_paths: &[String],
-    entity_id: &str,
-) -> Result<ArtworkPaths, String> {
-    let valid_imgs: Vec<DynamicImage> = poster_paths
-        .iter()
-        .filter_map(|p| read_local_image_bounded(Path::new(p)).ok())
-        .take(4)
-        .collect();
-
+pub fn composite_collage_poster(poster_paths: &[String], entity_id: &str) -> Result<ArtworkPaths, String> {
+    let valid_imgs: Vec<DynamicImage> = poster_paths.iter().filter_map(|p| read_local_image_bounded(Path::new(p)).ok()).take(4).collect();
     if valid_imgs.is_empty() {
         return Err("No readable member posters available for collage".to_string());
     }
-
     let mut canvas = RgbaImage::from_pixel(POSTER_FULL_W, POSTER_FULL_H, image::Rgba([14, 16, 21, 255]));
     let paste = |dst: &mut RgbaImage, img: &DynamicImage, w: u32, h: u32, x: u32, y: u32| {
-        let tile = img.resize_to_fill(w, h, FilterType::Lanczos3).to_rgba8();
-        let _ = dst.copy_from(&tile, x, y);
+        let _ = dst.copy_from(&img.resize_to_fill(w, h, FilterType::Lanczos3).to_rgba8(), x, y);
     };
-    let half_w = POSTER_FULL_W / 2;
-    let half_h = POSTER_FULL_H / 2;
-
+    let (half_w, half_h) = (POSTER_FULL_W / 2, POSTER_FULL_H / 2);
     match valid_imgs.len() {
         1 => paste(&mut canvas, &valid_imgs[0], POSTER_FULL_W, POSTER_FULL_H, 0, 0),
         2 => {
@@ -474,258 +328,117 @@ pub fn composite_collage_poster(
         _ => {
             let gap = 4u32;
             let (cw, ch) = ((POSTER_FULL_W - gap) / 2, (POSTER_FULL_H - gap) / 2);
-            let positions = [(0, 0), (cw + gap, 0), (0, ch + gap), (cw + gap, ch + gap)];
-            for (img, (x, y)) in valid_imgs.iter().take(4).zip(positions) {
+            for (img, (x, y)) in valid_imgs.iter().take(4).zip([(0, 0), (cw + gap, 0), (0, ch + gap), (cw + gap, ch + gap)]) {
                 paste(&mut canvas, img, cw, ch, x, y);
             }
         }
     }
-
     save_two_tier(DynamicImage::ImageRgba8(canvas), "collage", &unique_stem(entity_id))
 }
 
 fn sanitize_id(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Banner Depot Manifest Loader & Periodic Update Check
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct RawBannerVariant {
-    file: String,
-    label: String,
-    region: String,
-    #[serde(default)]
-    source_path: Option<String>,
-    #[serde(default)]
-    artist: Option<String>,
+    raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
 #[derive(Debug, Deserialize)]
-struct RawPlatformBanner {
-    id: String,
-    name: String,
-    #[serde(default)]
-    category: String,
-    default_banner: String,
-    #[serde(default)]
-    aliases: Vec<String>,
-    variants: Vec<RawBannerVariant>,
-}
+struct RawBannerVariant { file: String, label: String, region: String, #[serde(default)] source_path: Option<String>, #[serde(default)] artist: Option<String> }
 
 #[derive(Debug, Deserialize)]
-struct RawBannerManifest {
-    source_url: String,
-    #[serde(default)]
-    repo_url: String,
-    repo_commit: String,
-    default_region: String,
-    #[serde(default)]
-    format: String,
-    platform_count: usize,
-    banner_count: usize,
-    platforms: Vec<RawPlatformBanner>,
+struct RawPlatformBanner { id: String, name: String, #[serde(default)] category: String, default_banner: String, #[serde(default)] aliases: Vec<String>, variants: Vec<RawBannerVariant> }
+
+#[derive(Debug, Deserialize)]
+struct RawBannerManifest { source_url: String, #[serde(default)] repo_url: String, repo_commit: String, default_region: String, #[serde(default)] format: String, platform_count: usize, banner_count: usize, platforms: Vec<RawPlatformBanner> }
+
+fn strip_verbatim_prefix(raw: &str, to: char, unc_pfx: &str, std_pfx: &str, unc_out: &str) -> String {
+    let s = if to == '/' { raw.replace('\\', "/") } else { raw.replace('/', "\\") };
+    if let Some(rest) = s.strip_prefix(unc_pfx) { format!("{unc_out}{rest}") } else if let Some(rest) = s.strip_prefix(std_pfx) { rest.to_string() } else { s }
 }
 
-/// Strips Windows extended-length verbatim path prefixes (`\\?\`, `//?/`, `\\?\UNC\`)
-/// and normalizes separators to `/` so Tauri's `convertFileSrc` works cleanly in WebView2.
-pub fn normalize_asset_path(raw: &str) -> String {
-    let forward = raw.replace('\\', "/");
-    if let Some(rest) = forward.strip_prefix("//?/UNC/") {
-        format!("//{}", rest)
-    } else if let Some(rest) = forward.strip_prefix("//?/") {
-        rest.to_string()
-    } else {
-        forward
-    }
-}
+/// Strips Windows verbatim path prefixes (`\\?\`, `//?/`, `\\?\UNC\`) and normalizes separators to `/`.
+pub fn normalize_asset_path(raw: &str) -> String { strip_verbatim_prefix(raw, '/', "//?/UNC/", "//?/", "//") }
 
-/// Strips Windows extended-length verbatim path prefixes (`\\?\`, `//?/`, `\\?\UNC\`, `//?/UNC/`)
-/// while keeping `\` separators so Windows shell tools (e.g. `explorer.exe /select,`) work cleanly.
+/// Strips Windows verbatim path prefixes while keeping `\` separators for shell tools.
 #[allow(dead_code)]
-pub(crate) fn normalize_windows_shell_path(raw: &str) -> String {
-    let backslashes = raw.replace('/', "\\");
-    if let Some(rest) = backslashes.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = backslashes.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        backslashes
-    }
-}
+pub(crate) fn normalize_windows_shell_path(raw: &str) -> String { strip_verbatim_prefix(raw, '\\', r"\\?\UNC\", r"\\?\", r"\\") }
 
 fn resolve_banner_path(manifest_dir: &Path, rel: &str) -> Result<String, String> {
     if rel.trim().is_empty() || rel.contains('\0') {
         return Err("Banner path cannot be empty or contain NUL bytes".to_string());
     }
     let normalized = rel.replace('\\', "/");
-    if normalized.starts_with('/') {
-        return Err(format!("Banner path must be relative: {rel}"));
-    }
     let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if normalized.starts_with('/') || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') {
         return Err(format!("Banner path must be relative: {rel}"));
     }
     let rel_path = Path::new(&normalized);
-    for comp in rel_path.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("Banner path escapes manifest directory: {rel}"));
-            }
-            Component::CurDir | Component::Normal(_) => {}
-        }
+    if rel_path.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+        return Err(format!("Banner path escapes manifest directory: {rel}"));
     }
-    let joined = manifest_dir.join(rel_path);
-    Ok(normalize_asset_path(&joined.to_string_lossy()))
+    Ok(normalize_asset_path(&manifest_dir.join(rel_path).to_string_lossy()))
 }
 
 pub fn load_banner_manifest(manifest_path: &Path) -> Result<BannerManifest, String> {
-    let raw_str = std::fs::read_to_string(manifest_path)
-        .map_err(|e| format!("Failed to read banner manifest {}: {}", manifest_path.display(), e))?;
-    let raw: RawBannerManifest = serde_json::from_str(&raw_str)
-        .map_err(|e| format!("Failed to parse banner manifest: {}", e))?;
-
+    let raw_str = std::fs::read_to_string(manifest_path).map_err(|e| format!("Failed to read banner manifest {}: {e}", manifest_path.display()))?;
+    let raw: RawBannerManifest = serde_json::from_str(&raw_str).map_err(|e| format!("Failed to parse banner manifest: {e}"))?;
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-
-    let platforms = raw
-        .platforms
-        .into_iter()
-        .map(|p| {
-            let resolved_default_path = resolve_banner_path(manifest_dir, &p.default_banner)?;
-            let variants = p
-                .variants
-                .into_iter()
-                .map(|v| {
-                    let resolved_file_path = resolve_banner_path(manifest_dir, &v.file)?;
-                    Ok(BannerVariant {
-                        file: v.file,
-                        label: v.label,
-                        region: v.region,
-                        source_path: v.source_path,
-                        artist: v.artist,
-                        resolved_file_path,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok(PlatformBannerEntry {
-                id: p.id,
-                name: p.name,
-                category: p.category,
-                default_banner: p.default_banner,
-                aliases: p.aliases,
-                variants,
-                resolved_default_path,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
+    let platforms = raw.platforms.into_iter().map(|p| {
+        let resolved_default_path = resolve_banner_path(manifest_dir, &p.default_banner)?;
+        let variants = p.variants.into_iter().map(|v| {
+            let resolved_file_path = resolve_banner_path(manifest_dir, &v.file)?;
+            Ok(BannerVariant { file: v.file, label: v.label, region: v.region, source_path: v.source_path, artist: v.artist, resolved_file_path })
+        }).collect::<Result<Vec<_>, String>>()?;
+        Ok(PlatformBannerEntry { id: p.id, name: p.name, category: p.category, default_banner: p.default_banner, aliases: p.aliases, variants, resolved_default_path })
+    }).collect::<Result<Vec<_>, String>>()?;
     Ok(BannerManifest {
-        source_url: raw.source_url,
-        repo_url: raw.repo_url,
-        repo_commit: raw.repo_commit,
+        source_url: raw.source_url, repo_url: raw.repo_url, repo_commit: raw.repo_commit,
         default_region: raw.default_region,
-        format: if raw.format.is_empty() {
-            "webp".to_string()
-        } else {
-            raw.format
-        },
-        platform_count: raw.platform_count,
-        banner_count: raw.banner_count,
-        platforms,
+        format: if raw.format.is_empty() { "webp".to_string() } else { raw.format },
+        platform_count: raw.platform_count, banner_count: raw.banner_count, platforms,
     })
 }
 
 #[derive(Debug, Deserialize)]
-struct RawBannerManifestSummary {
-    source_url: String,
-    repo_commit: String,
-    default_region: String,
-    platform_count: usize,
-    banner_count: usize,
-}
+struct RawBannerManifestSummary { source_url: String, repo_commit: String, default_region: String, platform_count: usize, banner_count: usize }
 
 type BannerSummaryCacheKey = (PathBuf, Option<SystemTime>, u64);
 
 fn banner_summary_cache() -> &'static Mutex<HashMap<BannerSummaryCacheKey, BannerManifestSummary>> {
-    static CACHE: OnceLock<Mutex<HashMap<BannerSummaryCacheKey, BannerManifestSummary>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<BannerSummaryCacheKey, BannerManifestSummary>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn load_banner_summary(manifest_path: &Path) -> Option<BannerManifestSummary> {
     let meta = std::fs::metadata(manifest_path).ok()?;
-    let cache_key = (
-        manifest_path.to_path_buf(),
-        meta.modified().ok(),
-        meta.len(),
-    );
-    if let Some(cached) = banner_summary_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&cache_key)
-        .cloned()
-    {
+    let cache_key = (manifest_path.to_path_buf(), meta.modified().ok(), meta.len());
+    if let Some(cached) = banner_summary_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned() {
         return Some(cached);
     }
-
-    let raw_str = std::fs::read_to_string(manifest_path).ok()?;
-    let raw: RawBannerManifestSummary = serde_json::from_str(&raw_str).ok()?;
+    let raw: RawBannerManifestSummary = serde_json::from_str(&std::fs::read_to_string(manifest_path).ok()?).ok()?;
     let summary = BannerManifestSummary {
         version: raw.repo_commit.chars().take(7).collect(),
-        source: raw.source_url,
-        repo_commit: raw.repo_commit,
-        platform_count: raw.platform_count,
-        banner_count: raw.banner_count,
-        default_region: raw.default_region,
+        source: raw.source_url, repo_commit: raw.repo_commit,
+        platform_count: raw.platform_count, banner_count: raw.banner_count, default_region: raw.default_region,
     };
-    banner_summary_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(cache_key, summary.clone());
+    banner_summary_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, summary.clone());
     Some(summary)
 }
 
 pub async fn check_banner_depot_updates(manifest_path: &Path) -> BannerUpdateStatus {
-    let current_commit = load_banner_summary(manifest_path)
-        .map(|s| s.repo_commit)
-        .unwrap_or_default();
+    let current_commit = load_banner_summary(manifest_path).map(|s| s.repo_commit).unwrap_or_default();
     let checked_at = Utc::now().to_rfc3339();
     let err_status = |error: String| BannerUpdateStatus {
-        current_commit: current_commit.clone(),
-        latest_commit: None,
-        update_available: false,
-        checked_at: checked_at.clone(),
-        error: Some(error),
+        current_commit: current_commit.clone(), latest_commit: None, update_available: false, checked_at: checked_at.clone(), error: Some(error),
     };
-
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent("Arcus-Launcher/0.2")
-        .build()
-    {
+    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).user_agent("Arcus-Launcher/0.2").build() {
         Ok(c) => c,
         Err(e) => return err_status(e.to_string()),
     };
-
-    let url = "https://api.github.com/repos/famicomrade/famicomrade.github.io/commits/main";
-    match client.get(url).send().await {
+    match client.get("https://api.github.com/repos/famicomrade/famicomrade.github.io/commits/main").send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
             Ok(json) => {
                 let latest_commit = json.get("sha").and_then(|v| v.as_str()).map(String::from);
-                let update_available = latest_commit
-                    .as_deref()
-                    .is_some_and(|l| !current_commit.is_empty() && l != current_commit);
-                BannerUpdateStatus {
-                    current_commit,
-                    latest_commit,
-                    update_available,
-                    checked_at,
-                    error: None,
-                }
+                let update_available = latest_commit.as_deref().is_some_and(|l| !current_commit.is_empty() && l != current_commit);
+                BannerUpdateStatus { current_commit, latest_commit, update_available, checked_at, error: None }
             }
             Err(_) => err_status("Unexpected GitHub API response format".to_string()),
         },

@@ -1,7 +1,12 @@
 //! Ubisoft Connect adapter: reads `HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs`
 //! and supports optional owned-library sync.
 
-use crate::credentials;
+use crate::launchers::{
+    finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id, make_pc_game,
+    merge_owned_games,
+};
+#[cfg(target_os = "windows")]
+use crate::launchers::UNINSTALL_REG_PATHS;
 use crate::models::DiscoveredGame;
 use std::collections::HashMap;
 
@@ -12,28 +17,15 @@ pub fn scan_installed_local() -> Vec<DiscoveredGame> {
 
 /// Checks whether a specific Ubisoft Connect install ID is currently installed locally.
 pub fn check_installed_game(install_id: &str) -> Option<DiscoveredGame> {
-    let target = install_id.trim();
-    if target.is_empty() {
-        return None;
-    }
-    scan_installed_local()
-        .into_iter()
-        .find(|g| g.external_app_id.as_deref() == Some(target))
+    find_installed_by_id(scan_installed_local(), install_id)
 }
 
 /// Scans installed Ubisoft Connect games and optionally merges owned titles from
 /// the local Ubisoft Connect configuration cache.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
-    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
+    let mut games_by_id = index_games_by_id(scan_installed_local());
 
-    for game in scan_installed_local() {
-        if let Some(ref id) = game.external_app_id {
-            games_by_id.insert(id.clone(), game);
-        }
-    }
-
-    let cached_games = scan_ubisoft_local_cache();
-    for g in cached_games {
+    for g in scan_ubisoft_local_cache() {
         let Some(ref id) = g.external_app_id else {
             continue;
         };
@@ -49,22 +41,14 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
     }
 
     if include_owned {
-        if let Ok(Some(token)) = credentials::get_secret("ubisoft_access_token") {
-            if !token.trim().is_empty() {
-                if let Ok(owned) = fetch_owned_games(token.trim()).await {
-                    for g in owned {
-                        if let Some(ref id) = g.external_app_id {
-                            games_by_id.entry(id.clone()).or_insert(g);
-                        }
-                    }
-                }
+        if let Some(token) = get_trimmed_secret("ubisoft_access_token") {
+            if let Ok(owned) = fetch_owned_games(&token).await {
+                merge_owned_games(&mut games_by_id, owned);
             }
         }
     }
 
-    let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by_key(|a| a.title.to_lowercase());
-    Ok(out)
+    Ok(finalize_games(games_by_id))
 }
 
 fn is_generic_ubisoft_title(title: &str, install_dir: Option<&str>) -> bool {
@@ -454,26 +438,14 @@ pub fn parse_ubisoft_cache_bytes(bytes: &[u8]) -> Vec<DiscoveredGame> {
             continue;
         }
         let id_str = entry.uplay_id.to_string();
-        out.push(DiscoveredGame {
-            title: resolved_title,
-            launcher_type: "ubisoft".to_string(),
-            external_app_id: Some(id_str.clone()),
-            edition_label: None,
-            platform_label: "PC".to_string(),
-            emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-            rom_path: None,
-            install_dir: None,
-            executable_path: None,
-            launch_uri: Some(format!("uplay://launch/{id_str}/0")),
-            install_uri: Some(format!("uplay://install/{id_str}")),
-            launch_args: None,
-            is_installed: false,
-            install_size_bytes: None,
-            release_date: None,
-            controller_support: None,
-        });
+        out.push(make_pc_game(
+            "ubisoft",
+            id_str.clone(),
+            resolved_title,
+            false,
+            Some(format!("uplay://launch/{id_str}/0")),
+            Some(format!("uplay://install/{id_str}")),
+        ));
     }
 
     out
@@ -521,10 +493,7 @@ fn is_ubisoft_non_game(title: &str, install_dir: &str) -> bool {
 
 #[cfg(target_os = "windows")]
 fn lookup_uninstall_display_name(hklm: &winreg::RegKey, install_id: &str) -> Option<String> {
-    for base in [
-        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-    ] {
+    for base in UNINSTALL_REG_PATHS {
         let key_path = format!(r"{base}\Uplay Install {install_id}");
         if let Ok(sub) = hklm.open_subkey(&key_path) {
             if let Ok(name) = sub.get_value::<String, _>("DisplayName") {
@@ -597,26 +566,16 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
             }
 
             seen_ids.insert(id_key);
-            out.push(DiscoveredGame {
+            let mut game = make_pc_game(
+                "ubisoft",
+                install_id.clone(),
                 title,
-                launcher_type: "ubisoft".to_string(),
-                external_app_id: Some(install_id.clone()),
-                edition_label: None,
-                platform_label: "PC".to_string(),
-                emulator_id: None,
-                emulator_profile_id: None,
-                multi_disc_group_key: None,
-                rom_path: None,
-                install_dir: Some(dir_clean),
-                executable_path: None,
-                launch_uri: Some(format!("uplay://launch/{install_id}/0")),
-                install_uri: Some(format!("uplay://install/{install_id}")),
-                launch_args: None,
-                is_installed: true,
-                install_size_bytes: None,
-                release_date: None,
-                controller_support: None,
-            });
+                true,
+                Some(format!("uplay://launch/{install_id}/0")),
+                Some(format!("uplay://install/{install_id}")),
+            );
+            game.install_dir = Some(dir_clean);
+            out.push(game);
         }
     }
 

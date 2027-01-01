@@ -37,10 +37,7 @@ pub enum MonitorStrategy<'a> {
 }
 
 fn strip_extended_windows_prefix(path: &str) -> std::borrow::Cow<'_, str> {
-    if let Some(rest) = path
-        .strip_prefix(r"\\?\")
-        .or_else(|| path.strip_prefix("//?/"))
-    {
+    if let Some(rest) = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix("//?/")) {
         if rest.len() >= 4
             && (rest.as_bytes()[..4].eq_ignore_ascii_case(b"UNC\\")
                 || rest.as_bytes()[..4].eq_ignore_ascii_case(b"UNC/"))
@@ -59,11 +56,7 @@ fn normalize_windows_path(path: &str) -> Option<String> {
     }
     let stripped = strip_extended_windows_prefix(trimmed);
     let is_unc = stripped.starts_with(r"\\") || stripped.starts_with("//");
-    let body = if is_unc {
-        &stripped[2..]
-    } else {
-        stripped.as_ref()
-    };
+    let body = if is_unc { &stripped[2..] } else { stripped.as_ref() };
     let mut normalized = String::with_capacity(stripped.len());
     if is_unc {
         normalized.push_str(r"\\");
@@ -72,23 +65,16 @@ fn normalize_windows_path(path: &str) -> Option<String> {
     for ch in body.chars() {
         let mapped = if ch == '/' { '\\' } else { ch };
         if mapped == '\\' {
-            if prev_sep {
-                continue;
+            if !prev_sep {
+                prev_sep = true;
+                normalized.push('\\');
             }
-            prev_sep = true;
-            normalized.push('\\');
         } else {
             prev_sep = false;
-            for lc in mapped.to_lowercase() {
-                normalized.push(lc);
-            }
+            normalized.extend(mapped.to_lowercase());
         }
     }
-    if normalized.is_empty() || normalized == r"\\" {
-        None
-    } else {
-        Some(normalized)
-    }
+    (!normalized.is_empty() && normalized != r"\\").then_some(normalized)
 }
 
 /// Normalizes a directory path for prefix matching on Windows paths:
@@ -107,22 +93,15 @@ pub fn normalize_dir_prefix(dir: &str) -> Option<String> {
 /// requires at least 2 path segments below the drive root (e.g. `C:\Games\Hades`),
 /// UNC share root (`\\server\share\dir1\dir2`), or POSIX root (`/games/hades`).
 pub fn is_safe_monitor_dir(dir: &str) -> bool {
-    let Some(prefix) = normalize_dir_prefix(dir) else {
-        return false;
-    };
+    let Some(prefix) = normalize_dir_prefix(dir) else { return false };
     let bytes = prefix.as_bytes();
     let tail = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
         &prefix[3..]
     } else if let Some(after_unc) = prefix.strip_prefix(r"\\") {
-        let mut parts = after_unc.split('\\').filter(|s| !s.is_empty());
         // Require server + share + at least 2 segments below share
-        let _server = parts.next();
-        let _share = parts.next();
-        return parts.count() >= 2;
-    } else if let Some(after_root) = prefix.strip_prefix('\\') {
-        after_root
+        return after_unc.split('\\').filter(|s| !s.is_empty()).skip(2).count() >= 2;
     } else {
-        prefix.as_str()
+        prefix.strip_prefix('\\').unwrap_or(prefix.as_str())
     };
     tail.split('\\').filter(|s| !s.is_empty()).count() >= 2
 }
@@ -130,21 +109,14 @@ pub fn is_safe_monitor_dir(dir: &str) -> bool {
 /// Returns `true` if `exe_path` lies inside `normalized_dir_prefix`
 /// (case-insensitive, slash-normalized, stripping any `\\?\` prefix).
 pub fn is_path_in_directory(exe_path: &str, normalized_dir_prefix: &str) -> bool {
-    if normalized_dir_prefix.is_empty() {
-        return false;
-    }
-    let Some(normalized) = normalize_windows_path(exe_path) else {
-        return false;
-    };
-    normalized.starts_with(normalized_dir_prefix)
+    !normalized_dir_prefix.is_empty()
+        && normalize_windows_path(exe_path).is_some_and(|n| n.starts_with(normalized_dir_prefix))
 }
 
 /// Returns `true` for processes that should be ignored during directory fallback watching,
 /// such as WebView2 helpers and common redistributable installers (`_CommonRedist`, `vc_redist`, etc.).
 pub fn is_excluded_dir_process(exe_path: &str) -> bool {
-    let Some(normalized) = normalize_windows_path(exe_path) else {
-        return true;
-    };
+    let Some(normalized) = normalize_windows_path(exe_path) else { return true };
     if normalized.contains(r"\_commonredist\")
         || normalized.contains(r"\redist\")
         || normalized.contains(r"\directx\")
@@ -153,10 +125,13 @@ pub fn is_excluded_dir_process(exe_path: &str) -> bool {
     }
     let file_name = normalized.rsplit('\\').next().unwrap_or(&normalized);
     file_name == "msedgewebview2.exe"
-        || file_name.starts_with("vc_redist")
-        || file_name.starts_with("vcredist")
-        || file_name.starts_with("dxsetup")
-        || file_name.starts_with("dotnetfx")
+        || ["vc_redist", "vcredist", "dxsetup", "dotnetfx"]
+            .iter()
+            .any(|p| file_name.starts_with(p))
+}
+
+fn alive_pids(snapshot: &[(u32, u32)]) -> HashSet<u32> {
+    snapshot.iter().map(|&(pid, _)| pid).filter(|&pid| pid != 0).collect()
 }
 
 /// Advances the tracked PID set by one process snapshot (`(pid, parent_pid)` pairs):
@@ -167,28 +142,10 @@ pub fn step_process_tree(tracked: &mut HashSet<u32>, snapshot: &[(u32, u32)]) ->
     if tracked.is_empty() {
         return false;
     }
-
-    let alive: HashSet<u32> = snapshot
-        .iter()
-        .map(|&(pid, _)| pid)
-        .filter(|&pid| pid != 0)
-        .collect();
-
-    loop {
-        let mut added = false;
-        for &(pid, parent_pid) in snapshot {
-            if pid == 0 || parent_pid == 0 {
-                continue;
-            }
-            if tracked.contains(&parent_pid) && tracked.insert(pid) {
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-
+    let alive = alive_pids(snapshot);
+    while snapshot.iter().any(|&(pid, ppid)| {
+        pid != 0 && ppid != 0 && tracked.contains(&ppid) && tracked.insert(pid)
+    }) {}
     tracked.retain(|pid| alive.contains(pid));
     !tracked.is_empty()
 }
@@ -205,13 +162,7 @@ pub fn step_process_tree_with_times(
     if tracked.is_empty() {
         return false;
     }
-
-    let alive: HashSet<u32> = snapshot
-        .iter()
-        .map(|&(pid, _)| pid)
-        .filter(|&pid| pid != 0)
-        .collect();
-
+    let alive = alive_pids(snapshot);
     // Prune dead or reused PIDs before expanding children so a reused PID's
     // unrelated child processes are never adopted into the tracked tree.
     tracked.retain(|&pid, expected_time| {
@@ -226,17 +177,14 @@ pub fn step_process_tree_with_times(
             }
         }
     });
-
     loop {
-        let mut to_add = Vec::new();
-        for &(pid, parent_pid) in snapshot {
-            if pid == 0 || parent_pid == 0 || tracked.contains_key(&pid) {
-                continue;
-            }
-            if tracked.contains_key(&parent_pid) {
-                to_add.push(pid);
-            }
-        }
+        let to_add: Vec<u32> = snapshot
+            .iter()
+            .filter(|&&(pid, ppid)| {
+                pid != 0 && ppid != 0 && !tracked.contains_key(&pid) && tracked.contains_key(&ppid)
+            })
+            .map(|&(pid, _)| pid)
+            .collect();
         if to_add.is_empty() {
             break;
         }
@@ -244,7 +192,6 @@ pub fn step_process_tree_with_times(
             tracked.entry(pid).or_insert_with(|| query_creation_time(pid));
         }
     }
-
     !tracked.is_empty()
 }
 
@@ -263,30 +210,14 @@ pub fn select_monitor_strategy<'a>(
 
     if launcher_type.eq_ignore_ascii_case("steam") {
         if let Some(app_id) = clean_ext_id {
-            return MonitorStrategy::SteamRegistry {
-                app_id,
-                fallback_dir: clean_dir,
-            };
+            return MonitorStrategy::SteamRegistry { app_id, fallback_dir: clean_dir };
         }
     }
-
     if let Some(p) = pid {
-        let fallback_dir = if launcher_type.eq_ignore_ascii_case("emulator") {
-            None
-        } else {
-            clean_dir
-        };
-        return MonitorStrategy::ProcessTree {
-            pid: p,
-            fallback_dir,
-        };
+        let fallback_dir = (!launcher_type.eq_ignore_ascii_case("emulator")).then_some(clean_dir).flatten();
+        return MonitorStrategy::ProcessTree { pid: p, fallback_dir };
     }
-
-    if let Some(dir) = clean_dir {
-        return MonitorStrategy::Directory { dir };
-    }
-
-    MonitorStrategy::None
+    clean_dir.map_or(MonitorStrategy::None, |dir| MonitorStrategy::Directory { dir })
 }
 
 #[cfg(target_os = "windows")]

@@ -81,115 +81,37 @@ fn normalize_fullwidth_and_roman_token(token: &str) -> String {
     out
 }
 
+const ENGLISH_NUMBERS: &[&str] = &[
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+    "nineteen", "twenty",
+];
+
+const ROMAN_NUMERALS: &[&str] = &[
+    "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "xiii", "xiv", "xv",
+    "xvi", "xvii", "xviii", "xix", "xx", "xxi", "xxii", "xxiii", "xxiv", "xxv", "xxvi", "xxvii",
+    "xxviii", "xxix", "xxx",
+];
+
 /// Normalizes a token representing a number in Arabic (`0`..`50`), Roman (`I`..`XXX`),
 /// or English word (`zero`..`twenty`) into a canonical `i32`.
 pub fn parse_canonical_number(token: &str) -> Option<i32> {
-    let normalized = normalize_fullwidth_and_roman_token(token.trim());
-    let lower = normalized.to_ascii_lowercase();
+    let lower = normalize_fullwidth_and_roman_token(token.trim()).to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
-
-    // 1. Arabic numerals (0..=50)
     if lower.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(n) = lower.parse::<i32>() {
-            if (0..=50).contains(&n) {
-                return Some(n);
-            }
-        }
-        return None;
+        return lower.parse::<i32>().ok().filter(|n| (0..=50).contains(n));
     }
-
-    // 2. English number words (zero..twenty)
-    let word_num = match lower.as_str() {
-        "zero" => Some(0),
-        "one" => Some(1),
-        "two" => Some(2),
-        "three" => Some(3),
-        "four" => Some(4),
-        "five" => Some(5),
-        "six" => Some(6),
-        "seven" => Some(7),
-        "eight" => Some(8),
-        "nine" => Some(9),
-        "ten" => Some(10),
-        "eleven" => Some(11),
-        "twelve" => Some(12),
-        "thirteen" => Some(13),
-        "fourteen" => Some(14),
-        "fifteen" => Some(15),
-        "sixteen" => Some(16),
-        "seventeen" => Some(17),
-        "eighteen" => Some(18),
-        "nineteen" => Some(19),
-        "twenty" => Some(20),
-        _ => None,
-    };
-    if word_num.is_some() {
-        return word_num;
-    }
-
-    // 3. Roman numerals (I..=XXX) — strict match to avoid false positives on words
-    match lower.as_str() {
-        "i" => Some(1),
-        "ii" => Some(2),
-        "iii" => Some(3),
-        "iv" => Some(4),
-        "v" => Some(5),
-        "vi" => Some(6),
-        "vii" => Some(7),
-        "viii" => Some(8),
-        "ix" => Some(9),
-        "x" => Some(10),
-        "xi" => Some(11),
-        "xii" => Some(12),
-        "xiii" => Some(13),
-        "xiv" => Some(14),
-        "xv" => Some(15),
-        "xvi" => Some(16),
-        "xvii" => Some(17),
-        "xviii" => Some(18),
-        "xix" => Some(19),
-        "xx" => Some(20),
-        "xxi" => Some(21),
-        "xxii" => Some(22),
-        "xxiii" => Some(23),
-        "xxiv" => Some(24),
-        "xxv" => Some(25),
-        "xxvi" => Some(26),
-        "xxvii" => Some(27),
-        "xxviii" => Some(28),
-        "xxix" => Some(29),
-        "xxx" => Some(30),
-        _ => None,
-    }
+    ENGLISH_NUMBERS
+        .iter()
+        .position(|&w| w == lower)
+        .map(|i| i as i32)
+        .or_else(|| ROMAN_NUMERALS.iter().position(|&r| r == lower).map(|i| (i + 1) as i32))
 }
 
 fn is_english_number_word(lower: &str) -> bool {
-    matches!(
-        lower,
-        "zero"
-            | "one"
-            | "two"
-            | "three"
-            | "four"
-            | "five"
-            | "six"
-            | "seven"
-            | "eight"
-            | "nine"
-            | "ten"
-            | "eleven"
-            | "twelve"
-            | "thirteen"
-            | "fourteen"
-            | "fifteen"
-            | "sixteen"
-            | "seventeen"
-            | "eighteen"
-            | "nineteen"
-            | "twenty"
-    )
+    ENGLISH_NUMBERS.contains(&lower)
 }
 
 /// Produces a normalized title key where punctuation is flattened and numbers
