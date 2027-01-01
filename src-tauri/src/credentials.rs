@@ -27,22 +27,20 @@ fn auth_generations() -> &'static Mutex<HashMap<String, u64>> {
     GENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn gen_lock() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
+    auth_generations().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Returns the current monotonic auth generation for `store`.
 /// Used to abort in-flight token refreshes or OAuth logins after disconnect.
 pub fn auth_generation(store: &str) -> u64 {
-    let key = store.trim().to_ascii_lowercase();
-    let guard = auth_generations()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.get(&key).copied().unwrap_or(0)
+    gen_lock().get(&store.trim().to_ascii_lowercase()).copied().unwrap_or(0)
 }
 
 /// Increments and returns the monotonic auth generation for `store`.
 pub fn bump_auth_generation(store: &str) -> u64 {
     let key = store.trim().to_ascii_lowercase();
-    let mut guard = auth_generations()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = gen_lock();
     let next = guard.get(&key).copied().unwrap_or(0).wrapping_add(1);
     guard.insert(key, next);
     next
@@ -53,36 +51,16 @@ fn is_reserved_dos_name(stem: &str) -> bool {
     let base = stem.split('.').next().unwrap_or(stem);
     matches!(
         base.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
     )
 }
 
 #[cfg(any(target_os = "windows", test))]
 fn dpapi_filename_for_target(target: &str) -> String {
     use std::fmt::Write;
-    let raw_key = target.strip_prefix(TARGET_PREFIX).unwrap_or(target);
-    let bytes = raw_key.as_bytes();
+    let bytes = target.strip_prefix(TARGET_PREFIX).unwrap_or(target).as_bytes();
     let mut hex = String::with_capacity(bytes.len() * 2 + 8);
     hex.push_str("k_");
     for b in bytes {
@@ -223,78 +201,41 @@ mod platform {
         }
     }
 
-    fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    fn dpapi_transform(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
         let input = CRYPT_INTEGER_BLOB {
-            cbData: plaintext.len() as u32,
-            pbData: plaintext.as_ptr() as *mut u8,
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
         };
-        let mut output = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
+        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
         let ok = unsafe {
-            CryptProtectData(
-                &input,
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
+            if encrypt {
+                CryptProtectData(&input, ptr::null(), ptr::null(), ptr::null(), ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+            } else {
+                CryptUnprotectData(&input, ptr::null_mut(), ptr::null(), ptr::null(), ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+            }
         };
         if ok == 0 {
             let err = unsafe { GetLastError() };
-            return Err(format!("CryptProtectData failed (error {err})"));
+            let op = if encrypt { "CryptProtectData" } else { "CryptUnprotectData" };
+            return Err(format!("{op} failed (error {err})"));
         }
-        let encrypted = if output.pbData.is_null() || output.cbData == 0 {
+        let result = if output.pbData.is_null() || output.cbData == 0 {
             Vec::new()
         } else {
             unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
         };
         if !output.pbData.is_null() {
-            unsafe {
-                LocalFree(output.pbData as *mut std::ffi::c_void);
-            }
+            unsafe { LocalFree(output.pbData as *mut std::ffi::c_void) };
         }
-        Ok(encrypted)
+        Ok(result)
+    }
+
+    fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi_transform(plaintext, true)
     }
 
     fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: ciphertext.len() as u32,
-            pbData: ciphertext.as_ptr() as *mut u8,
-        };
-        let mut output = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-        let ok = unsafe {
-            CryptUnprotectData(
-                &input,
-                ptr::null_mut(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            return Err(format!("CryptUnprotectData failed (error {err})"));
-        }
-        let plaintext = if output.pbData.is_null() || output.cbData == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
-        };
-        if !output.pbData.is_null() {
-            unsafe {
-                LocalFree(output.pbData as *mut std::ffi::c_void);
-            }
-        }
-        Ok(plaintext)
+        dpapi_transform(ciphertext, false)
     }
 
     fn delete_cred_manager_entry(target: &str) -> Result<(), String> {

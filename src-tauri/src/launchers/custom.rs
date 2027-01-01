@@ -23,47 +23,66 @@ pub struct ParsedShortcutItem {
     pub suggested_platform: String,
 }
 
+impl ParsedShortcutItem {
+    fn new(
+        source_path: String,
+        title: String,
+        launch_target: String,
+        launch_args: String,
+        working_dir: Option<String>,
+        source_type: String,
+        shortcut_kind: &'static str,
+        store_app_id: Option<String>,
+    ) -> Self {
+        Self {
+            source_path,
+            title,
+            launch_target,
+            launch_args,
+            working_dir,
+            source_type,
+            shortcut_kind: shortcut_kind.to_string(),
+            store_app_id,
+            suggested_platform: "PC".to_string(),
+        }
+    }
+
+    fn custom_exe(exe_path: &Path, title: String, working_dir: Option<String>) -> Self {
+        let exe_str = exe_path.to_string_lossy().to_string();
+        Self::new(exe_str.clone(), title, exe_str, String::new(), working_dir, "custom".to_string(), "exe", None)
+    }
+}
+
+fn non_empty_trimmed(s: String) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn clean_opt<'a>(s: Option<&'a str>) -> Option<&'a str> {
+    s.map(|v| v.trim().trim_matches('"').trim()).filter(|v| !v.is_empty())
+}
+
 /// Spawns a custom executable directly with optional `install_dir` working
 /// directory and `launch_args`. Returns the spawned child PID.
 pub fn launch(source: &GameSource, skip_launchers: bool) -> Result<Option<u32>, String> {
-    if let Some(uri) = source
-        .launch_uri
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(uri) = source.launch_uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         crate::launchers::open_uri(uri)?;
         return Ok(None);
     }
-
-    let exe = source
-        .executable_path
-        .as_deref()
-        .map(|s| s.trim().trim_matches('"').trim())
-        .filter(|s| !s.is_empty())
+    let exe = clean_opt(source.executable_path.as_deref())
         .ok_or_else(|| "Custom game source has no executable_path".to_string())?;
-
     if crate::launchers::is_launch_uri(exe) {
         crate::launchers::open_uri(exe)?;
         return Ok(None);
     }
 
-    let install_dir = source
-        .install_dir
-        .as_deref()
-        .map(|s| s.trim().trim_matches('"').trim())
-        .filter(|s| !s.is_empty())
-        .map(Path::new);
-
-    let working_dir = install_dir
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            Path::new(exe)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty() && p.exists())
-                .map(Path::to_path_buf)
-        });
-
+    let install_dir = clean_opt(source.install_dir.as_deref()).map(Path::new);
+    let working_dir = install_dir.map(Path::to_path_buf).or_else(|| {
+        Path::new(exe)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .map(Path::to_path_buf)
+    });
     let args = source
         .launch_args
         .as_deref()
@@ -85,91 +104,57 @@ pub fn launch(source: &GameSource, skip_launchers: bool) -> Result<Option<u32>, 
     };
 
     let mut cmd = Command::new(&target_exe);
-    if let Some(dir) = &target_dir {
-        if dir.is_dir() {
-            cmd.current_dir(dir);
-        }
+    if let Some(dir) = target_dir.as_ref().filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
     }
     if !target_args.is_empty() {
         cmd.args(&target_args);
     }
-
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch executable '{}': {e}", target_exe.display()))?;
-
     Ok(Some(child.id()))
 }
 
 /// Parses a batch of `.url`, `.lnk`, and `.exe` paths into `ParsedShortcutItem` entries.
 /// Web bookmarks (`http://`, `https://`) and unreadable/malformed shortcuts are skipped.
 pub fn parse_shortcut_files(paths: &[String]) -> Vec<ParsedShortcutItem> {
-    let mut out = Vec::new();
-    for raw in paths {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let path = Path::new(trimmed);
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        let parsed = match ext.as_str() {
-            "url" => parse_url_shortcut(path),
-            "lnk" => parse_lnk_shortcut(path),
-            "exe" => Some(parse_exe_item(path)),
-            _ => None,
-        };
-
-        if let Some(item) = parsed {
-            out.push(item);
-        }
-    }
-    out
+    paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter_map(|raw| {
+            let path = Path::new(raw);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)?;
+            match ext.as_str() {
+                "url" => parse_url_shortcut(path),
+                "lnk" => parse_lnk_shortcut(path),
+                "exe" => Some(parse_exe_item(path)),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 fn clean_display_name(raw: &str) -> String {
-    let s = raw
-        .replace('_', " ")
-        .replace(['\r', '\n', '\t'], " ");
-    let mut out = String::with_capacity(s.len());
-    let mut prev_ws = false;
-    for ch in s.trim().chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    out.trim().to_string()
+    raw.replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn is_generic_exe_stem(stem: &str) -> bool {
     let lower = stem.trim().to_ascii_lowercase();
-    if lower.ends_with("-win64-shipping") || lower.ends_with("-win32-shipping") {
-        return true;
-    }
-    matches!(
-        lower.as_str(),
-        "game"
-            | "shipping"
-            | "launcher"
-            | "start"
-            | "play"
-            | "client"
-            | "app"
-            | "main"
-            | "run"
-            | "boot"
-            | "binary"
-    )
+    lower.ends_with("-win64-shipping")
+        || lower.ends_with("-win32-shipping")
+        || matches!(
+            lower.as_str(),
+            "game" | "shipping" | "launcher" | "start" | "play" | "client" | "app" | "main"
+                | "run" | "boot" | "binary"
+        )
 }
 
 fn is_binaries_wrapper_dir(name: &str) -> bool {
@@ -183,12 +168,8 @@ fn is_binaries_wrapper_dir(name: &str) -> bool {
 /// Climbs past `Binaries/Win64` or `Win32` folders when the exe name is generic
 /// (e.g. `game.exe`, `launcher.exe`, `Foo-Win64-Shipping.exe`).
 pub fn smart_exe_title(path: &Path) -> String {
-    let raw_stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
+    let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
     let lower_stem = raw_stem.to_ascii_lowercase();
-
     let in_binaries_dir = path
         .parent()
         .and_then(|p| p.file_name())
@@ -213,61 +194,53 @@ pub fn smart_exe_title(path: &Path) -> String {
         }
     }
 
-    let stripped = if let Some(idx) = lower_stem.find("-win64-shipping") {
-        &raw_stem[..idx]
-    } else if let Some(idx) = lower_stem.find("-win32-shipping") {
-        &raw_stem[..idx]
-    } else {
-        raw_stem
-    };
-
+    let stripped = lower_stem
+        .find("-win64-shipping")
+        .or_else(|| lower_stem.find("-win32-shipping"))
+        .map_or(raw_stem, |idx| &raw_stem[..idx]);
     let cleaned = clean_display_name(stripped);
-    if cleaned.is_empty() {
-        raw_stem.to_string()
-    } else {
-        cleaned
-    }
+    if cleaned.is_empty() { raw_stem.to_string() } else { cleaned }
 }
 
 fn parse_exe_item(path: &Path) -> ParsedShortcutItem {
-    let path_str = path.to_string_lossy().to_string();
     let working_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_string_lossy().to_string());
-
-    ParsedShortcutItem {
-        source_path: path_str.clone(),
-        title: smart_exe_title(path),
-        launch_target: path_str,
-        launch_args: String::new(),
-        working_dir,
-        source_type: "custom".to_string(),
-        shortcut_kind: "exe".to_string(),
-        store_app_id: None,
-        suggested_platform: "PC".to_string(),
-    }
+    ParsedShortcutItem::custom_exe(path, smart_exe_title(path), working_dir)
 }
 
 fn strip_query_and_fragment(s: &str) -> &str {
     s.split(['?', '#']).next().unwrap_or(s).trim()
 }
 
+fn query_param_ci(url: &str, keys: &[&str], split_comma: bool) -> Option<String> {
+    let (_, q) = url.split_once('?')?;
+    q.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if keys.iter().any(|key| k.eq_ignore_ascii_case(key)) {
+            let raw = if split_comma { v.split(',').next().unwrap_or(v) } else { v };
+            let val = raw.trim();
+            (!val.is_empty()).then(|| val.to_string())
+        } else {
+            None
+        }
+    })
+}
+
 fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
-    let trimmed = strip_fragment_keep_query(url.trim());
+    let trimmed = url.trim().split('#').next().unwrap_or(url.trim()).trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return None;
     }
 
-    if let Some(rest) = lower
-        .strip_prefix("steam://rungameid/")
-        .or_else(|| lower.strip_prefix("steam://run/"))
-        .or_else(|| lower.strip_prefix("steam://launch/"))
+    if let Some(rest) = ["steam://rungameid/", "steam://run/", "steam://launch/"]
+        .into_iter()
+        .find_map(|p| lower.strip_prefix(p))
     {
         let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let app_id = if id.is_empty() { None } else { Some(id) };
-        return Some(("steam".to_string(), app_id));
+        return Some(("steam".to_string(), (!id.is_empty()).then_some(id)));
     }
     if lower.starts_with("steam://") {
         return Some(("steam".to_string(), None));
@@ -294,13 +267,11 @@ fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
         .into_iter()
         .find(|p| lower.starts_with(p))
     {
-        let rest = &trimmed[prefix.len()..];
-        let id: String = rest
+        let id: String = trimmed[prefix.len()..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .collect();
-        let app_id = if id.is_empty() { None } else { Some(id) };
-        return Some(("ubisoft".to_string(), app_id));
+        return Some(("ubisoft".to_string(), (!id.is_empty()).then_some(id)));
     }
     if lower.starts_with("uplay://") || lower.starts_with("upc://") {
         return Some(("ubisoft".to_string(), None));
@@ -318,74 +289,30 @@ fn parse_url_store_metadata(url: &str) -> Option<(String, Option<String>)> {
         return Some(("gog".to_string(), app_id));
     }
 
-    if lower.starts_with("ea://")
-        || lower.starts_with("origin2://")
-        || lower.starts_with("eadesktop://")
-    {
-        let app_id = trimmed
-            .split_once('?')
-            .and_then(|(_, q)| {
-                q.split('&').find_map(|pair| {
-                    let (k, v) = pair.split_once('=')?;
-                    if k.eq_ignore_ascii_case("offerIds") || k.eq_ignore_ascii_case("offerId") {
-                        let first = v.split(',').next().unwrap_or(v).trim();
-                        (!first.is_empty()).then(|| first.to_string())
-                    } else {
-                        None
-                    }
-                })
-            });
-        return Some(("ea".to_string(), app_id));
+    if lower.starts_with("ea://") || lower.starts_with("origin2://") || lower.starts_with("eadesktop://") {
+        return Some(("ea".to_string(), query_param_ci(trimmed, &["offerIds", "offerId"], true)));
     }
-
     if lower.starts_with("xbox://") || lower.starts_with("ms-windows-store://") {
-        let app_id = trimmed.split_once('?').and_then(|(_, q)| {
-            q.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                if k.eq_ignore_ascii_case("pfn") || k.eq_ignore_ascii_case("productid") {
-                    let val = v.trim();
-                    (!val.is_empty()).then(|| val.to_string())
-                } else {
-                    None
-                }
-            })
-        });
-        return Some(("xbox".to_string(), app_id));
+        return Some(("xbox".to_string(), query_param_ci(trimmed, &["pfn", "productid"], false)));
     }
-
     Some(("custom".to_string(), None))
 }
 
-fn strip_fragment_keep_query(s: &str) -> &str {
-    s.split('#').next().unwrap_or(s).trim()
-}
-
 fn decode_shortcut_bytes(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let be = bytes[0] == 0xFE;
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    decode_ansi_cp1252(bytes)
-        .trim_start_matches('\u{feff}')
-        .to_string()
+    decode_ansi_cp1252(bytes).trim_start_matches('\u{feff}').to_string()
 }
 
 fn parse_url_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
-    let bytes = std::fs::read(path).ok()?;
-    let content = decode_shortcut_bytes(&bytes);
-    let mut in_section = false;
-    let mut url: Option<String> = None;
-    let mut working_dir: Option<String> = None;
+    let content = decode_shortcut_bytes(&std::fs::read(path).ok()?);
+    let (mut in_section, mut url, mut working_dir) = (false, None, None);
 
     for raw_line in content.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
@@ -396,19 +323,16 @@ fn parse_url_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
             in_section = line.eq_ignore_ascii_case("[InternetShortcut]");
             continue;
         }
-        if !in_section {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if val.is_empty() {
-                continue;
-            }
-            if key.eq_ignore_ascii_case("URL") {
-                url = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("WorkingDirectory") {
-                working_dir = Some(val.to_string());
+        if in_section {
+            if let Some((k, v)) = line.split_once('=') {
+                let (key, val) = (k.trim(), v.trim());
+                if !val.is_empty() {
+                    if key.eq_ignore_ascii_case("URL") {
+                        url = Some(val.to_string());
+                    } else if key.eq_ignore_ascii_case("WorkingDirectory") {
+                        working_dir = Some(val.to_string());
+                    }
+                }
             }
         }
     }
@@ -422,17 +346,16 @@ fn parse_url_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| launch_target.clone());
 
-    Some(ParsedShortcutItem {
-        source_path: path.to_string_lossy().to_string(),
+    Some(ParsedShortcutItem::new(
+        path.to_string_lossy().to_string(),
         title,
         launch_target,
-        launch_args: String::new(),
+        String::new(),
         working_dir,
         source_type,
-        shortcut_kind: "url".to_string(),
+        "url",
         store_app_id,
-        suggested_platform: "PC".to_string(),
-    })
+    ))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -444,19 +367,16 @@ struct LnkData {
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    let slice = bytes.get(offset..end)?;
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let slice = bytes.get(offset..end)?;
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn decode_ansi_cp1252(bytes: &[u8]) -> String {
-    // Fast path: valid UTF-8 (covers pure ASCII and UTF-8-encoded shortcuts).
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
@@ -481,12 +401,7 @@ fn read_cstr_lossy(bytes: &[u8], offset: usize, limit: usize) -> Option<String> 
     }
     let slice = &bytes[offset..limit];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let s = decode_ansi_cp1252(&slice[..end]).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    non_empty_trimmed(decode_ansi_cp1252(&slice[..end]))
 }
 
 fn read_utf16_cstr(bytes: &[u8], offset: usize, limit: usize) -> Option<String> {
@@ -495,10 +410,7 @@ fn read_utf16_cstr(bytes: &[u8], offset: usize, limit: usize) -> Option<String> 
     }
     let mut u16s = Vec::new();
     let mut cur = offset;
-    while let Some(end) = cur.checked_add(2) {
-        if end > limit {
-            break;
-        }
+    while let Some(end) = cur.checked_add(2).filter(|&e| e <= limit) {
         let code = u16::from_le_bytes([bytes[cur], bytes[cur + 1]]);
         if code == 0 {
             break;
@@ -506,42 +418,52 @@ fn read_utf16_cstr(bytes: &[u8], offset: usize, limit: usize) -> Option<String> 
         u16s.push(code);
         cur = end;
     }
-    let s = String::from_utf16_lossy(&u16s).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    non_empty_trimmed(String::from_utf16_lossy(&u16s))
+}
+
+fn read_link_info_str(
+    bytes: &[u8],
+    info_start: usize,
+    info_end: usize,
+    has_unicode: bool,
+    uni_field_off: usize,
+    ansi_field_off: usize,
+) -> Option<String> {
+    let read_at = |field_off: usize, unicode: bool| -> Option<String> {
+        let rel = read_u32_le(bytes, info_start.checked_add(field_off)?)?;
+        if rel == 0 {
+            return None;
+        }
+        let abs = info_start.checked_add(rel as usize)?;
+        if unicode {
+            read_utf16_cstr(bytes, abs, info_end)
+        } else {
+            read_cstr_lossy(bytes, abs, info_end)
+        }
+    };
+    has_unicode
+        .then(|| read_at(uni_field_off, true))
+        .flatten()
+        .or_else(|| read_at(ansi_field_off, false))
 }
 
 fn read_string_data(bytes: &[u8], cursor: &mut usize, is_unicode: bool) -> Option<Option<String>> {
     let count = read_u16_le(bytes, *cursor)? as usize;
     *cursor = cursor.checked_add(2)?;
-    let byte_len = if is_unicode {
-        count.checked_mul(2)?
-    } else {
-        count
-    };
-    let end = cursor.checked_add(byte_len)?;
-    if end > bytes.len() {
-        return None;
-    }
+    let byte_len = if is_unicode { count.checked_mul(2)? } else { count };
+    let end = cursor.checked_add(byte_len).filter(|&e| e <= bytes.len())?;
     let slice = &bytes[*cursor..end];
     *cursor = end;
     let s = if is_unicode {
-        let mut u16s = Vec::with_capacity(count);
-        for chunk in slice.chunks_exact(2) {
-            u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-        }
-        String::from_utf16_lossy(&u16s).trim().to_string()
+        let u16s: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
     } else {
-        decode_ansi_cp1252(slice).trim().to_string()
+        decode_ansi_cp1252(slice)
     };
-    if s.is_empty() {
-        Some(None)
-    } else {
-        Some(Some(s))
-    }
+    Some(non_empty_trimmed(s))
 }
 
 /// Pure-Rust bounds-checked MS-SHLLINK (`.lnk`) parser.
@@ -553,30 +475,19 @@ fn parse_ms_shllink(bytes: &[u8]) -> Option<LnkData> {
         0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x46,
     ];
-    const HAS_LINK_TARGET_ID_LIST: u32 = 0x0000_0001;
-    const HAS_LINK_INFO: u32 = 0x0000_0002;
-    const HAS_NAME: u32 = 0x0000_0004;
-    const HAS_RELATIVE_PATH: u32 = 0x0000_0008;
-    const HAS_WORKING_DIR: u32 = 0x0000_0010;
-    const HAS_ARGUMENTS: u32 = 0x0000_0020;
-    const IS_UNICODE: u32 = 0x0000_0080;
-
-    if bytes.len() < HEADER_SIZE as usize {
-        return None;
-    }
-    if read_u32_le(bytes, 0)? != HEADER_SIZE {
-        return None;
-    }
-    if bytes.get(4..20)? != SHELL_LINK_CLSID {
+    if bytes.len() < HEADER_SIZE as usize
+        || read_u32_le(bytes, 0)? != HEADER_SIZE
+        || bytes.get(4..20)? != SHELL_LINK_CLSID
+    {
         return None;
     }
 
     let flags = read_u32_le(bytes, 0x14)?;
-    let is_unicode = (flags & IS_UNICODE) != 0;
+    let is_unicode = (flags & 0x80) != 0;
     let mut cursor = HEADER_SIZE as usize;
     let mut data = LnkData::default();
 
-    if (flags & HAS_LINK_TARGET_ID_LIST) != 0 {
+    if (flags & 0x01) != 0 {
         let id_list_size = read_u16_le(bytes, cursor)? as usize;
         cursor = cursor.checked_add(2)?.checked_add(id_list_size)?;
         if cursor > bytes.len() {
@@ -584,7 +495,7 @@ fn parse_ms_shllink(bytes: &[u8]) -> Option<LnkData> {
         }
     }
 
-    if (flags & HAS_LINK_INFO) != 0 {
+    if (flags & 0x02) != 0 {
         let info_start = cursor;
         let info_size = read_u32_le(bytes, info_start)? as usize;
         let info_header_size = read_u32_le(bytes, info_start.checked_add(4)?)? as usize;
@@ -593,57 +504,16 @@ fn parse_ms_shllink(bytes: &[u8]) -> Option<LnkData> {
         if info_size < 0x1C || info_end > bytes.len() {
             return None;
         }
-
-        let has_unicode_offsets =
-            info_header_size >= 0x24 && info_size >= 0x24 && info_header_size <= info_size;
-
-        // VolumeIDAndLocalBasePath flag = 0x01
+        let has_uni = info_header_size >= 0x24 && info_size >= 0x24 && info_header_size <= info_size;
         if (info_flags & 0x01) != 0 {
-            if has_unicode_offsets {
-                if let Some(uni_off) = read_u32_le(bytes, info_start.checked_add(0x1C)?) {
-                    if uni_off > 0 {
-                        if let Some(abs_off) = info_start.checked_add(uni_off as usize) {
-                            data.target_path = read_utf16_cstr(bytes, abs_off, info_end);
-                        }
-                    }
-                }
-            }
-            if data.target_path.is_none() {
-                if let Some(base_off) = read_u32_le(bytes, info_start.checked_add(0x10)?) {
-                    if base_off > 0 {
-                        if let Some(abs_off) = info_start.checked_add(base_off as usize) {
-                            data.target_path = read_cstr_lossy(bytes, abs_off, info_end);
-                        }
-                    }
-                }
-            }
-
+            data.target_path = read_link_info_str(bytes, info_start, info_end, has_uni, 0x1C, 0x10);
             if let Some(ref mut base_path) = data.target_path {
-                let mut suffix: Option<String> = None;
-                if has_unicode_offsets {
-                    if let Some(suf_uni_off) = read_u32_le(bytes, info_start.checked_add(0x20)?) {
-                        if suf_uni_off > 0 {
-                            if let Some(abs_off) = info_start.checked_add(suf_uni_off as usize) {
-                                suffix = read_utf16_cstr(bytes, abs_off, info_end);
-                            }
-                        }
-                    }
-                }
-                if suffix.is_none() {
-                    if let Some(suf_off) = read_u32_le(bytes, info_start.checked_add(0x18)?) {
-                        if suf_off > 0 {
-                            if let Some(abs_off) = info_start.checked_add(suf_off as usize) {
-                                suffix = read_cstr_lossy(bytes, abs_off, info_end);
-                            }
-                        }
-                    }
-                }
-                if let Some(suf) = suffix {
-                    let base_has_sep = base_path.ends_with('\\') || base_path.ends_with('/');
-                    let suf_has_sep = suf.starts_with('\\') || suf.starts_with('/');
-                    if base_has_sep && suf_has_sep {
+                if let Some(suf) = read_link_info_str(bytes, info_start, info_end, has_uni, 0x20, 0x18) {
+                    let base_sep = base_path.ends_with('\\') || base_path.ends_with('/');
+                    let suf_sep = suf.starts_with('\\') || suf.starts_with('/');
+                    if base_sep && suf_sep {
                         base_path.push_str(&suf[1..]);
-                    } else if !base_has_sep && !suf_has_sep {
+                    } else if !base_sep && !suf_sep {
                         base_path.push('\\');
                         base_path.push_str(&suf);
                     } else {
@@ -652,23 +522,21 @@ fn parse_ms_shllink(bytes: &[u8]) -> Option<LnkData> {
                 }
             }
         }
-
         cursor = info_end;
     }
 
-    if (flags & HAS_NAME) != 0 {
+    if (flags & 0x04) != 0 {
         let _ = read_string_data(bytes, &mut cursor, is_unicode)?;
     }
-    if (flags & HAS_RELATIVE_PATH) != 0 {
+    if (flags & 0x08) != 0 {
         data.relative_path = read_string_data(bytes, &mut cursor, is_unicode)?;
     }
-    if (flags & HAS_WORKING_DIR) != 0 {
+    if (flags & 0x10) != 0 {
         data.working_dir = read_string_data(bytes, &mut cursor, is_unicode)?;
     }
-    if (flags & HAS_ARGUMENTS) != 0 {
+    if (flags & 0x20) != 0 {
         data.arguments = read_string_data(bytes, &mut cursor, is_unicode)?;
     }
-
     Some(data)
 }
 
@@ -682,104 +550,62 @@ fn read_lnk_com_overrides(path: &Path, data: &mut LnkData) {
     };
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
-    struct ComGuard {
-        should_uninit: bool,
-    }
+    struct ComGuard(bool);
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            if self.should_uninit {
+            if self.0 {
                 unsafe { CoUninitialize() };
             }
         }
     }
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn wide_buf_to_string(buf: &[u16]) -> Option<String> {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
+    fn read_wide(caps: &[usize], mut fill: impl FnMut(&mut [u16]) -> bool) -> Option<String> {
+        for &cap in caps {
+            let mut buf = vec![0u16; cap];
+            if !fill(&mut buf) {
+                return None;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if end + 1 >= cap && cap < 32768 {
+                continue;
+            }
+            return non_empty_trimmed(String::from_utf16_lossy(&buf[..end]));
         }
+        None
     }
 
     unsafe {
         let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _guard = if init_hr == S_OK || init_hr == S_FALSE {
-            ComGuard {
-                should_uninit: true,
-            }
+            ComGuard(true)
         } else if init_hr == RPC_E_CHANGED_MODE {
-            ComGuard {
-                should_uninit: false,
-            }
+            ComGuard(false)
         } else {
             return;
         };
-
-        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
-        else {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
             return;
         };
         let Ok(persist) = link.cast::<IPersistFile>() else {
             return;
         };
-        let path_w = to_wide_null(&path.to_string_lossy());
+        use std::os::windows::ffi::OsStrExt;
+        let path_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         if persist.Load(PCWSTR(path_w.as_ptr()), STGM_READ).is_err() {
             return;
         }
-
-        for cap in [1024usize, 4096, 32768] {
-            let mut path_buf = vec![0u16; cap];
-            if link.GetPath(&mut path_buf, std::ptr::null_mut(), 0).is_ok() {
-                let used = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
-                if used + 1 >= cap && cap < 32768 {
-                    continue;
-                }
-                if let Some(s) = wide_buf_to_string(&path_buf) {
-                    data.target_path = Some(s);
-                }
-                break;
-            }
-            break;
+        if let Some(s) = read_wide(&[1024, 4096, 32768], |b| link.GetPath(b, std::ptr::null_mut(), 0).is_ok()) {
+            data.target_path = Some(s);
         }
-
-        for cap in [4096usize, 32768] {
-            let mut args_buf = vec![0u16; cap];
-            if link.GetArguments(&mut args_buf).is_ok() {
-                let used = args_buf.iter().position(|&c| c == 0).unwrap_or(args_buf.len());
-                if used + 1 >= cap && cap < 32768 {
-                    continue;
-                }
-                if let Some(s) = wide_buf_to_string(&args_buf) {
-                    data.arguments = Some(s);
-                }
-                break;
-            }
-            break;
+        if let Some(s) = read_wide(&[4096, 32768], |b| link.GetArguments(b).is_ok()) {
+            data.arguments = Some(s);
         }
-
-        for cap in [1024usize, 4096, 32768] {
-            let mut wd_buf = vec![0u16; cap];
-            if link.GetWorkingDirectory(&mut wd_buf).is_ok() {
-                let used = wd_buf.iter().position(|&c| c == 0).unwrap_or(wd_buf.len());
-                if used + 1 >= cap && cap < 32768 {
-                    continue;
-                }
-                if let Some(s) = wide_buf_to_string(&wd_buf) {
-                    data.working_dir = Some(s);
-                }
-                break;
-            }
-            break;
+        if let Some(s) = read_wide(&[1024, 4096, 32768], |b| link.GetWorkingDirectory(b).is_ok()) {
+            data.working_dir = Some(s);
         }
     }
 }
@@ -788,20 +614,16 @@ fn parse_lnk_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
     let bytes = std::fs::read(path).ok()?;
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut data = parse_ms_shllink(&bytes).unwrap_or_default();
-
     #[cfg(target_os = "windows")]
     read_lnk_com_overrides(path, &mut data);
 
-    let launch_target = data
-        .target_path
-        .or_else(|| {
-            data.relative_path.map(|rel| {
-                path.parent()
-                    .map(|p| p.join(&rel).to_string_lossy().to_string())
-                    .unwrap_or(rel)
-            })
-        })?;
-
+    let launch_target = data.target_path.or_else(|| {
+        data.relative_path.map(|rel| {
+            path.parent()
+                .map(|p| p.join(&rel).to_string_lossy().to_string())
+                .unwrap_or(rel)
+        })
+    })?;
     if launch_target.trim().is_empty() {
         return None;
     }
@@ -812,7 +634,6 @@ fn parse_lnk_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_string_lossy().to_string())
     });
-
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -820,70 +641,32 @@ fn parse_lnk_shortcut(path: &Path) -> Option<ParsedShortcutItem> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| smart_exe_title(Path::new(&launch_target)));
 
-    Some(ParsedShortcutItem {
-        source_path: path.to_string_lossy().to_string(),
+    Some(ParsedShortcutItem::new(
+        path.to_string_lossy().to_string(),
         title,
         launch_target,
-        launch_args: data.arguments.unwrap_or_default(),
+        data.arguments.unwrap_or_default(),
         working_dir,
-        source_type: "custom".to_string(),
-        shortcut_kind: "lnk".to_string(),
-        store_app_id: None,
-        suggested_platform: "PC".to_string(),
-    })
+        "custom".to_string(),
+        "lnk",
+        None,
+    ))
 }
 
 fn normalize_path_cmp(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    if let Some(rest) = s.strip_prefix("//?/") {
-        s = rest.to_string();
-    }
-    let trimmed = s.trim_end_matches('/');
-    trimmed.to_ascii_lowercase()
+    let s = raw.trim().replace('\\', "/");
+    s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/').to_ascii_lowercase()
 }
 
 fn is_junk_dir_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
     matches!(
-        lower.as_str(),
-        "_commonredist"
-            | "redist"
-            | "directx"
-            | "support"
-            | "installer"
-            | "__installer"
-            | "crashreport"
-            | "crashreports"
-            | "easyanticheat"
-            | "battleye"
-            | "engine"
-            | "mono"
-            | "vcredist"
-            | "prereq"
-            | "prerequisites"
-            | "extras"
-            | "bonus"
-            | "soundtrack"
-            | "ost"
-            | "artbook"
-            | "manual"
-            | "docs"
-            | "documentation"
-            | "sdk"
-            | "tools"
-            | "mods"
-            | "saves"
-            | "logs"
-            | "temp"
-            | "tmp"
-            | "shader"
-            | "shaders"
-            | "shadercache"
-            | "patches"
-            | "update"
-            | "updates"
-            | ".git"
-            | "node_modules"
+        name.trim().to_ascii_lowercase().as_str(),
+        "_commonredist" | "redist" | "directx" | "support" | "installer" | "__installer"
+            | "crashreport" | "crashreports" | "easyanticheat" | "battleye" | "engine" | "mono"
+            | "vcredist" | "prereq" | "prerequisites" | "extras" | "bonus" | "soundtrack" | "ost"
+            | "artbook" | "manual" | "docs" | "documentation" | "sdk" | "tools" | "mods" | "saves"
+            | "logs" | "temp" | "tmp" | "shader" | "shaders" | "shadercache" | "patches"
+            | "update" | "updates" | ".git" | "node_modules"
     )
 }
 
@@ -893,89 +676,43 @@ fn is_junk_exe_name(file_name: &str) -> bool {
         return true;
     }
     const JUNK_PREFIXES: &[&str] = &[
-        "unins",
-        "setup",
-        "vc_redist",
-        "vcredist",
-        "dxsetup",
-        "dotnet",
-        "crashreport",
-        "crashhandler",
-        "crashpad",
-        "crash_",
-        "reportcrash",
-        "reporter",
-        "reporttool",
-        "unitycrashhandler",
-        "ue4prereq",
-        "ue5prereq",
-        "easyanticheat",
-        "battleye",
-        "updater",
-        "activation",
-        "benchmark",
-        "config",
-        "notification",
-        "cefprocess",
-        "webhelper",
-        "createdump",
-        "eac_",
-        "beclient",
-        "beservice",
-        "qtwebengineprocess",
-        "bugsplat",
+        "unins", "setup", "vc_redist", "vcredist", "dxsetup", "dotnet", "crashreport",
+        "crashhandler", "crashpad", "crash_", "reportcrash", "reporter", "reporttool",
+        "unitycrashhandler", "ue4prereq", "ue5prereq", "easyanticheat", "battleye", "updater",
+        "activation", "benchmark", "config", "notification", "cefprocess", "webhelper",
+        "createdump", "eac_", "beclient", "beservice", "qtwebengineprocess", "bugsplat",
     ];
-    if JUNK_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-        return true;
-    }
     const JUNK_SUBSTRINGS: &[&str] = &[
-        "uninstall",
-        "crashhandler",
-        "crashreport",
-        "crash_report",
-        "prereq",
-        "redist",
-        "updater",
-        "webhelper",
-        "cefprocess",
+        "uninstall", "crashhandler", "crashreport", "crash_report", "prereq", "redist",
+        "updater", "webhelper", "cefprocess",
     ];
-    JUNK_SUBSTRINGS.iter().any(|s| lower.contains(s))
+    JUNK_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || JUNK_SUBSTRINGS.iter().any(|s| lower.contains(s))
 }
 
 fn normalize_match_token(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
 fn score_exe_candidate(game_dir: &Path, exe_path: &Path) -> i64 {
     let rel = exe_path.strip_prefix(game_dir).unwrap_or(exe_path);
     let depth = rel.components().count();
     let rel_lower = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    let stem = exe_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
+    let stem = exe_path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
     let stem_lower = stem.to_ascii_lowercase();
-    let dir_name = game_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
+    let dir_name = game_dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
 
-    let mut score = 0i64;
-
-    if depth == 1 {
-        score += 20;
+    let mut score = if depth == 1 {
+        20
     } else if rel_lower.contains("binaries/win64/") {
-        score += 25;
+        25
     } else if rel_lower.contains("binaries/win32/") {
-        score += 18;
+        18
     } else if depth == 2 {
-        score += 10;
+        10
     } else {
-        score -= (depth as i64) * 3;
-    }
+        -(depth as i64) * 3
+    };
 
     if stem_lower.ends_with("-win64-shipping") {
         score += 30;
@@ -983,8 +720,7 @@ fn score_exe_candidate(game_dir: &Path, exe_path: &Path) -> i64 {
         score += 20;
     }
 
-    let stem_tok = normalize_match_token(stem);
-    let dir_tok = normalize_match_token(dir_name);
+    let (stem_tok, dir_tok) = (normalize_match_token(stem), normalize_match_token(dir_name));
     if !stem_tok.is_empty() && !dir_tok.is_empty() {
         if stem_tok == dir_tok {
             score += 40;
@@ -992,70 +728,55 @@ fn score_exe_candidate(game_dir: &Path, exe_path: &Path) -> i64 {
             score += 25;
         }
     }
-
     if stem_lower.contains("launcher") {
         score -= 10;
     }
-
     if let Ok(meta) = std::fs::metadata(exe_path) {
         let size = meta.len();
-        if size >= 20 * 1024 * 1024 {
-            score += 25;
+        score += if size >= 20 * 1024 * 1024 {
+            25
         } else if size >= 5 * 1024 * 1024 {
-            score += 18;
+            18
         } else if size >= 1024 * 1024 {
-            score += 10;
+            10
         } else if size >= 256 * 1024 {
-            score += 4;
-        }
+            4
+        } else {
+            0
+        };
     }
-
     score
 }
 
 fn find_best_exe_in_game_dir(game_dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(i64, u64, PathBuf)> = None;
-
-    for entry in WalkDir::new(game_dir)
+    WalkDir::new(game_dir)
         .max_depth(4)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_str().unwrap_or_default();
-                return !is_junk_dir_name(name);
-            }
-            true
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !is_junk_dir_name(e.file_name().to_str().unwrap_or_default())
         })
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if is_junk_exe_name(file_name) {
-            continue;
-        }
-        let score = score_exe_candidate(game_dir, path);
-        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let replace = match &best {
-            None => true,
-            Some((best_score, best_size, best_path)) => {
-                (score, size, path) > (*best_score, *best_size, best_path.as_path())
-            }
-        };
-        if replace {
-            best = Some((score, size, path.to_path_buf()));
-        }
-    }
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.path().file_name().and_then(|n| n.to_str()).is_some_and(|n| !is_junk_exe_name(n)))
+        .max_by(|a, b| {
+            let (ap, bp) = (a.path(), b.path());
+            let sa = std::fs::metadata(ap).map(|m| m.len()).unwrap_or(0);
+            let sb = std::fs::metadata(bp).map(|m| m.len()).unwrap_or(0);
+            (score_exe_candidate(game_dir, ap), sa, ap)
+                .cmp(&(score_exe_candidate(game_dir, bp), sb, bp))
+        })
+        .map(|e| e.into_path())
+}
 
-    best.map(|(_, _, p)| p)
+fn dir_display_title(dir: &Path, fallback_exe: &Path) -> String {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .map(clean_display_name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| smart_exe_title(fallback_exe))
 }
 
 /// Scans a folder for standalone PC game executables.
@@ -1073,33 +794,21 @@ pub fn scan_custom_games_folder(
         ));
     }
 
-    let existing_set: HashSet<String> = existing_paths
-        .iter()
-        .map(|p| normalize_path_cmp(p))
-        .collect();
-
-    let mut game_dirs: Vec<PathBuf> = Vec::new();
-    let mut root_exes: Vec<PathBuf> = Vec::new();
-    let mut has_root_bin_dir = false;
+    let existing_set: HashSet<String> = existing_paths.iter().map(|p| normalize_path_cmp(p)).collect();
+    let (mut game_dirs, mut root_exes, mut has_root_bin_dir) = (Vec::new(), Vec::new(), false);
 
     let read = std::fs::read_dir(folder)
         .map_err(|e| format!("Failed to read folder '{}': {e}", folder.display()))?;
-
-    for entry in read.filter_map(|e| e.ok()) {
+    for entry in read.filter_map(Result::ok) {
         let path = entry.path();
-        if path.is_file() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if !is_junk_exe_name(name) {
-                    root_exes.push(path);
-                }
-            }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if path.is_file() && !is_junk_exe_name(name) {
+            root_exes.push(path);
         } else if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if is_binaries_wrapper_dir(name) {
-                    has_root_bin_dir = true;
-                } else if !is_junk_dir_name(name) {
-                    game_dirs.push(path);
-                }
+            if is_binaries_wrapper_dir(name) {
+                has_root_bin_dir = true;
+            } else if !is_junk_dir_name(name) {
+                game_dirs.push(path);
             }
         }
     }
@@ -1111,85 +820,36 @@ pub fn scan_custom_games_folder(
 
     let mut results = Vec::new();
     let mut seen_targets = HashSet::new();
+    let mut push_exe = |exe: &Path, title: String, work_dir: &Path| {
+        let norm = normalize_path_cmp(&exe.to_string_lossy());
+        if !existing_set.contains(&norm) && seen_targets.insert(norm) {
+            results.push(ParsedShortcutItem::custom_exe(
+                exe,
+                title,
+                Some(work_dir.to_string_lossy().to_string()),
+            ));
+        }
+    };
 
     if treat_as_single_game {
         if let Some(best_exe) = find_best_exe_in_game_dir(folder) {
-            let exe_str = best_exe.to_string_lossy().to_string();
-            let norm = normalize_path_cmp(&exe_str);
-            if !existing_set.contains(&norm) && seen_targets.insert(norm) {
-                let dir_title = folder
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(clean_display_name)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| smart_exe_title(&best_exe));
-
-                results.push(ParsedShortcutItem {
-                    source_path: exe_str.clone(),
-                    title: dir_title,
-                    launch_target: exe_str,
-                    launch_args: String::new(),
-                    working_dir: Some(folder.to_string_lossy().to_string()),
-                    source_type: "custom".to_string(),
-                    shortcut_kind: "exe".to_string(),
-                    store_app_id: None,
-                    suggested_platform: "PC".to_string(),
-                });
-            }
+            push_exe(&best_exe, dir_display_title(folder, &best_exe), folder);
         }
     } else {
         for dir in game_dirs {
-            let Some(best_exe) = find_best_exe_in_game_dir(&dir) else {
-                continue;
-            };
-            let exe_str = best_exe.to_string_lossy().to_string();
-            let norm = normalize_path_cmp(&exe_str);
-            if existing_set.contains(&norm) || !seen_targets.insert(norm) {
-                continue;
+            if let Some(best_exe) = find_best_exe_in_game_dir(&dir) {
+                push_exe(&best_exe, dir_display_title(&dir, &best_exe), &dir);
             }
-            let dir_title = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(clean_display_name)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| smart_exe_title(&best_exe));
-
-            results.push(ParsedShortcutItem {
-                source_path: exe_str.clone(),
-                title: dir_title,
-                launch_target: exe_str,
-                launch_args: String::new(),
-                working_dir: Some(dir.to_string_lossy().to_string()),
-                source_type: "custom".to_string(),
-                shortcut_kind: "exe".to_string(),
-                store_app_id: None,
-                suggested_platform: "PC".to_string(),
-            });
         }
-
         for exe_path in root_exes {
-            let exe_str = exe_path.to_string_lossy().to_string();
-            let norm = normalize_path_cmp(&exe_str);
-            if existing_set.contains(&norm) || !seen_targets.insert(norm) {
-                continue;
-            }
-            results.push(ParsedShortcutItem {
-                source_path: exe_str.clone(),
-                title: smart_exe_title(&exe_path),
-                launch_target: exe_str,
-                launch_args: String::new(),
-                working_dir: Some(folder.to_string_lossy().to_string()),
-                source_type: "custom".to_string(),
-                shortcut_kind: "exe".to_string(),
-                store_app_id: None,
-                suggested_platform: "PC".to_string(),
-            });
+            push_exe(&exe_path, smart_exe_title(&exe_path), folder);
         }
     }
 
     results.sort_by_key(|a| a.title.to_lowercase());
     Ok(results)
 }
+
 
 #[cfg(test)]
 mod tests {

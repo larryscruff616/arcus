@@ -4,22 +4,13 @@ import { InlineConfirmActions, SectionCard } from '../../components/ui/SettingsP
 import { useArcus } from '../../store/ArcusStore';
 import type { CollectionVisibilitySettings } from '../../types/arcus';
 import { DEFAULT_COLLECTION_VISIBILITY, sortSeriesFlatAZ } from '../../lib/format';
-import { CLS_BTN, CLS_BTN_PRIMARY, SearchInput, TabHeader } from './shared';
+import { CLS_BTN, CLS_BTN_PRIMARY, SearchInput, TabHeader, useTabEscape } from './shared';
 import { COLLECTION_VISIBILITY_OPTIONS } from './types';
 
 export function CollectionsTab() {
   const {
-    settings,
-    updateSettings,
-    series,
-    getSeriesMembers,
-    hideSeries,
-    deleteSeries,
-    deleteUnusedSeries,
-    setActiveModal,
-    activeSettingsTab,
-    activeModal,
-    removeConfirm,
+    settings, updateSettings, series, getSeriesMembers, hideSeries, deleteSeries,
+    deleteUnusedSeries, setActiveModal, activeSettingsTab, activeModal, removeConfirm,
   } = useArcus();
 
   const [seriesSearch, setSeriesSearch] = useState('');
@@ -28,22 +19,23 @@ export function CollectionsTab() {
 
   const filteredSeriesRows = useMemo(() => {
     const allSorted = sortSeriesFlatAZ(series);
-    const seriesById = new Map(allSorted.map((s) => [s.id, s]));
-    const getDepth = (id: string, allowedIds: Set<string>): number => {
+    const byId = new Map(allSorted.map((s) => [s.id, s]));
+    const getDepth = (id: string, allowed: Set<string>): number => {
       let depth = 0;
       const visited = new Set<string>([id]);
-      let cur = seriesById.get(id);
-      while (cur?.parent_series_id && allowedIds.has(cur.parent_series_id) && !visited.has(cur.parent_series_id)) {
+      let cur = byId.get(id);
+      while (cur?.parent_series_id && allowed.has(cur.parent_series_id) && !visited.has(cur.parent_series_id)) {
         visited.add(cur.parent_series_id);
         depth += 1;
-        cur = seriesById.get(cur.parent_series_id);
+        cur = byId.get(cur.parent_series_id);
       }
       return depth;
     };
-    const allIds = new Set(seriesById.keys());
     const q = seriesSearch.trim().toLowerCase();
-    if (!q) return allSorted.map((item) => ({ item, depth: getDepth(item.id, allIds) }));
-
+    if (!q) {
+      const allIds = new Set(byId.keys());
+      return allSorted.map((item) => ({ item, depth: getDepth(item.id, allIds) }));
+    }
     const visibleIds = new Set<string>();
     for (const s of allSorted) {
       if (!s.name.toLowerCase().includes(q)) continue;
@@ -52,12 +44,10 @@ export function CollectionsTab() {
       while (cur && !visited.has(cur.id)) {
         visited.add(cur.id);
         visibleIds.add(cur.id);
-        cur = cur.parent_series_id ? seriesById.get(cur.parent_series_id) : undefined;
+        cur = cur.parent_series_id ? byId.get(cur.parent_series_id) : undefined;
       }
     }
-    return allSorted
-      .filter((s) => visibleIds.has(s.id))
-      .map((item) => ({ item, depth: getDepth(item.id, visibleIds) }));
+    return allSorted.filter((s) => visibleIds.has(s.id)).map((item) => ({ item, depth: getDepth(item.id, visibleIds) }));
   }, [series, seriesSearch]);
 
   const unusedSeriesCount = useMemo(() => {
@@ -69,27 +59,22 @@ export function CollectionsTab() {
       childrenByParent.set(s.parent_series_id, list);
     }
     let count = 0;
-    const countSubtree = (nodeId: string, visited: Set<string>): number => {
-      if (visited.has(nodeId)) return 0;
-      visited.add(nodeId);
-      let c = 1;
-      for (const child of childrenByParent.get(nodeId) ?? []) c += countSubtree(child.id, visited);
-      return c;
-    };
-    const visit = (nodeId: string, visited: Set<string>) => {
-      if (visited.has(nodeId)) return;
-      visited.add(nodeId);
-      if (getSeriesMembers(nodeId, true).length <= 1) {
-        count += countSubtree(nodeId, new Set<string>());
-        return;
-      }
-      for (const child of childrenByParent.get(nodeId) ?? []) {
-        if (getSeriesMembers(child.id, true).length === 0) count += countSubtree(child.id, new Set<string>());
-        else visit(child.id, visited);
-      }
+    const countSubtree = (nodeId: string, seen: Set<string>): number => {
+      if (seen.has(nodeId)) return 0;
+      seen.add(nodeId);
+      return (childrenByParent.get(nodeId) ?? []).reduce((sum, c) => sum + countSubtree(c.id, seen), 1);
     };
     const visited = new Set<string>();
-    for (const s of series) if (s.parent_series_id === null) visit(s.id, visited);
+    const visit = (nodeId: string) => {
+      if (visited.has(nodeId)) return;
+      visited.add(nodeId);
+      if (getSeriesMembers(nodeId, true).length <= 1) { count += countSubtree(nodeId, new Set()); return; }
+      for (const child of childrenByParent.get(nodeId) ?? []) {
+        if (getSeriesMembers(child.id, true).length === 0) count += countSubtree(child.id, new Set());
+        else visit(child.id);
+      }
+    };
+    for (const s of series) if (s.parent_series_id === null) visit(s.id);
     return count;
   }, [series, getSeriesMembers]);
 
@@ -99,43 +84,26 @@ export function CollectionsTab() {
   );
 
   const [minGamesDraft, setMinGamesDraft] = useState(() => String(collectionVis.min_games_for_collection));
-  useEffect(() => {
-    setMinGamesDraft(String(collectionVis.min_games_for_collection));
-  }, [collectionVis.min_games_for_collection]);
+  useEffect(() => { setMinGamesDraft(String(collectionVis.min_games_for_collection)); }, [collectionVis.min_games_for_collection]);
 
-  const updateCollectionVisibility = (patch: Partial<CollectionVisibilitySettings>) => {
+  const updateVis = (patch: Partial<CollectionVisibilitySettings>) =>
     void updateSettings({ collection_visibility: { ...collectionVis, ...patch } });
-  };
 
   const commitMinGamesDraft = () => {
     const parsed = parseInt(minGamesDraft, 10);
-    const clamped = Number.isFinite(parsed)
-      ? Math.max(2, Math.min(50, parsed))
-      : DEFAULT_COLLECTION_VISIBILITY.min_games_for_collection;
+    const clamped = Number.isFinite(parsed) ? Math.max(2, Math.min(50, parsed)) : DEFAULT_COLLECTION_VISIBILITY.min_games_for_collection;
     setMinGamesDraft(String(clamped));
-    if (clamped !== collectionVis.min_games_for_collection) {
-      updateCollectionVisibility({ min_games_for_collection: clamped });
-    }
+    if (clamped !== collectionVis.min_games_for_collection) updateVis({ min_games_for_collection: clamped });
   };
 
-  useEffect(() => {
-    if (activeSettingsTab !== 'collections' || !confirmDeleteUnused) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || activeModal.type !== 'none' || removeConfirm !== null) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setConfirmDeleteUnused(false);
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [activeSettingsTab, activeModal.type, removeConfirm, confirmDeleteUnused]);
+  useTabEscape(
+    activeSettingsTab === 'collections' && confirmDeleteUnused && activeModal.type === 'none' && removeConfirm === null,
+    () => { setConfirmDeleteUnused(false); return true; }
+  );
 
   return (
     <>
-      <TabHeader
-        title="Collections"
-        description="Configure collection visibility rules, minimum game threshold, and manage franchise collections across your library."
-      />
+      <TabHeader title="Collections" description="Configure collection visibility rules, minimum game threshold, and manage franchise collections across your library." />
 
       <SectionCard
         title="Where Collections Appear"
@@ -152,21 +120,11 @@ export function CollectionsTab() {
         className="space-y-3"
       >
         <div className="space-y-1.5">
-          <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-            Views &amp; Toolbar Filters
-          </div>
+          <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Views &amp; Toolbar Filters</div>
           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 md:grid-cols-3">
             {COLLECTION_VISIBILITY_OPTIONS.map((opt) => (
-              <label
-                key={opt.key}
-                className="flex cursor-pointer items-center gap-2 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15"
-              >
-                <input
-                  type="checkbox"
-                  checked={collectionVis[opt.key]}
-                  onChange={(e) => updateCollectionVisibility({ [opt.key]: e.target.checked })}
-                  className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]"
-                />
+              <label key={opt.key} className="flex cursor-pointer items-center gap-2 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/15">
+                <input type="checkbox" checked={collectionVis[opt.key]} onChange={(e) => updateVis({ [opt.key]: e.target.checked })} className="h-3.5 w-3.5 shrink-0 accent-[#06C8C8]" />
                 <span className="truncate">{opt.label}</span>
               </label>
             ))}
@@ -176,20 +134,13 @@ export function CollectionsTab() {
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5">
           <div>
             <div className="text-[11px] font-medium text-slate-200">Minimum Games to Show Collection</div>
-            <p className="mt-0.5 text-[10px] text-slate-400">
-              Only show a collection when it has at least this many matching games (otherwise show games individually).
-            </p>
+            <p className="mt-0.5 text-[10px] text-slate-400">Only show a collection when it has at least this many matching games (otherwise show games individually).</p>
           </div>
           <input
-            type="number"
-            min={2}
-            max={50}
-            value={minGamesDraft}
+            type="number" min={2} max={50} value={minGamesDraft}
             onChange={(e) => setMinGamesDraft(e.target.value)}
             onBlur={commitMinGamesDraft}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') e.currentTarget.blur();
-            }}
+            onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
             aria-label="Minimum games to show collection"
             className="w-16 rounded-none border border-white/10 bg-[#0E1015] px-2 py-1 text-center text-[12px] font-medium text-slate-100 tabular-nums outline-none focus:border-[#06C8C8]/60"
           />
@@ -214,46 +165,27 @@ export function CollectionsTab() {
               onClick={() => setConfirmDeleteUnused((prev) => !prev)}
               className="flex items-center gap-1.5 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              Delete Unused ({unusedSeriesCount})
+              <Trash2 className="h-3.5 w-3.5" />Delete Unused ({unusedSeriesCount})
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })}
-              className={CLS_BTN_PRIMARY}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Collection
+            <button type="button" onClick={() => setActiveModal({ type: 'create_sub_series', parentSeriesId: '' })} className={CLS_BTN_PRIMARY}>
+              <Plus className="h-3.5 w-3.5" />New Collection
             </button>
           </>
         }
       >
         {confirmDeleteUnused && unusedSeriesCount > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-rose-500/30 bg-rose-500/10 px-2.5 py-1">
-            <p className="text-[12px] text-rose-100">
-              Delete {unusedSeriesCount} unused collection(s) (0–1 games)? All games and their Franchise fields stay in your library.
-            </p>
+            <p className="text-[12px] text-rose-100">Delete {unusedSeriesCount} unused collection(s) (0–1 games)? All games and their Franchise fields stay in your library.</p>
             <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
                 disabled={deletingUnused}
-                onClick={async () => {
-                  setDeletingUnused(true);
-                  try {
-                    await deleteUnusedSeries();
-                    setConfirmDeleteUnused(false);
-                  } finally {
-                    setDeletingUnused(false);
-                  }
-                }}
+                onClick={async () => { setDeletingUnused(true); try { await deleteUnusedSeries(); setConfirmDeleteUnused(false); } finally { setDeletingUnused(false); } }}
                 className="inline-flex items-center gap-1.5 rounded-none border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[12px] font-semibold text-rose-100 hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {deletingUnused && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Confirm Delete
+                {deletingUnused && <Loader2 className="h-3.5 w-3.5 animate-spin" />}Confirm Delete
               </button>
-              <button type="button" disabled={deletingUnused} onClick={() => setConfirmDeleteUnused(false)} className={CLS_BTN}>
-                Cancel
-              </button>
+              <button type="button" disabled={deletingUnused} onClick={() => setConfirmDeleteUnused(false)} className={CLS_BTN}>Cancel</button>
             </div>
           </div>
         )}
@@ -262,11 +194,7 @@ export function CollectionsTab() {
 
         {series.length === 0 || filteredSeriesRows.length === 0 ? (
           <div className="rounded-none border border-dashed border-white/10 px-3 py-5 text-center text-[12px] text-slate-500">
-            {series.length === 0 ? (
-              <>No collections yet. Click &ldquo;New Collection&rdquo; to create one.</>
-            ) : (
-              <>No collections match &ldquo;{seriesSearch}&rdquo;.</>
-            )}
+            {series.length === 0 ? <>No collections yet. Click &ldquo;New Collection&rdquo; to create one.</> : <>No collections match &ldquo;{seriesSearch}&rdquo;.</>}
           </div>
         ) : (
           <div className="space-y-2">
@@ -278,49 +206,23 @@ export function CollectionsTab() {
                 <div
                   key={s.id}
                   style={isSub ? { marginLeft: `${Math.min(depth, 5) * 20}px` } : undefined}
-                  className={`flex flex-wrap items-center justify-between gap-3 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1 ${
-                    isSub ? 'border-l-2 border-l-[#06C8C8]/40' : ''
-                  }`}
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-none border border-white/[0.06] bg-[#0E1015] px-2.5 py-1 ${isSub ? 'border-l-2 border-l-[#06C8C8]/40' : ''}`}
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="truncate text-[12px] font-semibold text-slate-100">{s.name}</span>
-                    {isSub && (
-                      <span className="rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-400">
-                        Sub-Collection
-                      </span>
-                    )}
-                    {allHidden && (
-                      <span className="rounded-none border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
-                        Hidden
-                      </span>
-                    )}
-                    <span className="text-[11px] text-slate-500 tabular-nums">
-                      {members.length} {members.length === 1 ? 'game' : 'games'}
-                    </span>
+                    {isSub && <span className="rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-400">Sub-Collection</span>}
+                    {allHidden && <span className="rounded-none border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">Hidden</span>}
+                    <span className="text-[11px] text-slate-500 tabular-nums">{members.length} {members.length === 1 ? 'game' : 'games'}</span>
                   </div>
-
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setActiveModal({ type: 'edit_series', seriesId: s.id })}
-                      className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white"
-                    >
-                      <Pencil className="h-3 w-3" />
-                      Edit
+                    <button type="button" onClick={() => setActiveModal({ type: 'edit_series', seriesId: s.id })} className={`${CLS_BTN} text-[11px] hover:text-white`}>
+                      <Pencil className="h-3 w-3" />Edit
                     </button>
-                    <button
-                      type="button"
-                      disabled={members.length === 0}
-                      onClick={() => void hideSeries(s.id, !allHidden)}
-                      className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2.5 py-1 text-[11px] text-slate-200 hover:border-[#06C8C8]/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      {allHidden ? <Eye className="h-3 w-3 text-[#2DD4BF]" /> : <EyeOff className="h-3 w-3" />}
-                      {allHidden ? 'Unhide' : 'Hide'}
+                    <button type="button" disabled={members.length === 0} onClick={() => void hideSeries(s.id, !allHidden)} className={`${CLS_BTN} text-[11px] hover:text-white disabled:opacity-40`}>
+                      {allHidden ? <Eye className="h-3 w-3 text-[#2DD4BF]" /> : <EyeOff className="h-3 w-3" />}{allHidden ? 'Unhide' : 'Hide'}
                     </button>
                     <InlineConfirmActions
-                      label="Delete"
-                      confirmPrompt="Games stay in library"
-                      icon={<Trash2 className="h-3 w-3" />}
+                      label="Delete" confirmPrompt="Games stay in library" icon={<Trash2 className="h-3 w-3" />}
                       buttonClassName="border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 text-[11px]"
                       onConfirm={() => void deleteSeries(s.id)}
                     />

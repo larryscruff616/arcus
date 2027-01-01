@@ -5,12 +5,8 @@ use super::{
     is_watcher_current, open_default_db, register_watcher, remove_watcher, schedule_shell_refresh,
     try_register_watcher, ACTIVE_LAUNCHED_GAMES,
 };
-use crate::artwork;
-use crate::db;
-use crate::launchers;
-use crate::metadata;
+use crate::{db, launchers, metadata, smart_match};
 use crate::models::{DiscoveredGame, GameSource, MissingFileEntry};
-use crate::smart_match;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -20,6 +16,28 @@ pub fn launch_game_from_ipc(app: &AppHandle, game_id: &str) {
     let _ = launch_game(app.clone(), game_id.to_string(), None);
 }
 
+fn non_empty_trimmed(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn resolve_game_source(
+    conn: &rusqlite::Connection,
+    game_id: &str,
+    source_id: Option<String>,
+    pick_default: impl FnOnce(Vec<GameSource>) -> Result<GameSource, String>,
+) -> Result<GameSource, String> {
+    if let Some(sid) = source_id {
+        let src = db::get_game_source(conn, &sid)?
+            .ok_or_else(|| "Selected game source not found".to_string())?;
+        if src.game_id != game_id {
+            return Err("Selected source does not belong to this game".to_string());
+        }
+        Ok(src)
+    } else {
+        pick_default(db::list_sources_for_game(conn, game_id)?)
+    }
+}
+
 #[tauri::command]
 pub fn launch_game(
     app: AppHandle,
@@ -27,32 +45,18 @@ pub fn launch_game(
     source_id: Option<String>,
 ) -> Result<Option<u32>, String> {
     let conn = open_default_db()?;
-    let source = if let Some(sid) = source_id {
-        let src = db::get_game_source(&conn, &sid)?
-            .ok_or_else(|| "Selected game source not found".to_string())?;
-        if src.game_id != game_id {
-            return Err("Selected source does not belong to this game".to_string());
-        }
-        src
-    } else {
-        db::list_sources_for_game(&conn, &game_id)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "No launch source found for this game".to_string())?
+    let source = resolve_game_source(&conn, &game_id, source_id, |sources| {
+        sources.into_iter().next().ok_or_else(|| "No launch source found for this game".to_string())
+    })?;
+    let emulator = match source.emulator_id {
+        Some(ref emu_id) => db::get_emulator(&conn, emu_id)?,
+        None => None,
     };
-
-    let emulator = if let Some(ref emu_id) = source.emulator_id {
-        db::get_emulator(&conn, emu_id)?
-    } else {
-        None
-    };
-
     let settings = db::get_app_settings(&conn).ok().unwrap_or_default();
     let launch_opts = launchers::LaunchOptions {
         gog_launch_via_galaxy: settings.gog_launch_via_galaxy,
         skip_game_launchers: settings.skip_game_launchers,
     };
-
     let pid = launchers::launch_source(&source, emulator.as_ref(), &launch_opts)?;
 
     let _ = db::record_game_launched(&conn, &game_id);
@@ -66,12 +70,8 @@ pub fn launch_game(
 
     if let Some(win) = app.get_webview_window("main") {
         match settings.on_game_launch.as_str() {
-            "minimize" => {
-                let _ = win.minimize();
-            }
-            "minimize_to_tray" => {
-                let _ = win.hide();
-            }
+            "minimize" => { let _ = win.minimize(); }
+            "minimize_to_tray" => { let _ = win.hide(); }
             _ => {}
         }
     }
@@ -99,17 +99,9 @@ pub fn launch_game(
                         }
                     }
                 }
-                let mut guard = WatcherGuard {
-                    key: watcher_key,
-                    token,
-                    decrement_active: true,
-                };
-
+                let mut guard = WatcherGuard { key: watcher_key, token, decrement_active: true };
                 let exited = launchers::process_monitor::wait_for_game_exit(
-                    &launcher_type,
-                    pid,
-                    ext_app_id.as_deref(),
-                    install_dir.as_deref(),
+                    &launcher_type, pid, ext_app_id.as_deref(), install_dir.as_deref(),
                 );
                 let prev_active = ACTIVE_LAUNCHED_GAMES.fetch_sub(1, Ordering::SeqCst);
                 guard.decrement_active = false;
@@ -120,7 +112,6 @@ pub fn launch_game(
                 {
                     return;
                 }
-
                 let still_enabled = open_default_db()
                     .and_then(|c| db::get_app_settings(&c))
                     .map(|s| s.restore_after_game_exit)
@@ -128,16 +119,11 @@ pub fn launch_game(
                 if !still_enabled {
                     return;
                 }
-
                 if let Some(win) = app_handle.get_webview_window("main") {
-                    let is_min = win.is_minimized().unwrap_or(false);
-                    let is_vis = win.is_visible().unwrap_or(true);
-                    if is_min || !is_vis {
+                    if win.is_minimized().unwrap_or(false) || !win.is_visible().unwrap_or(true) {
                         let _ = win.unminimize();
                         let _ = win.show();
-                        if was_maximized {
-                            let _ = win.maximize();
-                        }
+                        if was_maximized { let _ = win.maximize(); }
                         let _ = win.set_focus();
                     }
                 }
@@ -149,10 +135,7 @@ pub fn launch_game(
 }
 
 fn is_watchable_store(launcher_type: &str) -> bool {
-    matches!(
-        launcher_type,
-        "gog" | "steam" | "epic" | "xbox" | "ea" | "ubisoft"
-    )
+    matches!(launcher_type, "gog" | "steam" | "epic" | "xbox" | "ea" | "ubisoft")
 }
 
 fn check_store_installed_game(launcher_type: &str, ext_id: &str) -> Option<DiscoveredGame> {
@@ -168,11 +151,7 @@ fn check_store_installed_game(launcher_type: &str, ext_id: &str) -> Option<Disco
 }
 
 fn reconcile_lookup_key(launcher_type: &str, ext_id: &str) -> (String, String) {
-    let key_id = if launcher_type == "xbox" {
-        ext_id.to_ascii_lowercase()
-    } else {
-        ext_id.to_string()
-    };
+    let key_id = if launcher_type == "xbox" { ext_id.to_ascii_lowercase() } else { ext_id.to_string() };
     (launcher_type.to_string(), key_id)
 }
 
@@ -194,6 +173,94 @@ fn source_still_exists(source_id: &str) -> bool {
         .unwrap_or(true)
 }
 
+fn watcher_stale(key: &str, token: u64, start_epoch: u64) -> bool {
+    !is_watcher_current(key, token)
+        || current_db_epoch() != start_epoch
+        || launchers::process_monitor::is_shutdown_requested()
+}
+
+fn spawn_install_state_watcher(app: &AppHandle, source: &GameSource, expect_installed: bool) {
+    if !is_watchable_store(&source.launcher_type) {
+        return;
+    }
+    let Some(ext_id) = non_empty_trimmed(&source.external_app_id) else {
+        return;
+    };
+    let key = format!("install_state:{}", source.id);
+    let token = register_watcher(key.clone());
+    let src_id = source.id.clone();
+    let launcher_type = source.launcher_type.clone();
+    let ext_id = ext_id.to_string();
+    let app_handle = app.clone();
+    let start_epoch = current_db_epoch();
+    let (poll_secs, max_iters) = match (expect_installed, launcher_type == "xbox") {
+        (true, true) => (8u64, 900usize),
+        (true, false) => (3u64, 2400usize),
+        (false, true) => (8u64, 112usize),
+        (false, false) => (3u64, 300usize),
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = InstallStateWatcherGuard { key: key.clone(), token };
+        let mut consecutive_missing = 0u8;
+        for _ in 0..max_iters {
+            tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
+            if watcher_stale(&key, token, start_epoch) || !source_still_exists(&src_id) {
+                break;
+            }
+            let lt = launcher_type.clone();
+            let eid = ext_id.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                if !expect_installed && lt == "xbox" {
+                    launchers::xbox::check_installed_game_checked(&eid)
+                } else if is_watchable_store(&lt) {
+                    Ok(check_store_installed_game(&lt, &eid))
+                } else {
+                    Err("Unwatchable store".to_string())
+                }
+            })
+            .await;
+
+            if watcher_stale(&key, token, start_epoch) {
+                break;
+            }
+
+            if expect_installed {
+                if let Ok(Ok(Some(found))) = checked {
+                    if let Ok(conn) = open_default_db() {
+                        if let Ok(true) = db::update_source_install_state(
+                            &conn, &src_id, true,
+                            found.install_dir.as_deref(),
+                            found.executable_path.as_deref(),
+                            found.launch_args.as_deref(),
+                        ) {
+                            emit_library_updated(&app_handle);
+                        }
+                    }
+                    break;
+                }
+            } else {
+                match checked {
+                    Ok(Ok(None)) => {
+                        consecutive_missing = consecutive_missing.saturating_add(1);
+                        if consecutive_missing >= 2 {
+                            if let Ok(conn) = open_default_db() {
+                                if let Ok(true) = db::update_source_install_state(
+                                    &conn, &src_id, false, None, None, None,
+                                ) {
+                                    emit_library_updated(&app_handle);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    _ => consecutive_missing = 0,
+                }
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub fn install_game(
     app: AppHandle,
@@ -201,15 +268,7 @@ pub fn install_game(
     source_id: Option<String>,
 ) -> Result<(), String> {
     let conn = open_default_db()?;
-    let source = if let Some(sid) = source_id {
-        let src = db::get_game_source(&conn, &sid)?
-            .ok_or_else(|| "Selected game source not found".to_string())?;
-        if src.game_id != game_id {
-            return Err("Selected source does not belong to this game".to_string());
-        }
-        src
-    } else {
-        let sources = db::list_sources_for_game(&conn, &game_id)?;
+    let source = resolve_game_source(&conn, &game_id, source_id, |sources| {
         sources
             .iter()
             .find(|s| !s.is_installed && is_watchable_store(&s.launcher_type))
@@ -217,82 +276,10 @@ pub fn install_game(
             .or_else(|| sources.iter().find(|s| s.is_default))
             .or_else(|| sources.first())
             .cloned()
-            .ok_or_else(|| "No source found for this game".to_string())?
-    };
-
+            .ok_or_else(|| "No source found for this game".to_string())
+    })?;
     launchers::install_source(&source)?;
-
-    if is_watchable_store(&source.launcher_type) {
-        if let Some(ext_id) = source
-            .external_app_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let key = format!("install_state:{}", source.id);
-            let token = register_watcher(key.clone());
-            let src_id = source.id.clone();
-            let launcher_type = source.launcher_type.clone();
-            let ext_id = ext_id.to_string();
-            let app_handle = app.clone();
-            let start_epoch = current_db_epoch();
-            let (poll_secs, max_iters) = if launcher_type == "xbox" {
-                (8u64, 900usize)
-            } else {
-                (3u64, 2400usize)
-            };
-            tauri::async_runtime::spawn(async move {
-                let _guard = InstallStateWatcherGuard {
-                    key: key.clone(),
-                    token,
-                };
-                for _ in 0..max_iters {
-                    tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
-                    if !is_watcher_current(&key, token)
-                        || current_db_epoch() != start_epoch
-                        || launchers::process_monitor::is_shutdown_requested()
-                    {
-                        break;
-                    }
-                    if !source_still_exists(&src_id) {
-                        break;
-                    }
-                    let lt = launcher_type.clone();
-                    let eid = ext_id.clone();
-                    let found = tokio::task::spawn_blocking(move || {
-                        check_store_installed_game(&lt, &eid)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-
-                    if !is_watcher_current(&key, token)
-                        || current_db_epoch() != start_epoch
-                        || launchers::process_monitor::is_shutdown_requested()
-                    {
-                        break;
-                    }
-
-                    if let Some(found) = found {
-                        if let Ok(conn) = open_default_db() {
-                            if let Ok(true) = db::update_source_install_state(
-                                &conn,
-                                &src_id,
-                                true,
-                                found.install_dir.as_deref(),
-                                found.executable_path.as_deref(),
-                                found.launch_args.as_deref(),
-                            ) {
-                                emit_library_updated(&app_handle);
-                            }
-                        }
-                        break;
-                    }
-                }
-            });
-        }
-    }
-
+    spawn_install_state_watcher(&app, &source, true);
     Ok(())
 }
 
@@ -303,15 +290,7 @@ pub fn uninstall_game(
     source_id: Option<String>,
 ) -> Result<(), String> {
     let conn = open_default_db()?;
-    let source = if let Some(sid) = source_id {
-        let src = db::get_game_source(&conn, &sid)?
-            .ok_or_else(|| "Selected game source not found".to_string())?;
-        if src.game_id != game_id {
-            return Err("Selected source does not belong to this game".to_string());
-        }
-        src
-    } else {
-        let sources = db::list_sources_for_game(&conn, &game_id)?;
+    let source = resolve_game_source(&conn, &game_id, source_id, |sources| {
         let is_store = |s: &GameSource| {
             s.is_installed && s.launcher_type != "emulator" && s.launcher_type != "custom"
         };
@@ -322,90 +301,10 @@ pub fn uninstall_game(
             .or_else(|| sources.iter().find(|s| s.is_default))
             .or_else(|| sources.first())
             .cloned()
-            .ok_or_else(|| "No source found for this game".to_string())?
-    };
-
+            .ok_or_else(|| "No source found for this game".to_string())
+    })?;
     launchers::uninstall_source(&source)?;
-
-    if is_watchable_store(&source.launcher_type) {
-        if let Some(ext_id) = source
-            .external_app_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let key = format!("install_state:{}", source.id);
-            let token = register_watcher(key.clone());
-            let src_id = source.id.clone();
-            let launcher_type = source.launcher_type.clone();
-            let ext_id = ext_id.to_string();
-            let app_handle = app.clone();
-            let start_epoch = current_db_epoch();
-            let (poll_secs, max_iters) = if launcher_type == "xbox" {
-                (8u64, 112usize)
-            } else {
-                (3u64, 300usize)
-            };
-            tauri::async_runtime::spawn(async move {
-                let _guard = InstallStateWatcherGuard {
-                    key: key.clone(),
-                    token,
-                };
-                let mut consecutive_missing = 0u8;
-                for _ in 0..max_iters {
-                    tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
-                    if !is_watcher_current(&key, token)
-                        || current_db_epoch() != start_epoch
-                        || launchers::process_monitor::is_shutdown_requested()
-                    {
-                        break;
-                    }
-                    if !source_still_exists(&src_id) {
-                        break;
-                    }
-                    let lt = launcher_type.clone();
-                    let eid = ext_id.clone();
-                    let checked = tokio::task::spawn_blocking(move || {
-                        if lt == "xbox" {
-                            launchers::xbox::check_installed_game_checked(&eid)
-                        } else if is_watchable_store(&lt) {
-                            Ok(check_store_installed_game(&lt, &eid))
-                        } else {
-                            Err("Unwatchable store".to_string())
-                        }
-                    })
-                    .await;
-
-                    if !is_watcher_current(&key, token)
-                        || current_db_epoch() != start_epoch
-                        || launchers::process_monitor::is_shutdown_requested()
-                    {
-                        break;
-                    }
-
-                    match checked {
-                        Ok(Ok(None)) => {
-                            consecutive_missing = consecutive_missing.saturating_add(1);
-                            if consecutive_missing >= 2 {
-                                if let Ok(conn) = open_default_db() {
-                                    if let Ok(true) = db::update_source_install_state(
-                                        &conn, &src_id, false, None, None, None,
-                                    ) {
-                                        emit_library_updated(&app_handle);
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                        _ => {
-                            consecutive_missing = 0;
-                        }
-                    }
-                }
-            });
-        }
-    }
-
+    spawn_install_state_watcher(&app, &source, false);
     Ok(())
 }
 
@@ -421,7 +320,6 @@ pub async fn reconcile_store_installs(app: AppHandle) -> Result<usize, String> {
         }
         let conn = open_default_db()?;
         let sources = db::list_all_sources(&conn)?;
-
         let present_stores: HashSet<String> = sources
             .iter()
             .filter(|s| is_watchable_store(&s.launcher_type) && !has_active_source_watcher(&s.id))
@@ -448,60 +346,38 @@ pub async fn reconcile_store_installs(app: AppHandle) -> Result<usize, String> {
                 _ => Vec::new(),
             };
             for item in scanned {
-                if let Some(ext_id) = item
-                    .external_app_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(ext_id) = non_empty_trimmed(&item.external_app_id) {
                     installed_map.insert(reconcile_lookup_key(&item.launcher_type, ext_id), item);
                 }
             }
         }
 
         let mut changed = 0usize;
-
         for src in sources {
             if !is_watchable_store(&src.launcher_type) || has_active_source_watcher(&src.id) {
                 continue;
             }
-            let Some(ext_id) = src
-                .external_app_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-
-            if let Some(found) = installed_map.get(&reconcile_lookup_key(&src.launcher_type, ext_id))
-            {
+            let Some(ext_id) = non_empty_trimmed(&src.external_app_id) else { continue };
+            if let Some(found) = installed_map.get(&reconcile_lookup_key(&src.launcher_type, ext_id)) {
                 if !src.is_installed
                     || found.install_dir != src.install_dir
                     || found.executable_path != src.executable_path
                 {
                     if db::update_source_install_state(
-                        &conn,
-                        &src.id,
-                        true,
+                        &conn, &src.id, true,
                         found.install_dir.as_deref(),
                         found.executable_path.as_deref(),
                         found.launch_args.as_deref(),
-                    )
-                    .unwrap_or(false)
-                    {
+                    ).unwrap_or(false) {
                         changed += 1;
                     }
                 }
             } else if src.is_installed && !(src.launcher_type == "xbox" && xbox_scan_failed) {
-                if db::update_source_install_state(&conn, &src.id, false, None, None, None)
-                    .unwrap_or(false)
-                {
+                if db::update_source_install_state(&conn, &src.id, false, None, None, None).unwrap_or(false) {
                     changed += 1;
                 }
             }
         }
-
         Ok(changed)
     })
     .await
@@ -510,7 +386,6 @@ pub async fn reconcile_store_installs(app: AppHandle) -> Result<usize, String> {
     if changed > 0 {
         emit_library_updated(&app);
     }
-
     Ok(changed)
 }
 
@@ -524,56 +399,31 @@ pub fn open_install_folder(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let clean_path = artwork::normalize_windows_shell_path(&target.to_string_lossy());
+        let clean_path = crate::artwork::normalize_windows_shell_path(&target.to_string_lossy());
         if clean_path.contains('"') || clean_path.chars().any(|c| c.is_control()) {
             return Err("Invalid characters in install path".to_string());
         }
-        let clean_target = Path::new(&clean_path);
+        let mut cmd = std::process::Command::new("explorer.exe");
         if target.is_file() {
-            std::process::Command::new("explorer.exe")
-                .raw_arg(format!("/select,\"{}\"", clean_path))
-                .spawn()
-                .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+            cmd.raw_arg(format!("/select,\"{}\"", clean_path));
         } else {
-            std::process::Command::new("explorer.exe")
-                .arg(clean_target)
-                .spawn()
-                .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+            cmd.arg(Path::new(&clean_path));
         }
+        cmd.spawn().map_err(|e| format!("Failed to open Explorer: {}", e))?;
         return Ok(());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     {
-        let open_target = if target.is_file() {
-            target.parent().unwrap_or(target)
-        } else {
-            target
-        };
-        std::process::Command::new("open")
+        let open_target = if target.is_file() { target.parent().unwrap_or(target) } else { target };
+        let bin = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let label = if cfg!(target_os = "macos") { "Finder" } else { "folder" };
+        std::process::Command::new(bin)
             .arg(open_target)
             .spawn()
-            .map_err(|e| format!("Failed to open Finder: {}", e))?;
-        return Ok(());
-    }
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let open_target = if target.is_file() {
-            target.parent().unwrap_or(target)
-        } else {
-            target
-        };
-        std::process::Command::new("xdg-open")
-            .arg(open_target)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
+            .map_err(|e| format!("Failed to open {label}: {e}"))?;
         Ok(())
     }
-}
-
-fn open_external_url(url: &str) -> Result<(), String> {
-    crate::launchers::open_uri(url)
 }
 
 #[tauri::command]
@@ -585,19 +435,13 @@ pub async fn open_pcgamingwiki(
 ) -> Result<Option<String>, String> {
     let resolved_year = release_year.or_else(|| smart_match::extract_paren_year(&title));
     let resolved = metadata::resolve_pcgamingwiki_url_with_year(
-        &title,
-        resolved_year,
-        steam_app_id.as_deref(),
-        gog_product_id.as_deref(),
-        false,
-    )
-    .await?;
-
+        &title, resolved_year, steam_app_id.as_deref(), gog_product_id.as_deref(), false,
+    ).await?;
     if let Some(url) = resolved {
         if !url.starts_with("https://www.pcgamingwiki.com/wiki/") {
             return Err("Refusing to open unexpected non-PCGamingWiki URL".to_string());
         }
-        open_external_url(&url)?;
+        launchers::open_uri(&url)?;
         Ok(Some(url))
     } else {
         Ok(None)
@@ -605,44 +449,27 @@ pub async fn open_pcgamingwiki(
 }
 
 #[tauri::command]
-pub async fn parse_shortcuts(
-    paths: Vec<String>,
-) -> Result<Vec<launchers::ParsedShortcutItem>, String> {
+pub async fn parse_shortcuts(paths: Vec<String>) -> Result<Vec<launchers::ParsedShortcutItem>, String> {
     tokio::task::spawn_blocking(move || launchers::parse_shortcut_files(&paths))
         .await
         .map_err(|e| format!("Failed to join shortcut parse task: {e}"))
 }
 
 #[tauri::command]
-pub async fn scan_custom_games_folder(
-    folder_path: String,
-) -> Result<Vec<launchers::ParsedShortcutItem>, String> {
+pub async fn scan_custom_games_folder(folder_path: String) -> Result<Vec<launchers::ParsedShortcutItem>, String> {
     tokio::task::spawn_blocking(move || -> Result<Vec<launchers::ParsedShortcutItem>, String> {
         let conn = open_default_db()?;
         let mut stmt = conn
             .prepare("SELECT rom_path, executable_path FROM game_sources")
             .map_err(|e| format!("Failed to query existing game sources: {e}"))?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                ))
-            })
+            .query_map([], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)))
             .map_err(|e| format!("Failed to read existing game source paths: {e}"))?;
-
         let mut existing = Vec::new();
         for row in rows {
-            let (rom_path, exe_path) =
-                row.map_err(|e| format!("Failed to decode game source path row: {e}"))?;
-            if let Some(p) = rom_path.filter(|s| !s.trim().is_empty()) {
-                existing.push(p);
-            }
-            if let Some(p) = exe_path.filter(|s| !s.trim().is_empty()) {
-                existing.push(p);
-            }
+            let (rom_path, exe_path) = row.map_err(|e| format!("Failed to decode game source path row: {e}"))?;
+            existing.extend([rom_path, exe_path].into_iter().flatten().filter(|s| !s.trim().is_empty()));
         }
-
         launchers::scan_custom_games_folder(Path::new(&folder_path), &existing)
     })
     .await
@@ -651,11 +478,7 @@ pub async fn scan_custom_games_folder(
 
 #[tauri::command]
 pub async fn check_missing_files() -> Result<Vec<MissingFileEntry>, String> {
-    tokio::task::spawn_blocking(|| -> Result<Vec<MissingFileEntry>, String> {
-        let conn = open_default_db()?;
-        db::list_missing_file_sources(&conn)
-    })
-    .await
-    .map_err(|e| format!("Failed to join missing files check task: {e}"))?
+    tokio::task::spawn_blocking(|| db::list_missing_file_sources(&open_default_db()?))
+        .await
+        .map_err(|e| format!("Failed to join missing files check task: {e}"))?
 }
-

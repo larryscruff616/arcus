@@ -4,8 +4,7 @@ use super::{
     emit_library_updated, open_default_db, populate_credential_flags, resolve_resource_path,
     schedule_shell_refresh,
 };
-use crate::artwork;
-use crate::db;
+use crate::{artwork, db};
 use crate::models::{
     compute_game_generation, BlacklistGameEntry, BlacklistedItem, BulkUpdateGamesRequest,
     CreateManualGameRequest, Game, GameSource, GameSourcePatch, LibraryPayload, Series,
@@ -13,34 +12,20 @@ use crate::models::{
 use std::collections::HashMap;
 use tauri::AppHandle;
 
-// ---------------------------------------------------------------------------
-// Native File & Folder Dialogs (rfd)
-// ---------------------------------------------------------------------------
-
 fn build_file_dialog(title: &str, extensions: &[String]) -> rfd::FileDialog {
     let mut dialog = rfd::FileDialog::new().set_title(title);
-    if !extensions.is_empty() {
-        let ext_refs: Vec<&str> = extensions
-            .iter()
-            .map(|e| e.trim_start_matches('.'))
-            .filter(|e| !e.is_empty())
-            .collect();
-        if !ext_refs.is_empty() {
-            dialog = dialog.add_filter("Supported Files", &ext_refs);
-        }
+    let ext_refs: Vec<&str> = extensions.iter().map(|e| e.trim_start_matches('.')).filter(|e| !e.is_empty()).collect();
+    if !ext_refs.is_empty() {
+        dialog = dialog.add_filter("Supported Files", &ext_refs);
     }
     dialog
 }
 
 #[tauri::command]
 pub async fn pick_file(title: String, extensions: Vec<String>) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        build_file_dialog(&title, &extensions)
-            .pick_file()
-            .map(|p| p.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| format!("Failed to join file dialog task: {e}"))
+    tokio::task::spawn_blocking(move || build_file_dialog(&title, &extensions).pick_file().map(|p| p.to_string_lossy().to_string()))
+        .await
+        .map_err(|e| format!("Failed to join file dialog task: {e}"))
 }
 
 #[tauri::command]
@@ -59,39 +44,23 @@ pub async fn pick_files(title: String, extensions: Vec<String>) -> Result<Vec<St
 
 #[tauri::command]
 pub async fn pick_folder(title: String) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        rfd::FileDialog::new()
-            .set_title(&title)
-            .pick_folder()
-            .map(|p| p.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| format!("Failed to join folder dialog task: {e}"))
+    tokio::task::spawn_blocking(move || rfd::FileDialog::new().set_title(&title).pick_folder().map(|p| p.to_string_lossy().to_string()))
+        .await
+        .map_err(|e| format!("Failed to join folder dialog task: {e}"))
 }
-
-// ---------------------------------------------------------------------------
-// Library & Search (Single-IPC instant startup load)
-// ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub fn load_library(app: AppHandle) -> Result<LibraryPayload, String> {
     let conn = open_default_db()?;
     let mut payload = db::load_library_payload(&conn)?;
     populate_credential_flags(&mut payload.settings);
-
-    let manifest_path = resolve_resource_path(&app, "resources/banners/manifest.json");
-    payload.banner_summary = artwork::load_banner_summary(&manifest_path);
+    payload.banner_summary = artwork::load_banner_summary(&resolve_resource_path(&app, "resources/banners/manifest.json"));
     Ok(payload)
 }
 
-// ---------------------------------------------------------------------------
-// Games CRUD, Free Movement & Bulk Edit
-// ---------------------------------------------------------------------------
-
 #[tauri::command]
 pub fn create_manual_game(request: CreateManualGameRequest) -> Result<Game, String> {
-    let conn = open_default_db()?;
-    db::create_manual_game(&conn, &request)
+    db::create_manual_game(&open_default_db()?, &request)
 }
 
 #[tauri::command]
@@ -100,22 +69,13 @@ pub fn update_game(app: AppHandle, game: Game) -> Result<(), String> {
     let prev = db::get_game(&conn, &game.id).ok().flatten();
     db::update_game(&conn, &game)?;
     if !game.is_series_manual_override {
-        if let Some(f) = game
-            .franchise
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(f) = game.franchise.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Err(e) = db::assign_game_to_franchise_collection(&conn, &game.id, f) {
                 eprintln!("[arcus] Failed to assign franchise collection for {}: {e}", game.id);
             }
         }
     }
-    let shell_changed = prev
-        .as_ref()
-        .map(|p| p.title != game.title || p.is_hidden != game.is_hidden)
-        .unwrap_or(true);
-    if shell_changed {
+    if prev.as_ref().is_none_or(|p| p.title != game.title || p.is_hidden != game.is_hidden) {
         schedule_shell_refresh(app);
     }
     Ok(())
@@ -129,23 +89,10 @@ pub fn bulk_update_games(request: BulkUpdateGamesRequest) -> Result<(), String> 
         if let Ok(settings) = db::get_app_settings(&conn) {
             for gid in &request.game_ids {
                 if let Ok(Some(g)) = db::get_game(&conn, gid) {
-                    let primary_src = g.sources.as_ref().and_then(|srcs| {
-                        srcs.iter()
-                            .find(|s| s.is_default)
-                            .or_else(|| srcs.first())
-                    });
-                    let is_rom = primary_src
-                        .map(|s| s.launcher_type == "emulator")
-                        .unwrap_or(false);
-                    let platform_label = primary_src
-                        .map(|s| s.platform_label.as_str())
-                        .unwrap_or("");
-                    let recomputed = compute_game_generation(
-                        is_rom,
-                        platform_label,
-                        g.release_date.as_deref(),
-                        &settings.generations,
-                    );
+                    let primary = g.sources.as_ref().and_then(|s| s.iter().find(|x| x.is_default).or_else(|| s.first()));
+                    let is_rom = primary.is_some_and(|s| s.launcher_type == "emulator");
+                    let platform = primary.map(|s| s.platform_label.as_str()).unwrap_or("");
+                    let recomputed = compute_game_generation(is_rom, platform, g.release_date.as_deref(), &settings.generations);
                     if let Err(e) = conn.execute(
                         "UPDATE games SET generation_id = ?2, is_generation_manual_override = 0 WHERE id = ?1",
                         rusqlite::params![gid, recomputed],
@@ -163,12 +110,8 @@ pub fn bulk_update_games(request: BulkUpdateGamesRequest) -> Result<(), String> 
                 for gid in &request.game_ids {
                     if let Ok(Some(g)) = db::get_game(&conn, gid) {
                         if !g.is_series_manual_override {
-                            if let Err(e) =
-                                db::assign_game_to_franchise_collection(&conn, gid, trimmed)
-                            {
-                                eprintln!(
-                                    "[arcus] Failed to assign franchise collection for {gid}: {e}"
-                                );
+                            if let Err(e) = db::assign_game_to_franchise_collection(&conn, gid, trimmed) {
+                                eprintln!("[arcus] Failed to assign franchise collection for {gid}: {e}");
                             }
                         }
                     }
@@ -182,74 +125,46 @@ pub fn bulk_update_games(request: BulkUpdateGamesRequest) -> Result<(), String> 
 /// Safe batch removal: deletes multiple DB entries in a single transaction.
 #[tauri::command]
 pub fn remove_games_batch(app: AppHandle, game_ids: Vec<String>) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::delete_games_batch(&conn, &game_ids)?;
+    db::delete_games_batch(&open_default_db()?, &game_ids)?;
     schedule_shell_refresh(app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn move_games_to_series_batch(
-    game_ids: Vec<String>,
-    series_id: Option<String>,
-    lock_manual_override: Option<bool>,
-) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::move_games_to_series_batch(
-        &conn,
-        &game_ids,
-        series_id.as_deref(),
-        lock_manual_override.unwrap_or(true),
-    )
+pub fn move_games_to_series_batch(game_ids: Vec<String>, series_id: Option<String>, lock_manual_override: Option<bool>) -> Result<(), String> {
+    db::move_games_to_series_batch(&open_default_db()?, &game_ids, series_id.as_deref(), lock_manual_override.unwrap_or(true))
 }
 
 #[tauri::command]
 pub fn reorder_games_in_series(ordered_game_ids: Vec<String>) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::reorder_games_in_series(&conn, &ordered_game_ids)
+    db::reorder_games_in_series(&open_default_db()?, &ordered_game_ids)
 }
 
 #[tauri::command]
 pub fn reorder_sub_series(ordered_series_ids: Vec<String>) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::reorder_sub_series(&conn, &ordered_series_ids)
+    db::reorder_sub_series(&open_default_db()?, &ordered_series_ids)
 }
 
 #[tauri::command]
-pub fn set_games_hidden(
-    app: AppHandle,
-    game_ids: Vec<String>,
-    is_hidden: bool,
-) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::set_games_hidden(&conn, &game_ids, is_hidden)?;
+pub fn set_games_hidden(app: AppHandle, game_ids: Vec<String>, is_hidden: bool) -> Result<(), String> {
+    db::set_games_hidden(&open_default_db()?, &game_ids, is_hidden)?;
     schedule_shell_refresh(app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn set_games_completion_status(game_ids: Vec<String>, status: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::set_games_completion_status(&conn, &game_ids, &status)
+    db::set_games_completion_status(&open_default_db()?, &game_ids, &status)
 }
-
-// ---------------------------------------------------------------------------
-// Game Sources & Launching (No background playtime tracking)
-// ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub fn unlink_game_source(source_id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::unlink_game_source(&conn, &source_id)
+    db::unlink_game_source(&open_default_db()?, &source_id)
 }
 
 #[tauri::command]
-pub fn patch_game_source(
-    source_id: String,
-    patch: GameSourcePatch,
-) -> Result<GameSource, String> {
-    let conn = open_default_db()?;
-    db::patch_game_source(&conn, &source_id, &patch)
+pub fn patch_game_source(source_id: String, patch: GameSourcePatch) -> Result<GameSource, String> {
+    db::patch_game_source(&open_default_db()?, &source_id, &patch)
 }
 
 #[tauri::command]
@@ -259,13 +174,7 @@ pub fn merge_games(
     secondary_game_ids: Vec<String>,
     source_labels: Option<HashMap<String, String>>,
 ) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::merge_games(
-        &conn,
-        &primary_game_id,
-        &secondary_game_ids,
-        source_labels.as_ref(),
-    )?;
+    db::merge_games(&open_default_db()?, &primary_game_id, &secondary_game_ids, source_labels.as_ref())?;
     emit_library_updated(&app);
     schedule_shell_refresh(app);
     Ok(())
@@ -273,15 +182,10 @@ pub fn merge_games(
 
 #[tauri::command]
 pub fn split_game_source(app: AppHandle, source_id: String) -> Result<String, String> {
-    let conn = open_default_db()?;
-    let new_game_id = db::split_game_source(&conn, &source_id)?;
+    let new_game_id = db::split_game_source(&open_default_db()?, &source_id)?;
     emit_library_updated(&app);
     Ok(new_game_id)
 }
-
-// ---------------------------------------------------------------------------
-// Series & Sub-Series CRUD
-// ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub fn create_series(
@@ -290,67 +194,44 @@ pub fn create_series(
     display_mode: Option<String>,
     sort_mode: Option<String>,
 ) -> Result<Series, String> {
-    let conn = open_default_db()?;
-    db::create_series(
-        &conn,
-        &name,
-        parent_series_id.as_deref(),
-        display_mode.as_deref(),
-        sort_mode.as_deref(),
-        true,
-    )
+    db::create_series(&open_default_db()?, &name, parent_series_id.as_deref(), display_mode.as_deref(), sort_mode.as_deref(), true)
 }
 
 #[tauri::command]
 pub fn update_series(series: Series) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::update_series(&conn, &series)
+    db::update_series(&open_default_db()?, &series)
 }
 
 #[tauri::command]
 pub fn unmerge_sub_series(series_id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::unmerge_sub_series(&conn, &series_id)
+    db::unmerge_sub_series(&open_default_db()?, &series_id)
 }
 
 #[tauri::command]
 pub fn delete_series(series_id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::delete_series(&conn, &series_id)
+    db::delete_series(&open_default_db()?, &series_id)
 }
 
 #[tauri::command]
 pub fn delete_unused_series(app: AppHandle) -> Result<usize, String> {
-    let conn = open_default_db()?;
-    let deleted = db::delete_unused_series(&conn)?;
+    let deleted = db::delete_unused_series(&open_default_db()?)?;
     emit_library_updated(&app);
     Ok(deleted)
 }
 
-// ---------------------------------------------------------------------------
-// Blacklist (NEVER deletes files on disk!)
-// ---------------------------------------------------------------------------
-
 #[tauri::command]
-pub fn blacklist_games_batch(
-    app: AppHandle,
-    items: Vec<BlacklistGameEntry>,
-) -> Result<Vec<BlacklistedItem>, String> {
-    let conn = open_default_db()?;
-    let created = db::blacklist_games_batch(&conn, &items)?;
+pub fn blacklist_games_batch(app: AppHandle, items: Vec<BlacklistGameEntry>) -> Result<Vec<BlacklistedItem>, String> {
+    let created = db::blacklist_games_batch(&open_default_db()?, &items)?;
     schedule_shell_refresh(app);
     Ok(created)
 }
 
 #[tauri::command]
 pub fn remove_blacklisted_item(id: String) -> Result<(), String> {
-    let conn = open_default_db()?;
-    db::remove_blacklisted_item(&conn, &id)
+    db::remove_blacklisted_item(&open_default_db()?, &id)
 }
 
 #[tauri::command]
 pub fn clear_blacklist() -> Result<usize, String> {
-    let conn = open_default_db()?;
-    db::clear_blacklist(&conn)
+    db::clear_blacklist(&open_default_db()?)
 }
-

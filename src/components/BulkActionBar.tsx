@@ -13,9 +13,7 @@ const TONE_CLS = {
   default: 'border border-white/10 bg-[#1A202E] text-slate-200 hover:border-[#06C8C8]/50',
 } as const;
 
-function BarButton({ icon: Icon, label, tone = 'default', onClick }: {
-  icon: LucideIcon; label: string; tone?: keyof typeof TONE_CLS; onClick: () => void;
-}) {
+function BarButton({ icon: Icon, label, tone = 'default', onClick }: { icon: LucideIcon; label: string; tone?: keyof typeof TONE_CLS; onClick: () => void }) {
   return (
     <button type="button" onClick={onClick} className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-none px-2.5 py-1.5 text-xs ${TONE_CLS[tone]}`}>
       <Icon className={`h-3.5 w-3.5 shrink-0 ${tone === 'default' ? 'text-[#06C8C8]' : tone === 'muted' ? 'text-slate-400' : ''}`} />
@@ -37,8 +35,7 @@ export function BulkActionBar() {
     if (openMenu === 'none') return;
     const onDown = (e: MouseEvent) => { if (!barRef.current?.contains(e.target as Node)) setOpenMenu('none'); };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setOpenMenu('none'); } };
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('mousedown', onDown); window.addEventListener('keydown', onKey, true);
     return () => { document.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey, true); };
   }, [openMenu]);
 
@@ -57,6 +54,7 @@ export function BulkActionBar() {
   }, [series]);
 
   if (!selectedKeys.length || !selectedGameIds.length) return null;
+  const closeMenu = () => setOpenMenu('none');
 
   return (
     <div
@@ -64,33 +62,23 @@ export function BulkActionBar() {
       className="arcus-animate-in fixed inset-x-4 bottom-5 z-40 mx-auto flex w-fit max-w-[calc(100vw-2rem)] flex-wrap items-center justify-center gap-2 rounded-none border border-[#06C8C8]/40 bg-[#131722]/96 px-4 py-2.5 shadow-[0_14px_40px_rgba(0,0,0,0.6)] backdrop-blur select-none"
     >
       <span className="mr-1 shrink-0 whitespace-nowrap rounded-none bg-[#06C8C8]/18 px-2.5 py-0.5 text-xs font-semibold text-[#2DD4BF]">({selectedGameIds.length})</span>
-      <BarButton icon={Pencil} label={`Edit Selected (${selectedGameIds.length})`} tone="primary" onClick={() => {
-        setActiveModal(selectedGameIds.length === 1 ? { type: 'edit_game', gameId: selectedGameIds[0] } : { type: 'bulk_edit_games', gameIds: selectedGameIds });
-        setOpenMenu('none');
-      }} />
-      <BarButton icon={Search} label="Search Metadata" onClick={() => { setActiveModal({ type: 'bulk_search_metadata', gameIds: selectedGameIds }); setOpenMenu('none'); }} />
-      {selectedGameIds.length >= 2 && (
-        <BarButton icon={GitMerge} label="Merge" onClick={() => { setActiveModal({ type: 'merge_games', gameIds: selectedGameIds }); setOpenMenu('none'); }} />
-      )}
-
+      <BarButton icon={Pencil} label={`Edit Selected (${selectedGameIds.length})`} tone="primary" onClick={() => { setActiveModal(selectedGameIds.length === 1 ? { type: 'edit_game', gameId: selectedGameIds[0] } : { type: 'bulk_edit_games', gameIds: selectedGameIds }); closeMenu(); }} />
+      <BarButton icon={Search} label="Search Metadata" onClick={() => { setActiveModal({ type: 'bulk_search_metadata', gameIds: selectedGameIds }); closeMenu(); }} />
+      {selectedGameIds.length >= 2 && <BarButton icon={GitMerge} label="Merge" onClick={() => { setActiveModal({ type: 'merge_games', gameIds: selectedGameIds }); closeMenu(); }} />}
       <div className="relative shrink-0">
         <BarButton icon={Layers} label="Add to Collection" onClick={() => setOpenMenu((m) => (m === 'series' ? 'none' : 'series'))} />
         {openMenu === 'series' && (
           <div className="absolute bottom-full left-0 mb-2">
             <CollectionPicker
               items={seriesItems} placeholder="Search or create collection..." showStandalone standaloneLabel="None / Standalone"
-              onSelectStandalone={() => { void moveGamesToSeries(selectedGameIds, null); setOpenMenu('none'); }}
-              onSelect={(seriesId) => { void moveGamesToSeries(selectedGameIds, seriesId); setOpenMenu('none'); }}
-              onCreate={async (name) => {
-                const created = await createSeries(name, null);
-                if (created) { void moveGamesToSeries(selectedGameIds, created.id); setOpenMenu('none'); }
-              }}
+              onSelectStandalone={() => { void moveGamesToSeries(selectedGameIds, null); closeMenu(); }}
+              onSelect={(seriesId) => { void moveGamesToSeries(selectedGameIds, seriesId); closeMenu(); }}
+              onCreate={async (name) => { const created = await createSeries(name, null); if (created) { void moveGamesToSeries(selectedGameIds, created.id); closeMenu(); } }}
               emptyLabel="No collections yet" autoFocusSearch className="w-60"
             />
           </div>
         )}
       </div>
-
       <div className="relative shrink-0">
         <BarButton icon={CheckCircle2} label="Set Status" onClick={() => setOpenMenu((m) => (m === 'status' ? 'none' : 'status'))} />
         {openMenu === 'status' && (
@@ -98,10 +86,7 @@ export function BulkActionBar() {
             {COMPLETION_STATUS_OPTIONS.map((st) => (
               <button
                 key={st} type="button"
-                onClick={() => {
-                  setOpenMenu('none');
-                  void bulkUpdateGames({ game_ids: selectedGameIds, completion_status: st }).then((ok) => { if (ok) clearSelection(); }).catch(() => {});
-                }}
+                onClick={() => { closeMenu(); void bulkUpdateGames({ game_ids: selectedGameIds, completion_status: st }).then((ok) => { if (ok) clearSelection(); }).catch(() => {}); }}
                 className="flex w-full whitespace-nowrap rounded-none px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-white/6"
               >
                 {STATUS_LABELS[st]}
@@ -110,12 +95,9 @@ export function BulkActionBar() {
           </div>
         )}
       </div>
-
       <BarButton icon={allHidden ? Eye : EyeOff} label={allHidden ? 'Unhide' : 'Hide'} tone="muted" onClick={() => void toggleHideGame(selectedGameIds, !allHidden)} />
-      <BarButton icon={Trash2} label="Remove" tone="danger" onClick={() => { requestRemoveGames(selectedGameIds); setOpenMenu('none'); }} />
-      <button type="button" onClick={clearSelection} className="ml-1 shrink-0 rounded-none p-1.5 text-slate-400 hover:bg-white/5 hover:text-white" aria-label="Clear selection">
-        <X className="h-4 w-4" />
-      </button>
+      <BarButton icon={Trash2} label="Remove" tone="danger" onClick={() => { requestRemoveGames(selectedGameIds); closeMenu(); }} />
+      <button type="button" onClick={clearSelection} className="ml-1 shrink-0 rounded-none p-1.5 text-slate-400 hover:bg-white/5 hover:text-white" aria-label="Clear selection"><X className="h-4 w-4" /></button>
     </div>
   );
 }

@@ -2,9 +2,14 @@
 //! and `Uninstall\<id>_is1` entries) plus paginated GOG OAuth owned-library fetch.
 
 use crate::credentials;
+use crate::launchers::{
+    build_http_client, finalize_games, find_installed_by_id, get_trimmed_secret, index_games_by_id,
+    make_pc_game, merge_owned_games, read_json_id, send_get_with_retry,
+};
+#[cfg(target_os = "windows")]
+use crate::launchers::{spawn_uninstall_cmd, UNINSTALL_REG_PATHS};
 use crate::models::{DiscoveredGame, GameSource};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "windows")]
@@ -52,6 +57,21 @@ fn lookup_registry_game_info(game_id: &str) -> Option<(String, Option<String>, O
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
 
+    let read_game_info = |sub: &RegKey| -> Option<(String, Option<String>, Option<String>)> {
+        let install_dir = sub.get_value::<String, _>("path").ok()?;
+        let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
+        if dir_clean.is_empty() {
+            return None;
+        }
+        let get_opt = |name: &str| {
+            sub.get_value::<String, _>(name)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Some((dir_clean, get_opt("exe"), get_opt("launchParam")))
+    };
+
     let target = game_id.trim();
     if target.is_empty() {
         return None;
@@ -66,21 +86,8 @@ fn lookup_registry_game_info(game_id: &str) -> Option<(String, Option<String>, O
             continue;
         };
         if let Ok(sub) = games_key.open_subkey(target) {
-            if let Ok(install_dir) = sub.get_value::<String, _>("path") {
-                let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
-                if !dir_clean.is_empty() {
-                    let exe_path = sub
-                        .get_value::<String, _>("exe")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let launch_args = sub
-                        .get_value::<String, _>("launchParam")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    return Some((dir_clean, exe_path, launch_args));
-                }
+            if let Some(info) = read_game_info(&sub) {
+                return Some(info);
             }
         }
         for subkey_name in games_key.enum_keys().flatten() {
@@ -96,21 +103,8 @@ fn lookup_registry_game_info(game_id: &str) -> Option<(String, Option<String>, O
             if reg_gid.trim() != target {
                 continue;
             }
-            if let Ok(install_dir) = sub.get_value::<String, _>("path") {
-                let dir_clean = install_dir.trim().trim_end_matches(['\\', '/']).to_string();
-                if !dir_clean.is_empty() {
-                    let exe_path = sub
-                        .get_value::<String, _>("exe")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let launch_args = sub
-                        .get_value::<String, _>("launchParam")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    return Some((dir_clean, exe_path, launch_args));
-                }
+            if let Some(info) = read_game_info(&sub) {
+                return Some(info);
             }
         }
     }
@@ -403,6 +397,43 @@ pub fn parse_gog_primary_play_task(info_json: &str, install_dir: &Path) -> Optio
     })
 }
 
+fn spawn_gog_exe(
+    exe_path: PathBuf,
+    working_dir: Option<PathBuf>,
+    install_dir_path: Option<&Path>,
+    mut args: Vec<String>,
+    user_args: Option<&str>,
+    skip_launchers: bool,
+) -> Result<Option<u32>, String> {
+    if let Some(ua) = user_args.map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(crate::launchers::split_args(ua));
+    }
+    let (target_exe, target_dir, target_args) = if skip_launchers {
+        let plan = crate::launchers::sublauncher::apply_direct_skip(
+            &exe_path,
+            working_dir.as_deref(),
+            install_dir_path,
+            args,
+        );
+        (plan.exe, plan.working_dir, plan.args)
+    } else {
+        (exe_path, working_dir, args)
+    };
+    let mut cmd = std::process::Command::new(&target_exe);
+    if let Some(ref wd) = target_dir {
+        if wd.is_dir() {
+            cmd.current_dir(wd);
+        }
+    }
+    if !target_args.is_empty() {
+        cmd.args(&target_args);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch GOG executable '{}': {e}", target_exe.display()))?;
+    Ok(Some(child.id()))
+}
+
 /// Launches a GOG game directly via `goggame-{id}.info` / executable (default, no Galaxy),
 /// or optionally via GOG Galaxy when `launch_via_galaxy` is enabled and Galaxy is installed.
 pub fn launch_game(
@@ -463,43 +494,16 @@ pub fn launch_game(
                         GogPlayTask::File {
                             path,
                             working_dir,
-                            mut args,
+                            args,
                         } => {
-                            if let Some(user_args) = source
-                                .launch_args
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                args.extend(crate::launchers::split_args(user_args));
-                            }
-                            let (target_exe, target_dir, target_args) = if skip_launchers {
-                                let plan = crate::launchers::sublauncher::apply_direct_skip(
-                                    &path,
-                                    Some(&working_dir),
-                                    Some(install_dir_path),
-                                    args,
-                                );
-                                (plan.exe, plan.working_dir, plan.args)
-                            } else {
-                                (path, Some(working_dir), args)
-                            };
-                            let mut cmd = std::process::Command::new(&target_exe);
-                            if let Some(ref wd) = target_dir {
-                                if wd.is_dir() {
-                                    cmd.current_dir(wd);
-                                }
-                            }
-                            if !target_args.is_empty() {
-                                cmd.args(&target_args);
-                            }
-                            let child = cmd.spawn().map_err(|e| {
-                                format!(
-                                    "Failed to launch GOG executable '{}': {e}",
-                                    target_exe.display()
-                                )
-                            })?;
-                            return Ok(Some(child.id()));
+                            return spawn_gog_exe(
+                                path,
+                                Some(working_dir),
+                                Some(install_dir_path),
+                                args,
+                                source.launch_args.as_deref(),
+                                skip_launchers,
+                            );
                         }
                     }
                 }
@@ -520,53 +524,25 @@ pub fn launch_game(
         let exe_path = PathBuf::from(&exe_str);
         if exe_path.is_file() || cfg!(target_os = "windows") {
             let install_dir_path = install_dir.as_deref().map(Path::new);
-            let working_dir = install_dir_path
-                .map(Path::to_path_buf)
-                .or_else(|| {
-                    exe_path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
-                });
-            let mut args = Vec::new();
-            if let Some(ref reg_args) = reg_info.as_ref().and_then(|(_, _, a)| a.clone()) {
-                args.extend(crate::launchers::split_args(reg_args));
-            }
-            if let Some(user_args) = source
-                .launch_args
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                args.extend(crate::launchers::split_args(user_args));
-            }
-            let (target_exe, target_dir, target_args) = if skip_launchers {
-                let plan = crate::launchers::sublauncher::apply_direct_skip(
-                    &exe_path,
-                    working_dir.as_deref(),
-                    install_dir_path,
-                    args,
-                );
-                (plan.exe, plan.working_dir, plan.args)
-            } else {
-                (exe_path, working_dir, args)
-            };
-            let mut cmd = std::process::Command::new(&target_exe);
-            if let Some(ref wd) = target_dir {
-                if wd.is_dir() {
-                    cmd.current_dir(wd);
-                }
-            }
-            if !target_args.is_empty() {
-                cmd.args(&target_args);
-            }
-            let child = cmd.spawn().map_err(|e| {
-                format!(
-                    "Failed to launch GOG executable '{}': {e}",
-                    target_exe.display()
-                )
-            })?;
-            return Ok(Some(child.id()));
+            let working_dir = install_dir_path.map(Path::to_path_buf).or_else(|| {
+                exe_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
+            let args = reg_info
+                .as_ref()
+                .and_then(|(_, _, a)| a.as_deref())
+                .map(crate::launchers::split_args)
+                .unwrap_or_default();
+            return spawn_gog_exe(
+                exe_path,
+                working_dir,
+                install_dir_path,
+                args,
+                source.launch_args.as_deref(),
+                skip_launchers,
+            );
         }
     }
 
@@ -583,13 +559,7 @@ pub fn scan_installed_local() -> Vec<DiscoveredGame> {
 
 /// Checks whether a specific GOG game ID is currently installed locally.
 pub fn check_installed_game(game_id: &str) -> Option<DiscoveredGame> {
-    let target = game_id.trim();
-    if target.is_empty() {
-        return None;
-    }
-    scan_installed_local()
-        .into_iter()
-        .find(|g| g.external_app_id.as_deref() == Some(target))
+    find_installed_by_id(scan_installed_local(), game_id)
 }
 
 /// Triggers uninstallation of a GOG game using its local Inno Setup uninstaller,
@@ -612,23 +582,15 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
 
     #[cfg(target_os = "windows")]
     if let Some(gid) = game_id.map(str::trim).filter(|s| !s.is_empty()) {
-        use std::process::Command;
         use winreg::enums::HKEY_LOCAL_MACHINE;
         use winreg::RegKey;
 
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        for base in [
-            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        ] {
+        for base in UNINSTALL_REG_PATHS {
             let key_path = format!(r"{base}\{gid}_is1");
             if let Ok(sub) = hklm.open_subkey(&key_path) {
                 if let Ok(uninstall_str) = sub.get_value::<String, _>("UninstallString") {
-                    if let Some((exe, args)) = crate::launchers::parse_command_string(&uninstall_str) {
-                        Command::new(&exe)
-                            .args(&args)
-                            .spawn()
-                            .map_err(|e| format!("Failed to run GOG uninstaller '{exe}': {e}"))?;
+                    if spawn_uninstall_cmd(&uninstall_str, "GOG")? {
                         return Ok(());
                     }
                 }
@@ -645,25 +607,11 @@ pub fn uninstall_game(game_id: Option<&str>, install_dir: Option<&str>) -> Resul
 
 /// Scans installed GOG games and optionally fetches the owned library via OAuth.
 pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
-    let mut games_by_id: HashMap<String, DiscoveredGame> = HashMap::new();
-
-    for game in scan_installed_registry() {
-        if let Some(ref id) = game.external_app_id {
-            games_by_id.insert(id.clone(), game);
-        }
-    }
+    let mut games_by_id = index_games_by_id(scan_installed_registry());
 
     if include_owned {
-        let access_opt = credentials::get_secret("gog_access_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let refresh_opt = credentials::get_secret("gog_refresh_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let access_opt = get_trimmed_secret("gog_access_token");
+        let refresh_opt = get_trimmed_secret("gog_refresh_token");
 
         let (token_to_use, effective_refresh) = match (access_opt, refresh_opt) {
             (Some(tok), rt) => (Some(tok), rt),
@@ -679,13 +627,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
 
         if let Some(tok) = token_to_use {
             match fetch_owned_games(&tok, effective_refresh.as_deref()).await {
-                Ok(owned) => {
-                    for g in owned {
-                        if let Some(ref id) = g.external_app_id {
-                            games_by_id.entry(id.clone()).or_insert(g);
-                        }
-                    }
-                }
+                Ok(owned) => merge_owned_games(&mut games_by_id, owned),
                 Err(e) => {
                     eprintln!("[arcus][gog] owned library sync failed (keeping installed games): {e}");
                 }
@@ -693,9 +635,7 @@ pub async fn scan(include_owned: bool) -> Result<Vec<DiscoveredGame>, String> {
         }
     }
 
-    let mut out: Vec<DiscoveredGame> = games_by_id.into_values().collect();
-    out.sort_by_key(|a| a.title.to_lowercase());
-    Ok(out)
+    Ok(finalize_games(games_by_id))
 }
 
 /// Inspects a `goggame-<id>.info` JSON document to determine whether it represents
@@ -716,23 +656,8 @@ pub fn parse_gog_info_is_base_game(info_json: &str, expected_game_id: &str) -> b
         return false;
     }
 
-    let json_game_id = val
-        .get("gameId")
-        .and_then(|v| {
-            v.as_str()
-                .map(|s| s.trim().to_string())
-                .or_else(|| v.as_u64().map(|n| n.to_string()))
-        })
-        .unwrap_or_default();
-
-    let root_game_id = val
-        .get("rootGameId")
-        .and_then(|v| {
-            v.as_str()
-                .map(|s| s.trim().to_string())
-                .or_else(|| v.as_u64().map(|n| n.to_string()))
-        })
-        .unwrap_or_default();
+    let json_game_id = val.get("gameId").and_then(read_json_id).unwrap_or_default();
+    let root_game_id = val.get("rootGameId").and_then(read_json_id).unwrap_or_default();
 
     if !root_game_id.is_empty() {
         let compare_id = if !json_game_id.is_empty() {
@@ -878,6 +803,7 @@ fn parse_display_icon_path(raw: &str) -> Option<String> {
 #[cfg(target_os = "windows")]
 fn scan_installed_registry() -> Vec<DiscoveredGame> {
     use regex::Regex;
+    use std::collections::HashMap;
     use std::sync::OnceLock;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -914,29 +840,18 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
                 return;
             };
 
-            games_by_id.insert(
+            let mut game = make_pc_game(
+                "gog",
                 gid.clone(),
-                DiscoveredGame {
-                    title: title_clean,
-                    launcher_type: "gog".to_string(),
-                    external_app_id: Some(gid.clone()),
-                    edition_label: None,
-                    platform_label: "PC".to_string(),
-                    emulator_id: None,
-                    emulator_profile_id: None,
-                    multi_disc_group_key: None,
-                    rom_path: None,
-                    install_dir: Some(dir_clean),
-                    executable_path: exe_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                    launch_uri: None,
-                    install_uri: Some(format!("goggalaxy://openGameView/{gid}")),
-                    launch_args: launch_args.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                    is_installed: true,
-                    install_size_bytes: None,
-                    release_date: None,
-                    controller_support: None,
-                },
+                title_clean,
+                true,
+                None,
+                Some(format!("goggalaxy://openGameView/{gid}")),
             );
+            game.install_dir = Some(dir_clean);
+            game.executable_path = exe_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            game.launch_args = launch_args.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            games_by_id.insert(gid, game);
         };
 
     // 1) GOG.com\Games keys (WOW6432Node and native 64-bit)
@@ -977,10 +892,7 @@ fn scan_installed_registry() -> Vec<DiscoveredGame> {
     }
 
     // 2) Windows Uninstall keys matching ^(\d+)_is1 with Publisher == "GOG.com"
-    for sub_path in [
-        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-    ] {
+    for sub_path in UNINSTALL_REG_PATHS {
         let Ok(uninstall_key) = hklm.open_subkey(sub_path) else {
             continue;
         };
@@ -1050,15 +962,7 @@ pub fn parse_filtered_products_page(json_str: &str) -> Result<(Vec<DiscoveredGam
         if p.is_game == Some(false) {
             continue;
         }
-        let id_str = p
-            .id
-            .and_then(|v| {
-                v.as_u64()
-                    .map(|n| n.to_string())
-                    .or_else(|| v.as_str().map(|s| s.trim().to_string()))
-            })
-            .filter(|s| !s.is_empty());
-        let Some(id_str) = id_str else {
+        let Some(id_str) = p.id.as_ref().and_then(read_json_id) else {
             continue;
         };
         let title = p.title.unwrap_or_default().trim().to_string();
@@ -1088,26 +992,10 @@ pub fn parse_filtered_products_page(json_str: &str) -> Result<(Vec<DiscoveredGam
             })
         });
 
-        out.push(DiscoveredGame {
-            title,
-            launcher_type: "gog".to_string(),
-            external_app_id: Some(id_str.clone()),
-            edition_label: None,
-            platform_label: "PC".to_string(),
-            emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-            rom_path: None,
-            install_dir: None,
-            executable_path: None,
-            launch_uri: None,
-            install_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
-            launch_args: None,
-            is_installed: false,
-            install_size_bytes: None,
-            release_date,
-            controller_support: None,
-        });
+        let install_uri = Some(format!("goggalaxy://openGameView/{id_str}"));
+        let mut game = make_pc_game("gog", id_str, title, false, None, install_uri);
+        game.release_date = release_date;
+        out.push(game);
     }
 
     Ok((out, total_pages))
@@ -1138,7 +1026,7 @@ struct GogTokenResponse {
 
 async fn refresh_gog_token(refresh_token: &str) -> Result<(String, String), String> {
     let auth_gen = credentials::auth_generation("gog");
-    let client = crate::launchers::build_http_client(20, "GOG")?;
+    let client = build_http_client(20, "GOG")?;
 
     let resp = client
         .get("https://auth.gog.com/token")
@@ -1184,35 +1072,14 @@ async fn send_gog_get_with_retry(
     url: &str,
     bearer_token: Option<&str>,
 ) -> Result<reqwest::Response, String> {
-    const MAX_ATTEMPTS: u32 = 3;
-    for attempt in 0..MAX_ATTEMPTS {
-        let mut req = client.get(url);
-        if let Some(tok) = bearer_token {
-            req = req.bearer_auth(tok);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("GOG API request failed: {e}"))?;
-        let status = resp.status();
-        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            && attempt + 1 < MAX_ATTEMPTS
-        {
-            let delay_secs = crate::launchers::parse_retry_after_secs(resp.headers())
-                .unwrap_or(1u64 << attempt);
-            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-            continue;
-        }
-        return Ok(resp);
-    }
-    Err("GOG API request exhausted retry attempts".to_string())
+    send_get_with_retry(client, url, bearer_token, None, "GOG").await
 }
 
 async fn fetch_owned_games(
     token: &str,
     refresh_token: Option<&str>,
 ) -> Result<Vec<DiscoveredGame>, String> {
-    let client = crate::launchers::build_http_client(25, "GOG")?;
+    let client = build_http_client(25, "GOG")?;
 
     let mut active_token = token.to_string();
     let mut refreshed_once = false;
@@ -1331,26 +1198,8 @@ async fn fetch_owned_games(
                 continue;
             }
             let id_str = id.to_string();
-            out.push(DiscoveredGame {
-                title,
-                launcher_type: "gog".to_string(),
-                external_app_id: Some(id_str.clone()),
-                edition_label: None,
-                platform_label: "PC".to_string(),
-                emulator_id: None,
-            emulator_profile_id: None,
-            multi_disc_group_key: None,
-                rom_path: None,
-                install_dir: None,
-                executable_path: None,
-                launch_uri: None,
-                install_uri: Some(format!("goggalaxy://openGameView/{id_str}")),
-                launch_args: None,
-                is_installed: false,
-                install_size_bytes: None,
-                release_date: None,
-                controller_support: None,
-            });
+            let install_uri = Some(format!("goggalaxy://openGameView/{id_str}"));
+            out.push(make_pc_game("gog", id_str, title, false, None, install_uri));
         }
     }
 

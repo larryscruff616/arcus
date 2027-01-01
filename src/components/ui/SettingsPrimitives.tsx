@@ -10,39 +10,22 @@ export interface SectionCardProps {
   children: ReactNode;
 }
 
-export function SectionCard({
-  title,
-  description,
-  icon,
-  headerAction,
-  className = '',
-  children,
-}: SectionCardProps) {
-  const hasHeader =
-    title != null || description != null || icon != null || headerAction != null;
-
+export function SectionCard({ title, description, icon, headerAction, className = '', children }: SectionCardProps) {
+  const hasHeader = title != null || description != null || icon != null || headerAction != null;
   return (
-    <section
-      className={`space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 ${className}`}
-    >
+    <section className={`space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5 ${className}`}>
       {hasHeader && (
         <div className="flex flex-wrap items-start justify-between gap-2.5">
           <div className="min-w-0">
             {(title != null || icon != null) && (
               <div className="flex items-center gap-2">
                 {icon && <span className="shrink-0 text-slate-400">{icon}</span>}
-                {title != null && (
-                  <h2 className="text-[13px] font-semibold text-slate-100">{title}</h2>
-                )}
+                {title != null && <h2 className="text-[13px] font-semibold text-slate-100">{title}</h2>}
               </div>
             )}
-            {description != null && (
-              <p className="mt-0.5 text-[11px] text-slate-400">{description}</p>
-            )}
+            {description != null && <p className="mt-0.5 text-[11px] text-slate-400">{description}</p>}
           </div>
-          {headerAction != null && (
-            <div className="flex shrink-0 items-center gap-2">{headerAction}</div>
-          )}
+          {headerAction != null && <div className="flex shrink-0 items-center gap-2">{headerAction}</div>}
         </div>
       )}
       {children}
@@ -59,14 +42,7 @@ export interface ToggleSwitchProps {
   className?: string;
 }
 
-export function ToggleSwitch({
-  checked,
-  onChange,
-  disabled = false,
-  ariaLabel,
-  id,
-  className = '',
-}: ToggleSwitchProps) {
+export function ToggleSwitch({ checked, onChange, disabled = false, ariaLabel, id, className = '' }: ToggleSwitchProps) {
   return (
     <button
       id={id}
@@ -77,17 +53,13 @@ export function ToggleSwitch({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-none border transition-colors focus:outline-none focus-visible:border-[#06C8C8] disabled:cursor-not-allowed disabled:opacity-40 ${
-        checked
-          ? 'border-[#06C8C8] bg-[#06C8C8]/25'
-          : 'border-white/12 bg-[#0E1015] hover:border-white/25'
+        checked ? 'border-[#06C8C8] bg-[#06C8C8]/25' : 'border-white/12 bg-[#0E1015] hover:border-white/25'
       } ${className}`}
     >
       <span
         aria-hidden="true"
         className={`pointer-events-none block h-3 w-3 rounded-none transition-transform ${
-          checked
-            ? 'translate-x-[18px] bg-[#06C8C8]'
-            : 'translate-x-[3px] bg-slate-400'
+          checked ? 'translate-x-[18px] bg-[#06C8C8]' : 'translate-x-[3px] bg-slate-400'
         }`}
       />
     </button>
@@ -102,27 +74,15 @@ export interface SettingRowProps {
   className?: string;
 }
 
-export function SettingRow({
-  label,
-  description,
-  htmlFor,
-  children,
-  className = '',
-}: SettingRowProps) {
+export function SettingRow({ label, description, htmlFor, children, className = '' }: SettingRowProps) {
   const LabelTag = htmlFor ? 'label' : 'div';
-
   return (
     <div className={`flex items-center justify-between gap-3 py-0.5 ${className}`}>
       <div className="min-w-0">
-        <LabelTag
-          {...(htmlFor ? { htmlFor } : {})}
-          className={`block text-[12px] text-slate-200 ${htmlFor ? 'cursor-pointer' : ''}`}
-        >
+        <LabelTag {...(htmlFor ? { htmlFor } : {})} className={`block text-[12px] text-slate-200 ${htmlFor ? 'cursor-pointer' : ''}`}>
           {label}
         </LabelTag>
-        {description != null && (
-          <p className="mt-0.5 text-[11px] text-slate-400">{description}</p>
-        )}
+        {description != null && <p className="mt-0.5 text-[11px] text-slate-400">{description}</p>}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -144,14 +104,8 @@ export interface InlineConfirmActionsProps {
 }
 
 export function InlineConfirmActions({
-  label,
-  confirmLabel = 'Confirm',
-  cancelLabel = 'Cancel',
-  onConfirm,
-  disabled = false,
-  busy = false,
-  busyLabel,
-  icon,
+  label, confirmLabel = 'Confirm', cancelLabel = 'Cancel', onConfirm,
+  disabled = false, busy = false, busyLabel, icon,
   buttonClassName = 'border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20',
   confirmClassName = 'border-rose-500/40 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30',
   confirmPrompt,
@@ -186,9 +140,7 @@ export function InlineConfirmActions({
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {confirmPrompt != null && (
-        <span className="text-[11px] text-slate-300">{confirmPrompt}</span>
-      )}
+      {confirmPrompt != null && <span className="text-[11px] text-slate-300">{confirmPrompt}</span>}
       <button
         type="button"
         disabled={disabled || busy}

@@ -104,19 +104,19 @@ fn find_relative_file(roots: &[PathBuf], rel: &str) -> Option<PathBuf> {
     None
 }
 
+fn find_entry_ci(dir: &Path, target_name: &str, want_dir: bool) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| {
+            e.file_name().to_string_lossy().eq_ignore_ascii_case(target_name)
+                && if want_dir { e.path().is_dir() } else { e.path().is_file() }
+        })
+        .map(|e| e.path())
+}
+
 fn find_sibling_ci(dir: &Path, target_name: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if name.eq_ignore_ascii_case(target_name) {
-            let path = entry.path();
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    None
+    find_entry_ci(dir, target_name, false)
 }
 
 fn has_arg_ci(args: &[String], flag: &str) -> bool {
@@ -141,40 +141,26 @@ fn is_abs_any_os(raw: &str) -> bool {
 
 fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<(PathBuf, Vec<String>)> {
     let mut dirs = Vec::new();
-    if let Some(parent) = exe.parent() {
-        if !parent.as_os_str().is_empty() {
-            dirs.push(parent);
-        }
+    if let Some(parent) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(parent);
     }
-    if let Some(dir) = install_dir {
-        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
+    if let Some(dir) = install_dir.filter(|d| !d.as_os_str().is_empty() && !dirs.contains(d)) {
+        dirs.push(dir);
     }
 
     for dir in dirs {
-        let Some(settings_path) = find_sibling_ci(dir, "launcher-settings.json") else {
+        let Some(settings_path) = find_sibling_ci(dir, "launcher-settings.json") else { continue };
+        let Ok(contents) = fs::read_to_string(&settings_path) else { continue };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(contents.trim_start_matches('\u{feff}')) else {
             continue;
         };
-        let Ok(contents) = fs::read_to_string(&settings_path) else {
+        let Some(exe_path_raw) = json.get("exePath").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let clean_contents = contents.trim_start_matches('\u{feff}');
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(clean_contents) else {
-            continue;
-        };
-        let Some(exe_path_raw) = json.get("exePath").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let exe_path_raw = exe_path_raw.trim();
-        if exe_path_raw.is_empty() {
-            continue;
-        }
-        let base_dir = settings_path.parent().unwrap_or(dir);
         let candidate = if is_abs_any_os(exe_path_raw) {
             PathBuf::from(exe_path_raw)
         } else {
-            join_normalized(base_dir, exe_path_raw)
+            join_normalized(settings_path.parent().unwrap_or(dir), exe_path_raw)
         };
         if candidate.is_file() {
             let exe_args = json
@@ -194,6 +180,13 @@ fn resolve_paradox_exe(exe: &Path, install_dir: Option<&Path>) -> Option<(PathBu
     None
 }
 
+fn swap_relative(roots: &[PathBuf], candidates: &[&str], args: &[String]) -> Option<DirectLaunchPlan> {
+    candidates.iter().find_map(|rel| find_relative_file(roots, rel)).map(|target| {
+        let working_dir = target.parent().map(Path::to_path_buf);
+        DirectLaunchPlan { exe: target, working_dir, args: args.to_vec() }
+    })
+}
+
 /// Attempts to replace a known sub-launcher executable with the underlying
 /// game binary or inject its skip-launcher flag.
 pub fn apply_direct_skip(
@@ -209,68 +202,34 @@ pub fn apply_direct_skip(
     let full_path_lower = normalize_separators(&exe.to_string_lossy()).to_ascii_lowercase();
     let roots = search_roots(exe, install_dir);
 
-    // 1. CDPR REDlauncher
-    if matches!(
-        file_name_lower.as_str(),
-        "redprelauncher.exe" | "redlauncher.exe"
-    ) {
-        for rel in CDPR_BINARIES {
-            if let Some(target) = find_relative_file(&roots, rel) {
-                let target_dir = target.parent().map(Path::to_path_buf);
-                return DirectLaunchPlan {
-                    exe: target,
-                    working_dir: target_dir,
-                    args,
-                };
-            }
+    // 1. CDPR REDlauncher & 2. Larian Launcher
+    let swap_or_flag = if matches!(file_name_lower.as_str(), "redprelauncher.exe" | "redlauncher.exe") {
+        Some((CDPR_BINARIES, "--launcher-skip"))
+    } else if file_name_lower == "larilauncher.exe" {
+        Some((LARIAN_BINARIES, "--skip-launcher"))
+    } else {
+        None
+    };
+    if let Some((bins, flag)) = swap_or_flag {
+        if let Some(plan) = swap_relative(&roots, bins, &args) {
+            return plan;
         }
-        if !has_arg_ci(&args, "--launcher-skip") {
-            args.push("--launcher-skip".to_string());
+        if !has_arg_ci(&args, flag) {
+            args.push(flag.to_string());
         }
-        return DirectLaunchPlan {
-            exe: exe.to_path_buf(),
-            working_dir: working_dir.map(Path::to_path_buf),
-            args,
-        };
-    }
-
-    // 2. Larian Launcher
-    if file_name_lower == "larilauncher.exe" {
-        for rel in LARIAN_BINARIES {
-            if let Some(target) = find_relative_file(&roots, rel) {
-                let target_dir = target.parent().map(Path::to_path_buf);
-                return DirectLaunchPlan {
-                    exe: target,
-                    working_dir: target_dir,
-                    args,
-                };
-            }
-        }
-        if !has_arg_ci(&args, "--skip-launcher") {
-            args.push("--skip-launcher".to_string());
-        }
-        return DirectLaunchPlan {
-            exe: exe.to_path_buf(),
-            working_dir: working_dir.map(Path::to_path_buf),
-            args,
-        };
+        return DirectLaunchPlan { exe: exe.to_path_buf(), working_dir: working_dir.map(Path::to_path_buf), args };
     }
 
     // 3. Paradox Launcher (dowser.exe)
     if file_name_lower == "dowser.exe" {
-        if let Some((target, exe_args)) = resolve_paradox_exe(exe, install_dir) {
-            let target_dir = target.parent().map(Path::to_path_buf);
-            let mut merged_args = exe_args;
+        if let Some((target, mut merged_args)) = resolve_paradox_exe(exe, install_dir) {
             for a in args {
                 if !has_arg_ci(&merged_args, &a) {
                     merged_args.push(a);
                 }
             }
-            return DirectLaunchPlan {
-                exe: target,
-                working_dir: target_dir,
-                args: merged_args,
-            };
+            let target_dir = target.parent().map(Path::to_path_buf);
+            return DirectLaunchPlan { exe: target, working_dir: target_dir, args: merged_args };
         }
     }
 
@@ -278,67 +237,31 @@ pub fn apply_direct_skip(
     if (file_name_lower == "launcherpatcher.exe" && full_path_lower.contains("2k"))
         || full_path_lower.contains("2klauncher")
     {
-        for rel in TWO_K_BINARIES {
-            if let Some(target) = find_relative_file(&roots, rel) {
-                let target_dir = target.parent().map(Path::to_path_buf);
-                return DirectLaunchPlan {
-                    exe: target,
-                    working_dir: target_dir,
-                    args,
-                };
-            }
+        if let Some(plan) = swap_relative(&roots, TWO_K_BINARIES, &args) {
+            return plan;
         }
     }
 
     // 5. Bethesda / Creation / Classic Wrapper Launchers
-    if let Some((_, target_name)) = BETHESDA_WRAPPERS
-        .iter()
-        .find(|(launcher, _)| *launcher == file_name_lower.as_str())
-    {
+    if let Some((_, target_name)) = BETHESDA_WRAPPERS.iter().find(|(l, _)| *l == file_name_lower.as_str()) {
         if let Some(parent) = exe.parent() {
             if let Some(target) = find_sibling_ci(parent, target_name) {
                 let resolved_dir = working_dir
                     .filter(|d| !d.as_os_str().is_empty())
                     .map(Path::to_path_buf)
                     .or_else(|| Some(parent.to_path_buf()));
-                return DirectLaunchPlan {
-                    exe: target,
-                    working_dir: resolved_dir,
-                    args,
-                };
+                return DirectLaunchPlan { exe: target, working_dir: resolved_dir, args };
             }
         }
     }
 
-    DirectLaunchPlan {
-        exe: exe.to_path_buf(),
-        working_dir: working_dir.map(Path::to_path_buf),
-        args,
-    }
+    DirectLaunchPlan { exe: exe.to_path_buf(), working_dir: working_dir.map(Path::to_path_buf), args }
 }
 
 fn dir_has_larian_launcher(install_dir: &Path) -> bool {
-    let launcher_dir = find_dir_ci(install_dir, "Launcher");
-    if let Some(dir) = launcher_dir {
-        if find_sibling_ci(&dir, "LariLauncher.exe").is_some() {
-            return true;
-        }
-    }
-    join_normalized(install_dir, "Launcher/LariLauncher.exe").is_file()
-}
-
-fn find_dir_ci(parent: &Path, target_name: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(parent).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().eq_ignore_ascii_case(target_name) {
-            let path = entry.path();
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
-    }
-    None
+    find_entry_ci(install_dir, "Launcher", true)
+        .is_some_and(|dir| find_sibling_ci(&dir, "LariLauncher.exe").is_some())
+        || join_normalized(install_dir, "Launcher/LariLauncher.exe").is_file()
 }
 
 /// Returns extra skip-launcher CLI arguments for a Steam game that are not
@@ -349,13 +272,11 @@ pub fn steam_skip_args(
     existing_args: &[String],
 ) -> Vec<String> {
     let candidate_flags: &[&str] = if matches!(app_id, "1091500" | "292030")
-        || install_dir
-            .map(|d| find_sibling_ci(d, "REDprelauncher.exe").is_some())
-            .unwrap_or(false)
+        || install_dir.is_some_and(|d| find_sibling_ci(d, "REDprelauncher.exe").is_some())
     {
         &["--launcher-skip"]
     } else if matches!(app_id, "1086940" | "435150" | "373420")
-        || install_dir.map(dir_has_larian_launcher).unwrap_or(false)
+        || install_dir.is_some_and(dir_has_larian_launcher)
     {
         &["--skip-launcher"]
     } else if matches!(app_id, "409710" | "409720" | "8870") {

@@ -5,28 +5,16 @@ import { useArcus } from '../../store/ArcusStore';
 import { arcusApi } from '../../lib/api';
 import type { AutoBackupEntry } from '../../types/arcus';
 import { formatRelativeDate } from '../../lib/format';
-import { CLS_BTN, CLS_BTN_PRIMARY, SearchInput, TabHeader } from './shared';
+import { CLS_BTN, CLS_BTN_PRIMARY, isSyncActive, SearchInput, TabHeader, useTabEscape } from './shared';
 import { formatBackupSize, formatLauncherLabel, type DataTabProps } from './types';
 
 export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
   const {
-    settings,
-    updateSettings,
-    cancelPendingSaves,
-    syncStatus,
-    refreshLibrary,
-    blacklist,
-    clearBlacklist,
-    restoreBlacklistedItem,
-    activeSettingsTab,
-    activeModal,
-    removeConfirm,
-    pushToast,
+    settings, updateSettings, cancelPendingSaves, syncStatus, refreshLibrary,
+    blacklist, clearBlacklist, restoreBlacklistedItem, activeSettingsTab, activeModal, removeConfirm, pushToast,
   } = useArcus();
 
-  const isAnySyncRunning =
-    syncStatus.is_syncing || Object.values(syncStatus.stores).some((s) => s.is_running);
-
+  const isAnySyncRunning = isSyncActive(syncStatus);
   const [blacklistSearch, setBlacklistSearch] = useState('');
   const [clearingBlacklist, setClearingBlacklist] = useState(false);
   const [autoBackups, setAutoBackups] = useState<AutoBackupEntry[]>([]);
@@ -35,18 +23,12 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
   const [pendingRestorePath, setPendingRestorePath] = useState<string | null>(null);
   const [backingUp, setBackingUp] = useState(false);
   const [restoringLibrary, setRestoringLibrary] = useState(false);
-
   const busyIo = isAnySyncRunning || restoringLibrary || backingUp;
 
   const filteredBlacklist = useMemo(() => {
     const q = blacklistSearch.trim().toLowerCase();
     if (!q) return blacklist;
-    return blacklist.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        item.source_type.toLowerCase().includes(q) ||
-        item.identifier.toLowerCase().includes(q)
-    );
+    return blacklist.filter((i) => i.title.toLowerCase().includes(q) || i.source_type.toLowerCase().includes(q) || i.identifier.toLowerCase().includes(q));
   }, [blacklist, blacklistSearch]);
 
   const handleBackup = async () => {
@@ -58,12 +40,8 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
       const cleanDir = dir.replace(/[\\/]+$/, '');
       const sep = cleanDir.includes('\\') ? '\\' : '/';
       const now = new Date();
-      const datePart = now.toISOString().slice(0, 10);
-      const timePart = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
-      const result = await arcusApi.backupLibrary(
-        `${cleanDir}${sep}arcus-backup-${datePart}-${timePart}.sqlite`,
-        false
-      );
+      const timePart = [now.getHours(), now.getMinutes(), now.getSeconds()].map((n) => String(n).padStart(2, '0')).join('');
+      const result = await arcusApi.backupLibrary(`${cleanDir}${sep}arcus-backup-${now.toISOString().slice(0, 10)}-${timePart}.sqlite`, false);
       pushToast(`Backup saved to ${result.backup_path}`, 'success');
     } catch (err) {
       pushToast(`Backup failed: ${String(err)}`, 'error');
@@ -104,14 +82,11 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
     if (activeSettingsTab !== 'data') return;
     let active = true;
     setLoadingAutoBackups(true);
-    void arcusApi
-      .listAutoBackups()
+    void arcusApi.listAutoBackups()
       .then((list) => active && setAutoBackups(Array.isArray(list) ? list : []))
       .catch(() => active && setAutoBackups([]))
       .finally(() => active && setLoadingAutoBackups(false));
-    return () => {
-      active = false;
-    };
+    return () => { active = false; };
   }, [activeSettingsTab]);
 
   const handleRunAutoBackupNow = async () => {
@@ -120,10 +95,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
       const entry = await arcusApi.runAutoBackupNow();
       const updated = await arcusApi.listAutoBackups();
       setAutoBackups(Array.isArray(updated) ? updated : []);
-      pushToast(
-        entry ? `Automatic backup created: ${entry.file_name}` : "Today's automatic backup already exists",
-        entry ? 'success' : 'info'
-      );
+      pushToast(entry ? `Automatic backup created: ${entry.file_name}` : "Today's automatic backup already exists", entry ? 'success' : 'info');
     } catch (err) {
       pushToast(`Auto backup failed: ${String(err)}`, 'error');
     } finally {
@@ -131,40 +103,23 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
     }
   };
 
-  useEffect(() => {
-    if (activeSettingsTab !== 'data') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || activeModal.type !== 'none' || removeConfirm !== null) return;
-      if (pendingRestorePath && !restoringLibrary) {
-        e.preventDefault();
-        e.stopPropagation();
-        setPendingRestorePath(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [activeSettingsTab, activeModal.type, removeConfirm, pendingRestorePath, restoringLibrary]);
+  useTabEscape(
+    activeSettingsTab === 'data' && activeModal.type === 'none' && removeConfirm === null && Boolean(pendingRestorePath) && !restoringLibrary,
+    () => { setPendingRestorePath(null); return true; }
+  );
 
   return (
     <>
-      <TabHeader
-        title="Data"
-        description="Manage manual and automatic SQLite library backups, plus games excluded from future syncs."
-      />
+      <TabHeader title="Data" description="Manage manual and automatic SQLite library backups, plus games excluded from future syncs." />
 
-      <SectionCard
-        title="Backup & Restore"
-        description="Export or restore your complete SQLite library (games, collections, settings)."
-        className="space-y-3 p-4"
-      >
+      <SectionCard title="Backup & Restore" description="Export or restore your complete SQLite library (games, collections, settings)." className="space-y-3 p-4">
         <div className="flex flex-wrap gap-2">
           <button type="button" disabled={busyIo} onClick={() => void handleBackup()} className={`${CLS_BTN_PRIMARY} px-3 py-1.5`}>
             {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
             {backingUp ? 'Exporting…' : 'Export Backup (.sqlite)'}
           </button>
           <button type="button" disabled={busyIo} onClick={() => void handleRestore()} className={`${CLS_BTN} px-3 py-1.5 font-medium`}>
-            <RotateCcw className="h-3.5 w-3.5 text-[#06C8C8]" />
-            Restore from Backup
+            <RotateCcw className="h-3.5 w-3.5 text-[#06C8C8]" />Restore from Backup
           </button>
         </div>
 
@@ -172,10 +127,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-amber-500/40 bg-amber-500/10 px-3 py-2">
             <div className="min-w-0 text-[12px] text-amber-100">
               <span className="font-semibold">Confirm Restore:</span> Replace your current library with{' '}
-              <code className="font-mono text-[11px] text-amber-200">
-                {pendingRestorePath.split(/[\\/]/).pop() || pendingRestorePath}
-              </code>
-              ? This overwrites the live database.
+              <code className="font-mono text-[11px] text-amber-200">{pendingRestorePath.split(/[\\/]/).pop() || pendingRestorePath}</code>? This overwrites the live database.
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <button
@@ -187,9 +139,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
                 {restoringLibrary && <Loader2 className="h-3 w-3 animate-spin" />}
                 {restoringLibrary ? 'Restoring…' : 'Confirm Restore'}
               </button>
-              <button type="button" disabled={restoringLibrary} onClick={() => setPendingRestorePath(null)} className={`${CLS_BTN} text-[11px]`}>
-                Cancel
-              </button>
+              <button type="button" disabled={restoringLibrary} onClick={() => setPendingRestorePath(null)} className={`${CLS_BTN} text-[11px]`}>Cancel</button>
             </div>
           </div>
         )}
@@ -201,11 +151,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
               description="Creates a rotating daily SQLite snapshot inside Arcus's app data folder."
               className="flex-1"
             >
-              <ToggleSwitch
-                ariaLabel="Automatic daily backups"
-                checked={settings.auto_daily_backup ?? false}
-                onChange={(checked) => void updateSettings({ auto_daily_backup: checked })}
-              />
+              <ToggleSwitch ariaLabel="Automatic daily backups" checked={settings.auto_daily_backup ?? false} onChange={(c) => void updateSettings({ auto_daily_backup: c })} />
             </SettingRow>
             <button
               type="button"
@@ -219,13 +165,10 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
           </div>
 
           <div className="space-y-1.5">
-            <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-              Recent Automatic Snapshots ({autoBackups.length})
-            </div>
+            <div className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Recent Automatic Snapshots ({autoBackups.length})</div>
             {loadingAutoBackups ? (
               <div className="flex items-center gap-2 rounded-none border border-white/[0.06] bg-[#0E1015] px-3 py-2.5 text-[11px] text-slate-400">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" />
-                Loading snapshots…
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#06C8C8]" />Loading snapshots…
               </div>
             ) : autoBackups.length === 0 ? (
               <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015] px-3 py-3 text-center text-[11px] text-slate-500">
@@ -240,21 +183,14 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
                       <p className="text-[10px] text-slate-500">{formatRelativeDate(snap.created_at)}</p>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      <span className="rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums">
-                        {formatBackupSize(snap.size_bytes)}
-                      </span>
+                      <span className="rounded-none border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums">{formatBackupSize(snap.size_bytes)}</span>
                       <button
                         type="button"
-                        onClick={() =>
-                          void arcusApi
-                            .openInstallFolder(snap.path)
-                            .catch((err) => pushToast(`Could not open folder: ${String(err)}`, 'error'))
-                        }
+                        onClick={() => void arcusApi.openInstallFolder(snap.path).catch((err) => pushToast(`Could not open folder: ${String(err)}`, 'error'))}
                         className="inline-flex items-center gap-1 rounded-none border border-white/12 bg-[#1A202E] px-2 py-0.5 text-[10px] text-slate-300 hover:border-[#06C8C8]/50 hover:text-white"
                         title="Open snapshot folder"
                       >
-                        <FolderOpen className="h-3 w-3" />
-                        Open Folder
+                        <FolderOpen className="h-3 w-3" />Open Folder
                       </button>
                       <button
                         type="button"
@@ -262,8 +198,7 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
                         onClick={() => setPendingRestorePath(snap.path)}
                         className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/35 bg-[#06C8C8]/10 px-2 py-0.5 text-[10px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20 disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        <RotateCcw className="h-3 w-3" />
-                        Restore
+                        <RotateCcw className="h-3 w-3" />Restore
                       </button>
                     </div>
                   </div>
@@ -285,62 +220,34 @@ export function DataTab({ onBeforeRestore, onAfterRestore }: DataTabProps) {
           </span>
         }
         description="Games removed & blacklisted from Arcus will be skipped during future syncs. Removing from blacklist never touches disk files."
-        headerAction={
-          blacklist.length > 0 && (
-            <InlineConfirmActions
-              label="Clear All"
-              confirmLabel="Confirm Clear All"
-              icon={<Trash2 className="h-3.5 w-3.5" />}
-              busy={clearingBlacklist}
-              onConfirm={async () => {
-                setClearingBlacklist(true);
-                try {
-                  await clearBlacklist();
-                } finally {
-                  setClearingBlacklist(false);
-                }
-              }}
-            />
-          )
-        }
-        className="space-y-3 p-4"
-      >
-        {blacklist.length > 0 && (
-          <SearchInput
-            value={blacklistSearch}
-            onChange={setBlacklistSearch}
-            placeholder="Search blacklisted titles or sources..."
-            className="bg-[#0E1015] py-1.5"
+        headerAction={blacklist.length > 0 && (
+          <InlineConfirmActions
+            label="Clear All"
+            confirmLabel="Confirm Clear All"
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+            busy={clearingBlacklist}
+            onConfirm={async () => { setClearingBlacklist(true); try { await clearBlacklist(); } finally { setClearingBlacklist(false); } }}
           />
         )}
-
+        className="space-y-3 p-4"
+      >
+        {blacklist.length > 0 && <SearchInput value={blacklistSearch} onChange={setBlacklistSearch} placeholder="Search blacklisted titles or sources..." className="bg-[#0E1015] py-1.5" />}
         <div className="space-y-2">
           {blacklist.length === 0 || filteredBlacklist.length === 0 ? (
             <div className="rounded-none border border-dashed border-white/10 bg-[#0E1015] p-5 text-center text-[12px] text-slate-500">
               {blacklist.length === 0 ? 'Blacklist is empty.' : <>No blacklisted items match &ldquo;{blacklistSearch}&rdquo;.</>}
             </div>
-          ) : (
-            filteredBlacklist.map((item) => (
-              <div
-                key={item.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-white/[0.08] bg-[#0E1015] px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-[12px] font-semibold text-slate-100">{item.title}</p>
-                  <p className="truncate text-[10px] text-slate-500">
-                    {formatLauncherLabel(item.source_type)} • {item.identifier}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void restoreBlacklistedItem(item.id)}
-                  className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20"
-                >
-                  Remove from Blacklist
-                </button>
+          ) : filteredBlacklist.map((item) => (
+            <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-white/[0.08] bg-[#0E1015] px-3 py-2">
+              <div className="min-w-0">
+                <p className="truncate text-[12px] font-semibold text-slate-100">{item.title}</p>
+                <p className="truncate text-[10px] text-slate-500">{formatLauncherLabel(item.source_type)} • {item.identifier}</p>
               </div>
-            ))
-          )}
+              <button type="button" onClick={() => void restoreBlacklistedItem(item.id)} className="shrink-0 rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/12 px-2.5 py-1 text-[12px] font-medium text-[#2DD4BF] hover:bg-[#06C8C8]/20">
+                Remove from Blacklist
+              </button>
+            </div>
+          ))}
         </div>
       </SectionCard>
     </>

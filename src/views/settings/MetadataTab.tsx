@@ -3,94 +3,46 @@ import { AlertTriangle, Check, KeyRound, Loader2, RefreshCw, RotateCcw } from 'l
 import { InlineConfirmActions, SectionCard } from '../../components/ui/SettingsPrimitives';
 import { useArcus } from '../../store/ArcusStore';
 import { arcusApi } from '../../lib/api';
-import type {
-  ArtworkProviderId,
-  MetadataProviderId,
-  MetadataRoutingKey,
-  SourceMetadataRoute,
-} from '../../types/arcus';
+import type { ArtworkProviderId, MetadataProviderId, MetadataRoutingKey, SourceMetadataRoute } from '../../types/arcus';
 import { compareNamesAZ, DEFAULT_SOURCE_METADATA_ROUTES, METADATA_ROUTING_KEYS } from '../../lib/format';
-import { CLS_BTN, CLS_BTN_PRIMARY, CLS_INPUT, CLS_INPUT_CARD, CLS_LABEL, SyncProgressBanner, TabHeader } from './shared';
+import { CLS_BTN, CLS_BTN_PRIMARY, CLS_INPUT, CLS_INPUT_CARD, CLS_LABEL, isSyncActive, SyncProgressBanner, TabHeader } from './shared';
 import { ARTWORK_PROVIDER_OPTIONS, METADATA_PROVIDER_OPTIONS, ROUTING_SOURCE_LABELS } from './types';
 
 function RouteSelect({
-  label,
-  value,
-  options,
-  includeNone,
-  disabledValue,
-  onChange,
+  label, value, options, includeNone, disabledValue, onChange,
 }: {
-  label: string;
-  value: string;
-  options: { value: string; label: string }[];
-  includeNone?: boolean;
-  disabledValue?: string;
-  onChange: (value: string) => void;
+  label: string; value: string; options: { value: string; label: string }[];
+  includeNone?: boolean; disabledValue?: string; onChange: (v: string) => void;
 }) {
   return (
     <label className="block">
       <span className={CLS_LABEL}>{label}</span>
       <select value={value} onChange={(e) => onChange(e.target.value)} className={`${CLS_INPUT_CARD} w-full px-2 text-[11px]`}>
         {includeNone && <option value="">None</option>}
-        {options.map((opt) => (
-          <option key={opt.value} value={opt.value} disabled={opt.value === disabledValue}>
-            {opt.label}
-          </option>
-        ))}
+        {options.map((o) => <option key={o.value} value={o.value} disabled={o.value === disabledValue}>{o.label}</option>)}
       </select>
     </label>
   );
 }
 
 function CredentialForm({
-  title,
-  saved,
-  testing,
-  clearing,
-  disableAny,
-  disableSubmit,
-  submitLabel,
-  inline,
-  onSubmit,
-  onClear,
-  children,
+  title, saved, testing, clearing, disableAny, disableSubmit, submitLabel, inline, onSubmit, onClear, children,
 }: {
-  title: string;
-  saved: boolean;
-  testing: boolean;
-  clearing: boolean;
-  disableAny: boolean;
-  disableSubmit: boolean;
-  submitLabel: string;
-  inline?: boolean;
-  onSubmit: () => void;
-  onClear: () => Promise<void>;
-  children: ReactNode;
+  title: string; saved: boolean; testing: boolean; clearing: boolean;
+  disableAny: boolean; disableSubmit: boolean; submitLabel: string; inline?: boolean;
+  onSubmit: () => void; onClear: () => Promise<void>; children: ReactNode;
 }) {
   const actions = (
     <>
       <button type="submit" disabled={disableSubmit} className={`${CLS_BTN_PRIMARY} px-3`}>
-        {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-        {submitLabel}
+        {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}{submitLabel}
       </button>
-      {saved && (
-        <InlineConfirmActions
-          label="Clear"
-          confirmLabel="Confirm Clear"
-          disabled={disableAny}
-          busy={clearing}
-          onConfirm={onClear}
-        />
-      )}
+      {saved && <InlineConfirmActions label="Clear" confirmLabel="Confirm Clear" disabled={disableAny} busy={clearing} onConfirm={onClear} />}
     </>
   );
   return (
     <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (!disableSubmit) onSubmit();
-      }}
+      onSubmit={(e) => { e.preventDefault(); if (!disableSubmit) onSubmit(); }}
       className="space-y-2.5 rounded-none border border-white/[0.08] bg-[#161B26] p-3.5"
     >
       <div className="flex items-center justify-between gap-2">
@@ -98,46 +50,20 @@ function CredentialForm({
           <KeyRound className="h-3.5 w-3.5 text-[#06C8C8]" />
           <h2 className="text-[13px] font-semibold text-slate-100">{title}</h2>
         </div>
-        {saved && (
-          <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">
-            Saved in DPAPI
-          </span>
-        )}
+        {saved && <span className="rounded-none border border-[#06C8C8]/40 bg-[#06C8C8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#2DD4BF]">Saved in DPAPI</span>}
       </div>
-      {inline ? (
-        <div className="flex flex-wrap gap-2">
-          {children}
-          {actions}
-        </div>
-      ) : (
-        <>
-          {children}
-          <div className="flex flex-wrap items-center gap-2">{actions}</div>
-        </>
-      )}
+      {inline ? <div className="flex flex-wrap gap-2">{children}{actions}</div> : <>{children}<div className="flex flex-wrap items-center gap-2">{actions}</div></>}
     </form>
   );
 }
 
 export function MetadataTab() {
-  const {
-    settings,
-    updateSettings,
-    syncStatus,
-    cancelSync,
-    bulkUpdateMetadata,
-    games,
-    refreshLibrary,
-    pushToast,
-  } = useArcus();
-
-  const isAnySyncRunning =
-    syncStatus.is_syncing || Object.values(syncStatus.stores).some((s) => s.is_running);
+  const { settings, updateSettings, syncStatus, cancelSync, bulkUpdateMetadata, games, refreshLibrary, pushToast } = useArcus();
+  const isAnySyncRunning = isSyncActive(syncStatus);
 
   const [overwriteArtwork, setOverwriteArtwork] = useState(false);
   const [selectedBulkStore, setSelectedBulkStore] = useState<MetadataRoutingKey>('gog');
   const [selectedBulkPlatform, setSelectedBulkPlatform] = useState('');
-
   const [igdbClientId, setIgdbClientId] = useState('');
   const [igdbSecret, setIgdbSecret] = useState('');
   const [sgdbKey, setSgdbKey] = useState('');
@@ -146,41 +72,22 @@ export function MetadataTab() {
 
   const availablePlatforms = useMemo(() => {
     const set = new Set<string>();
-    for (const game of games) {
-      for (const src of game.sources ?? []) {
-        const label = src.platform_label?.trim();
-        if (label) set.add(label);
-      }
-    }
+    for (const game of games) for (const src of game.sources ?? []) { const l = src.platform_label?.trim(); if (l) set.add(l); }
     return Array.from(set).sort(compareNamesAZ);
   }, [games]);
 
-  const activeBulkPlatform =
-    selectedBulkPlatform && availablePlatforms.includes(selectedBulkPlatform)
-      ? selectedBulkPlatform
-      : (availablePlatforms[0] ?? '');
+  const activeBulkPlatform = selectedBulkPlatform && availablePlatforms.includes(selectedBulkPlatform) ? selectedBulkPlatform : (availablePlatforms[0] ?? '');
 
   const handleTestCredentials = async (
-    kind: 'igdb' | 'sgdb',
-    hadExisting: boolean,
-    writes: [string, string][],
-    testFn: () => Promise<boolean>,
-    onSuccess: () => void,
-    messages: { ok: string; authFail: string; errorPrefix: string }
+    kind: 'igdb' | 'sgdb', hadExisting: boolean, writes: [string, string][], testFn: () => Promise<boolean>,
+    onSuccess: () => void, messages: { ok: string; authFail: string; errorPrefix: string }
   ) => {
     const written: string[] = [];
     setTestingKey(kind);
     try {
-      for (const [key, val] of writes) {
-        if (val) {
-          await arcusApi.saveCredential(key, val);
-          written.push(key);
-        }
-      }
-      if (await testFn()) {
-        onSuccess();
-        pushToast(messages.ok, 'success');
-      } else {
+      for (const [key, val] of writes) if (val) { await arcusApi.saveCredential(key, val); written.push(key); }
+      if (await testFn()) { onSuccess(); pushToast(messages.ok, 'success'); }
+      else {
         if (!hadExisting) for (const key of written) await arcusApi.saveCredential(key, '').catch(() => {});
         pushToast(messages.authFail, 'error');
       }
@@ -193,12 +100,7 @@ export function MetadataTab() {
     }
   };
 
-  const handleClearCredentials = async (
-    kind: 'igdb' | 'sgdb',
-    keys: string[],
-    onReset: () => void,
-    label: string
-  ) => {
+  const handleClearCredentials = async (kind: 'igdb' | 'sgdb', keys: string[], onReset: () => void, label: string) => {
     setClearingKey(kind);
     try {
       for (const key of keys) await arcusApi.saveCredential(key, '');
@@ -212,24 +114,18 @@ export function MetadataTab() {
     }
   };
 
-  const handleUpdateMetadataRoute = (key: MetadataRoutingKey, patch: Partial<SourceMetadataRoute>) => {
-    const current = settings.source_metadata_routes?.[key] ?? DEFAULT_SOURCE_METADATA_ROUTES[key];
-    const nextRoute: SourceMetadataRoute = { ...current, ...patch };
+  const handleUpdateRoute = (key: MetadataRoutingKey, patch: Partial<SourceMetadataRoute>) => {
+    const nextRoute: SourceMetadataRoute = { ...(settings.source_metadata_routes?.[key] ?? DEFAULT_SOURCE_METADATA_ROUTES[key]), ...patch };
     if (nextRoute.fallback && nextRoute.fallback === nextRoute.primary) nextRoute.fallback = null;
-    void updateSettings({
-      source_metadata_routes: { ...settings.source_metadata_routes, [key]: nextRoute },
-    });
+    void updateSettings({ source_metadata_routes: { ...settings.source_metadata_routes, [key]: nextRoute } });
   };
 
   const anyKeyBusy = testingKey !== 'none' || clearingKey !== 'none';
+  const clearIgdb = () => { setIgdbClientId(''); setIgdbSecret(''); };
 
   return (
     <>
-      <TabHeader
-        title="Metadata"
-        description="Configure per-source routing for Metadata, Cover Art, Background, and Clear Logo, plus optional API keys."
-      />
-
+      <TabHeader title="Metadata" description="Configure per-source routing for Metadata, Cover Art, Background, and Clear Logo, plus optional API keys." />
       <SyncProgressBanner syncStatus={syncStatus} fallbackMessage="Updating metadata…" onCancel={() => void cancelSync()} />
 
       <SectionCard
@@ -244,8 +140,7 @@ export function MetadataTab() {
             }}
             className={CLS_BTN}
           >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Reset Defaults
+            <RotateCcw className="h-3.5 w-3.5" />Reset Defaults
           </button>
         }
         className="space-y-3 p-4"
@@ -256,15 +151,17 @@ export function MetadataTab() {
             const coverVal: ArtworkProviderId = route.cover_artwork ?? route.artwork ?? 'same';
             const heroVal: ArtworkProviderId = route.hero_artwork ?? route.artwork ?? 'same';
             const logoVal: ArtworkProviderId = route.logo_artwork ?? 'steamgriddb';
-
             const missingWarnings = [
-              !settings.has_igdb_credentials &&
-                [route.primary, route.fallback, coverVal, heroVal, logoVal].includes('igdb') &&
-                'IGDB key missing',
-              !settings.has_steamgriddb_key &&
-                [coverVal, heroVal, logoVal].includes('steamgriddb') &&
-                'SteamGridDB key missing',
+              !settings.has_igdb_credentials && [route.primary, route.fallback, coverVal, heroVal, logoVal].includes('igdb') && 'IGDB key missing',
+              !settings.has_steamgriddb_key && [coverVal, heroVal, logoVal].includes('steamgriddb') && 'SteamGridDB key missing',
             ].filter(Boolean) as string[];
+            const selects = [
+              { label: 'Metadata', value: route.primary, options: METADATA_PROVIDER_OPTIONS, onChange: (v: string) => handleUpdateRoute(key, { primary: v as MetadataProviderId }) },
+              { label: 'Fallback', value: route.fallback === route.primary ? '' : (route.fallback ?? ''), options: METADATA_PROVIDER_OPTIONS, includeNone: true, disabledValue: route.primary, onChange: (v: string) => handleUpdateRoute(key, { fallback: v ? (v as MetadataProviderId) : null }) },
+              { label: 'Cover Art', value: coverVal, options: ARTWORK_PROVIDER_OPTIONS, onChange: (v: string) => handleUpdateRoute(key, { cover_artwork: v as ArtworkProviderId }) },
+              { label: 'Background', value: heroVal, options: ARTWORK_PROVIDER_OPTIONS, onChange: (v: string) => handleUpdateRoute(key, { hero_artwork: v as ArtworkProviderId }) },
+              { label: 'Clear Logo', value: logoVal, options: ARTWORK_PROVIDER_OPTIONS, onChange: (v: string) => handleUpdateRoute(key, { logo_artwork: v as ArtworkProviderId }) },
+            ];
 
             return (
               <div key={key} className="space-y-2.5 rounded-none border border-white/[0.06] bg-[#0E1015] p-3">
@@ -272,59 +169,17 @@ export function MetadataTab() {
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[12px] font-semibold text-slate-100">{ROUTING_SOURCE_LABELS[key]}</span>
                     {missingWarnings.map((msg) => (
-                      <span
-                        key={msg}
-                        className="inline-flex items-center gap-1 rounded-none border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
-                      >
-                        <AlertTriangle className="h-2.5 w-2.5" />
-                        {msg}
+                      <span key={msg} className="inline-flex items-center gap-1 rounded-none border border-amber-400/30 bg-amber-400/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                        <AlertTriangle className="h-2.5 w-2.5" />{msg}
                       </span>
                     ))}
                   </div>
-                  <button
-                    type="button"
-                    disabled={isAnySyncRunning}
-                    onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork).catch(() => {})}
-                    className={`${CLS_BTN} text-[11px] font-medium`}
-                  >
-                    <RefreshCw className="h-3 w-3 text-[#06C8C8]" />
-                    Update Metadata
+                  <button type="button" disabled={isAnySyncRunning} onClick={() => void bulkUpdateMetadata('store', key, overwriteArtwork).catch(() => {})} className={`${CLS_BTN} text-[11px] font-medium`}>
+                    <RefreshCw className="h-3 w-3 text-[#06C8C8]" />Update Metadata
                   </button>
                 </div>
-
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
-                  <RouteSelect
-                    label="Metadata"
-                    value={route.primary}
-                    options={METADATA_PROVIDER_OPTIONS}
-                    onChange={(v) => handleUpdateMetadataRoute(key, { primary: v as MetadataProviderId })}
-                  />
-                  <RouteSelect
-                    label="Fallback"
-                    value={route.fallback === route.primary ? '' : (route.fallback ?? '')}
-                    options={METADATA_PROVIDER_OPTIONS}
-                    includeNone
-                    disabledValue={route.primary}
-                    onChange={(v) => handleUpdateMetadataRoute(key, { fallback: v ? (v as MetadataProviderId) : null })}
-                  />
-                  <RouteSelect
-                    label="Cover Art"
-                    value={coverVal}
-                    options={ARTWORK_PROVIDER_OPTIONS}
-                    onChange={(v) => handleUpdateMetadataRoute(key, { cover_artwork: v as ArtworkProviderId })}
-                  />
-                  <RouteSelect
-                    label="Background"
-                    value={heroVal}
-                    options={ARTWORK_PROVIDER_OPTIONS}
-                    onChange={(v) => handleUpdateMetadataRoute(key, { hero_artwork: v as ArtworkProviderId })}
-                  />
-                  <RouteSelect
-                    label="Clear Logo"
-                    value={logoVal}
-                    options={ARTWORK_PROVIDER_OPTIONS}
-                    onChange={(v) => handleUpdateMetadataRoute(key, { logo_artwork: v as ArtworkProviderId })}
-                  />
+                  {selects.map((s) => <RouteSelect key={s.label} {...s} />)}
                 </div>
               </div>
             );
@@ -340,23 +195,11 @@ export function MetadataTab() {
           <div className="space-y-1.5 rounded-none border border-white/[0.06] bg-[#0E1015] p-3">
             <span className={CLS_LABEL}>By Store</span>
             <div className="flex items-center gap-2">
-              <select
-                value={selectedBulkStore}
-                onChange={(e) => setSelectedBulkStore(e.target.value as MetadataRoutingKey)}
-                className={`${CLS_INPUT_CARD} min-w-0 flex-1`}
-              >
-                {METADATA_ROUTING_KEYS.map((key) => (
-                  <option key={key} value={key}>{ROUTING_SOURCE_LABELS[key]}</option>
-                ))}
+              <select value={selectedBulkStore} onChange={(e) => setSelectedBulkStore(e.target.value as MetadataRoutingKey)} className={`${CLS_INPUT_CARD} min-w-0 flex-1`}>
+                {METADATA_ROUTING_KEYS.map((key) => <option key={key} value={key}>{ROUTING_SOURCE_LABELS[key]}</option>)}
               </select>
-              <button
-                type="button"
-                disabled={isAnySyncRunning}
-                onClick={() => void bulkUpdateMetadata('store', selectedBulkStore, overwriteArtwork).catch(() => {})}
-                className={`${CLS_BTN_PRIMARY} shrink-0`}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Update Store
+              <button type="button" disabled={isAnySyncRunning} onClick={() => void bulkUpdateMetadata('store', selectedBulkStore, overwriteArtwork).catch(() => {})} className={`${CLS_BTN_PRIMARY} shrink-0`}>
+                <RefreshCw className="h-3.5 w-3.5" />Update Store
               </button>
             </div>
           </div>
@@ -364,42 +207,20 @@ export function MetadataTab() {
           <div className="space-y-1.5 rounded-none border border-white/[0.06] bg-[#0E1015] p-3">
             <span className={CLS_LABEL}>By Platform</span>
             <div className="flex items-center gap-2">
-              <select
-                value={activeBulkPlatform}
-                disabled={availablePlatforms.length === 0}
-                onChange={(e) => setSelectedBulkPlatform(e.target.value)}
-                className={`${CLS_INPUT_CARD} min-w-0 flex-1 disabled:opacity-50`}
-              >
-                {availablePlatforms.length === 0 ? (
-                  <option value="">No platforms in library</option>
-                ) : (
-                  availablePlatforms.map((plat) => <option key={plat} value={plat}>{plat}</option>)
-                )}
+              <select value={activeBulkPlatform} disabled={availablePlatforms.length === 0} onChange={(e) => setSelectedBulkPlatform(e.target.value)} className={`${CLS_INPUT_CARD} min-w-0 flex-1 disabled:opacity-50`}>
+                {availablePlatforms.length === 0 ? <option value="">No platforms in library</option> : availablePlatforms.map((plat) => <option key={plat} value={plat}>{plat}</option>)}
               </select>
-              <button
-                type="button"
-                disabled={isAnySyncRunning || !activeBulkPlatform}
-                onClick={() => void bulkUpdateMetadata('platform', activeBulkPlatform, overwriteArtwork).catch(() => {})}
-                className={`${CLS_BTN_PRIMARY} shrink-0`}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Update Platform
+              <button type="button" disabled={isAnySyncRunning || !activeBulkPlatform} onClick={() => void bulkUpdateMetadata('platform', activeBulkPlatform, overwriteArtwork).catch(() => {})} className={`${CLS_BTN_PRIMARY} shrink-0`}>
+                <RefreshCw className="h-3.5 w-3.5" />Update Platform
               </button>
             </div>
           </div>
         </div>
 
         <label className="flex cursor-pointer items-center gap-2.5 text-[12px] text-slate-200">
-          <input
-            type="checkbox"
-            checked={overwriteArtwork}
-            onChange={(e) => setOverwriteArtwork(e.target.checked)}
-            className="h-3.5 w-3.5 accent-[#06C8C8]"
-          />
+          <input type="checkbox" checked={overwriteArtwork} onChange={(e) => setOverwriteArtwork(e.target.checked)} className="h-3.5 w-3.5 accent-[#06C8C8]" />
           <span>Overwrite existing artwork</span>
-          <span className="text-[11px] text-slate-500">
-            (Leave unchecked to keep existing and custom artwork safe)
-          </span>
+          <span className="text-[11px] text-slate-500">(Leave unchecked to keep existing and custom artwork safe)</span>
         </label>
       </SectionCard>
 
@@ -412,12 +233,8 @@ export function MetadataTab() {
         </div>
         <div className="flex flex-wrap gap-2">
           {(['GOG', 'Steam', 'LaunchBox'] as const).map((provider) => (
-            <span
-              key={provider}
-              className="inline-flex items-center gap-1.5 rounded-none border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300"
-            >
-              <Check className="h-3 w-3" />
-              {provider} — Ready out of the box
+            <span key={provider} className="inline-flex items-center gap-1.5 rounded-none border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-medium text-emerald-300">
+              <Check className="h-3 w-3" />{provider} — Ready out of the box
             </span>
           ))}
         </div>
@@ -431,37 +248,13 @@ export function MetadataTab() {
         disableAny={anyKeyBusy}
         disableSubmit={anyKeyBusy || (!settings.has_igdb_credentials && (!igdbClientId.trim() || !igdbSecret.trim()))}
         submitLabel="Save & Test IGDB"
-        onSubmit={() =>
-          void handleTestCredentials(
-            'igdb',
-            Boolean(settings.has_igdb_credentials),
-            [
-              ['igdb_client_id', igdbClientId.trim()],
-              ['igdb_client_secret', igdbSecret.trim()],
-            ],
-            () => arcusApi.testIgdbConnection(),
-            () => {
-              setIgdbClientId('');
-              setIgdbSecret('');
-            },
-            {
-              ok: 'IGDB connection verified & saved',
-              authFail: 'IGDB authentication failed — check Twitch Client ID & Secret',
-              errorPrefix: 'IGDB test failed',
-            }
-          )
-        }
-        onClear={() =>
-          handleClearCredentials(
-            'igdb',
-            ['igdb_client_id', 'igdb_client_secret'],
-            () => {
-              setIgdbClientId('');
-              setIgdbSecret('');
-            },
-            'IGDB credentials'
-          )
-        }
+        onSubmit={() => void handleTestCredentials(
+          'igdb', Boolean(settings.has_igdb_credentials),
+          [['igdb_client_id', igdbClientId.trim()], ['igdb_client_secret', igdbSecret.trim()]],
+          () => arcusApi.testIgdbConnection(), clearIgdb,
+          { ok: 'IGDB connection verified & saved', authFail: 'IGDB authentication failed — check Twitch Client ID & Secret', errorPrefix: 'IGDB test failed' }
+        )}
+        onClear={() => handleClearCredentials('igdb', ['igdb_client_id', 'igdb_client_secret'], clearIgdb, 'IGDB credentials')}
       >
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <input value={igdbClientId} onChange={(e) => setIgdbClientId(e.target.value)} placeholder="Twitch Client ID" className={CLS_INPUT} />
@@ -478,20 +271,12 @@ export function MetadataTab() {
         disableSubmit={anyKeyBusy || (!settings.has_steamgriddb_key && !sgdbKey.trim())}
         submitLabel="Save & Test Key"
         inline
-        onSubmit={() =>
-          void handleTestCredentials(
-            'sgdb',
-            Boolean(settings.has_steamgriddb_key),
-            [['steamgriddb_api_key', sgdbKey.trim()]],
-            () => arcusApi.testSteamGridDbConnection(),
-            () => setSgdbKey(''),
-            {
-              ok: 'SteamGridDB connection verified & saved',
-              authFail: 'SteamGridDB verification failed — check your API key',
-              errorPrefix: 'SteamGridDB test failed',
-            }
-          )
-        }
+        onSubmit={() => void handleTestCredentials(
+          'sgdb', Boolean(settings.has_steamgriddb_key),
+          [['steamgriddb_api_key', sgdbKey.trim()]],
+          () => arcusApi.testSteamGridDbConnection(), () => setSgdbKey(''),
+          { ok: 'SteamGridDB connection verified & saved', authFail: 'SteamGridDB verification failed — check your API key', errorPrefix: 'SteamGridDB test failed' }
+        )}
         onClear={() => handleClearCredentials('sgdb', ['steamgriddb_api_key'], () => setSgdbKey(''), 'SteamGridDB key')}
       >
         <input type="password" value={sgdbKey} onChange={(e) => setSgdbKey(e.target.value)} placeholder="SteamGridDB API Key" className={`${CLS_INPUT} flex-1`} />

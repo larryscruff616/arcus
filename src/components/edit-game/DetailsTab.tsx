@@ -1,156 +1,63 @@
 import type { RefObject } from 'react';
 import { ChevronDown, Layers, Search, X } from 'lucide-react';
-import type {
-  CompletionStatus,
-  ControllerSupport,
-  EditionTag,
-  Game,
-  GenerationRule,
-} from '../../types/arcus';
-import {
-  CONTROLLER_LABELS,
-  EDITION_TAG_LABELS,
-  STATUS_LABELS,
-  toSmartTitleCase,
-} from '../../lib/format';
+import type { CompletionStatus, ControllerSupport, EditionTag, Game, GenerationRule } from '../../types/arcus';
+import { CONTROLLER_LABELS, EDITION_TAG_LABELS, STATUS_LABELS, toSmartTitleCase } from '../../lib/format';
 import { CollectionPicker } from '../CollectionPicker';
 import { PortalDropdown, type CollectionPickerItem } from './PortalDropdown';
 
 export type TriLock = 'mixed' | 'locked' | 'unlocked';
 export type DropdownKey = 'franchise' | 'main' | 'sub';
 
-const INPUT_CLS =
-  'w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50';
+const INPUT_CLS = 'w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50';
+const FIELD_LABEL = 'mb-1 block text-[11px] font-medium text-slate-400';
 
-function TextField({
-  label,
-  value,
-  disabled,
-  type = 'text',
-  placeholder,
-  onChange,
-  onBlur,
-}: {
-  label: string;
-  value: string;
-  disabled?: boolean;
-  type?: 'text' | 'date';
-  placeholder?: string;
-  onChange: (val: string) => void;
-  onBlur?: () => void;
+function TextField({ label, value, disabled, type = 'text', placeholder, onChange, onBlur }: {
+  label: string; value: string; disabled?: boolean; type?: 'text' | 'date'; placeholder?: string;
+  onChange: (val: string) => void; onBlur?: () => void;
 }) {
   return (
     <label className="block">
-      <span className="mb-1 block text-[11px] font-medium text-slate-400">{label}</span>
-      <input
-        type={type}
-        disabled={disabled}
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-        onBlur={onBlur}
-        className={INPUT_CLS}
-      />
+      <span className={FIELD_LABEL}>{label}</span>
+      <input type={type} disabled={disabled} value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} onBlur={onBlur} className={INPUT_CLS} />
     </label>
   );
 }
 
-function SelectField({
-  label,
-  value,
-  showMixed,
-  onChange,
-  options,
-}: {
-  label: string;
-  value: string;
-  showMixed: boolean;
-  onChange: (val: string) => void;
-  options: { value: string; label: string }[];
+function SelectField({ label, value, showMixed, onChange, options }: {
+  label: string; value: string; showMixed: boolean; onChange: (val: string) => void; options: { value: string; label: string }[];
 }) {
   return (
     <label className="block">
-      <span className="mb-1 block text-[11px] font-medium text-slate-400">{label}</span>
+      <span className={FIELD_LABEL}>{label}</span>
       <select value={value} onChange={(e) => onChange(e.target.value)} className={INPUT_CLS}>
         {showMixed && <option value="__mixed__">— Mixed —</option>}
-        {options.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
+        {options.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
       </select>
     </label>
   );
 }
 
-function LockCheckbox({
-  inputRef,
-  lock,
-  title,
-  onChange,
-}: {
-  inputRef: RefObject<HTMLInputElement | null>;
-  lock: TriLock;
-  title: string;
-  onChange: (next: TriLock) => void;
+function LockCheckbox({ inputRef, lock, title, onChange }: {
+  inputRef: RefObject<HTMLInputElement | null>; lock: TriLock; title: string; onChange: (next: TriLock) => void;
 }) {
   return (
-    <label
-      title={title}
-      className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-400 select-none hover:text-slate-200"
-    >
-      <input
-        ref={inputRef}
-        type="checkbox"
-        checked={lock === 'locked'}
-        onChange={(e) => onChange(e.target.checked ? 'locked' : 'unlocked')}
-        className="h-3.5 w-3.5 rounded-none accent-[#06C8C8]"
-      />
+    <label title={title} className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-400 select-none hover:text-slate-200">
+      <input ref={inputRef} type="checkbox" checked={lock === 'locked'} onChange={(e) => onChange(e.target.checked ? 'locked' : 'unlocked')} className="h-3.5 w-3.5 rounded-none accent-[#06C8C8]" />
       Lock
     </label>
   );
 }
 
 function PickerDropdownField({
-  triggerRef,
-  open,
-  disabled,
-  labelText,
-  muted,
-  onToggle,
-  onClose,
-  items,
-  placeholder,
-  selectedId,
-  showUnchanged,
-  unchangedActive,
-  onSelectUnchanged,
-  standaloneLabel,
-  standaloneActive,
-  onSelectStandalone,
-  onSelect,
-  onCreate,
-  emptyLabel,
+  triggerRef, open, disabled, labelText, muted, onToggle, onClose, items, placeholder, selectedId,
+  showUnchanged, unchangedActive, onSelectUnchanged, standaloneLabel, standaloneActive, onSelectStandalone,
+  onSelect, onCreate, emptyLabel,
 }: {
-  triggerRef: RefObject<HTMLButtonElement | null>;
-  open: boolean;
-  disabled?: boolean;
-  labelText: string;
-  muted: boolean;
-  onToggle: () => void;
-  onClose: () => void;
-  items: CollectionPickerItem[];
-  placeholder: string;
-  selectedId: string | null;
-  showUnchanged?: boolean;
-  unchangedActive?: boolean;
-  onSelectUnchanged?: () => void;
-  standaloneLabel: string;
-  standaloneActive: boolean;
-  onSelectStandalone: () => void;
-  onSelect: (id: string) => void;
-  onCreate: (name: string) => void;
-  emptyLabel: string;
+  triggerRef: RefObject<HTMLButtonElement | null>; open: boolean; disabled?: boolean; labelText: string; muted: boolean;
+  onToggle: () => void; onClose: () => void; items: CollectionPickerItem[]; placeholder: string; selectedId: string | null;
+  showUnchanged?: boolean; unchangedActive?: boolean; onSelectUnchanged?: () => void;
+  standaloneLabel: string; standaloneActive: boolean; onSelectStandalone: () => void;
+  onSelect: (id: string) => void; onCreate: (name: string) => void; emptyLabel: string;
 }) {
   return (
     <div className="relative">
@@ -161,68 +68,37 @@ function PickerDropdownField({
         onClick={onToggle}
         className="flex w-full items-center justify-between rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 transition-colors hover:border-white/20 focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
       >
-        <span className={`truncate ${muted ? 'text-slate-400' : 'text-slate-100'}`}>
-          {labelText}
-        </span>
-        <ChevronDown
-          className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`}
-        />
+        <span className={`truncate ${muted ? 'text-slate-400' : 'text-slate-100'}`}>{labelText}</span>
+        <ChevronDown className={`ml-2 h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
       <PortalDropdown anchorRef={triggerRef} open={open && !disabled} onClose={onClose}>
         <CollectionPicker
-          items={items}
-          placeholder={placeholder}
-          selectedId={selectedId}
-          showUnchanged={showUnchanged}
-          unchangedLabel="Keep Unchanged (Mixed)"
-          unchangedActive={unchangedActive}
-          onSelectUnchanged={onSelectUnchanged}
-          showStandalone
-          standaloneLabel={standaloneLabel}
-          standaloneActive={standaloneActive}
-          onSelectStandalone={onSelectStandalone}
-          onSelect={onSelect}
-          onCreate={onCreate}
-          emptyLabel={emptyLabel}
-          autoFocusSearch
-          className="w-full"
-          listClassName="max-h-[min(320px,40vh)]"
+          items={items} placeholder={placeholder} selectedId={selectedId}
+          showUnchanged={showUnchanged} unchangedLabel="Keep Unchanged (Mixed)" unchangedActive={unchangedActive} onSelectUnchanged={onSelectUnchanged}
+          showStandalone standaloneLabel={standaloneLabel} standaloneActive={standaloneActive} onSelectStandalone={onSelectStandalone}
+          onSelect={onSelect} onCreate={onCreate} emptyLabel={emptyLabel}
+          autoFocusSearch className="w-full" listClassName="max-h-[min(320px,40vh)]"
         />
       </PortalDropdown>
     </div>
   );
 }
 
-interface DetailsTabProps {
+export interface DetailsTabProps {
   isBulk: boolean;
   singleGame: Game | undefined;
   onOpenMetaSearch: () => void;
   isTouched: (key: string) => boolean;
   markTouched: (key: string, on?: boolean) => void;
   initials: { title: string; sortTitle: string; dev: string; pub: string };
-  bulkMixed: {
-    dev: boolean;
-    pub: boolean;
-    ctrl: boolean;
-    status: boolean;
-    gen: boolean;
-    edition: boolean;
-    extraGens: boolean;
-  };
-  title: string;
-  setTitle: (val: string) => void;
-  sortTitle: string;
-  setSortTitle: (val: string) => void;
-  releaseDate: string;
-  setReleaseDate: (val: string) => void;
-  developer: string;
-  setDeveloper: (val: string) => void;
-  publisher: string;
-  setPublisher: (val: string) => void;
-  franchise: string;
-  setFranchise: (val: string) => void;
-  franchiseLock: TriLock;
-  setFranchiseLock: (val: TriLock) => void;
+  bulkMixed: { dev: boolean; pub: boolean; ctrl: boolean; status: boolean; gen: boolean; edition: boolean; extraGens: boolean };
+  title: string; setTitle: (val: string) => void;
+  sortTitle: string; setSortTitle: (val: string) => void;
+  releaseDate: string; setReleaseDate: (val: string) => void;
+  developer: string; setDeveloper: (val: string) => void;
+  publisher: string; setPublisher: (val: string) => void;
+  franchise: string; setFranchise: (val: string) => void;
+  franchiseLock: TriLock; setFranchiseLock: (val: TriLock) => void;
   franchiseLockInit: TriLock;
   franchiseLockRef: RefObject<HTMLInputElement | null>;
   franchiseTriggerRef: RefObject<HTMLButtonElement | null>;
@@ -233,32 +109,32 @@ interface DetailsTabProps {
   franchiseItems: CollectionPickerItem[];
   onSelectFranchise: (name: string) => void;
   onCreateFranchise: (rawName: string) => void;
-  controllerSupport: string;
-  setControllerSupport: (val: string) => void;
-  completionStatus: string;
-  setCompletionStatus: (val: string) => void;
-  generationId: string;
-  setGenerationId: (val: string) => void;
+  controllerSupport: string; setControllerSupport: (val: string) => void;
+  completionStatus: string; setCompletionStatus: (val: string) => void;
+  generationId: string; setGenerationId: (val: string) => void;
   autoDetectedGenLabel: string;
   generations: GenerationRule[];
-  editionTag: string;
-  setEditionTag: (val: string) => void;
-  allowReplaceMixedExtraGens: boolean;
-  setAllowReplaceMixedExtraGens: (val: boolean) => void;
+  editionTag: string; setEditionTag: (val: string) => void;
+  allowReplaceMixedExtraGens: boolean; setAllowReplaceMixedExtraGens: (val: boolean) => void;
   setExtraGenerationIds: (val: string[]) => void;
   visibleExtraGenIds: string[];
   availableExtraGenerations: GenerationRule[];
   onAddExtraGeneration: (genId: string) => void;
   onRemoveExtraGeneration: (genId: string) => void;
-  description: string;
-  setDescription: (val: string) => void;
+  description: string; setDescription: (val: string) => void;
 }
+
+const CTRL_OPTIONS = (['controller', 'km_only'] as ControllerSupport[]).map((o) => ({ value: o, label: CONTROLLER_LABELS[o] }));
+const STATUS_OPTIONS = (['unplayed', 'playing', 'completed'] as CompletionStatus[]).map((s) => ({ value: s, label: STATUS_LABELS[s] }));
+const EDITION_OPTIONS = [{ value: '', label: 'None' }, ...(['remaster', 'remake'] as EditionTag[]).map((t) => ({ value: t, label: EDITION_TAG_LABELS[t] }))];
 
 export function DetailsTab(p: DetailsTabProps) {
   const { isBulk, isTouched, markTouched, initials, bulkMixed } = p;
   const smartBlur = (val: string, initial: string, key: string, setter: (v: string) => void) => () => {
     if (isTouched(key) && val.trim() !== initial.trim()) setter(toSmartTitleCase(val));
   };
+  const setAndTouch = (key: string, setter: (v: string) => void) => (v: string) => { setter(v); markTouched(key); };
+  const bulkDisabledPh = isBulk ? 'Disabled when editing multiple games' : undefined;
 
   return (
     <div className="space-y-3">
@@ -276,62 +152,29 @@ export function DetailsTab(p: DetailsTabProps) {
       )}
 
       <TextField
-        label="Title"
-        disabled={isBulk}
-        value={isBulk ? '' : p.title}
-        placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-        onChange={(v) => {
-          p.setTitle(v);
-          markTouched('title');
-        }}
-        onBlur={isBulk ? undefined : smartBlur(p.title, initials.title, 'title', p.setTitle)}
+        label="Title" disabled={isBulk} value={isBulk ? '' : p.title} placeholder={bulkDisabledPh}
+        onChange={setAndTouch('title', p.setTitle)} onBlur={isBulk ? undefined : smartBlur(p.title, initials.title, 'title', p.setTitle)}
       />
 
       <div className="grid grid-cols-2 gap-3">
         <TextField
-          label="Sort Title"
-          disabled={isBulk}
-          value={isBulk ? '' : p.sortTitle}
-          placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-          onChange={(v) => {
-            p.setSortTitle(v);
-            markTouched('sortTitle');
-          }}
-          onBlur={isBulk ? undefined : smartBlur(p.sortTitle, initials.sortTitle, 'sortTitle', p.setSortTitle)}
+          label="Sort Title" disabled={isBulk} value={isBulk ? '' : p.sortTitle} placeholder={bulkDisabledPh}
+          onChange={setAndTouch('sortTitle', p.setSortTitle)} onBlur={isBulk ? undefined : smartBlur(p.sortTitle, initials.sortTitle, 'sortTitle', p.setSortTitle)}
         />
         <TextField
-          label="Release Date"
-          type={isBulk ? 'text' : 'date'}
-          disabled={isBulk}
-          value={isBulk ? '' : p.releaseDate}
-          placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-          onChange={(v) => {
-            p.setReleaseDate(v);
-            markTouched('releaseDate');
-          }}
+          label="Release Date" type={isBulk ? 'text' : 'date'} disabled={isBulk} value={isBulk ? '' : p.releaseDate} placeholder={bulkDisabledPh}
+          onChange={setAndTouch('releaseDate', p.setReleaseDate)}
         />
       </div>
 
       <div className="grid grid-cols-2 gap-3">
         <TextField
-          label="Developer"
-          value={p.developer}
-          placeholder={isBulk && bulkMixed.dev ? '— Mixed —' : undefined}
-          onChange={(v) => {
-            p.setDeveloper(v);
-            markTouched('dev');
-          }}
-          onBlur={smartBlur(p.developer, initials.dev, 'dev', p.setDeveloper)}
+          label="Developer" value={p.developer} placeholder={isBulk && bulkMixed.dev ? '— Mixed —' : undefined}
+          onChange={setAndTouch('dev', p.setDeveloper)} onBlur={smartBlur(p.developer, initials.dev, 'dev', p.setDeveloper)}
         />
         <TextField
-          label="Publisher"
-          value={p.publisher}
-          placeholder={isBulk && bulkMixed.pub ? '— Mixed —' : undefined}
-          onChange={(v) => {
-            p.setPublisher(v);
-            markTouched('pub');
-          }}
-          onBlur={smartBlur(p.publisher, initials.pub, 'pub', p.setPublisher)}
+          label="Publisher" value={p.publisher} placeholder={isBulk && bulkMixed.pub ? '— Mixed —' : undefined}
+          onChange={setAndTouch('pub', p.setPublisher)} onBlur={smartBlur(p.publisher, initials.pub, 'pub', p.setPublisher)}
         />
       </div>
 
@@ -339,102 +182,38 @@ export function DetailsTab(p: DetailsTabProps) {
         <div className="mb-1 flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-slate-400">Franchise</span>
           <LockCheckbox
-            inputRef={p.franchiseLockRef}
-            lock={p.franchiseLock}
-            title="Never override Franchise on metadata updates"
-            onChange={(next) => {
-              p.setFranchiseLock(next);
-              markTouched('franchiseLock');
-            }}
+            inputRef={p.franchiseLockRef} lock={p.franchiseLock} title="Never override Franchise on metadata updates"
+            onChange={(next) => { p.setFranchiseLock(next); markTouched('franchiseLock'); }}
           />
         </div>
         <PickerDropdownField
-          triggerRef={p.franchiseTriggerRef}
-          open={p.openDropdown === 'franchise'}
-          labelText={p.selectedFranchiseLabel}
-          muted={!p.franchise || p.franchise === '__unchanged__'}
-          onToggle={() => p.toggleDropdown('franchise')}
-          onClose={p.closeDropdowns}
-          items={p.franchiseItems}
-          placeholder="Search or create franchise..."
+          triggerRef={p.franchiseTriggerRef} open={p.openDropdown === 'franchise'} labelText={p.selectedFranchiseLabel}
+          muted={!p.franchise || p.franchise === '__unchanged__'} onToggle={() => p.toggleDropdown('franchise')} onClose={p.closeDropdowns}
+          items={p.franchiseItems} placeholder="Search or create franchise..."
           selectedId={p.franchise && p.franchise !== '__unchanged__' ? p.franchise : null}
-          showUnchanged={isBulk}
-          unchangedActive={p.franchise === '__unchanged__'}
+          showUnchanged={isBulk} unchangedActive={p.franchise === '__unchanged__'}
           onSelectUnchanged={() => {
-            p.setFranchise('__unchanged__');
-            markTouched('franchise', false);
-            p.setFranchiseLock(p.franchiseLockInit);
-            markTouched('franchiseLock', false);
+            p.setFranchise('__unchanged__'); markTouched('franchise', false);
+            p.setFranchiseLock(p.franchiseLockInit); markTouched('franchiseLock', false);
             p.closeDropdowns();
           }}
-          standaloneLabel="None"
-          standaloneActive={p.franchise === ''}
-          onSelectStandalone={() => p.onSelectFranchise('')}
-          onSelect={p.onSelectFranchise}
-          onCreate={p.onCreateFranchise}
+          standaloneLabel="None" standaloneActive={p.franchise === ''}
+          onSelectStandalone={() => p.onSelectFranchise('')} onSelect={p.onSelectFranchise} onCreate={p.onCreateFranchise}
           emptyLabel="No franchises yet"
         />
       </div>
 
       <div className="grid grid-cols-2 gap-3">
-        <SelectField
-          label="Controller Support"
-          value={p.controllerSupport}
-          showMixed={isBulk && bulkMixed.ctrl}
-          onChange={(v) => {
-            p.setControllerSupport(v);
-            markTouched('ctrl');
-          }}
-          options={(['controller', 'km_only'] as ControllerSupport[]).map((o) => ({
-            value: o,
-            label: CONTROLLER_LABELS[o],
-          }))}
-        />
-        <SelectField
-          label="Status"
-          value={p.completionStatus}
-          showMixed={isBulk && bulkMixed.status}
-          onChange={(v) => {
-            p.setCompletionStatus(v);
-            markTouched('status');
-          }}
-          options={(['unplayed', 'playing', 'completed'] as CompletionStatus[]).map((s) => ({
-            value: s,
-            label: STATUS_LABELS[s],
-          }))}
-        />
+        <SelectField label="Controller Support" value={p.controllerSupport} showMixed={isBulk && bulkMixed.ctrl} onChange={setAndTouch('ctrl', p.setControllerSupport)} options={CTRL_OPTIONS} />
+        <SelectField label="Status" value={p.completionStatus} showMixed={isBulk && bulkMixed.status} onChange={setAndTouch('status', p.setCompletionStatus)} options={STATUS_OPTIONS} />
       </div>
 
       <div className="grid grid-cols-2 gap-3">
         <SelectField
-          label="Generation"
-          value={p.generationId}
-          showMixed={isBulk && bulkMixed.gen}
-          onChange={(v) => {
-            p.setGenerationId(v);
-            markTouched('gen');
-          }}
-          options={[
-            { value: '', label: isBulk ? 'Auto (re-detect)' : `Auto (${p.autoDetectedGenLabel})` },
-            ...p.generations.map((r) => ({ value: r.id, label: r.name })),
-          ]}
+          label="Generation" value={p.generationId} showMixed={isBulk && bulkMixed.gen} onChange={setAndTouch('gen', p.setGenerationId)}
+          options={[{ value: '', label: isBulk ? 'Auto (re-detect)' : `Auto (${p.autoDetectedGenLabel})` }, ...p.generations.map((r) => ({ value: r.id, label: r.name }))]}
         />
-        <SelectField
-          label="Release Type"
-          value={p.editionTag}
-          showMixed={isBulk && bulkMixed.edition}
-          onChange={(v) => {
-            p.setEditionTag(v);
-            markTouched('edition');
-          }}
-          options={[
-            { value: '', label: 'None' },
-            ...(['remaster', 'remake'] as EditionTag[]).map((t) => ({
-              value: t,
-              label: EDITION_TAG_LABELS[t],
-            })),
-          ]}
-        />
+        <SelectField label="Release Type" value={p.editionTag} showMixed={isBulk && bulkMixed.edition} onChange={setAndTouch('edition', p.setEditionTag)} options={EDITION_OPTIONS} />
       </div>
 
       <div className="rounded-none border border-white/[0.06] bg-[#131722] px-3 py-2">
@@ -442,22 +221,12 @@ export function DetailsTab(p: DetailsTabProps) {
           <span className="text-[11px] font-medium text-slate-400">Additional Generations</span>
           <select
             value=""
-            disabled={
-              p.availableExtraGenerations.length === 0 ||
-              (isBulk && bulkMixed.extraGens && !p.allowReplaceMixedExtraGens)
-            }
-            onChange={(e) => {
-              p.onAddExtraGeneration(e.target.value);
-              e.target.value = '';
-            }}
+            disabled={p.availableExtraGenerations.length === 0 || (isBulk && bulkMixed.extraGens && !p.allowReplaceMixedExtraGens)}
+            onChange={(e) => { p.onAddExtraGeneration(e.target.value); e.target.value = ''; }}
             className="rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-45"
           >
             <option value="">+ Add Generation</option>
-            {p.availableExtraGenerations.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.name}
-              </option>
-            ))}
+            {p.availableExtraGenerations.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
           </select>
         </div>
 
@@ -466,17 +235,9 @@ export function DetailsTab(p: DetailsTabProps) {
             {p.visibleExtraGenIds.map((genId) => {
               const label = p.generations.find((r) => r.id === genId)?.name ?? genId;
               return (
-                <span
-                  key={genId}
-                  className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2 py-0.5 text-[11px] font-medium text-[#2DD4BF]"
-                >
+                <span key={genId} className="inline-flex items-center gap-1 rounded-none border border-[#06C8C8]/45 bg-[#06C8C8]/14 px-2 py-0.5 text-[11px] font-medium text-[#2DD4BF]">
                   <span className="max-w-[180px] truncate">{label}</span>
-                  <button
-                    type="button"
-                    onClick={() => p.onRemoveExtraGeneration(genId)}
-                    className="rounded-none p-0.5 hover:bg-[#06C8C8]/25 hover:text-white"
-                    aria-label={`Remove ${label}`}
-                  >
+                  <button type="button" onClick={() => p.onRemoveExtraGeneration(genId)} className="rounded-none p-0.5 hover:bg-[#06C8C8]/25 hover:text-white" aria-label={`Remove ${label}`}>
                     <X className="h-3 w-3" />
                   </button>
                 </span>
@@ -512,21 +273,14 @@ export function DetailsTab(p: DetailsTabProps) {
       </div>
 
       <label className="block">
-        <span className="mb-1 block text-[11px] font-medium text-slate-400">Synopsis</span>
-        <textarea
-          rows={3}
-          disabled={isBulk}
-          value={isBulk ? '' : p.description}
-          placeholder={isBulk ? 'Disabled when editing multiple games' : undefined}
-          onChange={(e) => p.setDescription(e.target.value)}
-          className={INPUT_CLS}
-        />
+        <span className={FIELD_LABEL}>Synopsis</span>
+        <textarea rows={3} disabled={isBulk} value={isBulk ? '' : p.description} placeholder={bulkDisabledPh} onChange={(e) => p.setDescription(e.target.value)} className={INPUT_CLS} />
       </label>
     </div>
   );
 }
 
-interface CollectionTabProps {
+export interface CollectionTabProps {
   isBulk: boolean;
   collectionLock: TriLock;
   seriesLockInit: TriLock;
@@ -534,14 +288,12 @@ interface CollectionTabProps {
   setCollectionLock: (val: TriLock) => void;
   markTouched: (key: string, on?: boolean) => void;
   setPendingAppliedSeriesId: (val: string | null) => void;
-  mainSeriesId: string;
-  setMainSeriesId: (val: string) => void;
+  mainSeriesId: string; setMainSeriesId: (val: string) => void;
   mainTriggerRef: RefObject<HTMLButtonElement | null>;
   selectedMainLabel: string;
   mainSeriesItems: CollectionPickerItem[];
   onCreateMainSeries: (name: string) => void;
-  subSeriesId: string;
-  setSubSeriesId: (val: string) => void;
+  subSeriesId: string; setSubSeriesId: (val: string) => void;
   canPickSub: boolean;
   subTriggerRef: RefObject<HTMLButtonElement | null>;
   selectedSubLabel: string;
@@ -572,74 +324,43 @@ export function CollectionTab(p: CollectionTabProps) {
             Collection Assignment
           </div>
           <LockCheckbox
-            inputRef={p.collectionLockRef}
-            lock={p.collectionLock}
-            title="Lock collection (never override on metadata updates)"
-            onChange={(next) => {
-              p.setCollectionLock(next);
-              p.markTouched('seriesLock');
-            }}
+            inputRef={p.collectionLockRef} lock={p.collectionLock} title="Lock collection (never override on metadata updates)"
+            onChange={(next) => { p.setCollectionLock(next); p.markTouched('seriesLock'); }}
           />
         </div>
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div className="block">
-            <span className="mb-1 block text-[11px] font-medium text-slate-400">
-              Main Collection
-            </span>
+            <span className={FIELD_LABEL}>Main Collection</span>
             <PickerDropdownField
-              triggerRef={p.mainTriggerRef}
-              open={p.openDropdown === 'main'}
-              labelText={p.selectedMainLabel}
+              triggerRef={p.mainTriggerRef} open={p.openDropdown === 'main'} labelText={p.selectedMainLabel}
               muted={!p.mainSeriesId || p.mainSeriesId === '__unchanged__'}
-              onToggle={() => p.toggleDropdown('main')}
-              onClose={p.closeDropdowns}
-              items={p.mainSeriesItems}
-              placeholder="Search or create collection..."
+              onToggle={() => p.toggleDropdown('main')} onClose={p.closeDropdowns}
+              items={p.mainSeriesItems} placeholder="Search or create collection..."
               selectedId={p.mainSeriesId && p.mainSeriesId !== '__unchanged__' ? p.mainSeriesId : null}
-              showUnchanged={p.isBulk}
-              unchangedActive={p.mainSeriesId === '__unchanged__'}
+              showUnchanged={p.isBulk} unchangedActive={p.mainSeriesId === '__unchanged__'}
               onSelectUnchanged={() => {
-                p.setMainSeriesId('__unchanged__');
-                p.setSubSeriesId('');
-                p.setPendingAppliedSeriesId(null);
-                p.markTouched('series', false);
-                p.setCollectionLock(p.seriesLockInit);
-                p.markTouched('seriesLock', false);
+                p.setMainSeriesId('__unchanged__'); p.setSubSeriesId(''); p.setPendingAppliedSeriesId(null);
+                p.markTouched('series', false); p.setCollectionLock(p.seriesLockInit); p.markTouched('seriesLock', false);
                 p.closeDropdowns();
               }}
-              standaloneLabel="None / Standalone"
-              standaloneActive={p.mainSeriesId === ''}
-              onSelectStandalone={() => applySeriesChange('', '')}
-              onSelect={(id) => applySeriesChange(id, '')}
-              onCreate={p.onCreateMainSeries}
-              emptyLabel="No collections yet"
+              standaloneLabel="None / Standalone" standaloneActive={p.mainSeriesId === ''}
+              onSelectStandalone={() => applySeriesChange('', '')} onSelect={(id) => applySeriesChange(id, '')}
+              onCreate={p.onCreateMainSeries} emptyLabel="No collections yet"
             />
           </div>
 
           <div className="block">
-            <span className="mb-1 block text-[11px] font-medium text-slate-400">
-              Sub-Collection (Optional)
-            </span>
+            <span className={FIELD_LABEL}>Sub-Collection (Optional)</span>
             <PickerDropdownField
-              triggerRef={p.subTriggerRef}
-              open={p.openDropdown === 'sub'}
-              disabled={!p.canPickSub}
-              labelText={p.selectedSubLabel}
-              muted={!p.subSeriesId}
-              onToggle={() => {
-                if (p.canPickSub) p.toggleDropdown('sub');
-              }}
-              onClose={p.closeDropdowns}
-              items={p.subSeriesItems}
-              placeholder="Search or create sub-collection..."
+              triggerRef={p.subTriggerRef} open={p.openDropdown === 'sub'} disabled={!p.canPickSub}
+              labelText={p.selectedSubLabel} muted={!p.subSeriesId}
+              onToggle={() => { if (p.canPickSub) p.toggleDropdown('sub'); }} onClose={p.closeDropdowns}
+              items={p.subSeriesItems} placeholder="Search or create sub-collection..."
               selectedId={p.subSeriesId || null}
-              standaloneLabel="None (place in Main Collection)"
-              standaloneActive={!p.subSeriesId}
-              onSelectStandalone={() => applySeriesChange(null, '')}
-              onSelect={(id) => applySeriesChange(null, id)}
-              onCreate={p.onCreateSubSeries}
-              emptyLabel="No sub-collections yet"
+              standaloneLabel="None (place in Main Collection)" standaloneActive={!p.subSeriesId}
+              onSelectStandalone={() => applySeriesChange(null, '')} onSelect={(id) => applySeriesChange(null, id)}
+              onCreate={p.onCreateSubSeries} emptyLabel="No sub-collections yet"
             />
           </div>
         </div>

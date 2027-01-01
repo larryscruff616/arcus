@@ -44,6 +44,69 @@ fn read_sheet_text(path: &Path) -> Option<String> {
     }
 }
 
+fn file_ext_norm(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(normalize_ext)
+        .unwrap_or_default()
+}
+
+fn file_stem_lower(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+fn record_sheet_refs(path: &Path, ext: &str, parent: &Path, out: &mut HashSet<PathBuf>) {
+    let Some(content) = read_sheet_text(path) else { return };
+    let mut skipped_count = false;
+    for raw in content.lines() {
+        let trimmed = raw.trim().trim_start_matches('\u{FEFF}');
+        let referenced = match ext {
+            ".cue" => {
+                let bytes = trimmed.as_bytes();
+                if bytes.len() < 5 || !bytes[..4].eq_ignore_ascii_case(b"FILE") || !bytes[4].is_ascii_whitespace() {
+                    continue;
+                }
+                let rest = trimmed[4..].trim_start();
+                if let Some(after) = rest.strip_prefix('"') {
+                    after.split('"').next().unwrap_or("")
+                } else {
+                    rest.split_whitespace().next().unwrap_or("")
+                }
+            }
+            ".gdi" => {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !skipped_count {
+                    skipped_count = true;
+                    if trimmed.parse::<usize>().is_ok() {
+                        continue;
+                    }
+                }
+                if let Some(q) = trimmed.find('"') {
+                    trimmed[q + 1..].split('"').next().unwrap_or("")
+                } else {
+                    trimmed.split_whitespace().nth(4).unwrap_or("")
+                }
+            }
+            ".m3u" => {
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                trimmed
+            }
+            _ => continue,
+        };
+        let ref_trim = referenced.trim();
+        if !ref_trim.is_empty() {
+            out.insert(normalize_path_key(&parent.join(ref_trim)));
+        }
+    }
+}
+
 /// Same as `filter_and_group_roms`, additionally attaching `emulator_profile_id`.
 pub fn filter_and_group_roms_with_profile(
     files: &[PathBuf],
@@ -53,123 +116,37 @@ pub fn filter_and_group_roms_with_profile(
     group_multi_disc: bool,
 ) -> Vec<DiscoveredGame> {
     // 1. Track cue/gdi/ccd stems per directory AND explicit FILE/track references inside
-    // .cue/.gdi sheets so Redump multi-track .bin files are hidden.
+    // .cue/.gdi/.m3u sheets so Redump multi-track .bin files are hidden.
     let mut sheet_stems: HashSet<(PathBuf, String)> = HashSet::new();
     let mut sheet_referenced: HashSet<PathBuf> = HashSet::new();
     let mut m3u_referenced: HashSet<PathBuf> = HashSet::new();
-    let mut m3u_files: Vec<PathBuf> = Vec::new();
 
     for path in files {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(normalize_ext)
-            .unwrap_or_default();
-        let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-
+        let ext = file_ext_norm(path);
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
         if matches!(ext.as_str(), ".cue" | ".gdi" | ".ccd") {
-            sheet_stems.insert((normalize_path_key(&parent), stem));
-            if ext == ".cue" {
-                if let Some(content) = read_sheet_text(path) {
-                    for line in content.lines() {
-                        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-                        let bytes = trimmed.as_bytes();
-                        if bytes.len() < 5 || !bytes[..4].eq_ignore_ascii_case(b"FILE") {
-                            continue;
-                        }
-                        if !bytes[4].is_ascii_whitespace() {
-                            continue;
-                        }
-                        let rest = trimmed[4..].trim_start();
-                        let referenced = if let Some(after_quote) = rest.strip_prefix('"') {
-                            after_quote.split('"').next().unwrap_or("")
-                        } else {
-                            rest.split_whitespace().next().unwrap_or("")
-                        };
-                        let ref_trim = referenced.trim();
-                        if !ref_trim.is_empty() {
-                            sheet_referenced.insert(normalize_path_key(&parent.join(ref_trim)));
-                        }
-                    }
-                }
-            } else if ext == ".gdi" {
-                if let Some(content) = read_sheet_text(path) {
-                    let mut skipped_count_line = false;
-                    for line in content.lines() {
-                        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if !skipped_count_line {
-                            skipped_count_line = true;
-                            if trimmed.parse::<usize>().is_ok() {
-                                continue;
-                            }
-                        }
-                        let referenced = if let Some(start_q) = trimmed.find('"') {
-                            let after = &trimmed[start_q + 1..];
-                            after.split('"').next().unwrap_or("")
-                        } else {
-                            trimmed.split_whitespace().nth(4).unwrap_or("")
-                        };
-                        let ref_trim = referenced.trim();
-                        if !ref_trim.is_empty() {
-                            sheet_referenced.insert(normalize_path_key(&parent.join(ref_trim)));
-                        }
-                    }
-                }
-            }
+            sheet_stems.insert((normalize_path_key(parent), file_stem_lower(path)));
+            record_sheet_refs(path, &ext, parent, &mut sheet_referenced);
         } else if ext == ".m3u" {
-            m3u_files.push(path.clone());
-            if let Some(content) = read_sheet_text(path) {
-                for line in content.lines() {
-                    let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-                    if trimmed.is_empty() || trimmed.starts_with('#') {
-                        continue;
-                    }
-                    let target = parent.join(trimmed);
-                    m3u_referenced.insert(normalize_path_key(&target));
-                }
-            }
+            record_sheet_refs(path, &ext, parent, &mut m3u_referenced);
         }
     }
 
     // 2. Filter out .bin/.raw files superseded by a .cue/.gdi/.ccd sheet and files owned by an .m3u.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for path in files {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(normalize_ext)
-            .unwrap_or_default();
-        let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let path_key = normalize_path_key(path);
-
-        if matches!(ext.as_str(), ".bin" | ".img")
-            && sheet_stems.contains(&(normalize_path_key(&parent), stem))
-        {
-            continue;
-        }
-        if !matches!(ext.as_str(), ".cue" | ".gdi" | ".ccd" | ".m3u")
-            && sheet_referenced.contains(&path_key)
-        {
-            continue;
-        }
-        if group_multi_disc && ext != ".m3u" && m3u_referenced.contains(&path_key) {
-            continue;
-        }
-        candidates.push(path.clone());
-    }
+    let mut candidates: Vec<PathBuf> = files
+        .iter()
+        .filter(|path| {
+            let ext = file_ext_norm(path);
+            let parent = path.parent().unwrap_or_else(|| Path::new(""));
+            let path_key = normalize_path_key(path);
+            !(matches!(ext.as_str(), ".bin" | ".img")
+                && sheet_stems.contains(&(normalize_path_key(parent), file_stem_lower(path))))
+                && !(!matches!(ext.as_str(), ".cue" | ".gdi" | ".ccd" | ".m3u")
+                    && sheet_referenced.contains(&path_key))
+                && !(group_multi_disc && ext != ".m3u" && m3u_referenced.contains(&path_key))
+        })
+        .cloned()
+        .collect();
 
     // 3. Sort deterministically so `(Disc 1)` is always chosen as the primary file.
     candidates.sort_by(|a, b| {
@@ -290,7 +267,6 @@ pub fn filter_and_group_roms_with_profile(
         }
     }
 
-    let _ = m3u_files;
     out
 }
 
@@ -649,7 +625,7 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
 
     const MAX_ENTRIES: usize = 64;
-    const MAX_EOCD_SCAN: u64 = 65_557; // 22-byte EOCD + max 65,535-byte comment
+    const MAX_EOCD_SCAN: u64 = 65_557;
     const MAX_CD_BYTES: usize = 512 * 1024;
     const MAX_LOCAL_SCAN_BYTES: usize = 64 * 1024;
     const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
@@ -658,12 +634,14 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
     const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
     const LFH_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Vec::new();
+    let le16 = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let le32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let le64 = |b: &[u8], o: usize| {
+        u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
     };
-    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-        return Vec::new();
-    };
+
+    let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else { return Vec::new() };
     if file_len < 22 {
         return Vec::new();
     }
@@ -672,106 +650,44 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
 
     // 1. Try End of Central Directory (and ZIP64 EOCD Locator if present) + Central Directory File Headers.
     let tail_len = file_len.min(MAX_EOCD_SCAN);
-    let tail_start = file_len - tail_len;
-    if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+    if file.seek(SeekFrom::Start(file_len - tail_len)).is_ok() {
         let mut tail = vec![0u8; tail_len as usize];
         if file.read_exact(&mut tail).is_ok() && tail.len() >= 22 {
-            let mut eocd_pos: Option<usize> = None;
-            let mut idx = tail.len() - 22;
-            loop {
-                if tail[idx..idx + 4] == EOCD_SIG {
-                    let comment_len = u16::from_le_bytes([tail[idx + 20], tail[idx + 21]]) as usize;
-                    if idx.checked_add(22).and_then(|v| v.checked_add(comment_len))
+            let eocd_pos = (0..=tail.len() - 22).rev().find(|&idx| {
+                tail[idx..idx + 4] == EOCD_SIG
+                    && idx.checked_add(22).and_then(|v| v.checked_add(le16(&tail, idx + 20) as usize))
                         == Some(tail.len())
-                    {
-                        eocd_pos = Some(idx);
-                        break;
-                    }
-                }
-                if idx == 0 {
-                    break;
-                }
-                idx -= 1;
-            }
-
+            });
             if let Some(pos) = eocd_pos {
-                let mut cd_size = u32::from_le_bytes([
-                    tail[pos + 12],
-                    tail[pos + 13],
-                    tail[pos + 14],
-                    tail[pos + 15],
-                ]) as u64;
-                let mut cd_offset = u32::from_le_bytes([
-                    tail[pos + 16],
-                    tail[pos + 17],
-                    tail[pos + 18],
-                    tail[pos + 19],
-                ]) as u64;
-
-                // Check for ZIP64 End of Central Directory Locator (20 bytes immediately before EOCD).
+                let mut cd_size = le32(&tail, pos + 12) as u64;
+                let mut cd_offset = le32(&tail, pos + 16) as u64;
                 if pos >= 20 && tail[pos - 20..pos - 16] == ZIP64_LOCATOR_SIG {
-                    let loc = pos - 20;
-                    let zip64_eocd_offset = u64::from_le_bytes([
-                        tail[loc + 8],
-                        tail[loc + 9],
-                        tail[loc + 10],
-                        tail[loc + 11],
-                        tail[loc + 12],
-                        tail[loc + 13],
-                        tail[loc + 14],
-                        tail[loc + 15],
-                    ]);
-                    if zip64_eocd_offset.checked_add(56).is_some_and(|end| end <= file_len)
-                        && file.seek(SeekFrom::Start(zip64_eocd_offset)).is_ok()
+                    let z64_off = le64(&tail, pos - 12);
+                    if z64_off.checked_add(56).is_some_and(|end| end <= file_len)
+                        && file.seek(SeekFrom::Start(z64_off)).is_ok()
                     {
                         let mut z64 = [0u8; 56];
                         if file.read_exact(&mut z64).is_ok() && z64[0..4] == ZIP64_EOCD_SIG {
-                            cd_size = u64::from_le_bytes([
-                                z64[40], z64[41], z64[42], z64[43], z64[44], z64[45], z64[46],
-                                z64[47],
-                            ]);
-                            cd_offset = u64::from_le_bytes([
-                                z64[48], z64[49], z64[50], z64[51], z64[52], z64[53], z64[54],
-                                z64[55],
-                            ]);
+                            cd_size = le64(&z64, 40);
+                            cd_offset = le64(&z64, 48);
                         }
                     }
                 }
-
-                if cd_size > 0
-                    && cd_offset < file_len
-                    && file.seek(SeekFrom::Start(cd_offset)).is_ok()
-                {
-                    let read_len = cd_size.min(file_len - cd_offset).min(MAX_CD_BYTES as u64) as usize;
-                    let mut cd_buf = vec![0u8; read_len];
+                if cd_size > 0 && cd_offset < file_len && file.seek(SeekFrom::Start(cd_offset)).is_ok() {
+                    let mut cd_buf = vec![0u8; cd_size.min(file_len - cd_offset).min(MAX_CD_BYTES as u64) as usize];
                     if file.read_exact(&mut cd_buf).is_ok() {
                         let mut cur = 0usize;
                         while exts.len() < MAX_ENTRIES {
-                            let Some(header_end) = cur.checked_add(46) else {
-                                break;
-                            };
-                            if header_end > cd_buf.len() || cd_buf[cur..cur + 4] != CD_SIG {
+                            let Some(header_end) = cur.checked_add(46).filter(|&e| e <= cd_buf.len()) else { break };
+                            if cd_buf[cur..cur + 4] != CD_SIG {
                                 break;
                             }
-                            let name_len =
-                                u16::from_le_bytes([cd_buf[cur + 28], cd_buf[cur + 29]]) as usize;
-                            let extra_len =
-                                u16::from_le_bytes([cd_buf[cur + 30], cd_buf[cur + 31]]) as usize;
-                            let comment_len =
-                                u16::from_le_bytes([cd_buf[cur + 32], cd_buf[cur + 33]]) as usize;
-                            let Some(name_end) = header_end.checked_add(name_len) else {
-                                break;
-                            };
-                            if name_end > cd_buf.len() {
-                                break;
-                            }
+                            let name_len = le16(&cd_buf, cur + 28) as usize;
+                            let extra_len = le16(&cd_buf, cur + 30) as usize;
+                            let comment_len = le16(&cd_buf, cur + 32) as usize;
+                            let Some(name_end) = header_end.checked_add(name_len).filter(|&e| e <= cd_buf.len()) else { break };
                             push_entry_ext(&mut exts, &cd_buf[header_end..name_end]);
-                            let Some(next) = name_end
-                                .checked_add(extra_len)
-                                .and_then(|v| v.checked_add(comment_len))
-                            else {
-                                break;
-                            };
+                            let Some(next) = name_end.checked_add(extra_len).and_then(|v| v.checked_add(comment_len)) else { break };
                             cur = next;
                         }
                     }
@@ -779,56 +695,34 @@ pub fn peek_zip_entry_extensions(path: &Path) -> Vec<String> {
             }
         }
     }
-
     if !exts.is_empty() {
         return exts;
     }
 
     // 2. Fallback: bounded scan of Local File Headers from start of file.
     if file.seek(SeekFrom::Start(0)).is_ok() {
-        let scan_len = file_len.min(MAX_LOCAL_SCAN_BYTES as u64) as usize;
-        let mut buf = vec![0u8; scan_len];
+        let mut buf = vec![0u8; file_len.min(MAX_LOCAL_SCAN_BYTES as u64) as usize];
         if file.read_exact(&mut buf).is_ok() {
             let mut cur = 0usize;
             while exts.len() < MAX_ENTRIES {
-                let Some(header_end) = cur.checked_add(30) else {
-                    break;
-                };
-                if header_end > buf.len() || buf[cur..cur + 4] != LFH_SIG {
+                let Some(header_end) = cur.checked_add(30).filter(|&e| e <= buf.len()) else { break };
+                if buf[cur..cur + 4] != LFH_SIG {
                     break;
                 }
-                let flags = u16::from_le_bytes([buf[cur + 6], buf[cur + 7]]);
-                let comp_size = u32::from_le_bytes([
-                    buf[cur + 18],
-                    buf[cur + 19],
-                    buf[cur + 20],
-                    buf[cur + 21],
-                ]) as usize;
-                let name_len = u16::from_le_bytes([buf[cur + 26], buf[cur + 27]]) as usize;
-                let extra_len = u16::from_le_bytes([buf[cur + 28], buf[cur + 29]]) as usize;
-                let Some(name_end) = header_end.checked_add(name_len) else {
-                    break;
-                };
-                if name_end > buf.len() {
-                    break;
-                }
+                let flags = le16(&buf, cur + 6);
+                let comp_size = le32(&buf, cur + 18) as usize;
+                let name_len = le16(&buf, cur + 26) as usize;
+                let extra_len = le16(&buf, cur + 28) as usize;
+                let Some(name_end) = header_end.checked_add(name_len).filter(|&e| e <= buf.len()) else { break };
                 push_entry_ext(&mut exts, &buf[header_end..name_end]);
-                let Some(data_start) = name_end.checked_add(extra_len) else {
-                    break;
-                };
+                let Some(data_start) = name_end.checked_add(extra_len) else { break };
                 if (flags & 0x0008) != 0 && comp_size == 0 {
-                    // Data descriptor mode: scan forward for the next Local File Header signature.
-                    match buf
-                        .get(data_start..)
-                        .and_then(|rest| rest.windows(4).position(|w| w == LFH_SIG))
-                    {
+                    match buf.get(data_start..).and_then(|rest| rest.windows(4).position(|w| w == LFH_SIG)) {
                         Some(rel) => cur = data_start + rel,
                         None => break,
                     }
                 } else {
-                    let Some(next) = data_start.checked_add(comp_size) else {
-                        break;
-                    };
+                    let Some(next) = data_start.checked_add(comp_size) else { break };
                     cur = next;
                 }
             }

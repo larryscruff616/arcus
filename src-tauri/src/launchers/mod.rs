@@ -530,6 +530,196 @@ pub(crate) fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Op
     raw.parse::<u64>().ok().map(|s| s.clamp(1, 15))
 }
 
+/// Builds a `DiscoveredGame` populated with standard PC-storefront defaults.
+pub(crate) fn make_pc_game(
+    launcher_type: &str,
+    external_app_id: String,
+    title: String,
+    is_installed: bool,
+    launch_uri: Option<String>,
+    install_uri: Option<String>,
+) -> DiscoveredGame {
+    DiscoveredGame {
+        title,
+        launcher_type: launcher_type.to_string(),
+        external_app_id: Some(external_app_id),
+        edition_label: None,
+        platform_label: "PC".to_string(),
+        emulator_id: None,
+        emulator_profile_id: None,
+        multi_disc_group_key: None,
+        rom_path: None,
+        install_dir: None,
+        executable_path: None,
+        launch_uri,
+        install_uri,
+        launch_args: None,
+        is_installed,
+        install_size_bytes: None,
+        release_date: None,
+        controller_support: None,
+    }
+}
+
+/// Reads a trimmed, non-empty secret from the credential store.
+pub(crate) fn get_trimmed_secret(key: &str) -> Option<String> {
+    crate::credentials::get_secret(key)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Indexes games by `external_app_id` into a new map.
+pub(crate) fn index_games_by_id(
+    games: Vec<DiscoveredGame>,
+) -> std::collections::HashMap<String, DiscoveredGame> {
+    let mut map = std::collections::HashMap::with_capacity(games.len());
+    for g in games {
+        if let Some(ref id) = g.external_app_id {
+            map.insert(id.clone(), g);
+        }
+    }
+    map
+}
+
+/// Merges owned games without overwriting existing installed entries.
+pub(crate) fn merge_owned_games(
+    map: &mut std::collections::HashMap<String, DiscoveredGame>,
+    owned: Vec<DiscoveredGame>,
+) {
+    for g in owned {
+        if let Some(ref id) = g.external_app_id {
+            map.entry(id.clone()).or_insert(g);
+        }
+    }
+}
+
+/// Collects mapped games sorted case-insensitively by title.
+pub(crate) fn finalize_games(
+    map: std::collections::HashMap<String, DiscoveredGame>,
+) -> Vec<DiscoveredGame> {
+    let mut out: Vec<DiscoveredGame> = map.into_values().collect();
+    out.sort_by_key(|a| a.title.to_lowercase());
+    out
+}
+
+/// Finds an installed game matching `target` (trimmed) by exact `external_app_id`.
+pub(crate) fn find_installed_by_id(
+    games: Vec<DiscoveredGame>,
+    target: &str,
+) -> Option<DiscoveredGame> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    games
+        .into_iter()
+        .find(|g| g.external_app_id.as_deref() == Some(target))
+}
+
+/// Strips trademark/copyright symbols (`™`, `®`, `©`) and collapses whitespace.
+pub(crate) fn strip_trademarks_and_collapse_ws(raw: &str) -> String {
+    raw.replace(['™', '®', '©'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Decodes UTF-16LE/BE (BOM or BOM-less `<` heuristic) or UTF-8 (BOM-stripped) XML bytes.
+pub(crate) fn decode_xml_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) || (bytes.len() >= 4 && bytes[0] == b'<' && bytes[1] == 0) {
+        let slice = if bytes.starts_with(&[0xFF, 0xFE]) {
+            &bytes[2..]
+        } else {
+            bytes
+        };
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes)
+        .trim_start_matches('\u{feff}')
+        .to_string()
+}
+
+/// Reads an XML file from disk using [`decode_xml_bytes`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn read_xml_file(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| decode_xml_bytes(&b))
+}
+
+/// Extracts a non-empty string ID from a JSON string or unsigned integer value.
+pub(crate) fn read_json_id(val: &serde_json::Value) -> Option<String> {
+    val.as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| val.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+}
+
+/// Sends an HTTP GET with up to 3 attempts, retrying on `429` or `5xx` with `Retry-After` backoff.
+pub(crate) async fn send_get_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    bearer_token: Option<&str>,
+    user_agent: Option<&str>,
+    label: &str,
+) -> Result<reqwest::Response, String> {
+    const MAX_ATTEMPTS: u32 = 3;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut req = client.get(url);
+        if let Some(ua) = user_agent {
+            req = req.header("User-Agent", ua);
+        }
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("{label} API request failed: {e}"))?;
+        let status = resp.status();
+        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && attempt + 1 < MAX_ATTEMPTS
+        {
+            let delay_secs = parse_retry_after_secs(resp.headers()).unwrap_or(1u64 << attempt);
+            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(format!("{label} API request exhausted retry attempts"))
+}
+
+/// Standard HKLM Uninstall registry hives (WOW6432Node first, then native 64-bit).
+#[cfg(target_os = "windows")]
+pub(crate) const UNINSTALL_REG_PATHS: &[&str] = &[
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+];
+
+/// Parses and spawns a Windows `UninstallString`, returning `Ok(true)` if spawned.
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_uninstall_cmd(cmd: &str, store_label: &str) -> Result<bool, String> {
+    let Some((exe, args)) = parse_command_string(cmd) else {
+        return Ok(false);
+    };
+    std::process::Command::new(&exe)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("Failed to run {store_label} uninstaller '{exe}': {e}"))?;
+    Ok(true)
+}
+
 /// Parses a Windows `UninstallString` into `(executable, args)` without invoking `cmd.exe /C`,
 /// preserving backslashes as literal path separators and handling both quoted and unquoted
 /// `.exe` paths containing spaces or `.exe` in parent directory names.

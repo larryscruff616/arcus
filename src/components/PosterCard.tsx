@@ -11,8 +11,7 @@ function sortGamesByReleaseDate(list: Game[]): Game[] {
     const da = a.release_date ? parseDDMMYYYYToIso(a.release_date) : null;
     const db = b.release_date ? parseDDMMYYYYToIso(b.release_date) : null;
     if (da && db) { const cmp = da.localeCompare(db); if (cmp !== 0) return cmp; }
-    else if (da) return -1;
-    else if (db) return 1;
+    else if (da || db) return da ? -1 : 1;
     return compareNamesAZ(a.sort_title || a.title, b.sort_title || b.title);
   });
 }
@@ -25,15 +24,10 @@ function useFloatingMenu(open: boolean, setOpen: (v: boolean) => void, estHeight
   useLayoutEffect(() => {
     if (!open || !btnRef.current) { setPos(null); return; }
     const rect = btnRef.current.getBoundingClientRect();
-    const w = menuRef.current?.offsetWidth || 240;
-    const h = menuRef.current?.offsetHeight || estHeight;
-    const pad = 8;
+    const w = menuRef.current?.offsetWidth || 240, h = menuRef.current?.offsetHeight || estHeight, pad = 8;
     const left = Math.max(pad, Math.min(rect.left + rect.width / 2 - w / 2, window.innerWidth - w - pad));
     let top = rect.bottom + 6;
-    if (top + h > window.innerHeight - pad) {
-      const above = rect.top - h - 6;
-      top = above >= pad ? above : Math.max(pad, window.innerHeight - h - pad);
-    } else top = Math.max(pad, top);
+    top = top + h > window.innerHeight - pad ? (rect.top - h - 6 >= pad ? rect.top - h - 6 : Math.max(pad, window.innerHeight - h - pad)) : Math.max(pad, top);
     setPos({ left, top });
   }, [open, estHeight]);
 
@@ -43,32 +37,35 @@ function useFloatingMenu(open: boolean, setOpen: (v: boolean) => void, estHeight
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setOpen(false); } };
     const close = () => setOpen(false);
     const onScroll = (e: Event) => { if (!menuRef.current?.contains(e.target as Node | null)) setOpen(false); };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey, true);
-    window.addEventListener('blur', close);
-    window.addEventListener('resize', close);
-    window.addEventListener('scroll', onScroll, true);
+    document.addEventListener('mousedown', onDown); document.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', close); window.addEventListener('resize', close); window.addEventListener('scroll', onScroll, true);
     return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('blur', close);
-      window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', onScroll, true);
+      document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', close); window.removeEventListener('resize', close); window.removeEventListener('scroll', onScroll, true);
     };
   }, [open, setOpen]);
 
   return { btnRef, menuRef, pos };
 }
 
+function CardBanner({ url, alt, dimClass }: { url?: string; alt: string; dimClass: string }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (!url || failedUrl === url) return null;
+  return (
+    <div className="w-full shrink-0 bg-[#0E1015]">
+      <img src={url} alt={alt} loading="eager" decoding="async" className={`block aspect-[6/1] w-full object-cover ${dimClass}`} onError={() => setFailedUrl(url)} />
+    </div>
+  );
+}
+
 function ThumbImg({ path, alt, className, coverFitMode }: { path: string | null | undefined; alt: string; className?: string; coverFitMode?: CoverFitMode }) {
-  const thumbUrl = toThumbAssetUrl(path);
-  const fullUrl = toAssetUrl(path);
+  const thumbUrl = toThumbAssetUrl(path), fullUrl = toAssetUrl(path);
   const [failedThumbPath, setFailedThumbPath] = useState<string | null>(null);
   const [failedFullPath, setFailedFullPath] = useState<string | null>(null);
   const [naturalSize, setNaturalSize] = useState({ w: 0, h: 0 });
   const imgRef = useRef<HTMLImageElement | null>(null);
-
   const src = path && failedFullPath === path ? undefined : path && failedThumbPath === path ? fullUrl : thumbUrl ?? fullUrl;
+
   useEffect(() => {
     const img = imgRef.current;
     setNaturalSize(img && img.complete && img.naturalWidth > 0 ? { w: img.naturalWidth, h: img.naturalHeight } : { w: 0, h: 0 });
@@ -82,8 +79,7 @@ function ThumbImg({ path, alt, className, coverFitMode }: { path: string | null 
   const fitClass = coverFitMode ? resolveSmartCoverFitClass(coverFitMode, naturalSize.w, naturalSize.h) : '';
   return (
     <img
-      ref={imgRef} src={src} alt={alt} loading="eager" decoding="async"
-      className={[fitClass, className].filter(Boolean).join(' ')}
+      ref={imgRef} src={src} alt={alt} loading="eager" decoding="async" className={[fitClass, className].filter(Boolean).join(' ')}
       onLoad={(e) => { const img = e.currentTarget; if (img.naturalWidth > 0 && img.naturalHeight > 0) setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight }); }}
       onError={() => {
         if (path && failedThumbPath !== path && thumbUrl && fullUrl && thumbUrl !== fullUrl) setFailedThumbPath(path);
@@ -200,23 +196,20 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
     coverFitMode, dimUninstalledGames, showCollectionStackEdge, showCollectionGameCount,
   } = useArcusBannerSettings();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [failedBannerUrl, setFailedBannerUrl] = useState<string | null>(null);
 
   const rawPlayGames = playMenuGames ?? memberGames ?? [];
   const hasPlayMenu = rawPlayGames.length > 0 && Boolean(onPlayGame || onInstallGame);
 
   const playMenuSections = useMemo(() => {
     if (!menuOpen || rawPlayGames.length === 0) return [] as { id: string; label: string | null; games: Game[] }[];
-    const list = subSeries ?? [];
-    const byId = new Map(list.map((s) => [s.id, s]));
+    const list = subSeries ?? [], byId = new Map(list.map((s) => [s.id, s]));
     const orderedSubs = list
       .filter((s) => !s.parent_series_id || s.parent_series_id === seriesItem.id || !byId.has(s.parent_series_id))
-      .sort((a, b) => (seriesItem.custom_sub_order ? a.sort_position - b.sort_position || compareNamesAZ(a.name, b.name) : compareNamesAZ(a.name, b.name)));
+      .sort((a, b) => (seriesItem.custom_sub_order ? a.sort_position - b.sort_position : 0) || compareNamesAZ(a.name, b.name));
     const subIdSet = new Set(orderedSubs.map((s) => s.id));
     const resolveBucketId = (seriesId?: string | null) => {
       let cur = seriesId;
-      const visited = new Set<string>();
-      while (cur && !visited.has(cur)) {
+      for (const visited = new Set<string>(); cur && !visited.has(cur); ) {
         visited.add(cur);
         if (subIdSet.has(cur)) return cur;
         const node = byId.get(cur);
@@ -226,8 +219,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
       }
       return null;
     };
-    const subBuckets = new Map<string, Game[]>();
-    const mainBucket: Game[] = [];
+    const subBuckets = new Map<string, Game[]>(), mainBucket: Game[] = [];
     for (const g of rawPlayGames) {
       const bid = resolveBucketId(g.series_id);
       if (bid) { const b = subBuckets.get(bid) ?? []; b.push(g); subBuckets.set(bid, b); }
@@ -241,8 +233,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
   const { btnRef: playBtnRef, menuRef, pos: menuPos } = useFloatingMenu(menuOpen, setMenuOpen, Math.min(320, 36 + rawPlayGames.length * 36 + playMenuSections.length * 22));
   const bannerUrl = showPlatformBanners ? resolveCollectionBannerUrl(bannerManifest, memberGames ?? [], selectedPlatformBanners, customPlatformBanners) : undefined;
   const collagePaths = posters.filter((p) => p.trim().length > 0).slice(0, 4);
-  const shouldDim = !installed && dimUninstalledGames;
-  const dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
+  const shouldDim = !installed && dimUninstalledGames, dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
   const checkGameInstalled = (g: Game) => (isGameInstalledFn ? isGameInstalledFn(g) : Boolean(g.sources?.some((s) => s.is_installed)));
 
   return (
@@ -255,11 +246,7 @@ export const SeriesPosterCard = memo(function SeriesPosterCard({
           </>
         )}
         <div data-collection-drop-id={seriesItem.id} className={`arcus-card relative flex w-full flex-col overflow-hidden rounded-none ${cardBorderClass(selected, focused)}`}>
-          {bannerUrl && failedBannerUrl !== bannerUrl && (
-            <div className="w-full shrink-0 bg-[#0E1015]">
-              <img src={bannerUrl} alt={`${seriesItem.name} platform banner`} loading="eager" decoding="async" className={`block aspect-[6/1] w-full object-cover ${dimClass}`} onError={() => setFailedBannerUrl(bannerUrl)} />
-            </div>
-          )}
+          <CardBanner url={bannerUrl} alt={`${seriesItem.name} platform banner`} dimClass={dimClass} />
           <div className={`relative ${COVER_ASPECT_CLASS} w-full overflow-hidden bg-[#1A202E]`}>
             {seriesItem.poster_path ? (
               <ThumbImg path={seriesItem.poster_path} alt={seriesItem.name} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
@@ -338,32 +325,23 @@ export const GamePosterCard = memo(function GamePosterCard({
 }: GameCardProps) {
   const { showPlatformBanners, selectedPlatformBanners, customPlatformBanners, bannerManifest, coverFitMode, dimUninstalledGames } = useArcusBannerSettings();
   const [gamePlayMenuOpen, setGamePlayMenuOpen] = useState(false);
-  const [failedBannerUrl, setFailedBannerUrl] = useState<string | null>(null);
 
   const mergedSources = game.sources ?? [];
   const hasMergedPicker = mergedSources.length > 1 && Boolean(onPlaySource || onInstallSource);
   const { btnRef: gamePlayBtnRef, menuRef: gamePlayMenuRef, pos: gamePlayMenuPos } = useFloatingMenu(gamePlayMenuOpen, setGamePlayMenuOpen, Math.min(288, 36 + mergedSources.length * 36));
-  const defaultSource = mergedSources.find((s) => s.is_default) ?? mergedSources[0];
-  const platformLabel = defaultSource?.platform_label?.trim() || 'PC';
+  const platformLabel = (mergedSources.find((s) => s.is_default) ?? mergedSources[0])?.platform_label?.trim() || 'PC';
   const bannerUrl = showPlatformBanners ? resolveGameBannerUrl(bannerManifest, game, selectedPlatformBanners, customPlatformBanners) : undefined;
-  const shouldDim = !installed && dimUninstalledGames;
-  const dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
+  const shouldDim = !installed && dimUninstalledGames, dimClass = shouldDim ? 'brightness-[0.55] saturate-50' : '';
 
   return (
     <div data-selectable-card="true" className="group flex cursor-pointer flex-col select-none" onClick={onClick} onContextMenu={onContextMenu} draggable={draggable} onDragStart={onDragStart} onDragOver={onDragOver} onDrop={onDrop}>
       <div className="pt-2">
         <div className={`arcus-card relative flex w-full flex-col overflow-hidden rounded-none ${cardBorderClass(selected, focused)}`}>
-          {bannerUrl && failedBannerUrl !== bannerUrl && (
-            <div className="w-full shrink-0 bg-[#0E1015]">
-              <img src={bannerUrl} alt={`${platformLabel} banner`} loading="eager" decoding="async" className={`block aspect-[6/1] w-full object-cover ${dimClass}`} onError={() => setFailedBannerUrl(bannerUrl)} />
-            </div>
-          )}
+          <CardBanner url={bannerUrl} alt={`${platformLabel} banner`} dimClass={dimClass} />
           <div className={`relative ${COVER_ASPECT_CLASS} w-full overflow-hidden bg-[#1A202E]`}>
-            {game.poster_path ? (
-              <ThumbImg path={game.poster_path} alt={game.title} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
-            ) : (
-              <div className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${dimClass}`}>{game.title}</div>
-            )}
+            {game.poster_path
+              ? <ThumbImg path={game.poster_path} alt={game.title} coverFitMode={coverFitMode} className={`h-full w-full transition-transform duration-200 group-hover:scale-[1.03] ${dimClass}`} />
+              : <div className={`flex h-full w-full items-center justify-center bg-[#1A202E] p-4 text-center text-xs font-semibold text-slate-300 ${dimClass}`}>{game.title}</div>}
             <CardBadges selected={selected} isHidden={game.is_hidden} />
             <CardActionStrip
               menuOpen={gamePlayMenuOpen} playBtnRef={gamePlayBtnRef} showPlay isInstall={!installed} hasMenu={hasMergedPicker}

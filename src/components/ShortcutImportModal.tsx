@@ -1,18 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Image as ImageIcon, Loader2, Search } from 'lucide-react';
 import { arcusApi } from '../lib/api';
-import {
-  normalizeControllerSupport,
-  stripTrademarkSymbols,
-  toSmartTitleCase,
-} from '../lib/format';
+import { normalizeControllerSupport, stripTrademarkSymbols, toSmartTitleCase } from '../lib/format';
 import { useArcusCore, useArcusToasts } from '../store/ArcusStore';
-import type {
-  MetadataSearchResult,
-  MetadataSourceId,
-  ParsedShortcutItem,
-} from '../types/arcus';
-import { GameSearchResultRow, SearchBarForm } from './MetadataSearchModal';
+import type { MetadataSearchResult, MetadataSourceId, ParsedShortcutItem } from '../types/arcus';
+import { errMessage, GameSearchResultRow, SearchBarForm, SearchModalShell, SearchStateView } from './MetadataSearchModal';
 import { ModalShell } from './ui/ModalShell';
 
 interface DraftShortcutItem {
@@ -39,59 +31,21 @@ interface DraftShortcutItem {
   metadata_applied: boolean;
 }
 
-const SOURCE_TYPE_OPTIONS = [
-  'custom',
-  'steam',
-  'epic',
-  'gog',
-  'ea',
-  'xbox',
-  'ubisoft',
-  'emulator',
-];
+const SOURCE_TYPE_OPTIONS = ['custom', 'steam', 'epic', 'gog', 'ea', 'xbox', 'ubisoft', 'emulator'];
+const INPUT_CLASS = 'w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:opacity-50';
+const BTN_SECONDARY = 'rounded-none border border-white/10 bg-[#161B26] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-white/6 disabled:opacity-40';
 
-const INPUT_CLASS =
-  'w-full rounded-none border border-white/10 bg-[#0E1015] px-2.5 py-1 text-[12px] text-slate-100 outline-none focus:border-[#06C8C8] disabled:opacity-50';
-const BTN_SECONDARY =
-  'rounded-none border border-white/10 bg-[#161B26] px-3 py-1 text-[12px] font-medium text-slate-200 hover:bg-white/6 disabled:opacity-40';
-
-const PREVIEW_SLOTS: {
-  key: 'cover_url' | 'hero_url' | 'logo_url';
-  label: string;
-  frameClass: string;
-  imgClass: string;
-}[] = [
+const PREVIEW_SLOTS: { key: 'cover_url' | 'hero_url' | 'logo_url'; label: string; frameClass: string; imgClass: string }[] = [
   { key: 'cover_url', label: 'Cover', frameClass: 'aspect-[264/374]', imgClass: 'h-full w-full object-contain' },
   { key: 'hero_url', label: 'Hero', frameClass: 'aspect-video', imgClass: 'h-full w-full object-cover' },
   { key: 'logo_url', label: 'Clear Logo', frameClass: 'aspect-video p-2', imgClass: 'max-h-full max-w-full object-contain' },
 ];
 
-function errText(err: unknown): string {
-  if (typeof err === 'string') return err;
-  if (err && typeof err === 'object' && 'message' in err) {
-    return String((err as { message: unknown }).message);
-  }
-  return String(err);
-}
-
 function DraftInputField({
-  label,
-  value,
-  disabled,
-  mono,
-  placeholder,
-  colSpan2,
-  onChange,
-  onBlur,
+  label, value, disabled, mono, placeholder, colSpan2, onChange, onBlur,
 }: {
-  label: string;
-  value: string;
-  disabled: boolean;
-  mono?: boolean;
-  placeholder?: string;
-  colSpan2?: boolean;
-  onChange: (value: string) => void;
-  onBlur?: () => void;
+  label: string; value: string; disabled: boolean; mono?: boolean; placeholder?: string; colSpan2?: boolean;
+  onChange: (value: string) => void; onBlur?: () => void;
 }) {
   return (
     <label className={`block ${colSpan2 ? 'sm:col-span-2' : ''}`}>
@@ -109,9 +63,7 @@ function DraftInputField({
 }
 
 function DraftMetadataPickerModal({
-  initialQuery,
-  onApply,
-  onClose,
+  initialQuery, onApply, onClose,
 }: {
   initialQuery: string;
   onApply: (result: MetadataSearchResult) => void;
@@ -133,30 +85,22 @@ function DraftMetadataPickerModal({
     const trimmed = q.trim();
     if (!trimmed) {
       reqIdRef.current += 1;
-      setResults([]);
-      setError(null);
-      setLoading(false);
+      setResults([]); setError(null); setLoading(false);
       return;
     }
     const reqId = ++reqIdRef.current;
-    setLoading(true);
-    setError(null);
+    setLoading(true); setError(null);
     try {
       const items = await arcusApi.searchMetadataBySource(trimmed, src);
-      if (reqId !== reqIdRef.current) return;
-      setResults(items);
+      if (reqId === reqIdRef.current) setResults(items);
     } catch (err) {
-      if (reqId !== reqIdRef.current) return;
-      setResults([]);
-      setError(errText(err));
+      if (reqId === reqIdRef.current) { setResults([]); setError(errMessage(err)); }
     } finally {
       if (reqId === reqIdRef.current) setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    void runSearch(queryRef.current, source);
-  }, [source, runSearch]);
+  useEffect(() => { void runSearch(queryRef.current, source); }, [source, runSearch]);
 
   const handleChoose = async (item: MetadataSearchResult) => {
     if (applyingId) return;
@@ -171,15 +115,11 @@ function DraftMetadataPickerModal({
           logo_url: art.logos?.[0]?.url ?? item.logo_url,
         });
       } else {
-        const enriched = await arcusApi.enrichMetadataSearchResult(item);
-        onApply(enriched);
+        onApply(await arcusApi.enrichMetadataSearchResult(item));
       }
       onClose();
     } catch (err) {
-      pushToast(
-        `Could not fetch full metadata for "${item.title}": ${errText(err)}. Applied basic match instead.`,
-        'warning'
-      );
+      pushToast(`Could not fetch full metadata for "${item.title}": ${errMessage(err)}. Applied basic match instead.`, 'warning');
       onApply(item);
       onClose();
     } finally {
@@ -188,24 +128,16 @@ function DraftMetadataPickerModal({
   };
 
   return (
-    <ModalShell
+    <SearchModalShell
       onClose={onClose}
       canClose={!applyingId}
-      zIndexClass="z-[60]"
       maxWidthClass="max-w-3xl"
       maxHeightClass="max-h-[84vh]"
       overlayClassName="bg-black/75"
       panelClassName="border-white/15 bg-[#0E1015]"
-      headerClassName="border-white/8 bg-[#131722]"
-      bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
-      footerClassName="border-white/8 bg-[#131722]"
       icon={<Search className="h-3.5 w-3.5 text-[#06C8C8]" />}
       title="Search Metadata for Import"
-      footer={
-        <button type="button" disabled={Boolean(applyingId)} onClick={onClose} className={BTN_SECONDARY}>
-          Close
-        </button>
-      }
+      footer={<button type="button" disabled={Boolean(applyingId)} onClick={onClose} className={BTN_SECONDARY}>Close</button>}
     >
       <SearchBarForm
         query={query}
@@ -217,22 +149,16 @@ function DraftMetadataPickerModal({
         onSourceChange={setSource}
         onSubmit={() => !applyingId && void runSearch(query, source)}
       />
-
       <div className="min-h-[220px] flex-1 overflow-y-auto p-4">
-        {loading ? (
-          <div className="flex h-44 flex-col items-center justify-center gap-2 text-[12px] text-slate-400">
-            <Loader2 className="h-5 w-5 animate-spin text-[#06C8C8]" />
-            Searching...
-          </div>
-        ) : error ? (
-          <div className="flex h-44 items-center justify-center text-center text-[12px] text-rose-400">
-            {error}
-          </div>
-        ) : results.length === 0 ? (
-          <div className="flex h-44 items-center justify-center text-[12px] text-slate-400">
-            No results found. Try another title or source.
-          </div>
-        ) : (
+        <SearchStateView
+          loading={loading}
+          loadingText="Searching..."
+          error={error}
+          empty={results.length === 0}
+          emptyText="No results found. Try another title or source."
+          heightClass="h-44"
+          spinnerClass="h-5 w-5"
+        >
           <div className="space-y-2">
             {results.map((item, idx) => (
               <GameSearchResultRow
@@ -249,19 +175,13 @@ function DraftMetadataPickerModal({
               />
             ))}
           </div>
-        )}
+        </SearchStateView>
       </div>
-    </ModalShell>
+    </SearchModalShell>
   );
 }
 
-export function ShortcutImportModal({
-  items,
-  onClose,
-}: {
-  items: ParsedShortcutItem[];
-  onClose: () => void;
-}) {
+export function ShortcutImportModal({ items, onClose }: { items: ParsedShortcutItem[]; onClose: () => void }) {
   const { refreshLibrary } = useArcusCore();
   const { pushToast } = useArcusToasts();
 
@@ -278,16 +198,8 @@ export function ShortcutImportModal({
       working_dir: item.working_dir || '',
       store_app_id: item.store_app_id || '',
       had_store_app_id: Boolean(item.store_app_id),
-      release_date: null,
-      developer: null,
-      publisher: null,
-      description: null,
-      franchise: null,
-      controller_support: null,
-      cover_url: null,
-      hero_url: null,
-      logo_url: null,
-      metadata_applied: false,
+      release_date: null, developer: null, publisher: null, description: null, franchise: null,
+      controller_support: null, cover_url: null, hero_url: null, logo_url: null, metadata_applied: false,
     }))
   );
 
@@ -298,8 +210,7 @@ export function ShortcutImportModal({
 
   const isBatch = drafts.length > 1;
   const activeDraft = drafts[selectedIndex] ?? drafts[0];
-  const metaSearchDraft =
-    metaSearchTargetIndex !== null ? drafts[metaSearchTargetIndex] ?? null : null;
+  const metaSearchDraft = metaSearchTargetIndex !== null ? drafts[metaSearchTargetIndex] ?? null : null;
   const includedCount = useMemo(
     () => drafts.filter((d) => d.include && d.title.trim() && d.launch_target.trim()).length,
     [drafts]
@@ -309,37 +220,28 @@ export function ShortcutImportModal({
     if (items.length === 0 || !activeDraft) onClose();
   }, [items.length, activeDraft, onClose]);
 
-  const updateActiveDraft = (patch: Partial<DraftShortcutItem>) => {
-    setDrafts((prev) =>
-      prev.map((item, idx) => (idx === selectedIndex ? { ...item, ...patch } : item))
-    );
-  };
+  const updateActiveDraft = (patch: Partial<DraftShortcutItem>) =>
+    setDrafts((prev) => prev.map((item, idx) => (idx === selectedIndex ? { ...item, ...patch } : item)));
 
-  const handleApplyMetadata = (res: MetadataSearchResult, targetIndex: number) => {
+  const handleApplyMetadata = (res: MetadataSearchResult, targetIndex: number) =>
     setDrafts((prev) =>
-      prev.map((draft, idx) =>
-        idx !== targetIndex
-          ? draft
-          : {
-              ...draft,
-              title: res.title ? toSmartTitleCase(stripTrademarkSymbols(res.title)) : draft.title,
-              release_date:
-                res.release_date ?? (res.release_year ? `${res.release_year}-01-01` : draft.release_date),
-              developer: res.developer ?? draft.developer,
-              publisher: res.publisher ?? draft.publisher,
-              description: res.description ?? draft.description,
-              franchise: res.franchise_name ?? draft.franchise,
-              controller_support: res.controller_support
-                ? normalizeControllerSupport(res.controller_support)
-                : draft.controller_support,
-              cover_url: res.cover_url ?? draft.cover_url,
-              hero_url: res.hero_url ?? draft.hero_url,
-              logo_url: res.logo_url ?? draft.logo_url,
-              metadata_applied: true,
-            }
+      prev.map((d, idx) =>
+        idx !== targetIndex ? d : {
+          ...d,
+          title: res.title ? toSmartTitleCase(stripTrademarkSymbols(res.title)) : d.title,
+          release_date: res.release_date ?? (res.release_year ? `${res.release_year}-01-01` : d.release_date),
+          developer: res.developer ?? d.developer,
+          publisher: res.publisher ?? d.publisher,
+          description: res.description ?? d.description,
+          franchise: res.franchise_name ?? d.franchise,
+          controller_support: res.controller_support ? normalizeControllerSupport(res.controller_support) : d.controller_support,
+          cover_url: res.cover_url ?? d.cover_url,
+          hero_url: res.hero_url ?? d.hero_url,
+          logo_url: res.logo_url ?? d.logo_url,
+          metadata_applied: true,
+        }
       )
     );
-  };
 
   const handleSave = async () => {
     if (saving) return;
@@ -370,7 +272,7 @@ export function ShortcutImportModal({
         importedCount += 1;
         succeededIds.add(draft.id);
       } catch (err) {
-        failures.push(`${draft.title}: ${errText(err)}`);
+        failures.push(`${draft.title}: ${errMessage(err)}`);
         continue;
       }
 
@@ -393,16 +295,9 @@ export function ShortcutImportModal({
         const [importedPoster, importedHero, importedLogo] = [getPath(0), getPath(1), getPath(2)];
 
         if (
-          draft.metadata_applied ||
-          draft.release_date ||
-          draft.developer ||
-          draft.publisher ||
-          draft.description ||
-          draft.franchise ||
-          draft.controller_support ||
-          importedPoster ||
-          importedHero ||
-          importedLogo
+          draft.metadata_applied || draft.release_date || draft.developer || draft.publisher ||
+          draft.description || draft.franchise || draft.controller_support ||
+          importedPoster || importedHero || importedLogo
         ) {
           await arcusApi.updateGame({
             ...created,
@@ -418,7 +313,7 @@ export function ShortcutImportModal({
           });
         }
       } catch (err) {
-        artworkWarnings.push(`${draft.title} (metadata save failed: ${errText(err)})`);
+        artworkWarnings.push(`${draft.title} (metadata save failed: ${errMessage(err)})`);
       }
     }
 
@@ -426,14 +321,12 @@ export function ShortcutImportModal({
     setSaving(false);
 
     if (failures.length === 0) {
-      if (artworkWarnings.length > 0) {
-        pushToast(
-          `Imported ${importedCount} ${importedCount === 1 ? 'game' : 'games'}, but some metadata/artwork failed: ${artworkWarnings[0]}`,
-          'warning'
-        );
-      } else {
-        pushToast(`Imported ${importedCount} ${importedCount === 1 ? 'game' : 'games'}`, 'success');
-      }
+      pushToast(
+        artworkWarnings.length > 0
+          ? `Imported ${importedCount} ${importedCount === 1 ? 'game' : 'games'}, but some metadata/artwork failed: ${artworkWarnings[0]}`
+          : `Imported ${importedCount} ${importedCount === 1 ? 'game' : 'games'}`,
+        artworkWarnings.length > 0 ? 'warning' : 'success'
+      );
       onClose();
     } else if (importedCount > 0) {
       setDrafts((prev) => prev.filter((d) => !succeededIds.has(d.id)));
@@ -474,9 +367,7 @@ export function ShortcutImportModal({
               {includedCount} {includedCount === 1 ? 'game' : 'games'} ready to import
             </span>
             <div className="flex items-center gap-2">
-              <button type="button" disabled={saving} onClick={onClose} className={BTN_SECONDARY}>
-                Cancel
-              </button>
+              <button type="button" disabled={saving} onClick={onClose} className={BTN_SECONDARY}>Cancel</button>
               <button
                 type="button"
                 disabled={saving || includedCount === 0}
@@ -495,62 +386,28 @@ export function ShortcutImportModal({
             <div className="flex items-center justify-between border-b border-white/[0.06] px-3 py-2 text-[11px] text-slate-400">
               <span>Detected Items</span>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => setDrafts((prev) => prev.map((d) => ({ ...d, include: true })))}
-                  className="text-[#2DD4BF] hover:underline disabled:opacity-40"
-                >
-                  All
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => setDrafts((prev) => prev.map((d) => ({ ...d, include: false })))}
-                  className="hover:text-white hover:underline disabled:opacity-40"
-                >
-                  None
-                </button>
+                <button type="button" disabled={saving} onClick={() => setDrafts((p) => p.map((d) => ({ ...d, include: true })))} className="text-[#2DD4BF] hover:underline disabled:opacity-40">All</button>
+                <button type="button" disabled={saving} onClick={() => setDrafts((p) => p.map((d) => ({ ...d, include: false })))} className="hover:text-white hover:underline disabled:opacity-40">None</button>
               </div>
             </div>
             <div className="flex-1 divide-y divide-white/[0.05] overflow-y-auto">
               {drafts.map((item, idx) => {
                 const isReady = Boolean(item.title.trim() && item.launch_target.trim());
                 return (
-                  <div
-                    key={item.id}
-                    className={`flex items-center gap-2.5 px-3 py-2 transition-colors ${
-                      idx === selectedIndex ? 'bg-[#06C8C8]/12' : 'hover:bg-white/[0.03]'
-                    }`}
-                  >
+                  <div key={item.id} className={`flex items-center gap-2.5 px-3 py-2 transition-colors ${idx === selectedIndex ? 'bg-[#06C8C8]/12' : 'hover:bg-white/[0.03]'}`}>
                     <input
                       type="checkbox"
                       disabled={saving}
                       checked={item.include}
-                      onChange={(e) =>
-                        setDrafts((prev) =>
-                          prev.map((d, i) => (i === idx ? { ...d, include: e.target.checked } : d))
-                        )
-                      }
+                      onChange={(e) => setDrafts((p) => p.map((d, i) => (i === idx ? { ...d, include: e.target.checked } : d)))}
                       className="h-3.5 w-3.5 shrink-0 rounded-none border-white/20 bg-[#0E1015] accent-[#06C8C8] disabled:opacity-40"
                     />
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => setSelectedIndex(idx)}
-                      className="min-w-0 flex-1 text-left disabled:opacity-60"
-                    >
+                    <button type="button" disabled={saving} onClick={() => setSelectedIndex(idx)} className="min-w-0 flex-1 text-left disabled:opacity-60">
                       <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`truncate text-[12px] font-medium ${
-                            item.include ? 'text-slate-100' : 'text-slate-500 line-through'
-                          }`}
-                        >
+                        <span className={`truncate text-[12px] font-medium ${item.include ? 'text-slate-100' : 'text-slate-500 line-through'}`}>
                           {item.title || 'Untitled'}
                         </span>
-                        {(item.metadata_applied || item.cover_url) && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />
-                        )}
+                        {(item.metadata_applied || item.cover_url) && <Check className="h-3.5 w-3.5 shrink-0 text-[#06C8C8]" />}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400">
                         <span className="uppercase">{item.source_type}</span>
@@ -568,9 +425,7 @@ export function ShortcutImportModal({
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="truncate font-mono text-[10px] text-slate-500" title={activeDraft.source_path}>
-              {activeDraft.source_path}
-            </span>
+            <span className="truncate font-mono text-[10px] text-slate-500" title={activeDraft.source_path}>{activeDraft.source_path}</span>
             <button
               type="button"
               disabled={saving}
@@ -583,69 +438,19 @@ export function ShortcutImportModal({
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <DraftInputField
-              label="Title"
-              colSpan2
-              disabled={saving}
-              value={activeDraft.title}
-              onChange={(v) => updateActiveDraft({ title: v })}
-              onBlur={() => updateActiveDraft({ title: toSmartTitleCase(activeDraft.title) })}
-            />
-            <DraftInputField
-              label="Platform"
-              disabled={saving}
-              value={activeDraft.platform}
-              onChange={(v) => updateActiveDraft({ platform: v })}
-              onBlur={() => updateActiveDraft({ platform: toSmartTitleCase(activeDraft.platform) || 'PC' })}
-            />
+            <DraftInputField label="Title" colSpan2 disabled={saving} value={activeDraft.title} onChange={(v) => updateActiveDraft({ title: v })} onBlur={() => updateActiveDraft({ title: toSmartTitleCase(activeDraft.title) })} />
+            <DraftInputField label="Platform" disabled={saving} value={activeDraft.platform} onChange={(v) => updateActiveDraft({ platform: v })} onBlur={() => updateActiveDraft({ platform: toSmartTitleCase(activeDraft.platform) || 'PC' })} />
             <label className="block">
               <span className="mb-1 block text-[11px] font-medium text-slate-400">Source Type</span>
-              <select
-                disabled={saving}
-                value={activeDraft.source_type}
-                onChange={(e) => updateActiveDraft({ source_type: e.target.value })}
-                className={INPUT_CLASS}
-              >
-                {SOURCE_TYPE_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt} className="bg-[#161B26]">
-                    {opt}
-                  </option>
-                ))}
+              <select disabled={saving} value={activeDraft.source_type} onChange={(e) => updateActiveDraft({ source_type: e.target.value })} className={INPUT_CLASS}>
+                {SOURCE_TYPE_OPTIONS.map((opt) => <option key={opt} value={opt} className="bg-[#161B26]">{opt}</option>)}
               </select>
             </label>
-            <DraftInputField
-              label="Launch Target / Executable"
-              colSpan2
-              mono
-              disabled={saving}
-              value={activeDraft.launch_target}
-              onChange={(v) => updateActiveDraft({ launch_target: v })}
-            />
-            <DraftInputField
-              label="Launch Args"
-              mono
-              placeholder="-fullscreen"
-              disabled={saving}
-              value={activeDraft.launch_args}
-              onChange={(v) => updateActiveDraft({ launch_args: v })}
-            />
-            <DraftInputField
-              label="Working Dir"
-              mono
-              placeholder="Optional"
-              disabled={saving}
-              value={activeDraft.working_dir}
-              onChange={(v) => updateActiveDraft({ working_dir: v })}
-            />
+            <DraftInputField label="Launch Target / Executable" colSpan2 mono disabled={saving} value={activeDraft.launch_target} onChange={(v) => updateActiveDraft({ launch_target: v })} />
+            <DraftInputField label="Launch Args" mono placeholder="-fullscreen" disabled={saving} value={activeDraft.launch_args} onChange={(v) => updateActiveDraft({ launch_args: v })} />
+            <DraftInputField label="Working Dir" mono placeholder="Optional" disabled={saving} value={activeDraft.working_dir} onChange={(v) => updateActiveDraft({ working_dir: v })} />
             {(activeDraft.had_store_app_id || activeDraft.store_app_id) && (
-              <DraftInputField
-                label="Store App ID"
-                colSpan2
-                mono
-                disabled={saving}
-                value={activeDraft.store_app_id}
-                onChange={(v) => updateActiveDraft({ store_app_id: v })}
-              />
+              <DraftInputField label="Store App ID" colSpan2 mono disabled={saving} value={activeDraft.store_app_id} onChange={(v) => updateActiveDraft({ store_app_id: v })} />
             )}
           </div>
 
@@ -653,12 +458,7 @@ export function ShortcutImportModal({
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[11px] font-medium text-slate-400">Artwork Preview</span>
               {hasArtwork && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => updateActiveDraft({ cover_url: null, hero_url: null, logo_url: null })}
-                  className="text-[10px] text-rose-300 hover:underline disabled:opacity-40"
-                >
+                <button type="button" disabled={saving} onClick={() => updateActiveDraft({ cover_url: null, hero_url: null, logo_url: null })} className="text-[10px] text-rose-300 hover:underline disabled:opacity-40">
                   Clear artwork
                 </button>
               )}
@@ -671,12 +471,7 @@ export function ShortcutImportModal({
                     <div className="mb-1 text-[10px] text-slate-500">{label}</div>
                     <div className={`flex w-full items-center justify-center overflow-hidden rounded-none border border-white/10 bg-[#0E1015] ${frameClass}`}>
                       {url && !failedPreviewUrls.has(url) ? (
-                        <img
-                          src={url}
-                          alt=""
-                          onError={() => setFailedPreviewUrls((prev) => new Set(prev).add(url))}
-                          className={imgClass}
-                        />
+                        <img src={url} alt="" onError={() => setFailedPreviewUrls((p) => new Set(p).add(url))} className={imgClass} />
                       ) : (
                         <ImageIcon className="h-4 w-4 text-slate-600" />
                       )}

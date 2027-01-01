@@ -5,8 +5,7 @@ import { LAUNCHER_LABELS } from '../../lib/format';
 import type { Emulator, Game } from '../../types/arcus';
 import { StoreIcon } from '../StoreIcons';
 
-const SELECT_CLS =
-  'min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50';
+const SELECT_CLS = 'min-w-0 max-w-[320px] rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50';
 
 interface SourcesTabProps {
   singleGame: Game;
@@ -26,20 +25,9 @@ interface SourcesTabProps {
 }
 
 export function SourcesTab({
-  singleGame,
-  emulators,
-  updatingSourceIds,
-  setUpdatingSourceIds,
-  splittingSourceId,
-  setSplittingSourceId,
-  splittingSourceIdRef,
-  dirtySourceLabelIdsRef,
-  sourceLabelDrafts,
-  setSourceLabelDrafts,
-  sourceLabelDraftsRef,
-  splitGameSource,
-  refreshLibrary,
-  pushToast,
+  singleGame, emulators, updatingSourceIds, setUpdatingSourceIds, splittingSourceId, setSplittingSourceId,
+  splittingSourceIdRef, dirtySourceLabelIdsRef, sourceLabelDrafts, setSourceLabelDrafts, sourceLabelDraftsRef,
+  splitGameSource, refreshLibrary, pushToast,
 }: SourcesTabProps) {
   const sources = singleGame.sources ?? [];
 
@@ -66,74 +54,45 @@ export function SourcesTab({
   return (
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[12px] text-slate-400">
-          Linked launcher editions and ROM paths for this game.
-        </p>
+        <p className="text-[12px] text-slate-400">Linked launcher editions and ROM paths for this game.</p>
         <span className="text-[11px] text-slate-500">Changes on this tab save immediately.</span>
       </div>
 
       {sources.length === 0 ? (
-        <p className="rounded-none border border-dashed border-white/10 p-4 text-center text-[12px] text-slate-500">
-          No sources linked to this game.
-        </p>
+        <p className="rounded-none border border-dashed border-white/10 p-4 text-center text-[12px] text-slate-500">No sources linked to this game.</p>
       ) : (
         sources.map((src) => {
           const isSrcBusy = Boolean(updatingSourceIds[src.id]);
           const selectedEmulator = emulators.find((e) => e.id === src.emulator_id);
           const platforms = selectedEmulator?.platforms ?? [];
-          const paths = [
-            ['EXE', src.executable_path],
-            ['ROM', src.rom_path],
-            ['DIR', src.install_dir],
-            ['URI', src.launch_uri],
-          ].filter(([, v]) => Boolean(v));
+          const paths = [['EXE', src.executable_path], ['ROM', src.rom_path], ['DIR', src.install_dir], ['URI', src.launch_uri]].filter(([, v]) => Boolean(v));
 
           return (
-            <div
-              key={src.id}
-              aria-busy={isSrcBusy}
-              className="rounded-none border border-white/[0.08] bg-[#131722] p-3"
-            >
+            <div key={src.id} aria-busy={isSrcBusy} className="rounded-none border border-white/[0.08] bg-[#131722] p-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <StoreIcon store={src.launcher_type} className="h-4 w-4 text-[#06C8C8]" />
-                  <span className="text-[13px] font-semibold text-slate-100">
-                    {LAUNCHER_LABELS[src.launcher_type]}
-                  </span>
-                  <span className="rounded-none bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
-                    {src.platform_label}
-                  </span>
+                  <span className="text-[13px] font-semibold text-slate-100">{LAUNCHER_LABELS[src.launcher_type]}</span>
+                  <span className="rounded-none bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">{src.platform_label}</span>
                 </div>
-                <span
-                  className={`rounded-none px-2 py-0.5 text-[10px] font-semibold ${
-                    src.is_installed
-                      ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]'
-                      : 'border border-white/10 bg-white/5 text-slate-400'
-                  }`}
-                >
+                <span className={`rounded-none px-2 py-0.5 text-[10px] font-semibold ${
+                  src.is_installed ? 'border border-[#06C8C8]/40 bg-[#06C8C8]/14 text-[#2DD4BF]' : 'border border-white/10 bg-white/5 text-slate-400'
+                }`}>
                   {src.is_installed ? 'Installed' : 'Uninstalled'}
                 </span>
               </div>
 
               {paths.length > 0 && (
                 <div className="mt-2 space-y-1 font-mono text-[11px] text-slate-400">
-                  {paths.map(([tag, val]) => (
-                    <div key={tag}>
-                      {tag}: {val}
-                    </div>
-                  ))}
+                  {paths.map(([tag, val]) => <div key={tag}>{tag}: {val}</div>)}
                 </div>
               )}
 
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
                 <label className="flex min-w-[200px] flex-1 items-center gap-2">
-                  <span className="shrink-0 text-[11px] font-medium text-slate-400">
-                    Play Menu Label
-                  </span>
+                  <span className="shrink-0 text-[11px] font-medium text-slate-400">Play Menu Label</span>
                   <input
-                    type="text"
-                    disabled={isSrcBusy}
-                    value={sourceLabelDrafts[src.id] ?? ''}
+                    type="text" disabled={isSrcBusy} value={sourceLabelDrafts[src.id] ?? ''}
                     placeholder="e.g. Main Game, Bonus Disc..."
                     onChange={(e) => {
                       dirtySourceLabelIdsRef.current.add(src.id);
@@ -143,36 +102,23 @@ export function SourcesTab({
                       if (isSrcBusy) return;
                       const raw = sourceLabelDraftsRef.current[src.id] ?? '';
                       const nextLabel = raw.trim() || null;
-                      if (nextLabel === (src.edition_label?.trim() || null)) {
-                        dirtySourceLabelIdsRef.current.delete(src.id);
-                        return;
-                      }
+                      if (nextLabel === (src.edition_label?.trim() || null)) { dirtySourceLabelIdsRef.current.delete(src.id); return; }
                       void patchSource(src.id, { edition_label: nextLabel }, 'play menu label', {
-                        onAfterPatch: () => {
-                          if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) {
-                            dirtySourceLabelIdsRef.current.delete(src.id);
-                          }
-                        },
+                        onAfterPatch: () => { if ((sourceLabelDraftsRef.current[src.id] ?? '') === raw) dirtySourceLabelIdsRef.current.delete(src.id); },
                         onError: () => {
                           dirtySourceLabelIdsRef.current.delete(src.id);
                           setSourceLabelDrafts((prev) => ({ ...prev, [src.id]: src.edition_label ?? '' }));
                         },
                       });
                     }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        e.currentTarget.blur();
-                      }
-                    }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur(); } }}
                     className="min-w-0 flex-1 rounded-none border border-white/10 bg-[#0E1015] px-2 py-0.5 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-[#06C8C8]/60 disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 </label>
 
                 {sources.length > 1 && (
                   <button
-                    type="button"
-                    disabled={isSrcBusy || splittingSourceId !== null}
+                    type="button" disabled={isSrcBusy || splittingSourceId !== null}
                     onClick={async () => {
                       if (isSrcBusy || splittingSourceIdRef.current !== null) return;
                       splittingSourceIdRef.current = src.id;
@@ -206,55 +152,35 @@ export function SourcesTab({
                   <div className="flex items-center justify-between gap-3">
                     <span className="shrink-0 text-[11px] font-medium text-slate-400">Emulator</span>
                     <select
-                      disabled={isSrcBusy}
-                      value={selectedEmulator ? src.emulator_id ?? '' : ''}
-                      onChange={(e) => {
-                        if (isSrcBusy) return;
-                        void patchSource(
-                          src.id,
-                          { emulator_id: e.target.value || null, emulator_profile_id: null },
-                          'emulator'
-                        );
-                      }}
+                      disabled={isSrcBusy} value={selectedEmulator ? src.emulator_id ?? '' : ''}
+                      onChange={(e) => { if (!isSrcBusy) void patchSource(src.id, { emulator_id: e.target.value || null, emulator_profile_id: null }, 'emulator'); }}
                       className={SELECT_CLS}
                     >
                       {!selectedEmulator && <option value="">Select emulator...</option>}
-                      {emulators.map((emu) => (
-                        <option key={emu.id} value={emu.id}>
-                          {emu.name}
-                        </option>
-                      ))}
+                      {emulators.map((emu) => <option key={emu.id} value={emu.id}>{emu.name}</option>)}
                     </select>
                   </div>
 
                   {selectedEmulator && platforms.length > 0 && (
                     <div className="flex items-center justify-between gap-3">
-                      <span className="shrink-0 text-[11px] font-medium text-slate-400">
-                        Core / Platform Profile
-                      </span>
+                      <span className="shrink-0 text-[11px] font-medium text-slate-400">Core / Platform Profile</span>
                       <select
-                        disabled={isSrcBusy}
-                        value={src.emulator_profile_id ?? ''}
+                        disabled={isSrcBusy} value={src.emulator_profile_id ?? ''}
                         onChange={(e) => {
                           if (isSrcBusy) return;
                           const nextPlatId = e.target.value || null;
                           const chosen = nextPlatId ? platforms.find((p) => p.id === nextPlatId) : undefined;
-                          void patchSource(
-                            src.id,
-                            {
-                              emulator_profile_id: nextPlatId,
-                              platform_label: chosen?.platform_name?.trim() ? chosen.platform_name : src.platform_label,
-                            },
-                            'emulator profile'
-                          );
+                          void patchSource(src.id, {
+                            emulator_profile_id: nextPlatId,
+                            platform_label: chosen?.platform_name?.trim() ? chosen.platform_name : src.platform_label,
+                          }, 'emulator profile');
                         }}
                         className={SELECT_CLS}
                       >
                         <option value="">Auto (Match by Platform: {src.platform_label})</option>
                         {platforms.map((plat) => (
                           <option key={plat.id} value={plat.id}>
-                            {plat.profile_name ? `${plat.profile_name} — ` : ''}
-                            {plat.platform_name || 'Default'}
+                            {plat.profile_name ? `${plat.profile_name} — ` : ''}{plat.platform_name || 'Default'}
                           </option>
                         ))}
                       </select>
@@ -270,12 +196,7 @@ export function SourcesTab({
                     onChange={(e) => {
                       if (isSrcBusy) return;
                       const raw = e.target.value;
-                      void patchSource(
-                        src.id,
-                        { skip_launcher_override: raw === 'skip' ? true : raw === 'keep' ? false : null },
-                        'launcher skip setting',
-                        { successToast: 'Updated launcher skip setting' }
-                      );
+                      void patchSource(src.id, { skip_launcher_override: raw === 'skip' ? true : raw === 'keep' ? false : null }, 'launcher skip setting', { successToast: 'Updated launcher skip setting' });
                     }}
                     className={SELECT_CLS}
                   >

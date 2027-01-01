@@ -24,63 +24,43 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
 
-/// Scans all configured platform ROM folders for an emulator profile.
-pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, String> {
-    let default_allowed_exts: HashSet<String> = serde_json::from_str::<Vec<String>>(
-        &emulator.file_extensions_json,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!(
-            "[arcus] Warning: invalid file_extensions_json for emulator '{}': {e}",
-            emulator.name
-        );
+fn parse_string_list(raw: &str, ctx: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|e| {
+        eprintln!("[arcus] Warning: invalid {ctx}: {e}");
         Vec::new()
     })
+}
+
+/// Scans all configured platform ROM folders for an emulator profile.
+pub fn scan_emulator_roms(emulator: &Emulator) -> Result<Vec<DiscoveredGame>, String> {
+    let default_allowed_exts: HashSet<String> = parse_string_list(
+        &emulator.file_extensions_json,
+        &format!("file_extensions_json for emulator '{}'", emulator.name),
+    )
     .into_iter()
     .map(|e| normalize_ext(&e))
     .collect();
 
-    let platforms = match emulator.platforms {
-        Some(ref p) => p,
-        None => return Ok(Vec::new()),
+    let Some(ref platforms) = emulator.platforms else {
+        return Ok(Vec::new());
     };
-
     let digital_kind = detect_digital_emulator(emulator);
     let mut all_games = Vec::new();
 
     for platform in platforms {
-        let folders: Vec<String> = serde_json::from_str(&platform.rom_folders_json)
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "[arcus] Warning: invalid rom_folders_json for emulator '{}' platform '{}': {e}",
-                    emulator.name, platform.platform_name
-                );
-                Vec::new()
-            });
-        let excludes: Vec<String> = serde_json::from_str(&platform.exclude_patterns_json)
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "[arcus] Warning: invalid exclude_patterns_json for emulator '{}' platform '{}': {e}",
-                    emulator.name, platform.platform_name
-                );
-                Vec::new()
-            });
-
+        let pctx = format!("for emulator '{}' platform '{}'", emulator.name, platform.platform_name);
+        let folders = parse_string_list(&platform.rom_folders_json, &format!("rom_folders_json {pctx}"));
+        let excludes = parse_string_list(&platform.exclude_patterns_json, &format!("exclude_patterns_json {pctx}"));
         let platform_exts: HashSet<String> = platform
             .file_extensions_json
             .as_deref()
-            .and_then(|raw| match serde_json::from_str::<Vec<String>>(raw) {
-                Ok(list) => Some(list),
-                Err(e) => {
-                    eprintln!(
-                        "[arcus] Warning: invalid platform file_extensions_json for emulator '{}' platform '{}': {e}",
-                        emulator.name, platform.platform_name
-                    );
-                    None
-                }
+            .map(|raw| {
+                parse_string_list(raw, &format!("platform file_extensions_json {pctx}"))
+                    .into_iter()
+                    .map(|e| normalize_ext(&e))
+                    .collect::<HashSet<String>>()
             })
-            .map(|list| list.into_iter().map(|e| normalize_ext(&e)).collect())
-            .filter(|set: &HashSet<String>| !set.is_empty())
+            .filter(|set| !set.is_empty())
             .unwrap_or_else(|| default_allowed_exts.clone());
 
         if let Some(kind) = digital_kind {
